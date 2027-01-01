@@ -5,7 +5,7 @@
   "destination_docs_path": "docs/connect",
   "source_repository": "lukacf/meerkat",
   "source_docs_path": "connect/docs/site",
-  "source_docs_tree": "090841a167901c1c712c3d59ca146c6a56da9e3c",
+  "source_docs_tree": "c38b92ae3468f4bd68bd38e5a4ac65a0c8884c09",
   "connect_source_state": "monorepo_sync",
   "connect_source_version": "0.9.17",
   "existing_products_unchanged": true,
@@ -15,7 +15,7 @@
   ],
   "pages": 52,
   "fenced_blocks_preserved": 75,
-  "namespaced_links": 205,
+  "namespaced_links": 206,
   "files": [
     {
       "path": "acquisition/local-install.mdx",
@@ -34,8 +34,8 @@
     },
     {
       "path": "availability.mdx",
-      "source_sha256": "315ef3c8b22aeedf752e4dce80020f2e6336a10014f7ce093d35b47033c94659",
-      "rendered_sha256": "f41fe553e0ade35452deccfdc34794ed200becbae9c3b3f890c7d68a5e21562b"
+      "source_sha256": "8f9289fd800b759121919a619546ef349833146bb64ef312988f1fb1873f00bb",
+      "rendered_sha256": "3d31489d49339d3c031b54bdd34e77f99fbcce1c236d021e4fe6f0fefefa948c"
     },
     {
       "path": "concepts/acquisition.mdx",
@@ -94,8 +94,8 @@
     },
     {
       "path": "guides/host-composition.mdx",
-      "source_sha256": "8bd96841fe4fa6cf8bd5837c5586a455c46ede585d99753e2fa7b2d38ffa7fbe",
-      "rendered_sha256": "ae3e5ae3bd710e6a0b75c0e3f3f65933b7b3fa00534f72f508ef467248b48f86"
+      "source_sha256": "6a5b8cf5f709f6f5eb232226c88e8a99656f2781f3ab6fa2d6cf1b74674ac930",
+      "rendered_sha256": "7e1b85e7a512d2a4c2c85b1859f7882743ff05ac2be537fc3fbf7416569cfa0c"
     },
     {
       "path": "guides/manage-connections.mdx",
@@ -119,8 +119,8 @@
     },
     {
       "path": "guides/request-an-integration.mdx",
-      "source_sha256": "ea8db8eca1479652efa8e41b874aee53731ab1385569de556f7bc79e93e97452",
-      "rendered_sha256": "c4ae04a04fda45cec90d26b7fff5058a4157436c2138d70a2ccb6d7d68629336"
+      "source_sha256": "c3be391111877d96648843d34dfb8e03550e4aa93858cc14c622bdbdedd0cdcc",
+      "rendered_sha256": "0fe11fc2ef63f9791c2acef1bfdf85a7dea75c05b2061b0cc505f028db831c3c"
     },
     {
       "path": "guides/service-collections.mdx",
@@ -159,8 +159,8 @@
     },
     {
       "path": "library/local-install.mdx",
-      "source_sha256": "0e907f9862ea60363ad1f29e7f6c3cdcacc02d67b5ff02f4f8499a61ec4ff6ff",
-      "rendered_sha256": "6be9142a7f47be820370aede67b249d3569c28ea8e13a7782e5b84c50c7e692b"
+      "source_sha256": "85d08207a6a478399ab42452b71c6872d37f35395b9a607c59016b5df9ae71ef",
+      "rendered_sha256": "b441f9242ffb4074e85cb448a0004e6cb18013a2f2bf06fbd70460e560641d19"
     },
     {
       "path": "library/playwright.mdx",
@@ -179,13 +179,13 @@
     },
     {
       "path": "operations/troubleshooting.mdx",
-      "source_sha256": "4e564661af92d9175c4effb54b79455eeaa44cc754e972aced9cc52038b4ffa8",
-      "rendered_sha256": "85091f2065a1340c23c7219ac1a02bec80930718649f35cb1ce579ef7cdb2afb"
+      "source_sha256": "16f04347a35c8f0febc65058170384aa90bb01cbb3e30814c98f4771556e6bdf",
+      "rendered_sha256": "1ffa9e08f52e137212820761b15f36a794683794fecffce5f4fac950cbad758f"
     },
     {
       "path": "quickstart.mdx",
-      "source_sha256": "6f27d18692cbf52a303d2d54fb0a8546eb87c409ec316c7dab48c373c4b417d3",
-      "rendered_sha256": "96ec4581d446167695bc19a647d90135d0103b324fbf62188ab961fac041fb09"
+      "source_sha256": "e852f8b20c02495b1f20f7cbb28e46d1b36685fc95c1a2334c17ac9eca46db57",
+      "rendered_sha256": "260b3d420c6b1b8b3a6064c4d56b4f32a45dc993fe325381441a7eed8af500c2"
     },
     {
       "path": "reference/access-control.mdx",
@@ -254,8 +254,8 @@
     },
     {
       "path": "sdks/rust.mdx",
-      "source_sha256": "e6c4a76dacd45a2bd2e29c76aa0d111d45e179435df521cb9baeb21134a26c11",
-      "rendered_sha256": "c1c4affea5af1e0ff5ca7e90ad884214d92bd8d26554f7c2fea70a588132653b"
+      "source_sha256": "8322f47cb0c38d7208e77ca395f16f5fdbec045e44adf6a8537f965f0e0b8086",
+      "rendered_sha256": "57fbb3486c937bb1a27f612b2a8803972b12c656d1b133582f70cb7ea3e4560c"
     },
     {
       "path": "sdks/service-profiles.mdx",

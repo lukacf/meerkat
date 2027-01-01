@@ -6,9 +6,10 @@ download includes the Forge UI, Python dependencies and native tools.
 Forge needs **CPython 3.12** on the same architecture as the download.
 You can run the native tools independently.
 
-Use the guide shipped with your download. The `colony-v` tag identifies
-the paired Core and Meta release. Standalone Connect and the Forge installer
-have their own version numbers. You can
+From 0.9.44, Connect and Forge ship with Core and Meta at the same
+version. Match `colony-v<version>` to Core `v<version>` and Meta
+`meta-v<version>`. Use the guide shipped with your download.
+[See the illustrated Forge walkthrough](https://docs.rkat.ai/meta/forge/quickstart),
 [add a tool to a running colony](#add-a-read-without-stopping),
 [review a write](#review-one-service-write) or
 [run a private game studio](#run-a-private-game-studio).
@@ -126,8 +127,10 @@ from there. To set up a team, continue with Forge.
 To identify the download later, run `./meta-forge --version` in that
 folder with CPython 3.12. It checks the unpacked files and the Guide and
 Meta SDK versions, then prints the paired release, platform and source
-commit without starting Forge. `./bin/meerkat-connect --version` shows
-the standalone CLI version, which can differ.
+commit without starting Forge. Check `./bin/meerkat-connect --version`
+in that same directory. From 0.9.44 both version numbers should match
+the release. If they differ, check the archive and installation directory
+before continuing.
 
 ## Install the Forge shortcut
 

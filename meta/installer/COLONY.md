@@ -1140,9 +1140,9 @@ a public website.
 ## Build the standalone commands
 
 If you ran `--colony --prepare-only`, copy the printed `CONNECT` and
-`COLONY` assignments into your shell and skip this build. Connect has its
-own version line. The printed Core/Meta version and Git revision identify
-the shared build. Otherwise you can skip the
+`COLONY` assignments into your shell and skip this build. From 0.9.44, Connect
+and Forge ship with Core and Meta at the same version. Check the printed
+version and Git revision to identify the build. Otherwise you can skip the
 Forge setup entirely. Keep the same shell for the commands below.
 
 ```sh

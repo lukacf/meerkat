@@ -8,17 +8,38 @@ operate a team.
 | What you want to do | Where to start |
 | --- | --- |
 | Give an agent a missing tool | [Connect agent](#give-a-running-agent-a-missing-tool) |
-| Describe a team and open it in Meta Console | [Forge](#try-a-team-on-this-branch) |
+| Describe a team and open it in Meta Console | [Forge](#deploy-a-local-team-with-forge) |
 | Add Connect to a Rust host | [Library and examples](crates/meerkat-connect/README.md) |
 | Use the original Connect 0.9.16 catalog and setup CLI | [Original release instructions](#original-connect-release) |
+
+## Choose a Connect and Forge build
+
+For Core and Meta 0.9.44 or later, look for `colony-v<version>` in
+[Meerkat releases](https://github.com/lukacf/meerkat/releases). Match the
+exact version and commit of Core `v<version>` and Meta `meta-v<version>`.
+Earlier standalone `connect-v` packages and Forge application ZIPs used their own versions.
+
+Use only a target listed on the matching release. Save all three files for
+that target, substituting the numeric version without `v` and the target
+from the [platform table](../meta/installer/release/colony/README.md#choose-a-download).
+
+- `meerkat-connect-forge-{version}-{target}.tar.gz`
+- `meerkat-connect-forge-{version}-{target}.tar.gz.sha256`
+- `meerkat-connect-forge-{version}-{target}-index.json`
+
+Follow [Verify and unpack](../meta/installer/release/colony/README.md#verify-and-unpack)
+at the selected tag. Use the included private installer on Windows x64.
+If the release or your target is missing, you can
+[build from source](../meta/installer/COLONY.md#prepare-the-checkout)
+on Linux or macOS using a clean Git checkout of the matching Core tag.
 
 ## Give a running agent a missing tool
 
 [Try the Excel writer](https://docs.rkat.ai/connect/quickstart#give-one-agent-a-tool)
-with the native agent from [Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31).
+with the native Connect agent from the [companion build](#choose-a-connect-and-forge-build).
 
-On this development branch an agent can ask for a connector even when its
-session started with no MCP servers. The host can offer public research,
+An agent can ask for a connector even when its session started with no
+MCP servers. The host can offer public research,
 review proposed software and add an approved operation to that same agent.
 [Ask for a live departure board in Excel](crates/meerkat-connect/examples/connect_agent/README.md#check-a-live-departure-board-against-a-spreadsheet)
 to try registry discovery and compare the workbook with a single live
@@ -28,29 +49,37 @@ to run the agent in a terminal or link the optional library into your own
 host. You can [reuse reviewed installations](crates/meerkat-connect/examples/connect_agent/README.md#keep-installed-tools-for-another-session)
 in another session with fresh access requests. An embedding host needs neither Forge nor a Connect executable.
 
-## Try a team on this branch
+## Deploy a local team with Forge
 
-For a released build, [verify the 0.9.31 download and install the Forge shortcut](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
-To build this branch, follow the [source setup guide](../meta/installer/COLONY.md).
+From the [matching build](#choose-a-connect-and-forge-build), install the
+**Meerkat Forge** shortcut using the instructions for your platform.
+Packaged Forge requires CPython 3.12 for the same CPU as the download.
+Open the shortcut on a private desktop.
 
-Try asking Forge for a researcher and an editor. Paste a project update
-and its link into a manual workflow. Give only the researcher an optional
-documentation read. The editor should write a brief from the researcher's
-findings and keep the link.
+1. **Describe** a manual workflow. Ask for a researcher and an editor to
+   turn a pasted project update into a brief that preserves the original
+   link. Request an optional documentation read for the researcher only.
+2. **Refine** the plan. If the read is required at startup, choose
+   **Ask Guide to make optional**. Check **Optional requests for operator
+   review** before selecting **Use this plan**.
+3. Choose **Connect services or manage colony**. Set up the team's model
+   access separately from the Guide, then choose **Review team and services**.
+   Skip the optional read to use the pasted text alone. To configure it,
+   choose **Help me find a service** and describe the public service without
+   credentials or private names. Verify the publisher, endpoint, operation
+   and inputs before approving setup.
+4. Choose **Deploy** to authorize the local host to start the team in the
+   background. Wait for confirmation, then choose **Open in Meta Console**.
+5. In Forge, use **My deployments** → **Manage colony**. For a configured
+   optional read, sign in if needed under **Service access** and grant the
+   researcher access separately. Under **Run a workflow once**, enter the
+   update. Choose **Review one-time run**, check who receives it and choose
+   **Run once**. Use **View results** to check each member's output.
 
-1. Check **Optional requests for operator review** before saving the plan.
-   If the read is required at startup, choose **Ask Guide to make optional**
-   and review the revised plan.
-2. In **Connect services**, you can skip the read and use the pasted text
-   alone. To configure it now, choose **Help me find a service** and describe
-   the public service without credentials or private names. Verify the
-   publisher, operation and inputs before approving the source.
-3. Choose **Deploy**. For a configured optional service that needs an account,
-   sign in under **Service access**. Grant the read separately to the
-   researcher before a run that needs it. Scheduling never renews a grant.
-4. Use **Run a workflow once** to submit the update. **View results** shows
-   each member's output. Choose **Open in Meta Console** to talk to the team.
-   Closing Forge leaves the team running. Use **My deployments** to stop it.
+**Daily schedules** lets you repeat the workflow with the same inputs.
+Scheduling does not renew grants. Closing Forge leaves the team running.
+Choose **Stop colony**, review pending work and choose **Confirm stop**
+to stop the host.
 
 ### Host and terminal options
 
@@ -94,13 +123,13 @@ and propose it in a reply. The operator can review the endpoint and
 restrict the read to one exact set of public arguments. The
 [guided setup](crates/meerkat-connect/examples/portable_team/README.md#prepare-a-missing-read-with-guided-setup)
 can create the destination file from that team's missing reads.
-This development path covers read-only teams. The published
-0.9.16 packages below use the original setup workflow.
+The portable team example covers read-only teams. The original Connect
+0.9.16 packages below use a separate setup workflow.
 
 ## Install and use
 
-For the companion with `meerkat-connect agent`, Forge and the colony
-host, use the [download and verification instructions](../meta/installer/release/colony/README.md).
+For `meerkat-connect agent`, Forge and the colony host,
+[choose a matching build](#choose-a-connect-and-forge-build).
 The earlier `connect-v` packages below have their own setup and version requirements.
 
 ### Original Connect release
@@ -195,7 +224,7 @@ qualify the published release or a deployed provider flow.
 
 ## Scope
 
-- The adopted library contains 100 integration identities in this release, which
+- The Connect 0.9.16 library contains 100 integration identities. That release
   has Linux products only and excludes Playwright. Support covers the declared operations and
   setup profiles; the counts do not claim live authentication with every provider.
 - Agents can research integrations outside the catalog and propose supported

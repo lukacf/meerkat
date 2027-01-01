@@ -5,7 +5,7 @@
   --setup-cream: #f4f2ec;
   --setup-line: #dedcd5;
   --setup-ink: #1c1c1a;
-  --setup-muted: #6b6a64;
+  --setup-muted: #646258;
   --setup-accent: #ef632a;
   --setup-accent-dark: #ad4119;
   --cc-text-primary: var(--setup-ink);
@@ -13,6 +13,7 @@
   font-size: 15px;
   -webkit-font-smoothing: antialiased;
 }
+.setup-shell summary::marker { color: currentColor; }
 .setup-shell .setup-header {
   min-height: 56px;
   padding: 0 24px;
@@ -159,8 +160,8 @@
 .setup-shell .setup-native-chat {
   --cc-foreground-strong: #1c1c1a;
   --cc-foreground: #45443f;
-  --cc-foreground-muted: #6b6a64;
-  --cc-foreground-subtle: #77766f;
+  --cc-foreground-muted: var(--setup-muted);
+  --cc-foreground-subtle: #6b6a64;
   --cc-border-soft: #dedcd5;
   --cc-border-strong: #c8c5bc;
   --cc-surface-soft: #f3f1ea;

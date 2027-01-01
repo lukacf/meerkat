@@ -1,35 +1,75 @@
 ---
 title: "Forge reference"
-description: "Release packages, the Forge launcher and its settings, terminal commands, files and folders, generated package commands, blueprint fields and limits."
+description: "Look up colony controls, launcher options, standalone package commands, blueprint fields and limits."
 icon: "book"
 ---
 
 ## Releases
 
-Forge ships as a GitHub prerelease, separate from Core's and Meta's releases.
+Starting with 0.9.44, Connect and Forge share a release and version. Look
+for the matching `colony-v<version>` tag and check whether it lists your
+platform. The [quickstart](/forge/quickstart) covers setup.
 
-| Published release | Packages |
+| Installation | How to identify it | How to open it |
+| --- | --- | --- |
+| Connect and Forge companion | A `meerkat-connect-forge-{version}-{target}.tar.gz` archive with matching index and checksum. The `colony-v` tag identifies the paired Core and Meta release. | Use **Meerkat Forge** after installing the shortcut. The companion needs matching-architecture CPython 3.12. Use only targets listed for your release. |
+| Source checkout | A clean Git revision with `meta/installer/COLONY.md`. Building the launcher on Linux or macOS requires Python 3.11+, Rust and Node.js 20+ with npm. | Follow the checkout guide, then run `./meta/installer/meta-forge serve --colony --install-shortcut` from the repository root. Open **Meerkat Forge**. |
+| Standalone installer ZIP | A separate application installer with `standalone-manifest.json`. Older ZIPs used their own versions and runtime selections. | Run [`bash start.sh`](#forge-launcher) in the extracted installer folder. This launcher does not offer `--colony`. |
+
+### Standalone ZIP versions
+
+These are historical standalone packages. For an existing ZIP, follow the
+included `README.md` and check its runtime selections.
+
+| Archive | Guide Core and Meta | Agent team Meta | Application Meta and Toolkit |
+| --- | --- | --- | --- |
+| `meta-installer-0.3.2-linux-x86_64.zip` | 0.9.32 | 0.9.32 | 0.9.10 |
+| `meta-forge-0.3.0-macos-arm64.zip` | 0.9.3 | 0.9.6 | 0.9.4 |
+
+The Linux ZIP records [`pairing`](#version-and-runtimes) in
+`standalone-manifest.json`. The Apple silicon 0.3.0 ZIP lacks that field.
+Check `launchkit/public_meta_runtime.py` for its agent team version.
+
+## Colony controls
+
+Open **Meerkat Forge** on the desktop to authenticate the browser tab.
+From an accepted plan, choose **Connect services or manage colony**.
+For an existing colony, open **My deployments** → **Manage colony**.
+If you see **Open and manage**, match the revision and team fingerprint
+before choosing a deployment.
+
+| Goal | Browser controls |
 | --- | --- |
-| [Meta installer 0.3.2](https://github.com/lukacf/meerkat/releases/tag/meta-installer-v0.3.2) | `meta-installer-0.3.2-linux-x86_64.zip` only |
-| [Standalone Forge 0.3.0](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0) | `meta-forge-0.3.0-macos-arm64.zip` and the older `meta-forge-0.3.0-linux-x86_64.zip` |
+| Start the team | Check **Model access on this computer** → **Review team and services**. Review any required sources, then choose **Deploy**. Wait for **Your colony is running**. |
+| Talk to the team | Choose **Open in Meta Console**. The host admits the browser to this running colony. Reopen Forge to manage the deployment. |
+| Grant an optional read | In **Service access**, check the account and sign in if required. Choose **Review 10-minute grant** → **Grant access**. When offered, **Longer grants for unattended work** allows 1, 8 or 24 hours. |
+| End a grant | Choose **Review revocation**, verify the member, read and grant ID, then **Revoke access**. Other grants may still apply. The account stays signed in. |
+| Run once | Under **Run a workflow once**, select the workflow and inputs. Choose **Review one-time run** → **Run once**. Keep the run ID. |
+| Repeat daily | Under **Daily schedules**, choose a workflow, local time, time zone and inputs. Choose **Review daily schedule** → **Schedule daily run**. To cancel, choose **Review removal** → **Remove schedule**. |
+| Check results | Choose **Refresh** → **Recent workflow runs**. Expand **Steps and run ID** for progress or **View results** for completed output. Use **Find a run by ID** for older runs. |
+| Decide on one write | In **Service writes**, check the destination and choose **Review proposed write** → **Approve one write**. To decline, choose **Review rejection** → **Reject proposal**. Cancelling review leaves the proposal pending. |
+| Stop the team | Choose **Stop colony**, check active work and the saved revision, then choose **Confirm stop**. **Quit Forge** only closes the setup application. |
+| Start again | Choose **Review restart** or **Resume setup review**. Check the team and services again, then choose **Deploy**. |
 
-The [quickstart](/forge/quickstart) gives the destination requirements,
-checksums and attestation commands for Linux and Apple Silicon. Use the
-repository, workflow and source digest for the archive you downloaded.
-The release manifest and selection files start with `installer-candidate-`
-for 0.3.2 and `forge-candidate-` for 0.3.0.
+Every workflow step receives the run inputs. Dependent steps also receive
+their predecessors' full outputs. Review recipients and the host's effective
+values before confirming. Quote long IDs as JSON strings and keep secrets
+out of inputs. Daily runs reuse the same inputs, can overlap and may incur
+model charges. Scheduling never renews a grant.
 
-In the Linux 0.3.2 ZIP, open `standalone-manifest.json` and look for
-[`pairing`](#version-and-runtimes). The guide uses Core and Meta 0.9.32.
-Agent teams install Meta 0.9.32. Custom applications use Meta and Toolkit
-0.9.10, so only `application` appears in `trailing`. Ordinary applications use
-the bundled Meta 0.9.10 RPC gateway. Connect applications use the Toolkit
-gateway, even when they have no connection setup helper.
+### Colony files
 
-The Apple Silicon 0.3.0 ZIP has no `pairing` entry. Check its extracted
-`README.md` for the guide and application versions and
-`launchkit/public_meta_runtime.py` for the version installed by agent teams.
-For launcher behavior on that release, follow the instructions in its ZIP.
+Keep the Forge home and the colony host's state private. The companion's
+default Forge home is `~/.local/share/meerkat/forge-colony` on Linux and
+macOS or `%LOCALAPPDATA%\Meerkat\forge-colony` on Windows. A source checkout
+defaults to `meta/installer/.studio`. A shortcut remembers the selected home.
+Forge keeps reviewed exports under `local-teams` there.
+
+The host normally stores team state under
+`$HOME/.local/state/meerkat/portable-teams/TEAM_SHA256`. Before upgrading,
+stop the hosts and back up both locations, the exact exports and the
+reviewed model settings. Run only one host per state directory. Check the
+release's upgrade instructions before reusing state.
 
 ## Forge launcher
 
@@ -37,21 +77,18 @@ For launcher behavior on that release, follow the instructions in its ZIP.
 bash start.sh [--prepare-only]
 ```
 
-Run it from the extracted Forge folder. `start.sh`:
+Run this command from the **standalone ZIP** folder. The remaining sections
+describe that installer and the packages it generates. For a local colony,
+use the [desktop shortcut](#colony-controls).
 
-1. checks the port setting and selects Python: `PYTHON_BIN`, else an existing
-   `.venv/bin/python`, else `python3` (3.11 or newer);
-2. reads the package's `standalone-manifest.json` and its bundled SDK
-   selection;
-3. creates `.venv` if it does not exist, prepares pip, installs the pinned
-   dependencies from `requirements-standalone.txt` and the bundled SDK wheels,
-   runs `pip check`, and checks that the SDKs now in `.venv` are the ones
-   the package [records](#version-and-runtimes);
-4. checks the bundled Meta and Connect runtime;
-5. serves Forge on `127.0.0.1` and prints the address, for example
-   `Open Meta Forge at http://127.0.0.1:8787`.
+The launcher checks the port and selects `PYTHON_BIN`, an existing
+`.venv/bin/python` or `python3`, in that order. It checks the manifest,
+creates `.venv` if needed, prepares pip, installs pinned dependencies and
+bundled SDK wheels, runs `pip check` and verifies the selected runtimes.
+It then serves Forge on `127.0.0.1` and prints the local address.
 
-`--prepare-only` stops after step 4 and prints this line:
+With `--prepare-only`, the launcher exits after verification and prints
+the following confirmation.
 
 ```text
 Meta Forge preparation is complete. The web server and native runtime were not started.
@@ -63,29 +100,27 @@ Press Ctrl+C to stop a running Forge.
 
 Set these in the environment before running `start.sh`.
 
-For a new setup using Anthropic, the Linux 0.3.2 ZIP defaults to
-`claude-sonnet-4-6`. Forge built from the Meta 0.9.35 source defaults to
-`claude-opus-5-6`. Updating Core separately does not change the model
-in an extracted ZIP. To choose a model explicitly, set `MOBKIT_ARCHITECT_MODEL`
-to an ID available to your provider.
+Model defaults can vary by build. For example, the Linux 0.3.2 ZIP uses
+`claude-sonnet-4-6` for a new Anthropic setup. To select an available model
+explicitly, set `MOBKIT_ARCHITECT_MODEL` to its provider ID.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `PYTHON_BIN` | `.venv/bin/python` if it exists, else `python3` | Python for setup checks and for creating a new `.venv`. It does not upgrade an existing `.venv`. |
 | `META_FORGE_PORT` | `8787` | Local port of the Forge web server, from 1 to 65535. Changing it does not separate saved state. |
-| `META_FORGE_HOME` | `.studio` in the Forge folder | Private state folder. Keep using the same one when you return; separate running copies need separate state folders. |
+| `META_FORGE_HOME` | `.studio` in the Forge folder | Private state folder. Keep using the same one when you return. Separate running copies need separate state folders. |
 | `MOBKIT_LAUNCH_PORT`, `MOBKIT_LAUNCH_HOME` | none | Compatibility aliases. When both names are set, the `META_FORGE_*` value wins. |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` | none | Model provider keys for Forge's own agents. Keys from the environment are read-only in **Guide settings**. A fresh setup uses the first configured provider in this order. |
-| `MOBKIT_ARCHITECT_MODEL` | OpenAI: `gpt-6.1-sol`. Anthropic: see above. Gemini: `gemini-3.1-pro-preview`. | Model of the setup team. It must belong to the configured provider. |
+| `MOBKIT_ARCHITECT_MODEL` | Provider and build dependent | Model of the setup team. It must belong to the configured provider. |
 | `MOBKIT_VISUALIZER_MODEL` | The setup team's model | Model of the animation programmer. |
-| `MOBKIT_VISUALIZER_REASONING` | `medium` | Reasoning effort of the OpenAI animation programmer: `low`, `medium` or `high`. |
+| `MOBKIT_VISUALIZER_REASONING` | `medium` | Set the OpenAI animation programmer's reasoning effort to `low`, `medium` or `high`. |
 | `MOBKIT_IMPLEMENTATION_MODEL` | As for the setup team | Model of the application builder. |
 | `META_FORGE_ORGANIZATION` | none | Entry-point name of an installed [organization plugin](#organization-plugins). |
 | `META_FORGE_SSH_PROFILES` | none | Absolute path to an [SSH profile file](#ssh-profiles) for remote Linux destinations. |
 | `MOBKIT_TOOLKIT_CATALOG_CONFIG` | none | Host configuration for an optional, hash-pinned Toolkit catalog that the integration specialist can search. Without it, ordinary registry discovery stays available. |
 | `MOBKIT_TOOLKIT_SETUP_CONFIG` | none | Host binding for Toolkit's software setup controller, which can install local software for connections. |
 | `MOBKIT_TOOLKIT_SAVED_REQUEST_CONFIG`, `MOBKIT_TOOLKIT_SAVED_REQUEST_ARCHIVE` | none | Both together enable the **Saved tools** panel, which reviews a connection from a Toolkit recovery file. |
-| `META_FORGE_APPLICATION_HOST_FACTORY` | none | Developer hook: an importable `module:factory` that selects a host-managed Meta and Toolkit application runtime. An invalid selection stops startup. |
+| `META_FORGE_APPLICATION_HOST_FACTORY` | none | An importable `module:factory` that selects a host-managed Meta and Toolkit application runtime. An invalid selection stops startup. |
 
 `MOBKIT_GATEWAY_BIN` is refused by the release packages, which select their
 bundled Meta runtime.
@@ -101,8 +136,8 @@ checks**. It downloads the checksum-pinned official Node.js 25.9.0 archive and
 installs only its Node executable under the Forge folder's `.tools`. It
 supports macOS on Intel or ARM64, and Linux on Intel or ARM64 with glibc 2.28
 or newer and kernel 4.18 or newer. It does not replace the system Node.js. On
-success it prints `Verified private Node.js 25.9.0 checker:` and the path;
-otherwise it prints `Checker preparation needs attention:` and the reason.
+success it prints `Verified private Node.js 25.9.0 checker:` and the path.
+Otherwise it prints `Checker preparation needs attention:` and the reason.
 
 ### Version and runtimes
 
@@ -110,7 +145,7 @@ otherwise it prints `Checker preparation needs attention:` and the reason.
 curl -s http://127.0.0.1:8787/api/capabilities
 ```
 
-In the Linux 0.3.2 ZIP and builds from source, the local
+In the Linux 0.3.2 ZIP, the local
 `GET /api/capabilities` endpoint reports Forge's release as `version`,
 the public Meta release that agent teams install as
 `agent_team_runtime`, the Meta and Core release selected for Forge's own
@@ -130,13 +165,12 @@ build time.
 | `forge` | The Forge release of the package. |
 | `guide` | The runtime of Forge's own setup team, with the keys of `guide_runtime`. |
 | `agent_team` | The public Meta release that agent teams install, with the keys of `agent_team_runtime`. |
-| `application` | The application runtime: `sdk` and `version` of its Meta SDK, `toolkit` with the `sdk` and `version` of its Toolkit, the `target` it was built for, and `gateway_sha256`, the digest of the Meta RPC gateway for ordinary applications (`null` when the package carries none). |
-| `native_programs` | The `name` and `sha256` of each supplemental native program the package carries, by role; empty when it carries none. |
+| `application` | Includes `sdk` and `version` of its Meta SDK, `toolkit` with the `sdk` and `version` of its Toolkit, the `target` it was built for, and `gateway_sha256`, the digest of the Meta RPC gateway for ordinary applications (`null` when the package carries none). |
+| `native_programs` | The `name` and `sha256` of each supplemental native program the package carries, by role. Empty when it carries none. |
 | `trailing` | Which of `agent_team` and `application` are on another Meta release than `guide`. |
 
-The record selects nothing: every file it names is pinned elsewhere in the
-manifest. At each start Forge works the record out again from those pins
-and from its own code, and stops when the two differ; see
+The manifest pins the files independently. Forge reconstructs the record
+from those pins and its own code at startup. If the two differ, see
 [The package and its runtimes do not match](/forge/troubleshooting#the-package-and-its-runtimes-do-not-match).
 
 ## Terminal commands
@@ -145,132 +179,125 @@ and from its own code, and stops when the two differ; see
 ./meta-forge COMMAND [options]
 ```
 
-`meta-forge`, beside `start.sh` in the Forge folder, drives a running Forge
-from a terminal on the same computer, for example over SSH. It uses the same
-local API as the browser, so each step keeps Forge's saved records, version
-checks and approvals, and it keeps no records of its own. Run it from the
-Forge folder or by its path. The Forge folder's path must not contain `:`
-(macOS Finder shows one as a `/` in a folder name); `meta-forge` refuses such
-a folder with exit code 86. When `.venv` is missing, it first runs
-`bash start.sh --prepare-only` without provider keys or tokens in its
-environment. In a source checkout installed with pip, `meta-forge` is also a
-console script, and `.venv/bin/python -m launchkit.cli` runs it from the Forge
-folder.
+Where included, the standalone `meta-forge` client drives Forge's local API.
+It shares the browser's saved records, version checks and approvals. Use a
+private computer. Other local users can reach this installer's port.
 
-Forge is for a single person on their own computer or server account: other
-local users on the same machine can reach its local port.
+Run the client from the Forge folder or by its path. A folder name containing
+`:` causes exit code 86. If `.venv` is missing, the client runs
+`bash start.sh --prepare-only` without forwarding provider credentials.
+A checkout installed with pip also provides the `meta-forge` console script
+and `.venv/bin/python -m launchkit.cli`.
 
-A first agent team from a terminal, with Forge running in a second terminal:
+For a first agent team, start Forge in one terminal and leave it running.
 
 ```sh
 ./meta-forge serve
+```
+
+In a second terminal in the same folder, check provider access, complete
+the chat and install the accepted team.
+
+```sh
 ./meta-forge provider status
 ./meta-forge chat --new
 ./meta-forge install last --team --folder ~/agents/research --reuse-forge-keys
 ./meta-forge installation open last
 ```
 
-In the chat, answer the guide's questions and type `/accept` when the plan
-fits. The provider key for Forge's own agents is entered in **Guide settings**
-in a browser: over SSH, forward the port first (`ssh -L 8787:127.0.0.1:8787
-HOST`) and open `http://127.0.0.1:8787` on your own computer.
+In the chat, answer the Guide's questions and type `/accept` when the plan
+fits. Enter provider keys in the browser's **Guide settings**. For SSH,
+forward the port with `ssh -L 8787:127.0.0.1:8787 HOST` and open
+`http://127.0.0.1:8787` on your computer.
 
 | Command | What it does |
 | --- | --- |
-| `serve` | Runs `start.sh` in this terminal; `--port N` and `--prepare-only` as for the launcher. Provider keys and tokens in the calling shell are not forwarded to Forge unless `--inherit-provider-env` is given, which is unsafe where other people have accounts on the computer: they can reach Forge's local port and use the keys through it. |
+| `serve` | Runs `start.sh` with optional `--port N` and `--prepare-only`. The client withholds shell credentials unless you pass `--inherit-provider-env`. Other local users could use forwarded keys through the installer. |
 | `doctor` | One `ok`, `warn` or `fail` line each for Python, the application check sandbox, the Google Cloud CLI, the state folder, background operation, the server and the port. |
 | `version` | This folder's Forge and the running server's, each as its Forge release, agent team runtime and guide runtime, and whether the two are one build. It refuses nothing. |
 | `provider status` | Which model providers Forge's own agents can use. It never shows a key. |
 | `guide status`, `guide start`, `guide stop` | Forge's setup team. `start` waits until it is ready. |
-| `setup list`, `setup show SETUP` | Saved setups (`--all` for more than the newest 100); one setup's status, open question, readiness and plan. |
+| `setup list`, `setup show SETUP` | Lists setups (`--all` for more than the newest 100) or shows one setup's status, open question, readiness and plan. |
 | `setup new` | Creates a setup and prints its request ID first. `setup new --request-id ID` with the same ID returns the same setup. |
-| `setup send SETUP` | Sends one turn: `--answer ID` (an option's ID or number, repeatable), `--combine`, `--text TEXT` or `--text-file FILE`, and `--attach FILE` (up to 4). With `--wait` it prints the guide's answer. |
+| `setup send SETUP` | Sends one turn with `--answer ID` (an option's ID or number, repeatable), `--combine`, `--text TEXT` or `--text-file FILE`, and `--attach FILE` (up to 4). With `--wait` it prints the guide's answer. |
 | `setup revisit SETUP TOPIC` | Reopens `purpose`, `connections`, `knowledge`, `autonomy` or `destination`. |
-| `setup retry SETUP` | Deliberately resends the saved answer of an interrupted or failed turn, like **Retry saved answer**. It never resends an adoption of workplace guidance: run `setup organization` again, which shows its review. |
+| `setup retry SETUP` | Deliberately resends the saved answer of an interrupted or failed turn, like **Retry saved answer**. It never resends an adoption of workplace guidance. Run `setup organization` again, which shows its review. |
 | `setup timeline SETUP` | The guide's conversation frames (`--after CURSOR`, `--limit N`). |
 | `setup organization SETUP` | Adopts this Forge's updated workplace guidance for the setup. |
-| `chat SETUP`, `chat --new` | A conversation with the guide at a terminal. Type an option number or your own words; `/help` lists `/plan`, `/accept`, `/attach`, `/revisit`, `/retry`, `/status`, `/open` and `/quit`. |
+| `chat SETUP`, `chat --new` | A conversation with the guide at a terminal. Type an option number or your own words. `/help` lists `/plan`, `/accept`, `/attach`, `/revisit`, `/retry`, `/status`, `/open` and `/quit`. |
 | `plan show SETUP` | Classes, identities, tools, connections, flows and open items. |
 | `plan accept SETUP` | Accepts the proposed plan, like **Use this plan**. |
 | `plan export SETUP` | The blueprint as JSON, or into a new file with `--out FILE`. |
 | `plan validate FILE` | Validates a blueprint file without a model. |
 | `plan package SETUP --out FILE` | Downloads the accepted plan's agent team package. |
-| `install SETUP --team --folder DIR` | Installs and starts the accepted agent team on this computer, like **Install agent team**. Options: `--port N` (the Console port), `--mode interactive` (runs while Forge runs; the default) or `--mode background` (an operating-system user service), `--reuse-forge-keys`, `--set NAME=VALUE` for a non-secret setting the package declares, and `--dry-run`. |
+| `install SETUP --team --folder DIR` | Installs and starts the accepted agent team on this computer, like **Install agent team**. Use `--port N` (the Console port), `--mode interactive` (the default, runs while Forge runs) or `--mode background` (an operating-system user service), `--reuse-forge-keys`, `--set NAME=VALUE` for a non-secret setting the package declares, and `--dry-run`. |
 | `installation status SETUP` | Status, phase, health, checks and links. |
 | `installation start SETUP` (or `stop`, `restart`, `retry`, `cleanup`) | Operates the installation. `start` applies to a stopped installation. `cleanup` stops an installation that runs while Forge runs and verifies its cleanup after a failed or interrupted start. |
 | `installation request SETUP ID` | Reads the record of the action with this request ID, for example after a lost answer. |
-| `installation log SETUP` | Bounded, redacted log lines; `--follow` keeps printing new ones. |
+| `installation log SETUP` | Use `--follow` to keep printing bounded, redacted log lines. |
 | `installation open SETUP` | The Console and application links. |
 | `installation settings show SETUP` | The private settings' names and whether each is set, never a value. Forge reads them while the installation is stopped. |
 | `installation export SETUP --out FILE` | Downloads the installed package, without private settings. |
 
 `SETUP` is a full setup ID, a unique prefix of at least 8 of its hex digits,
 or `last`, the most recently updated setup. Commands that change a setup take
-`--version N`, the version you read; when the setup has changed since, they
+`--version N`, the version you read. When the setup has changed since, they
 stop with exit code 82.
 
-Every command that drives the server first checks that it is the pair of its
-own folder: the same Forge release, the same agent team runtime and the same
-guide runtime, as `/api/capabilities` reports them. Two folders of one Forge
-release built from different Meerkat releases are two builds, and their
-records and routes can differ. When a part differs, the command stops with
-exit code 80, names both sides and asks nothing else of the server; use the
-`meta-forge` in that server's own folder. `version` shows such a server and
-`doctor` reports it as a failed check. A server that does not report its
-guide runtime, because it was started from an earlier build of the same Forge
-release, is served: in text output the command says `This server does not
-report its guide runtime, so that part of the pair is not checked.` on
-standard error and goes on. A server whose launcher selected no guide runtime
-names none, and nothing is compared for that part. In JSON output, read
-`version`: its `result.server` holds `compatible`, `differs` (the parts that
-differ) and `unreported` (the runtimes the server does not report).
+The client checks the Forge release, agent team runtime and Guide runtime
+against `/api/capabilities`. A mismatch stops commands with exit code 80.
+Use the client from the server's own folder. The `version` command reports
+mismatches and `doctor` marks them as failed checks. An older server may
+omit the Guide runtime. In that case the client warns and skips that check.
+In JSON output, `version` reports `compatible`, `differs` and `unreported`
+under `result.server`.
 
 ### Global options
 
 These options go before or after the command name. When one is given in more
-than one place, `--approve` digests and `-v` add up; for the others the last
-one wins. Every option is written out in full: a shortened name such as
+than one place, `--approve` digests and `-v` add up. For the others the last
+one wins. Every option is written out in full. A shortened name such as
 `--appr` is an unknown option.
 
 | Option | Meaning |
 | --- | --- |
-| `--server URL` | The Forge server, at a loopback `http` address. Default: `http://127.0.0.1` with the port `META_FORGE_PORT` names, else 8787. |
-| `--home DIR` | The state folder, for `serve` and `doctor`. Default: as for `start.sh`. |
-| `-o text`, `-o json`, `-o jsonl` | Output mode; `--json` is the same as `-o json`. Default `text`. |
-| `--wait`, `--no-wait` | Whether to wait for a long step to finish. Default: wait when text output goes to a terminal. |
+| `--server URL` | The Forge server, at a loopback `http` address. Defaults to `http://127.0.0.1` with the port `META_FORGE_PORT` names, else 8787. |
+| `--home DIR` | The state folder, for `serve` and `doctor`. Uses the same default as `start.sh`. |
+| `-o text`, `-o json`, `-o jsonl` | Output mode. `--json` is the same as `-o json`. Default `text`. |
+| `--wait`, `--no-wait` | Whether to wait for a long step to finish. By default, waits when text output goes to a terminal. |
 | `--timeout DURATION` | Upper bound on waiting, each request to Forge included, such as `90s` or `15m`. The work continues in Forge. |
-| `--no-input` | Never prompt; implied when standard input or standard error is not a terminal. |
-| `--approve DIGEST` | Approves the review with this digest; repeatable. |
+| `--no-input` | Disables prompts. Implied when standard input or standard error is not a terminal. |
+| `--approve DIGEST` | Approves the review with this digest. Repeatable. |
 | `-v`, `-q` | More or less progress detail. |
 
 ### Output and exit codes
 
-Text output prints results on standard output, and progress, prompts and the
-next commands to run on standard error. `-o json` prints exactly one JSON
-document, also on failure: `format` (`meta-forge-cli/1`), `ok`, `command`,
-`setup`, then `result` with Forge's answer, or `error` with `code`,
-`exit_code`, `http_status`, `server_code` and `detail`; `needs`, what a person
-must do; and `next`, the commands to run next, each with its reason. `-o
-jsonl` prints one event per line while the command waits and ends with exactly
-one `result` or `error` event. Scripts should read `error.code`, not only the
-exit code. Control characters in Forge's text, such as an escape sequence or a
-carriage return, are shown escaped (`\x1b`, `\r`), never sent to the terminal;
-JSON output carries them as JSON escapes.
+Text mode sends results to standard output and progress, prompts and
+next commands to standard error. It escapes control characters such as
+`\x1b` and `\r`. JSON modes use JSON escapes.
+
+- `-o json` prints one document, including on failure. It contains
+  `format` (`meta-forge-cli/1`), `ok`, `command`, `setup` and either
+  `result` or `error`. Check `error.code` alongside `exit_code`,
+  `http_status`, `server_code` and `detail`. The `needs` field lists actions
+  for a person. The `next` field gives commands and reasons.
+- `-o jsonl` prints one event per line and ends with a single `result` or
+  `error` event.
 
 | Exit code | `error.code` | Meaning |
 | --- | --- | --- |
 | 0 | | Success. |
 | 1 | `operation_failed`, `operation_interrupted`, `internal_error` | Forge reports that the operation failed or was interrupted, or `meta-forge` stopped on an unexpected error. |
 | 2 | `usage`, `invalid_request` | Wrong arguments, or Forge refused the request. |
-| 80 | `server_unavailable`, `server_incompatible` | No Forge server answers, or the one that answers is not the pair of this folder's Forge: another Forge release, agent team runtime or guide runtime. |
+| 80 | `server_unavailable`, `server_incompatible` | The server is unreachable or uses a different Forge release, agent team runtime or Guide runtime. |
 | 81 | `not_found` | No such setup, installation or record. |
 | 82 | `stale_version`, `conflict`, `busy` | The setup changed, or other work holds it. Read it again. |
-| 83 | `outcome_unknown` | The answer was lost or the outcome is not known yet. Read the state; nothing is repeated for you. |
+| 83 | `outcome_unknown` | The answer was lost or the outcome is not known yet. Check saved state before retrying. |
 | 84 | `approval_required` | The step needs a person's approval. |
 | 85 | `input_required` | A person must answer a question or enter a secret. |
 | 86 | `prerequisite_unavailable` | A model provider, the setup team, the sandbox, the service manager or another prerequisite is unavailable. |
-| 87 | `wait_timeout` | `--timeout` elapsed; the work continues in Forge. |
-| 130 | `interrupted` | Ctrl+C stopped waiting; the work continues in Forge. |
+| 87 | `wait_timeout` | `--timeout` elapsed. The work continues in Forge. |
+| 130 | `interrupted` | Ctrl+C stopped waiting. The work continues in Forge. |
 
 ### Approvals
 
@@ -278,9 +305,9 @@ Accepting a plan, adopting workplace guidance, installing, and starting,
 restarting or retrying an installation need a person's approval, as in the
 browser. The command first shows a review of what will happen, built from
 Forge's own records, and its digest (`sha256:` and 64 hex digits). The review
-shows every value of the document its digest covers; a value that could read
+shows every value of the document its digest covers. A value that could read
 as something else is quoted, with its control characters escaped. At a
-terminal, answer `y` to approve; keys typed before the question appeared are
+terminal, answer `y` to approve. Keys typed before the question appeared are
 discarded. Otherwise the command stops with exit code 84
 and prints the review and the command to run with `--approve` and that digest.
 If anything has changed since, such as the setup's version, the folder, the
@@ -290,15 +317,12 @@ nothing.
 
 ### Secrets
 
-No command takes a secret value: there is no option, environment variable,
-file or prompt for one, and nothing prints one. Keys for Forge's own agents are
-entered in **Guide settings**; `provider status` and
-`installation settings show` report only whether a value is set. `install
---set` accepts only settings the package declares non-secret. When the
-package needs a secret setting, `install` stops with exit code 85 and names
-it: `--reuse-forge-keys` lets Forge copy its own saved provider keys into the
-installation, and other secret settings are entered by a person in Forge's
-installation form in the browser.
+Enter provider keys in **Guide settings**. The commands `provider status`
+and `installation settings show` report only whether a value is set.
+`install --set` accepts only settings the package declares non-secret.
+When a required secret is missing, `install` stops with exit code 85 and
+names the setting. Use `--reuse-forge-keys` to copy saved provider keys
+into the installation. Enter other secrets in the browser installation form.
 
 `setup send --attach` and `--text-file`, the chat's `/attach` and
 `plan validate` never read Forge's private files (its state folder,
@@ -312,17 +336,15 @@ place.
 
 ### Interrupted and lost steps
 
-Ctrl+C and `--timeout` stop only the waiting, never Forge's work; the command
-prints the one that continues waiting. A turn continues with
-`setup show SETUP --wait`. An installation action prints its request ID first,
-and keeps it in the JSON `request` field when it is interrupted;
-`installation request SETUP ID --wait` reads that action's own record.
-When an answer is lost, the commands read Forge's records instead of sending
-the step again: a lost guide turn or installation answer is followed by the
-setup's or installation's own record, and an install counts as done only when
-its request changed that record. `setup new` prints its request ID
-first; after a lost answer, `setup new --request-id ID` with that ID returns
-the setup the request created, or creates it if the request never arrived.
+Ctrl+C and `--timeout` stop waiting while Forge continues the work. The
+client checks saved records after a lost response. It counts an installation
+as complete only when that request changed the installation record.
+
+- For a Guide turn, run `setup show SETUP --wait`.
+- For an installation, use `installation request SETUP ID --wait`. The
+  command prints the ID first and retains it in the JSON `request` field.
+- For a new setup, repeat `setup new --request-id ID` with the original ID.
+  It returns the existing setup or creates it if the request never arrived.
 
 ## Forge folder
 
@@ -335,22 +357,22 @@ the setup the request created, or creates it if the request never arrived.
 | `standalone-manifest.json` | Pins the package's source, assets, SDKs, native product, checker dependencies and guide gateway, and records [what the package pairs](#version-and-runtimes). |
 | `requirements-standalone.txt` | Forge's exact Python dependency pins. |
 | `launchkit/`, `web/` | Forge's server and prebuilt interface. |
-| `vendor/guide/` | The guide's Meta RPC gateway and Meta SDK wheel: the published artifacts of the package's Meta release. |
-| `vendor/product/` | The application runtime: Meta and Toolkit SDK wheels, the Connect gateway archive, dependency wheels and the model catalog. |
+| `vendor/guide/` | The Guide's Meta RPC gateway and Meta SDK wheel for the selected release. |
+| `vendor/product/` | Application dependencies including Meta and Toolkit SDK wheels, the Connect gateway archive, dependency wheels and the model catalog. |
 | `vendor/ordinary/` | The Meta RPC gateway for ordinary applications. |
 | `checker-dependencies/` | The dependency closure for application DOM checks. |
-| `.venv/` | Created on first start: Forge's private Python environment. |
-| `.studio/` | Created by Forge: saved setups, drafts, provider settings and the setup team's state (or the folder `META_FORGE_HOME` names). |
-| `.tools/` | Created by **Prepare app checks**: the private Node.js checker. |
+| `.venv/` | Forge's private Python environment, created on first start. |
+| `.studio/` | Saved setups, provider settings and the setup team's state (or the folder `META_FORGE_HOME` names). |
+| `.tools/` | Private Node.js checker installed by **Prepare app checks**. |
 
 ## Installed application folder
 
-A package, installed by Forge or from a terminal, contains:
+Packages installed by Forge or from a terminal have this structure.
 
 | Path | Contents |
 | --- | --- |
 | `README.md` | Install, use, change and backup instructions for this package. |
-| `blueprint.json` | The source design: classes, grants, workflows, topology and provenance. |
+| `blueprint.json` | The design's classes, grants, workflows, topology and provenance. |
 | `deployment.json` | The compiled desired roster, tool grants and settings interview. |
 | `config/mob.toml` | Native profiles, shared role skills and native flows. |
 | `config/console.toml` | Native Console presentation only. |
@@ -374,7 +396,7 @@ including `.mobkit/`, `data/`, `workspace/` and private configuration.
 
 These commands apply to agent team packages and other packages that install
 from a terminal. A custom application built on a selected Meta and Toolkit
-runtime refuses them; use its saved setup in Forge.
+runtime refuses them. Use its saved setup in Forge.
 
 ### install.sh
 
@@ -384,21 +406,20 @@ bash install.sh [--non-interactive]
 
 `install.sh` runs on macOS or Linux with Python 3.11 or newer, selected with
 `PYTHON_BIN` (default `python3`). It refuses a project folder that allows group
-or other write access. It then:
+or other write access. In an eligible folder, it performs these steps.
 
-1. creates `.venv` and installs the pinned dependencies: for an agent team
-   first the hash-pinned Meta SDK, and `requirements.application.txt` when
-   present;
-2. installs the package's verified gateway;
-3. creates `workspace`, `data` and `.mobkit/state`, and `.env` from
-   `.env.example` with mode 600;
-4. runs `app.py --check`;
-5. runs the private settings interview, unless `--non-interactive` is given.
+1. Creates `.venv` and installs pinned dependencies, including the hash-pinned
+   Meta SDK for agent teams and `requirements.application.txt` when present.
+2. Installs the package's verified gateway.
+3. Creates `workspace`, `data`, `.mobkit/state` and a mode-600 `.env` from
+   `.env.example`.
+4. Runs `app.py --check`.
+5. Runs the private settings interview unless you use `--non-interactive`.
 
 The interview shows each field's help, keeps a configured value when you press
 Enter, accepts `:remove` for an optional value, asks again for missing
 required values and saves atomically. Run `bash install.sh` again from the same
-folder after correcting a reported problem; it keeps `.venv`, `.env`,
+folder after correcting a reported problem. It keeps `.venv`, `.env`,
 `workspace`, `data` and `.mobkit`.
 
 ### start.sh
@@ -421,12 +442,12 @@ Console URL, by default `http://127.0.0.1:4110/console` (the plan's port, or
 | `--smoke` | Makes one paid model request to the entrypoint agent. |
 | `--list-flows` | Lists the native flows. |
 | `--run-flow FLOW_ID` | Runs a native flow and waits for its terminal result. |
-| `--params JSON` | Activation parameters for `--run-flow`; default `{}`. |
+| `--params JSON` | Activation parameters for `--run-flow`, defaulting to `{}`. |
 | `--definition-revision` | Reads the native definition revision from the structural event ledger, without agent requests. |
-| `--activate-revision N` | Activates an edited `config/mob.toml` against the observed revision `N`. Agent team packages refuse it: build the changed team into a new folder. |
+| `--activate-revision N` | Activates an edited `config/mob.toml` against the observed revision `N`. Agent team packages refuse it. Build the changed team into a new folder. |
 
-Stop the normal process before running `--list-flows` or `--run-flow`; both
-take the same deployment lock. For example:
+Stop the normal process before running `--list-flows` or `--run-flow`. Both
+take the same deployment lock. This example runs the `briefing` flow.
 
 ```sh
 bash start.sh --list-flows
@@ -439,7 +460,7 @@ bash start.sh --run-flow briefing --params '{"topic":"Your research question"}'
 | --- | --- |
 | `bash deploy/install-service.sh` | Linux only. Runs the private setup interview, checks the application and starts an owned systemd user service. It asks before enabling operation after logout, which can require sudo. |
 | `bash deploy/install-service.sh status` (or `stop`, `restart`, `remove-service`) | Operates that exact unit. Removal keeps source, private configuration and native state. |
-| `bash deploy/deploy-gcp.sh --dry-run` | Google Cloud packages: shows the plan, the billed resources and the changes before anything is created. |
+| `bash deploy/deploy-gcp.sh --dry-run` | For Google Cloud packages, shows the plan, the billed resources and the changes before anything is created. |
 | `bash deploy/deploy-gcp.sh` | Asks for the exact project ID, then creates a Debian 12 VM, its boot disk and an IAP SSH firewall rule, and installs the package. |
 | `bash deploy/deploy-gcp.sh --setup` (or `--status`, `--stop`, `--restart`, `--remove-service`) | Runs the private interview and the verified service start on the VM, or operates the service. Stopping the service does not stop VM charges. |
 | `bash deploy/deploy-gcp.sh --resume` | Retries upload and installation after a failure, without creating another VM. |
@@ -465,18 +486,33 @@ checked or installed source.
 | --- | --- |
 | `application/__init__.py` | Exports `build(context)`, returning an integration with optional `tools_for_agent(agent)`, `schedule_runnables()`, `start()` and `stop()` hooks. The generated `README.md` documents the complete hook contract. |
 | `application/configuration.json` | Declares the private setup fields the installation form and interview ask for. |
-| `application/console.json` | `{"authentication":"local-accounts"}` adds a login with named accounts: the installation's own account, from the required fields `CONSOLE_USER_ID` and `CONSOLE_LOGIN_PASSWORD` (at least 12 characters), and one account for each further person, which `.venv/bin/python setup.py` adds, re-keys and removes on the deployment computer. Named accounts need the Meta runtime. `{"authentication":"local-password"}` adds one shared password login with the same fields; a shared account chats but approves nothing. `{"authentication":"oidc","issuer":"https://...","client_id":"...","client_secret":{"env":"NAME"}}` signs people in at an identity provider instead: `issuer` is the provider's exact https issuer, the client secret is referenced by a declared required secret field (`{"env":NAME}`) or an absolute private file (`{"file":PATH}`) and never written into source, the required nonsecret `CONSOLE_USER_ID` is the operator's email, and an optional nonsecret `CONSOLE_ALLOWED_EMAILS` lists up to 100 more people. The provider's redirect URI is the Console address plus `/login/callback`. OIDC needs the Meta runtime, and Forge's normal build route always produces named accounts, so OIDC comes only from the application's own source. |
-| `application/experience.json` | Declares custom UI links: a label, an absolute URL path and a loopback port or port setting. |
+| `application/console.json` | Selects the [Console sign-in method](#console-sign-in). |
+| `application/experience.json` | Declares custom UI links with a label, an absolute URL path and a loopback port or port setting. |
 | `application/first-use.json` | First-task suggestions shown under **Use your application**. |
-| `application/trial.json` | Sample jobs for **Built application** trials: 1 to 12 cases in at most 100 KB, with labels up to 160 characters and requests up to 6,000 characters. |
+| `application/trial.json` | Provides 1 to 12 **Built application** trial cases in at most 100 KB, with labels up to 160 characters and requests up to 6,000 characters. |
 | `application/tool-policy.json` | Explicit per-identity tool lists for a fixed roster. |
 | `requirements.application.txt` | Extra pinned Python dependencies, installed by `install.sh`. |
 
-For example, `application/trial.json`:
+A minimal `application/trial.json` can contain one sample job.
 
 ```json
 {"cases": [{"label": "A plain-language job", "request": "A realistic request", "fixtures": {}}]}
 ```
+
+### Console sign-in
+
+In `application/console.json`, set `authentication` to the selected method.
+
+| Method | Configuration |
+| --- | --- |
+| `local-accounts` | Forge's normal build uses named accounts on Meta. Set `CONSOLE_USER_ID` and `CONSOLE_LOGIN_PASSWORD` (at least 12 characters). The operator can run `.venv/bin/python setup.py` on the deployment computer to add, reset or remove other accounts. |
+| `local-password` | The same settings define a shared login. People using that login can chat but cannot approve actions. |
+| `oidc` | Available through the application's own source with the Meta runtime. Set the exact HTTPS `issuer`, `client_id` and `client_secret`. Reference a required secret field with `{"env":"NAME"}` or an absolute private file with `{"file":"PATH"}`. |
+
+For OIDC, register the Console address plus `/login/callback` with the
+provider. Set `CONSOLE_USER_ID` to the operator's email and optionally
+list up to 100 additional people in `CONSOLE_ALLOWED_EMAILS`. Both settings
+are non-secret. Keep the client secret out of source.
 
 ## Blueprint fields
 
@@ -486,8 +522,8 @@ For example, `application/trial.json`:
 | --- | --- |
 | `schema_version` | `2` |
 | `project` | `name` (1 to 80 characters), `slug` (2 to 40 lowercase letters, digits and hyphens, starting with a letter), `description` (10 to 6,000 characters) |
-| `provider` | `openai` (default), `anthropic` or `gemini`; the default for classes |
-| `model` | Default model for classes. It must belong to the provider: `gpt-`, `chatgpt-`, `o1`, `o3` or `o4` for OpenAI, `claude-` for Anthropic, `gemini-` for Gemini. |
+| `provider` | `openai` (default), `anthropic` or `gemini` as the default for classes |
+| `model` | Default model for classes. Use the provider's model prefix, such as `gpt-`, `chatgpt-`, `o1`, `o3` or `o4` for OpenAI, `claude-` for Anthropic, `gemini-` for Gemini. |
 | `target` | `mac` (default), `linux` or `gcp` |
 | `storage` | `sqlite` |
 | `gcp` | `project`, `region` (default `europe-west1`), `zone` (default `europe-west1-b`, inside the region), `machine_type` (`e2-small`, `e2-medium` (default), `e2-standard-2`, `e2-standard-4`, `e2-standard-8` or `e2-standard-16`), `disk_gb` (30 to 2,000, default 30), `provisioning` (`new_vm` (default) or `existing_host`), `existing_instance`, `existing_zone_confirmed` |
@@ -497,7 +533,7 @@ For example, `application/trial.json`:
 | `topology` | The [topology](#topology) |
 | `flows` | Up to 32 [flows](#flow) |
 | `knowledge` | The [knowledge service](#knowledge) |
-| `acquisition` | Optional connection setup helper: the helper identity and its capability ceiling (`preparation`, `inert_acquisition` or `checked_installation`) |
+| `acquisition` | Optional connection setup helper identity and its capability ceiling (`preparation`, `inert_acquisition` or `checked_installation`) |
 
 ### Agent class
 
@@ -514,17 +550,17 @@ For example, `application/trial.json`:
 Identities are `ID:main` for one unnamed instance, `ID:1` to `ID:N` for
 several, and `ID:KEY` for named members.
 
-The tool grants are:
+Each class can declare the following tool grants.
 
 | Grant | Default | Meaning |
 | --- | --- | --- |
 | `workspace` | `false` | Read visible text in `workspace/`, or in `FILES_ROOT` when set |
-| `notes` | `none` | Shared SQLite notes: `none`, `read` (search) or `write` (search and save) |
-| `knowledge` | `false` | Read-only knowledge service access; needs a configured knowledge service |
+| `notes` | `none` | For shared SQLite notes, use `none`, `read` (search) or `write` (search and save) |
+| `knowledge` | `false` | Read-only access requires a configured knowledge service |
 | `memory` | `true` | Native identity memory |
 | `builtins`, `shell`, `workgraph`, `schedule` | `false` | Native builtin tools, shell, WorkGraph and scheduling tools |
 | `mcp` | none | Up to 32 grants of `connection_id` and `tool_names` (up to 200 exact names). An empty list grants all of the connection's tools, including tools the server adds later. |
-| `read_only` | `false` | Native execution policy: only tools declared read-only may run |
+| `read_only` | `false` | Allows only tools declared read-only |
 | `rust_bundles` | none | Native tool bundle names that the selected host must register |
 
 ### MCP connection
@@ -536,17 +572,17 @@ The tool grants are:
 | `env` | Values must be local `${ENV_NAME}` references |
 | `headers` | Values must be a `${ENV_NAME}` reference, optionally prefixed with `Bearer`, `Basic`, `Token` or `ApiKey` |
 | `url` | HTTPS, or HTTP on loopback only, without embedded credentials |
-| `source` | Provenance: `registry_id`, `repository`, `version`, `url` |
-| `setup_inputs` | Settings the installation asks for: `name`, `description`, `secret` (default `true`), `required` (default `true`), `default` (not allowed for secrets) |
+| `source` | Records `registry_id`, `repository`, `version`, `url` |
+| `setup_inputs` | Each setting declares `name`, `description`, `secret` (default `true`), `required` (default `true`), `default` (not allowed for secrets) |
 | `description`, `required_environment`, `optional_args`, `tool_evidence` | Description, required variable names, indexes of optional arguments, and the publisher evidence for the tool names |
 
 ### Topology
 
 | Field | Values |
 | --- | --- |
-| `mode` | `hub` (default; the entrypoint to every other identity), `mesh` (every pair), `pipeline` (consecutive identities) or `manual` |
+| `mode` | `hub` (default, the entrypoint to every other identity), `mesh` (every pair), `pipeline` (consecutive identities) or `manual` |
 | `entrypoint` | An existing identity, the team's front door |
-| `edges` | For `manual`: unique pairs `a` and `b` of two different identities |
+| `edges` | For `manual`, unique pairs `a` and `b` of two different identities |
 
 ### Flow
 
@@ -560,7 +596,7 @@ The tool grants are:
 | Field | Values |
 | --- | --- |
 | `mode` | `none` (default), `remote` or `local` |
-| `url` | The knowledge service's read-only `/mcp/agent` endpoint, with no query. A local service needs a loopback HTTP URL with a port from 1024 to 65535; the default is `http://127.0.0.1:8091/mcp/agent`. |
+| `url` | The knowledge service's read-only `/mcp/agent` endpoint, with no query. A local service needs a loopback HTTP URL with a port from 1024 to 65535. The default is `http://127.0.0.1:8091/mcp/agent`. |
 | `token_env`, `space_env` | Names of the settings that hold the access token and the expected space ID |
 | `source_repository`, `source_revision` | Source of a local knowledge service build |
 
@@ -588,8 +624,8 @@ The blueprint limits are validation bounds, not performance guarantees.
 
 An organization plugin is an installed Python package that registers an entry
 point in the group `meerkat_forge.organizations.v1`. Forge loads the one named
-by `META_FORGE_ORGANIZATION` once at startup and validates the returned data;
-no plugin is loaded by default.
+by `META_FORGE_ORGANIZATION` once at startup and validates the returned data.
+By default Forge loads no plugin.
 
 | Field | Meaning |
 | --- | --- |
@@ -602,7 +638,7 @@ no plugin is loaded by default.
 Every field may be shown to the setup's viewers and sent to its model, so keep
 credentials out of it. The Meerkat repository has an installable example in
 `meta/installer/examples/workplace-starters`. Install a plugin into Forge's own
-environment, then select it:
+environment, then select it at startup.
 
 ```sh
 .venv/bin/python -m pip install /path/to/workplace-starters
@@ -615,7 +651,7 @@ For an existing Linux destination, Forge uses this computer's default SSH
 identities or SSH agent and trusted host files, and does not read
 `~/.ssh/config`. To use specific files for exact destinations, set
 `META_FORGE_SSH_PROFILES` to an absolute path to a JSON file before starting
-Forge:
+Forge. The file uses this format.
 
 ```json
 {

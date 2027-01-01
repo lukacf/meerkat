@@ -6,19 +6,45 @@ icon: "circle-info"
 
 ## Connect and Forge
 
-[Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31)
-has downloads for Ubuntu 24.04 on x86-64 and macOS 15 on Apple silicon.
-The macOS download has no Apple Developer ID signature or notarization.
+For Core and Meta 0.9.44 or later, find `colony-v<version>` in
+[Meerkat releases](https://github.com/lukacf/meerkat/releases). The companion
+must match the exact version and commit of Core `v<version>` and Meta
+`meta-v<version>`. Older standalone CLI releases used a separate version.
+
+Check which targets appear on that release. A target in this table identifies
+a build configuration. Only the release assets establish availability.
+
+| Computer | Target |
+| --- | --- |
+| Ubuntu 24.04 on x86-64 | `linux-x86_64` |
+| Linux on ARM64 | `linux-arm64` |
+| macOS 15 on Apple silicon | `macos-arm64` |
+| macOS on Intel | `macos-x86_64` |
+| Windows x64 | `windows-x86_64` |
+
+Save all three files for one target from that release, using the numeric
+version without `v`. Keep the archive intact.
+
+- `meerkat-connect-forge-{version}-{target}.tar.gz`
+- `meerkat-connect-forge-{version}-{target}.tar.gz.sha256`
+- `meerkat-connect-forge-{version}-{target}-index.json`
+
+Open the [verification guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#verify-and-unpack)
+at the selected tag using GitHub's branch selector. Check all three files
+against the full release commit before installing. Windows x64 requires the
+included private installer and x64 CPython 3.12. On macOS, GitHub build
+attestations do not establish Apple signing or notarization.
 
 - For **one agent**, [try the Excel writer](/connect/quickstart#give-one-agent-a-tool)
   with the native Connect executable and a trusted Node.js 22.2 or later.
-- For **a local team**, [verify the package and install the Forge shortcut](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
-  Forge requires CPython 3.12 for the same architecture.
+- For **a local team**, follow the guide to install the **Meerkat Forge**
+  shortcut. Packaged Forge requires CPython 3.12 for the same architecture.
 
-To [build from source](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#prepare-the-checkout)
-on Linux or macOS, use the `v0.9.31` Git checkout. Building Forge also
-requires Python 3.11 or later with `venv` and `pip`, Node.js 20 or later
-and npm.
+If the release or your target is missing, you can
+[build from source](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout)
+on Linux or macOS. Set `VERSION` to the numeric Core version and use a clean
+Git checkout of `v<version>`. Building Forge also requires Python 3.11 or
+later with `venv` and `pip`, Node.js 20 or later and npm.
 
 ## Standalone Connect releases
 
@@ -35,7 +61,7 @@ unqualified opt-in, available only when an application starts the gateway with
 `--private-workflow-launch`; ordinary CLI and Console setup stay single-caller.
 </Note>
 
-## Platforms
+### Platforms
 
 | Platform | Requirements |
 | --- | --- |
@@ -53,7 +79,7 @@ The CLI archives include Python, Node/npm, the integration library and setup res
 
 | Use | Install | Next step |
 | --- | --- | --- |
-| Set up services from a terminal | Complete Connect CLI archive and Meerkat Core | [Quickstart](/connect/quickstart) |
+| Set up services from a terminal | Complete Connect CLI archive and Meerkat Core | [Standalone CLI](/connect/quickstart#standalone-cli) |
 | Add setup to your application | Connect gateway, matching Meta SDK and Connect host components | [Host composition](/connect/guides/host-composition) |
 | Call service operations from Python | `meerkat-toolkit` wheel and selected extras | [Python SDK](/connect/sdks/python) |
 | Call service operations from TypeScript | `@rkat/toolkit` package | [TypeScript SDK](/connect/sdks/typescript) |
@@ -63,7 +89,7 @@ SDK packages are distributed as GitHub release assets. The SDK guides include di
 
 ## Integration profiles
 
-Each profile identifies its operations, account inputs and configuration. The library contains 100 integrations in this release, which has Linux products only. The browser automation profile (Playwright) is not in this release.
+Each profile identifies its operations, account inputs and configuration. The standalone Connect 0.9.16 library contains 100 integrations for Linux and excludes the Playwright browser automation profile.
 
 Use the [integration library](/connect/library/adoption) to explore services. For a package beyond the library, follow [agent-led discovery and installation](/connect/concepts/acquisition).
 

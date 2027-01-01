@@ -1,81 +1,150 @@
 # Your first Meta Forge setup
 
-Describe a useful job, shape its agent team, then install and try it on your own
-Mac or Linux computer. Forge guides design and packaging on top of Meerkat
-Core and Meta. See the [component overview](README.md)
-for how they fit together. Forge is a developer alpha. A running process or an
-attractive simulation does not establish that your job works.
+**Have the Meerkat Forge shortcut?** [Start a local colony](#start-a-local-colony)
+and try a real task in Meta Console. If you still need the shortcut,
+[build from source](README.md#start-a-local-colony-from-source) or
+[use a download](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md)
+if the matching Meerkat release lists your platform.
 
-**Want to run a local colony or give an agent a missing tool?**
-Use the [source quickstart in the README](README.md#start-a-local-colony-from-source).
-The `--colony` launcher and `meerkat-connect agent` use a separate Git
-checkout. The steps below use the packaged application wizard.
+**Have an application ZIP with `start.sh`?** Follow the
+[application wizard](#quick-path) to install an agent team or build a
+custom application. Check the [README included with your copy](README.md)
+for the platform and runtime it supports.
 
-You can design, save and build a setup now. Follow the installation controls
-offered by your copy of Forge. **Install application** leaves it stopped for
-private application setup before first use; **Install and start** also starts
-an ordinary supported package. If **Setup pending** appears, keep the same folder
-and saved settings and follow the [application setup guidance](#4-install-on-this-computer).
+**Returning to Forge?** Open **Your setups** for a design conversation
+or **My deployments** for a running team. For an installed application,
+[reopen the original installation](#6-return-without-starting-over).
+
+## Start a local colony
+
+Open **Meerkat Forge** from your applications. The shortcut opens a
+private browser session. Keep the shortcut and its installation in place
+so you can reconnect. See the [illustrated walkthrough](https://github.com/lukacf/meerkat/blob/main/meta/installer/README.md#create-your-first-colony)
+for an example using the game studio starter.
+
+1. **Describe** one job. Try “Have a writer summarize a project update
+   I paste in. Have an editor check the summary against the original.
+   Make this a two-step workflow without external services.” If you see
+   **Connect your guide**, choose a model and follow the prompts. Enter
+   keys only in private fields. **Continue** leaves your draft unsent.
+   Choose **Send to guide** to start the conversation.
+2. **Refine** the plan. Check that the editor gets both the update and
+   the writer’s draft. Ask for changes, then choose **Use this plan**.
+   Saving the plan grants no access.
+3. Choose **Connect services or manage colony**. The team needs model
+   access of its own. Check the provider for each member, save any
+   missing keys and choose **Review team and services**.
+   A workflow that only uses pasted text needs no outside data source.
+   If the plan asks for one, [check what you are approving](#check-service-access)
+   before proceeding.
+4. **Deploy** authorizes the host to start this team in the background.
+   Wait for confirmation, then choose **Open in Meta Console**. Talk to
+   the writer there. **Guide console** opens the team that helped you
+   design the colony.
+
+Try sending “Summarize this update. The pilot starts Tuesday with six
+volunteers. The launch date is still undecided.” Check whether the
+answer keeps the pilot and launch dates distinct.
+
+### Try the workflow and return later
+
+In Forge, choose **My deployments** and **Manage colony**. For multiple
+deployments, choose **Open and manage** first and check the team revision.
+
+- **Run a workflow once** lets you test both steps. Select the workflow,
+  paste the update and choose **Review one-time run**. Every step gets
+  your input. Check who gets the draft, then choose **Run once**. Under
+  **Recent workflow runs**, choose **View results** when available.
+  If the response was lost, check for the original run before retrying.
+- Under **Daily schedules**, choose a workflow, start time and time zone.
+  Choose **Review daily schedule** and check the recipients before
+  **Schedule daily run**. Each run uses the same
+  input. A pasted update will repeat unchanged. Scheduled runs can
+  overlap and incur model charges.
+- **Quit Forge** leaves the colony and schedules running. Reopen the
+  shortcut to manage them. To stop the colony, check for active work,
+  choose **Stop colony** and then **Confirm stop**. Scheduled work cannot
+  run while the host is stopped. After a reboot or stop, choose **Review
+  restart**, check the settings and choose **Deploy** to start again.
+
+### Check service access
+
+For each **Required at startup** read, check the member, operation and
+source. An approved read lets that member and its model see the results
+from the first turn. If the team can do its job without that access, use
+**Ask Guide to make optional** while refining the plan. Check the revised
+proposal before accepting it.
+
+For services you want to connect, choose a source and **Review service
+access**. Check the account, resource and arguments. If they match,
+type the confirmation shown and choose **Approve service setup**. Follow
+any sign-in prompts. Approved sources stay saved even if you cancel
+deployment.
+
+You can skip optional sources. To use one after deployment, review a
+separate grant under **Service access**. Check its expiry before relying
+on a scheduled run. A schedule does not renew the grant.
 
 ## Quick path
 
-1. **[Open Forge](#1-open-meta-forge).** Unpack the complete prepared ZIP, run `bash start.sh`,
-   and open the printed address. Keep that terminal open.
-2. **[Describe one useful job](#2-explain-the-job-before-choosing-tools).**
-   Choose **In my own words** to write, or **Answer two questions** to pick
-   starting context. Then deliberately send your idea or starting point.
-   Answer the guide's questions and watch the
-   proposal take shape.
-   When the proposal fits, choose **Use this plan**.
-3. **[Choose what to build](#3-choose-a-team-or-a-custom-application).**
-   Choose **Install agent team** when offered for agents, tools and Console. For custom
-   behavior or screens, open **Try, build and run**, then **Build application**
-   when its checks are ready. Optional trials let you inspect the proposed work.
-4. **[Install](#4-install-on-this-computer).** Choose **Install on this computer**
-   when offered for the checked application, or continue the agent-team setup. Pick an empty
-   folder and enter private settings in the forms. Follow the offered installation
-   action. **Install application** leaves the application stopped for setup;
-   **Install and start** also starts an ordinary supported package.
-   For Google Cloud, or when Forge offers a remote Linux destination, follow the
-   [remote setup steps](#install-a-custom-application-remotely) instead.
-5. **[Use it](#5-complete-one-useful-job).** Open the installed application's
-   current interface link, send a small real request, and inspect the result.
-   Correct a fact and ask a follow-up in the same conversation.
-6. **[Return to your work](#6-return-without-starting-over).** Reopen **Your
-   setups**, select this setup, and use its saved installation controls. Start
-   the same installation when needed and check that its history is still there.
+The rest of this guide covers the application wizard. Start here with a
+prepared application ZIP. For shortcuts to individual steps, see
+[model access](#connect-the-guide-to-a-model), [attachments](#attach-a-document-or-image),
+[build recovery](#recover-or-restart-a-build),
+[Console accounts](#set-up-console-accounts),
+[installation checks](#check-an-interrupted-installation) or
+[password recovery](#recover-a-console-password).
 
-The sections below explain these steps, provider setup and recovery. Keep
-passwords and API keys in the private forms throughout the journey.
+1. [Open Forge](#1-open-meta-forge) from the extracted folder and
+   keep the terminal open.
+2. [Explain the job](#2-explain-the-job-before-choosing-tools).
+   Choose **In my own words** to write or **Answer two questions** for
+   help getting started. Send the idea and answer the Guide’s questions.
+   When the proposal fits, choose **Use this plan**.
+3. [Choose what to build](#3-choose-a-team-or-a-custom-application).
+   Choose **Install agent team** when offered for agents, tools and
+   Console. For custom behavior or screens, open **Try, build and run**,
+   then choose **Build application** when its checks are ready.
+4. [Install on this computer](#4-install-on-this-computer).
+   Pick an empty folder and enter private settings in the forms.
+   **Install application** leaves the application stopped for setup.
+   **Install and start** also starts an ordinary supported package.
+   If Forge offers a compatible remote destination, follow the
+   [remote setup steps](#install-a-custom-application-remotely).
+5. [Complete one useful job](#5-complete-one-useful-job).
+   Open the installed application’s current link, send a small real
+   request and inspect the result. Correct a fact and ask a follow-up.
+6. [Return to your work](#6-return-without-starting-over). Reopen
+   **Your setups**, select the setup and use its saved installation
+   controls. Check that its history is still there.
 
 ## 1. Open Meta Forge
 
-For the Meta 0.9 preview, use the complete prepared product ZIP and its
-generated README. Unpack it into a folder you will keep. Open a terminal there
-and run:
+Check the operating system, CPU and CPython version in the ZIP’s README.
+You need Python 3.11 or newer with `venv` and `ensurepip`, plus internet
+access for the first dependency download. Applications install into
+Forge’s own Python, so match the version required by the bundled Toolkit
+wheels. The launcher selects the supplied application runtime. You can
+open this wizard without Node.js, npm or a source checkout.
+
+Unpack the ZIP into a folder you will keep. Open a terminal there and
+run the launcher.
 
 ```bash
 bash start.sh
 ```
 
-You need a complete Python 3.11+ installation with virtual environment and pip
-bootstrapping support (`venv` and `ensurepip`), plus internet for initial downloads.
-Use the operating system and hardware named in your bundle's README. Selected
-product bundles include their application runtime and select it when you run
-`start.sh`; they do not need application-host environment variables.
-The standalone wizard opens without Node.js or npm. Follow the printed address, normally
-[http://127.0.0.1:8787](http://127.0.0.1:8787), and keep the terminal open.
-The packaged wizard needs its selected product runtime. If you have a
-Git checkout, use the [local colony launcher](README.md#start-a-local-colony-from-source)
-for a guided interview and a team you can run on this computer.
+If the package requires CPython 3.11 and your default Python differs,
+you can install it with `uv python install 3.11` and launch with
+`PYTHON_BIN="$(uv python find 3.11)" bash start.sh`. If Forge already ran
+on a different Python version, stop it and rename only `.venv` to an
+unused backup name first. Keep your saved setups and settings.
 
-To install applications, run Forge on CPython 3.11: the Toolkit packages in this
-release are built for it. On Ubuntu 24.04, whose `python3` is 3.12, run
-`uv python install 3.11` (or install `python3.11` and `python3.11-venv` from the
-deadsnakes PPA). If Forge already ran in this folder, stop it and move only
-`.venv` aside, as [the README](README.md#open-the-wizard) shows; saved setups are
-kept. Then start Forge with `PYTHON_BIN` set to that interpreter, for example
-`PYTHON_BIN="$(uv python find 3.11)" bash start.sh`.
+Open the printed address, normally [http://127.0.0.1:8787](http://127.0.0.1:8787),
+and keep the terminal open. If Forge is already running, use the
+existing address.
+
+### Resolve startup problems
 
 If you see **Forge dependency preparation did not finish**, correct the error
 shown above it and use the printed retry command in the same folder. A download
@@ -83,7 +152,6 @@ failure may need restored internet access. Keep `.venv`, your saved setups and
 settings; dependency preparation may be partial, and the web server has not
 started. The command retains your startup settings and `--prepare-only` if used.
 
-If Forge is already running, reopen the address printed in its terminal.
 If port 8787 belongs to an unrelated application, use
 `META_FORGE_PORT=8788 bash start.sh` for another local port. Changing the port
 changes the address, not the saved server-state folder. Unsent browser drafts
@@ -96,6 +164,8 @@ setting takes precedence.
 
 To take this journey from a terminal instead, for example over SSH, see
 [Work from a terminal](#work-from-a-terminal).
+
+### Write your idea or start with two questions
 
 At **What would you like to get done?**, describe one job, project or recurring task
 in the idea box. Forge helps you create your own team of AI agents around that
@@ -140,6 +210,8 @@ team. Your actual proposal appears as the guide designs your system. Use
 **Pause motion** to pause the illustration. On a phone, choose **View** on the
 miniature illustration to open the larger view.
 
+### Attach a document or image
+
 You can give the guide an ordinary document or skill describing your workplace's
 tools, data and access instructions. Choose **Attach files** beside the composer,
 select the document, and add a sentence explaining how it relates to your task.
@@ -168,6 +240,8 @@ If an attached file keeps uploading, choose **Stop waiting**. Your draft and
 pending files stay on this page. The upload is unconfirmed, so choose **Retry
 upload** deliberately or **Remove** the files to continue without them. Neither
 action sends your message.
+
+### Check whether your message arrived
 
 If Forge shows **Conversation creation is not confirmed** or **Message delivery
 is not confirmed**, choose **Check saved conversation**. Your writing and any
@@ -199,6 +273,8 @@ reply and its current choices. Your next draft stays in the composer. Completing
 the starting questions reveals your unsent starting point. With no written draft,
 focus moves to **Send to guide** instead of opening the phone keyboard, unless
 you have already moved to another control.
+
+### Connect the Guide to a model
 
 If a model provider is needed, Forge opens its settings and keeps your idea and
 starting point. The provider screen shows them separately, both marked **Not
@@ -323,9 +399,9 @@ shows that current version and restores its available actions.
 
 For configured agents, tools and native Console, choose **Install agent team**
 when offered. This does not create custom screens or application-specific behavior.
-The installed Forge (the packaged product) and the developer source entry both
-offer agent teams. A team package installs the published Meta release it pins,
-not the runtime an installed Forge selected for its own applications.
+Both the application ZIP and the source wizard can offer agent teams.
+Each team package pins its own published Meta runtime, which can differ
+from the runtime Forge uses for custom applications.
 
 For custom behavior or UI, open **Try, build and run** and find the
 **Custom application** section.
@@ -336,8 +412,13 @@ when offered. After a failure or interruption, **Resume saved build** continues
 the saved work when available. Some saved builds can continue from their exact
 retained source even while new package preparation is pending; wait for the
 current build status before using that action. You can add a note about what
-needs to change. Linux authoring has additional
-[isolation prerequisites](README.md#standalone-bundle).
+needs to change.
+
+On Linux the checker needs working unprivileged user namespaces,
+bubblewrap, libseccomp, libatomic and libstdc++ support. If the host
+cannot isolate a check, the build stays unavailable.
+
+### Recover or restart a build
 
 If **Runtime and host updates** is offered, **Rebuild with updated runtime**
 creates another checked package using the runtime and generated host available in
@@ -388,7 +469,7 @@ may still finish; Forge does not send it again automatically. After an
 unconfirmed response, refresh build status or choose **Check saved work again**
 before choosing another action.
 
-Keep these stages distinct:
+### What each check proves
 
 | Stage | What it tells you |
 | --- | --- |
@@ -396,13 +477,15 @@ Keep these stages distinct:
 | **Agent design** trial | Real native collaboration with sample data, without live services or application adapters. |
 | Checked application build | Code passed the build/review path. Destination behavior still needs testing. |
 | **Built application** trial | Actual application callbacks run with isolated sample data, where supported. It does not install the app or verify live integrations. |
-| Installation | Checks startup and runtime availability. A useful job remains to be demonstrated. |
+| Installation | Confirms which package is installed. Some installations stay stopped until setup finishes. Test one real job after startup. |
 
 Optional trials live in **Try your mob**. Choose **Agent design** or **Built
 application**, enter a realistic request or select a sample, then choose **Try
 agent design** or **Try application request** to start it. Inspect its transcript
 and result. **End trial** closes a continuing trial. Sample state is separate
 from your installation.
+
+### Download the checked package
 
 For an optional team download, choose **Download agent team package** when offered.
 For a checked custom application, open **Manual exports and terminal setup** and
@@ -445,6 +528,8 @@ Supply the requested private
 settings and sign-in details. Using Forge's existing provider keys is an explicit
 choice. Complete any missing connection prerequisites.
 
+### Set up Console accounts
+
 If setup asks for **Console user**, enter the local identity for this
 installation. If the application's setup instructions name an operator, use
 that exact identity. This is separate from your model provider login; entering
@@ -452,10 +537,9 @@ an identity does not grant it administrator access.
 
 If setup asks for a Console password, choose one and keep it somewhere you can
 find when you return. Your provider API key powers the agents; your Console
-password opens this installation's private Console. Use the Console password
-on its sign-in page, not your API key or your provider website password. The
-sign-in form asks only for that password; the installation applies your configured
-user identity automatically.
+password opens this installation’s private Console. Never enter a provider
+password or API key on the Console sign-in page. If the form asks only
+for your password, the installation uses the configured identity.
 
 An application Forge builds has named Console accounts, so its sign-in page
 also asks for an account name. Leave it empty to use the installation's own
@@ -492,6 +576,8 @@ installation's `.mobkit/` folder in its backups, including
 signing key `console-oidc-signing.pem`. Keep those backups private: that key
 signs the Console tokens of every person, administrators included.
 
+### Start the installed application
+
 Follow the installation action and its checks. **Install and start** starts an
 ordinary supported package. **Install application** checks the selected
 Meta/Toolkit runtime and leaves the application stopped. Its **Application setup
@@ -508,8 +594,9 @@ After a completed setup and a clean stop, **Run in background** can be offered
 as a separate choice when this installation supports it. Read the service's
 actual persistence description; it does not always run after logout or reboot.
 If the reply is lost, check the same installation's status before sending
-another command. This completed-setup background control is reviewed but not
-yet enabled in the served alpha; real service operation remains unproved.
+another command. Use interactive startup if the option is missing.
+Operation with a real service manager still needs verification for the
+selected package and host.
 If this copy of Forge lacks an application setup runtime, it cannot finish that
 setup. A selected product bundle supplies its runtime through the normal
 `start.sh`; an unconfigured source checkout does not. If **Setup pending** remains,
@@ -520,6 +607,8 @@ supply a missing setup runtime. Ordinary supported packages retain **Install and
 Once the installation is ready, use its current links and sign-in details.
 Prefer the application's everyday UI when supplied; an agent team offers its
 named conversation owner in native Console.
+
+### Check an interrupted installation
 
 If **Checking your installation status** appears, wait for the current check.
 If **Installation status is unavailable** appears, choose **Review installation
@@ -565,20 +654,19 @@ admitted, even while its original response is waiting. It uses the checked
 installation status without submitting another installation or cancelling the
 first one. Admission alone does not mean the application has finished starting.
 
-Interactive supervision is the default: keep Forge's terminal/server running.
-Closing its browser page leaves the application running; stopping Forge
-interrupts its supervised runtime. Explicit background services have different
-[lifecycle limits](README.md#install-on-this-computer).
-Cloud, knowledge services and connectors need separate setup and verification;
-complete real GCP deployment and automatic Toolkit onboarding remain unproved here.
+For an interactive application, keep Forge’s terminal running. Closing
+the browser tab leaves the application running. Stopping Forge interrupts
+the application it supervises. Background services have their own
+lifecycle. Check cloud resources, knowledge services and connectors
+separately. Automatic Toolkit onboarding remains unverified.
 
 ### Install a custom application remotely
 
-These steps apply to ordinary supported application packages. Remote setup and
-protected access for selected Meta/Toolkit applications are integrated in source
-but are not enabled in the served alpha. If your plan needs that path, keep its
-saved design until it is enabled and verified with the matching qualified
-runtime. A complete real cloud journey remains unproved.
+Use these steps only when an ordinary application package offers the
+remote destination. The source includes remote setup and protected
+access for selected Meta/Toolkit applications, but a local product ZIP
+does not enable them. Keep the saved design until a matching runtime
+supports your destination.
 
 For Google Cloud, install the official [Google Cloud CLI](https://docs.cloud.google.com/sdk/docs/install-sdk)
 on the computer running Forge and [sign in through that CLI](https://docs.cloud.google.com/sdk/docs/authenticate)
@@ -610,7 +698,7 @@ SSH access must already work without an interactive password, and the
 computer's host key must already be trusted here. Forge does not read
 `~/.ssh/config`, so its aliases and key settings do not apply. It uses the default
 SSH identities or your SSH agent. For a custom key not available that way, ask that
-computer's administrator to follow the [private SSH profile instructions](README.md#install-on-this-computer)
+computer's administrator to follow the [private SSH profile instructions](https://github.com/lukacf/meerkat/blob/main/meta/installer/README.md#install-on-this-computer)
 before starting Forge. Resolve the displayed Python,
 user-service and selected connector or knowledge prerequisites before
 **Continue to private setup** and **Install and start on Linux**. Review the
@@ -627,8 +715,8 @@ application. Stopping the application does not remove billable cloud resources;
 use **Review cloud removal** to inspect that separate action.
 
 Agent teams use their separate destination package and manual instructions.
-These guided remote steps apply to checked custom applications. A complete
-live cloud journey remains unverified in this alpha.
+These guided remote steps apply to checked custom applications. A
+complete deployment on a live cloud account remains unverified.
 
 ## 5. Complete one useful job
 
@@ -670,6 +758,8 @@ independently verified it and the installation does not change. Once saved,
 **Choose the next job** takes you to the starting ideas, or the task field if
 there are no ideas. **Write your own next job** takes you to the editable task.
 Your drafts stay unchanged until you edit them.
+
+### Request and apply an improvement
 
 For a custom application, open **Report a problem or request an improvement** in
 Forge's installed-use area, choose what happened, describe the change, and choose
@@ -732,7 +822,7 @@ A Forge whose guide runs on Meta 0.9.4 or later starts a fresh setup team in the
 same state directory. Your saved setups, proposals, provider settings and
 installed applications stay, and the previous setup team's state is kept
 unchanged, but the new team does not recall earlier conversations. To carry them
-over, follow [Work with the setup team](README.md#work-with-the-setup-team)
+over, follow [Work with the setup team](https://github.com/lukacf/meerkat/blob/main/meta/installer/README.md#work-with-the-setup-team)
 before the first start.
 
 On the opening screen, **Pick up where you left off** may show a saved setup
@@ -748,7 +838,7 @@ your saved setup and choose **Choose recovery file**. Check the full request and
 its audience before choosing **Review current settings**. **Discuss how this
 fits my mob** sends a question to the guide and keeps your composer draft. This
 review does not install or sign into the connection. If the panel is unavailable,
-its host needs the [Saved tools configuration](README.md#review-saved-tool-settings).
+its host needs the [Saved tools configuration](https://github.com/lukacf/meerkat/blob/main/meta/installer/README.md#review-saved-tool-settings).
 
 The installation panel identifies the installed version even if the proposal has
 changed. Find it through **Run**, or expand **Try, build and run**, and check the
@@ -782,13 +872,15 @@ until its files are verified. Otherwise, choose **Start installed application** 
 for checks and use its current links. Another installation does not resume this
 one's history.
 
+### Sign in and out of Console
+
 Use the application's UI link for everyday work. For native chat, choose
 **Open native Console** or **Open agent team Console**. The direct administration
 link is also under **Runtime and native Console details (optional)**. Sign in
 with the Console password you chose during private setup, then select the
-conversation owner shown by Forge in the Console sidebar. You do not enter a
-user identity again on the sign-in page. A loopback-only
-Console may open without a separate sign-in. Signing in does not send a job.
+conversation owner shown by Forge in the Console sidebar. If asked for an
+account name, follow the [Console account instructions](#set-up-console-accounts).
+A loopback-only Console may open without a separate sign-in. Signing in does not send a job.
 
 **Sign out** in the password-protected Console ends your current Console login
 without stopping the application or deleting its saved state. Successful sign-out
@@ -801,6 +893,8 @@ With OIDC sign-in, **Sign out** ends the Console login but not your session at
 the identity provider. On a shared computer, **Continue to sign in** can then
 open the previous person's Console again without asking for anything, until
 they also sign out at the provider.
+
+### Connect another channel
 
 To add another conversation channel to a custom application, return to the same
 saved setup. Tell the guide which people should use it and whether it should
@@ -817,8 +911,8 @@ does not gain setup support just by being installed or running.
 
 Some installations instead offer the optional **Set up your app** conversation.
 Its setup component is selected by the installation operator. The two panels
-have different runtime requirements; see
-[Installed application setup](README.md#set-up-an-installed-applications-channels)
+have different runtime requirements. See
+[Installed application setup](https://github.com/lukacf/meerkat/blob/main/meta/installer/README.md#set-up-an-installed-applications-channels)
 for the distinction.
 
 Keep passwords and tokens in the protected forms, not in your messages. Closing
@@ -839,6 +933,8 @@ only through the offered compatible-update controls described in
 [Complete one useful job](#5-complete-one-useful-job). Keep the existing project
 folder and records. A separately installed example has its own settings and
 records; it does not extend this installation.
+
+### Recover a Console password
 
 For an installation on this computer, recover a forgotten Console password by
 stopping this installation in Forge and waiting for cleanup. Choose **Change
@@ -876,11 +972,15 @@ Cleanup does not restart it or resend a task. If the control is unavailable, kee
 the same folder, review the displayed reason and use **Check installation status**
 before continuing.
 
+### Recover a saved draft
+
 If Forge cannot open the browser's saved draft, choose **Try again**, or
 **Download saved draft** to keep an exact copy. **Use a fresh draft instead**
 offers a separate confirmation before replacement. Saved conversations and
 installations are kept separately. If browser storage is unavailable, the page
 identifies its draft as page-only; keep a copy before closing it.
+
+### Stop an installation or remove cloud resources
 
 **Stop application** or **Stop agent team** retains settings and saved state.
 It does not remove separate knowledge services or billed cloud resources.
@@ -893,6 +993,8 @@ and access rule**. Keep the original removal request and choose **Recheck
 removal** until its resources are confirmed absent. If removal is unconfirmed,
 use its Google
 Cloud management links to check the remaining resources; charges may continue.
+
+### Recover an interrupted conversation or report
 
 If selection fails, the notice identifies the setup still selected;
 **Retry selected setup** retries opening the requested one.
@@ -934,6 +1036,8 @@ retry deliberately with your retained draft. When browser storage is unavailable
 keep the page open and copy your task before reloading; this recovery cannot
 clear a saved record that the browser cannot access.
 
+### Edit a plan manually
+
 **Advanced editor** opens manual editing before or after a proposal exists. On
 the phone opening, find it below the optional examples; on a larger screen, use
 the link below the preview. Returning without changes keeps your unsent idea.
@@ -944,7 +1048,7 @@ Unchanged drafts submit nothing. If the plan changed while you edited,
 reviews your edits against the current proposal. If review is disabled, choose
 **Adjust changes** to refine the retained draft.
 
-Continue with the [full reference](README.md) for exported packages, credentials,
+Continue with the [full reference](https://github.com/lukacf/meerkat/blob/main/meta/installer/README.md) for exported packages, credentials,
 connection checks, background operation and supported update/recovery controls.
 
 ## Work from a terminal

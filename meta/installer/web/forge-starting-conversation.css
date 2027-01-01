@@ -115,9 +115,9 @@
 .forge-starting-conversation__choice-marker { display: grid; place-items: center; width: 18px; height: 18px; box-sizing: border-box; border: 1px solid #cfc9ba; border-radius: 50%; }
 .forge-starting-conversation__choice-marker::after { width: 6px; height: 6px; border-radius: 50%; background: transparent; content: ""; }
 .forge-starting-conversation__choice-copy { display: grid; gap: 3px; min-width: 0; }
-.forge-starting-conversation__choice-arrow { color: #8c8170; font-size: 16px; }
+.forge-starting-conversation__choice-arrow { color: var(--setup-muted); font-size: 16px; }
 .forge-starting-conversation__choices button strong { font-size: 14px; font-weight: 500; line-height: 1.4; }
-.forge-starting-conversation__choices button small { color: #777164; font-size: 12px; line-height: 1.45; }
+.forge-starting-conversation__choices button small { color: var(--setup-muted); font-size: 12px; line-height: 1.45; }
 .setup-shell .forge-starting-conversation__choices button:hover:not(:disabled) {
   background: #f8f5ed;
 }

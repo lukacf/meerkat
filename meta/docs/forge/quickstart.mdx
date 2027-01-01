@@ -1,85 +1,178 @@
 ---
 title: "Forge quickstart"
-description: "Deploy a local colony in the browser or install an application from a standalone Forge ZIP."
+description: "Install the desktop shortcut, explore a game studio without a model key, then review access, deploy a team and open Meta Console."
 icon: "play"
 ---
 
+Already have **Meerkat Forge** in your applications? [Try the game studio](#explore-the-game-studio)
+or [describe your own job](#describe-your-own-job). Returning to a project?
+[Resume your setup](#return-to-a-saved-plan).
+
 ## Run a local colony
 
-On a private desktop, [download Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31).
-Choose all three files for the same target: the archive, index and checksum.
-Forge needs CPython 3.12 for that architecture.
+Use a private desktop. The Connect and Forge package includes the runtime
+components you need. You can start without installing Core or Meta separately.
 
-- Ubuntu 24.04 on x86-64: `linux-x86_64`
-- macOS 15 on Apple silicon: `macos-arm64`
+For Meerkat 0.9.44 and later, Connect and Forge
+use the same release and version as Core and Meta. On the
+[Meerkat releases page](https://github.com/lukacf/meerkat/releases),
+find `colony-v<version>` matching your Core `v<version>` and Meta
+`meta-v<version>`. Look for the matching tag in the list even if a different
+download is marked **Latest**. Check that the release lists your platform.
 
-[Verify the files and install the shortcut](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack)
-before starting Forge. Both builds have GitHub attestations. The macOS
-download has no Apple Developer ID signature or notarization. Keep the
-extracted directory intact. The standalone ZIPs below are a separate distribution.
+| Computer | Target in the filenames |
+| --- | --- |
+| Ubuntu 24.04 on x86-64 | `linux-x86_64` |
+| Linux on ARM64 | `linux-arm64` |
+| macOS 15 on Apple silicon | `macos-arm64` |
+| macOS on Intel | `macos-x86_64` |
+| Windows x64 | `windows-x86_64` |
 
-**Building from source instead?** On Linux or macOS, set `VERSION=0.9.31` and
-[prepare a clean Git checkout](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#prepare-the-checkout).
-Follow [Start a colony with Forge](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#start-a-colony-with-forge)
-to install the browser shortcut. Keep the checkout, Python environment and
-private Forge home in place. Reinstall the shortcut if you change the checkout.
+1. Install **CPython 3.12** for the same processor as your download and
+   the **GitHub CLI** with `gh attestation verify` support.
+2. Save the **archive** (`.tar.gz`), **checksum** (`.tar.gz.sha256`) and
+   **index** (`-index.json`) for that one version and target. Keep their
+   filenames and the original archive intact.
+3. Follow the release’s verification and shortcut instructions for
+   [Windows](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#windows-x64)
+   or [Linux and macOS](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#linux-and-macos).
+   On Windows use the included private installer. Keep the installation
+   directory and Python in place after setup.
+4. Open **Meerkat Forge** from Start on Windows, Applications on Linux,
+   or `~/Applications` on macOS. Use the shortcut each time you return so
+   your browser gets access to the local host.
 
-For older releases, see the [0.9.30 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.30/meta/installer/COLONY.md),
-the [0.9.29 browser guide](https://github.com/lukacf/meerkat/blob/v0.9.29/meta/installer/COLONY.md)
-or the [0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
+If you cannot find an exact match, avoid mixing releases. On Linux or
+macOS you can [prepare a clean checkout of your release](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout)
+and [install the shortcut from source](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#start-a-colony-with-forge).
+If you have an older application ZIP containing `start.sh`, follow the
+[standalone ZIP instructions](#choose-a-standalone-zip).
 
-After installation, open **Meerkat Forge** from your desktop.
+### Explore the game studio
 
-1. **Describe** the job. Try “Have a researcher read a project update
-   I paste in and an editor write a short briefing.” If prompted, connect
-   the Guide model. **Save locally** and **Continue** keep the draft
-   unsent. Choose **Send to guide** when ready.
-2. **Refine** the plan. Check who gets the update and what the editor
-   receives. Choose **Use this plan** when the workflow matches your goal.
-3. Choose **Connect services or manage colony**. Set up model access for
-   the team separately. Choose **Review team and services** and check each
-   operation and recipient before approval. Optional sources need a separate
-   grant after deployment. For Slack, choose **Check account** after
-   returning from the browser. If [sign-in is still required](/forge/troubleshooting#slack-still-shows-sign-in-required),
-   resolve it before granting access.
-4. **Deploy** to authorize the local host to start the team. Wait for
-   the running status, then choose **Open in Meta Console**.
-5. In Forge, open **My deployments** and **Manage colony**. Try one
-   run before setting a daily schedule. The host can keep running when
-   you close the browser. Scheduling does not renew access.
+Leave the message box empty and choose **Review game studio plan**.
+This opens a built-in example without a Guide model call. You can stop
+after inspecting the plan. No team is running and nothing has been published.
+
+![The Live game studio proposal shows a producer, an independent review step and a required read of arcade usage.](/images/forge/review.png)
+
+Look for **Plan ready**. Choose **Review proposal** to jump to the details.
+The producer creates a game and the reviewer checks it. Under **Required at
+startup**, the producer requests a read of `arcade-usage`. Decide whether
+you want its model to see play counts and game source before you proceed.
+
+Scroll down and choose **Use this plan** to save it and
+[review the team’s access](#connect-services). To change the design first,
+choose **Connect to chat** if prompted and ask the Guide for a revision.
+
+### Describe your own job
+
+Choose **In my own words** or **Answer two questions**. Try a task you can
+check without connecting any external accounts.
+
+> I’ll paste my project notes. Have one agent extract decisions, dates and
+> owners. Have a second check each detail against the notes and flag anything
+> missing. Give me a draft here. Ask me before posting anywhere.
+
+If you see **Connect your guide**, choose a provider and model. Enter your
+key in the provider field. **Save locally** and **Continue** leave the
+draft unsent. Check it, then choose **Send to guide**. Model calls can
+incur charges. Keep passwords and keys out of the conversation.
+
+Review the proposed roles and handoffs. If the Guide proposes a service
+you do not need yet, ask it to remove the read or choose **Ask Guide to
+make optional**. Check the revised proposal before selecting **Use this plan**.
+
+### Connect services
+
+Open **Connect services or manage colony**. The Guide designs your team.
+Each member needs its own working model route when the team runs.
+Under **Model access on this computer**, enter each missing provider key
+in its dedicated field and choose **Save key**. You can inspect the team
+without a key, but a member without model access cannot complete a task.
+Choose **Review team and services**.
+
+![The game studio’s model access screen shows no OpenAI key detected and offers Review team and services.](/images/forge/services.png)
+
+Check who can message whom, which member uses each service, and the exact
+operation and resource.
+
+- **No requested reads?** Skip service setup and [review deployment](#deploy-and-open-meta-console).
+- **Only optional sources?** Choose **Continue without optional sources**
+  if you want to leave them off for now.
+- **Game studio example?** Select **Game studio usage** as the producer’s
+  source under **Required services**.
+
+![The producer requests arcade usage. The selected source explains which metrics and source code the model can read.](/images/forge/source.png)
+
+- **Required at startup** means the named member can use that approved read
+  from its first turn. Review the account and data before you approve.
+- **Optional** reads need a separate grant after deployment. Signing in
+  alone does not grant access. For Slack, choose **Check account** after
+  returning from sign-in. [Troubleshoot Slack sign-in](/forge/troubleshooting#slack-still-shows-sign-in-required).
+- **Writes** such as publishing a game have their own review. Approving the
+  usage read leaves automatic publishing off.
+
+Choose **Review service access**. If everything matches, enter the project
+name exactly as shown and choose **Approve service setup**. These choices
+can persist even if you cancel deployment. If something looks wrong, choose
+**Edit sources** before approving. Replacing an approved startup source
+requires a separate project.
+
+### Deploy and open Meta Console
+
+**Deploy** starts the team in the background. Saved schedules can resume
+and model calls can cost money. If you only want to inspect the design,
+stop here.
+
+![The Deploy button and the notice about background operation and saved schedules.](/images/forge/deploy.png)
+
+After deployment, wait for **Your colony is running**, then choose
+**Open in Meta Console**. In this example, **Game studio · Stopped** means
+automatic publishing is still off. The team itself is running.
+
+![The running team offers Open in Meta Console. Game studio publishing is stopped and player access is set to This computer only.](/images/forge/running.png)
+
+Try **one task** before you schedule it. For the briefing, send “Ada owns
+the launch checklist. The review is Tuesday. The release date is undecided.”
+Check that the team keeps Tuesday as the review date and flags the missing
+release date. For the game studio, ask the producer to propose one game
+and the reviewer to describe a test before enabling
+[studio automation](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#run-a-private-game-studio).
+
+If your plan has a workflow, return to **My deployments** → **Manage colony**
+→ **Run a workflow once**. Choose a workflow, enter the input and select
+**Review one-time run**. Check who receives the input before choosing
+**Run once**.
+
+To end background work, choose **Stop colony**, review active
+work and schedules, then **Confirm stop**. Closing the browser leaves the
+colony running.
 
 ### Return to a saved plan
 
-Reopen **Meerkat Forge** on the same computer with the same Forge home.
-Check the setup name under **Pick up where you left off**. In the 0.9.31
-download, choose **Open conversation**. For a different setup, look in
-**Your setups**. Check the saved messages before sending anything again.
-To reconnect to a running team, see the [colony guide](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#returning-to-your-colony).
+Reopen the shortcut on the same computer with the same Forge home.
+Check the setup name under **Pick up where you left off** and choose
+**Resume**. For another project, open **Your setups**.
 
-The steps below describe [Forge built from source](https://github.com/lukacf/meerkat/blob/0a8f2e70027a37c728098ae8b445ef61a12280a7/meta/installer/COLONY.md#start-a-colony-with-forge)
-at `0a8f2e70027a`, not an update to the download above.
+![The saved Live game studio has the status Design ready to review and a Resume button above the editor.](/images/forge/resume.png)
 
-1. Choose **Resume** on the named setup. This opens the conversation
-   without sending your draft or starting the team. For help with the
-   current step, open **Learn**. Keep keys and passwords out of chat.
-2. **If the Guide is offline**, you can still review a saved proposal
-   while the local Forge host is available. If the plan is complete and
-   **Use this plan** is enabled, you can accept it without a Guide call.
-   To revise it, reconnect the Guide and submit your changes for review.
-   Reconnecting alone does not send a pending edit.
-3. If Forge cannot confirm the save, choose **Check saved plan** before
-   retrying. This reads the setup without accepting the plan again.
-4. **Accepting a plan does not deploy it.** Choose **Connect services or
-   manage colony**, then **Review team and services**. Check the models,
-   who receives each requested read, and which reads can run at startup.
-   Choose **Deploy** only when ready for background work, including
-   scheduled model calls that can incur charges.
+| What happened | What to do |
+| --- | --- |
+| The Guide is offline | With the local Forge host available you can inspect a saved proposal. If **Use this plan** is enabled, you can accept it. Reconnect the Guide to request changes. |
+| A save was interrupted | Choose **Check saved plan** before retrying. It reads the saved version without accepting again. |
+| You closed the browser during a reply | Check the latest saved messages first. Review any text and files in **Retry saved answer** before sending. A second call can incur charges. |
+| The team was already running | Go to **My deployments** → **Manage colony** and open Meta Console. |
+
+See [colony troubleshooting](/forge/troubleshooting#local-colonies) for
+startup and recovery. Older releases can have different controls. Follow
+the guide bundled with your download.
 
 ## Choose a standalone ZIP
 
-These developer previews build installable applications. **Meta installer
-0.3.2 is Linux only.** On Apple Silicon, use the earlier standalone Forge
-release. Both ZIPs ship separately from Core and Meta.
+The rest of this page covers **older application ZIPs**. Use it if you
+already have one or need that application builder. For a new local colony,
+[use the matching Connect and Forge download](#run-a-local-colony).
 
 | Destination | Download | Application Meta and Toolkit |
 | --- | --- | --- |

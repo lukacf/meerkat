@@ -167,6 +167,10 @@ elif args[:1] == ["metadata"]:
         package("meerkat-meta", cwd / "meerkat-meta-0.8.31", kinds=("lib", "bin")),
         package("meerkat-core", root / "registry/meerkat-core", source=registry)]}))
 elif args[:1] in (["build"], ["check"]):
+    if "FLOOR_STUB_UNITS" in os.environ:
+        out = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "cargo-timings"
+        out.mkdir()
+        (out / "cargo-timing.html").write_text("const UNIT_DATA = " + os.environ["FLOOR_STUB_UNITS"])
     sys.exit(int(os.environ.get("FLOOR_STUB_BUILD_RC", "0")))
 else:
     print(f"floor cargo stub: unexpected command {args}", file=sys.stderr)
@@ -264,6 +268,87 @@ class FloorNoBuild(FloorFixture, unittest.TestCase):
         self.assertEqual((status, report["stage"]), (1, "build"))
         self.assertIn("floor cargo timings unavailable", stdout)
         self.assertTrue(report["problems"])
+
+    def test_cpu_seconds_are_for_the_build_children_and_can_exceed_wall_time(self):
+        # A concurrent build can consume more CPU seconds than elapsed seconds.
+        before = (5.0, 10.0, 2.0)
+        after = (9.0, 16.0, 3.0)
+        with unittest.mock.patch.object(pcs, "floor_build_clock", side_effect=[before, after]):
+            status, built, calls, stdout, _ = self.run_floor("build", resolve_only=False)
+        self.assertEqual(status, 0)
+        self.assertEqual(sum(call["args"][0] == "build" for call in calls), 1)
+        marker = "floor cargo process (seconds) "
+        row, = [json.loads(line[len(marker):]) for line in stdout.splitlines() if line.startswith(marker)]
+        self.assertEqual(row, {"elapsed": 4, "children_user": 6, "children_system": 1})
+        self.assertNotIn("children_user", built)
+
+    def test_clock_is_unused_for_resolution_and_pr_checks(self):
+        with unittest.mock.patch.object(pcs, "floor_build_clock") as clock:
+            self.run_floor("resolve", resolve_only=True)
+            self.run_floor("check", resolve_only=False, mode="pr")
+            clock.assert_not_called()
+
+    def test_missing_or_regressing_counters_do_not_invent_a_duration(self):
+        with unittest.mock.patch.object(pcs.os, "times", side_effect=OSError):
+            self.assertIsNone(pcs.floor_build_clock())
+        start = (5, 10, 2)
+        for i, end in enumerate((None, (4, 10, 2), (7, 9, 3), (7, 10, 1))):
+            with unittest.mock.patch.object(pcs, "floor_build_clock", side_effect=[start, end]):
+                rc, _, _, stdout, _ = self.run_floor(f"out{i}", resolve_only=False)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("floor cargo process (seconds)", stdout)
+
+    def test_failed_build_never_reports_completed_process_times(self):
+        self.env["FLOOR_STUB_BUILD_RC"] = "101"
+        with unittest.mock.patch.object(pcs, "floor_build_clock", return_value=(1, 2, 3)):
+            status, report, _, stdout, _ = self.run_floor("failed", resolve_only=False)
+        self.assertEqual(status, 1)
+        self.assertTrue(report["problems"])
+        self.assertNotIn("floor cargo process (seconds)", stdout)
+
+    def test_only_a_successful_build_prints_the_resolution_and_unit_selection(self):
+        unit = {"name": "meerkat-meta", "version": "1", "target": "", "duration": 2, "features": ["x"]}
+        self.env["FLOOR_STUB_UNITS"] = json.dumps([unit])
+        status, built, _, stdout, _ = self.run_floor("built", resolve_only=False)
+        self.assertEqual(status, 0)
+        marker = "floor cargo inputs "
+        inputs, = [json.loads(line[len(marker):]) for line in stdout.splitlines() if line.startswith(marker)]
+        self.assertEqual(inputs, {
+            "resolved_lock_sha256": built["lock_sha256"], "unit_count": 1,
+            "unit_selection_sha256": hashlib.sha256(b'[["meerkat-meta","1","",["x"]]]').hexdigest(),
+        })
+        self.assertNotIn("unit_selection_sha256", built)
+        self.env["FLOOR_STUB_BUILD_RC"] = "101"
+        status, _, _, stdout, _ = self.run_floor("failed", resolve_only=False)
+        self.assertEqual(status, 1)
+        self.assertNotIn(marker, stdout)
+        self.assertIn("floor cargo unit (seconds)", stdout)
+
+    def test_unit_selection_ignores_schedule_but_keeps_feature_variants_and_counts(self):
+        lib = {"name": "a", "version": "1", "target": "", "features": ["x", "y"]}
+        other = dict(lib, features=[])
+        digest = pcs.floor_unit_selection([lib, other])
+        self.assertIsNotNone(digest)
+        self.assertEqual(digest, pcs.floor_unit_selection([other, dict(lib, features=["y", "x"], start=42)]))
+        for changed in (dict(lib, name="b"), dict(lib, version="2"), dict(lib, target="bin"),
+                        dict(lib, features=["x"])):
+            self.assertNotEqual(digest, pcs.floor_unit_selection([changed, other]))
+        self.assertNotEqual(digest, pcs.floor_unit_selection([lib, other, other]))
+        for bad in ([], [None], [lib, {}], [dict(lib, features="x")], [dict(lib, features=[None])]):
+            self.assertIsNone(pcs.floor_unit_selection(bad))
+
+    def test_incomplete_feature_data_keeps_lock_and_existing_unit_timing(self):
+        path = self.tmp / "cargo-timings" / "cargo-timing.html"
+        path.parent.mkdir()
+        units = [{"name": "meerkat-meta", "version": "1", "target": "", "duration": 90}]
+        path.write_text("const UNIT_DATA = " + json.dumps(units))
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            pcs.report_floor_timings(self.tmp, {"meerkat-meta"}, resolved_lock_sha256="a" * 64)
+        inputs, timing = stdout.getvalue().splitlines()
+        self.assertEqual(json.loads(inputs.removeprefix("floor cargo inputs ")), {
+            "resolved_lock_sha256": "a" * 64, "unit_count": 1, "unit_selection_sha256": None,
+        })
+        self.assertEqual(json.loads(timing.removeprefix("floor cargo unit (seconds) "))["duration"], 90)
 
     def test_timings_keep_repeated_units_and_slow_dependencies(self):
         path = self.tmp / "cargo-timings" / "cargo-timing.html"

@@ -32,6 +32,10 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 ### Steps
 
+The storage checks below use the `rkat` CLI. If you installed only a
+server, get the CLI from the matching [release archives](https://github.com/lukacf/meerkat/releases).
+Use the old CLI before the upgrade and the new CLI afterward.
+
 1. Stop every process that shares the state root: the CLI, `rkat-rpc`,
    `rkat-rest`, `rkat-mcp`, SDK applications and any gateway using that state.
 2. Record the versions and absolute paths in use. Back up the complete
@@ -55,7 +59,8 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 | Install path | Upgrade command |
 |---|---|
-| Homebrew | `brew update && brew upgrade rkat` (upgrades all four binaries) |
+| Homebrew bundle | `brew update && brew upgrade rkat` (upgrades all four binaries) |
+| [Individual Homebrew formulas](/guides/cd-and-distribution#homebrew-tap) from 0.9.44 | Upgrade the formulas you installed, for example `brew update && brew upgrade lukacf/meerkat/rkat-rpc` for RPC alone. Use `rkat-cli` for the CLI, not the bundle name `rkat`. |
 | Release archives | Download the new per-binary archives, verify them against `checksums.sha256`, and replace the binaries (see [Linux without Homebrew](/quickstart#linux-without-homebrew)) |
 | Cargo | `cargo install rkat --locked --force`, and the same for `meerkat-rpc`, `meerkat-rest` or `meerkat-mcp-server` if you use them |
 | Python | `pip install -U "meerkat-sdk==<version>"` |
@@ -64,7 +69,8 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 ### Verify
 
-- `rkat --version` and `rkat-rpc --version` print the new version.
+- Check each installed binary with `--version`, for example `rkat-rpc --version`
+  for the RPC server.
 - Run `rkat doctor` and review its findings. Check the provider and tools
   you use; a warning for an unused provider does not mean the upgrade failed.
 - `rkat storage doctor` reports no new problems.

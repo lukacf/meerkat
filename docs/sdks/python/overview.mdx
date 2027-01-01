@@ -27,6 +27,11 @@ pip install -e "sdks/python[dev]"
 
 ## The rkat-rpc binary
 
+For a manual [Homebrew install](/guides/cd-and-distribution#homebrew-tap),
+use the `rkat` bundle or, once the tap lists 0.9.44 or later, install
+`lukacf/meerkat/rkat-rpc` alone. The `rkat-cli` formula does not include
+`rkat-rpc`.
+
 <Warning>
 **Use `rkat-rpc`, not `rkat`.** In SDK 0.9.33, if the RPC download fails
 and `rkat` is on `PATH`, the SDK can try `rkat rpc` instead of reporting

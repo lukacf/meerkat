@@ -29,7 +29,10 @@ service APIs. For agents that run in the browser itself, use the
     brew install lukacf/meerkat/rkat
     ```
 
-    Homebrew installs `rkat-rpc` with the other binaries. Without Homebrew,
+    This installs the bundle. For the RPC server alone, once the tap lists
+    0.9.44 or later, install `lukacf/meerkat/rkat-rpc` instead. The
+    [CLI-only formula](/guides/cd-and-distribution#homebrew-tap) does not
+    include `rkat-rpc`. Without Homebrew,
     download the `rkat-rpc` release archive for your platform and put it on
     your `PATH` (see [Linux without Homebrew](/quickstart#linux-without-homebrew)).
     Without one, the published SDK downloads the `rkat-rpc` release binary

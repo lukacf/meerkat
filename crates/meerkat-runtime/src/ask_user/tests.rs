@@ -1059,6 +1059,46 @@ async fn a_reason_that_is_not_an_answer_document_never_reads_as_an_answer_and_is
 }
 
 #[tokio::test]
+async fn an_outstanding_permit_preserves_the_answer_past_the_deadline() {
+    let (clock, service) = fixture();
+    let answer = choice("notify", "yes");
+    let row = answered(&service, &held(&service), vec![answer.clone()]);
+    {
+        let _permit = service
+            .authorize_execution(
+                &row.decision_id,
+                &row.descriptor.operation_id,
+                &row.descriptor.request_digest,
+                &AskUserApproverCurrent.approver_answer(&row),
+            )
+            .expect("a permit");
+    }
+
+    clock.set(DEADLINE + 1);
+    let notices = Arc::new(RecordingNotices::default());
+    let mut executor = executor_loop(&service, &notices);
+    assert_eq!(
+        settle(&mut executor, &row.decision_id).await,
+        vec![
+            DecisionPassOutcome::SettledExecuted,
+            DecisionPassOutcome::NoticeSettled,
+        ]
+    );
+    assert_eq!(
+        notices.delivered(),
+        vec![AskUserNotice {
+            result: AskUserResult::ended(
+                AskUserOutcome::Answered,
+                row.decision_id.as_str(),
+                vec![unanswered("channel"), answer],
+            ),
+            decision_id: row.decision_id,
+            asker: ASKER.to_owned(),
+        }]
+    );
+}
+
+#[tokio::test]
 async fn a_permit_left_outstanding_settles_executed_only_with_a_valid_answer() {
     let (_clock, service) = fixture();
     let notices = Arc::new(RecordingNotices::default());

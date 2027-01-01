@@ -298,6 +298,7 @@ mod tests {
                 },
                 reason: Some("incident".to_string()),
             },
+            approval_request_digest: None,
             status: ToolGrantStatus::Revoked,
             issued_at_ms: 1_000,
             expires_at_ms: 61_000,

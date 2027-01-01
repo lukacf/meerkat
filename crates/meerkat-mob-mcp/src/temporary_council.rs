@@ -43,11 +43,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::FutureExt as _;
 use meerkat_core::service::{SessionHistoryQuery, SessionServiceHistoryExt};
+use meerkat_core::types::ContentInput;
 use meerkat_core::types::HandlingMode;
-use meerkat_core::types::{ContentInput, SessionId};
 use meerkat_mob::forked_participant::{
     ForkedParticipantOperationScope, ForkedParticipantOwnerRoute, ForkedParticipantRef,
-    ForkedParticipantReusePolicy, MAX_FORKED_PARTICIPANT_TTL,
+    ForkedParticipantReusePolicy, ForkedParticipantRevocationOutcome, ForkedParticipantService,
+    MAX_FORKED_PARTICIPANT_TTL,
 };
 use meerkat_mob::machines::temporary_council_lifecycle::{
     TemporaryCouncilClaimDenial, TemporaryCouncilLifecycleEffect, TemporaryCouncilLifecycleInput,
@@ -58,8 +59,7 @@ use meerkat_mob::runtime::{
     BoundedResultSpec, BoundedTurnFailure, HostBindRequest, SpawnMemberSpec,
 };
 use meerkat_mob::store::{
-    ForkedParticipantStore, TemporaryCouncilRecord, TemporaryCouncilRecoveryVerdict,
-    TemporaryCouncilStore,
+    TemporaryCouncilRecord, TemporaryCouncilRecoveryVerdict, TemporaryCouncilStore,
 };
 use meerkat_mob::temporary_council::{
     MAX_TEMPORARY_COUNCIL_DURATION, MAX_TEMPORARY_COUNCIL_EXCHANGES,
@@ -883,6 +883,8 @@ fn validate(request: &TemporaryCouncilRequest) -> Result<ValidatedRequest, Tempo
                 .map_err(|error| TemporaryCouncilError::invalid(error.to_string()))?,
             seated: false,
             seated_session_id: None,
+            host_retirement_scope: None,
+            host_release: None,
         });
     }
     participants.sort_by_key(|participant| participant.order);
@@ -1162,6 +1164,32 @@ fn classify_open(
 /// Published outcome of one owned council execution task.
 pub(crate) type CouncilPublish = Arc<Result<TemporaryCouncilOutcome, TemporaryCouncilError>>;
 
+/// Only the caller whose insertion and execution claim both succeeded
+/// has a new job. Concurrent presentations never inherit its binding.
+pub(crate) enum DetachedCouncilAdmission {
+    Recorded,
+    InFlight,
+    Inline(Box<Result<TemporaryCouncilOutcome, TemporaryCouncilError>>),
+    Unconfirmed,
+}
+
+/// An ambiguous insertion, like a successful one, can only complete
+/// through the exact job binding and the council owner's seal.
+pub(crate) enum DetachedCouncilDelivery {
+    AnsweredInline,
+    FromStore,
+}
+
+type AdmissionSender = tokio::sync::oneshot::Sender<DetachedCouncilAdmission>;
+
+/// Observation of this attempt's insert, independent of who obtained the
+/// execution claim. A CAS loser may execute the winning council.
+enum CouncilInsertion {
+    None,
+    Confirmed,
+    Uncertain,
+}
+
 /// One in-flight council execution, joinable by any number of callers.
 pub(crate) struct InflightCouncil {
     pub(crate) fingerprint: String,
@@ -1285,17 +1313,79 @@ impl TemporaryCouncilCoordinator {
         job: TemporaryCouncilJobBinding,
         sources: TemporaryCouncilAdmittedSources,
         convener: TemporaryCouncilConvener,
+        admission: AdmissionSender,
+    ) -> DetachedCouncilDelivery {
+        let council_id = request.council_id.clone();
+        let mut insertion = CouncilInsertion::None;
+        let result = self
+            .admit_with_host_bootstrap(
+                request,
+                TemporaryCouncilAttempt {
+                    host_bootstrap: TemporaryCouncilHostBootstrap::none(),
+                    admitted_sources: sources,
+                },
+                Some(job),
+                Some(convener),
+                &mut insertion,
+            )
+            .await;
+        match (insertion, result) {
+            (CouncilInsertion::Confirmed, Ok(Admission::Join(completion))) => {
+                // The first claim is committed and the state owns the run.
+                // Keep watching even if the caller dropped its reply.
+                let _ = admission.send(DetachedCouncilAdmission::Recorded);
+                let _ = Self::await_execution(&council_id, completion).await;
+                DetachedCouncilDelivery::FromStore
+            }
+            (CouncilInsertion::None, Ok(Admission::Join(_))) => {
+                // A local reservation or an execution claimed on another
+                // coordinator's insert gives this caller no completion.
+                let _ = admission.send(DetachedCouncilAdmission::InFlight);
+                DetachedCouncilDelivery::AnsweredInline
+            }
+            (write, Ok(Admission::Replay(outcome))) => {
+                let _ = admission.send(DetachedCouncilAdmission::Inline(Box::new(Ok(*outcome))));
+                // A claim CAS can lose to a seal after our own insertion.
+                match write {
+                    CouncilInsertion::None => DetachedCouncilDelivery::AnsweredInline,
+                    _ => DetachedCouncilDelivery::FromStore,
+                }
+            }
+            (CouncilInsertion::None, Err(error)) => {
+                let _ = admission.send(DetachedCouncilAdmission::Inline(Box::new(Err(error))));
+                DetachedCouncilDelivery::AnsweredInline
+            }
+            // The write may have landed, or another coordinator or a store
+            // failure prevented registration after our insert. Never promise
+            // a job on that evidence or publish the admission error as its seal.
+            _ => {
+                let _ = admission.send(DetachedCouncilAdmission::Unconfirmed);
+                DetachedCouncilDelivery::FromStore
+            }
+        }
+    }
+
+    async fn run_with_host_bootstrap(
+        &self,
+        request: TemporaryCouncilRequest,
+        attempt: TemporaryCouncilAttempt,
+        detached_job: Option<TemporaryCouncilJobBinding>,
+        convener: Option<TemporaryCouncilConvener>,
     ) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
-        self.run_with_host_bootstrap(
-            request,
-            TemporaryCouncilAttempt {
-                host_bootstrap: TemporaryCouncilHostBootstrap::none(),
-                admitted_sources: sources,
-            },
-            Some(job),
-            Some(convener),
-        )
-        .await
+        let council_id = request.council_id.clone();
+        match self
+            .admit_with_host_bootstrap(
+                request,
+                attempt,
+                detached_job,
+                convener,
+                &mut CouncilInsertion::None,
+            )
+            .await?
+        {
+            Admission::Replay(outcome) => Ok(*outcome),
+            Admission::Join(completion) => Self::await_execution(&council_id, completion).await,
+        }
     }
 
     /// [`Self::run`] with what belongs to this attempt: the one-time host
@@ -1310,25 +1400,26 @@ impl TemporaryCouncilCoordinator {
     /// its first record: a replay or a joined caller leaves the stored ones
     /// as they are, and neither is fingerprinted. No later write assigns the
     /// convener.
-    async fn run_with_host_bootstrap(
+    async fn admit_with_host_bootstrap(
         &self,
         request: TemporaryCouncilRequest,
         attempt: TemporaryCouncilAttempt,
         detached_job: Option<TemporaryCouncilJobBinding>,
         convener: Option<TemporaryCouncilConvener>,
-    ) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
+        insertion: &mut CouncilInsertion,
+    ) -> Result<Admission, TemporaryCouncilError> {
         // Shape validation only. Deadline resolution is deliberately NOT done
         // here: a replay of a lost response may legitimately arrive after the
         // original deadline, and must return the sealed result.
         let validated = validate(&request)?;
         let key = validated.request.council_id.as_str().to_string();
         let (owner_tx, candidate_rx) = tokio::sync::watch::channel(None);
-        let (mut completion, owned) = match self.state.temporary_council_reserve_inflight(
+        match self.state.temporary_council_reserve_inflight(
             key.clone(),
             validated.fingerprint.clone(),
             candidate_rx.clone(),
         ) {
-            InflightReservation::Owned => (candidate_rx, true),
+            InflightReservation::Owned => {}
             InflightReservation::Existing {
                 fingerprint,
                 completion,
@@ -1340,42 +1431,41 @@ impl TemporaryCouncilCoordinator {
                         presented_fingerprint: validated.fingerprint.clone(),
                     });
                 }
-                (completion, false)
-            }
-        };
-        if owned {
-            // Registration happens atomically before any await. The guard
-            // removes it if admission is cancelled or fails before ownership
-            // transfers to the spawned execution task.
-            let mut guard = InflightGuard::new(self.state.clone(), key.clone());
-            match self
-                .admit_owned(
-                    &validated,
-                    attempt,
-                    detached_job,
-                    convener,
-                    key,
-                    owner_tx.clone(),
-                    completion.clone(),
-                )
-                .await
-            {
-                Ok(Admission::Replay(outcome)) => {
-                    let outcome = *outcome;
-                    let _ = owner_tx.send(Some(Arc::new(Ok(outcome.clone()))));
-                    return Ok(outcome);
-                }
-                Ok(Admission::Join(owned_completion)) => {
-                    completion = owned_completion;
-                    guard.disarm();
-                }
-                Err(error) => {
-                    let _ = owner_tx.send(Some(Arc::new(Err(error.clone()))));
-                    return Err(error);
-                }
+                return Ok(Admission::Join(completion));
             }
         }
+        // Registration happens atomically before any await. The guard
+        // removes it if admission is cancelled or fails before ownership
+        // transfers to the spawned execution task.
+        let mut guard = InflightGuard::new(self.state.clone(), key.clone());
+        let result = self
+            .admit_owned(
+                &validated,
+                attempt,
+                detached_job,
+                convener,
+                insertion,
+                key,
+                owner_tx.clone(),
+                candidate_rx,
+            )
+            .await;
+        match &result {
+            Ok(Admission::Replay(outcome)) => {
+                let _ = owner_tx.send(Some(Arc::new(Ok((**outcome).clone()))));
+            }
+            Ok(Admission::Join(_)) => guard.disarm(),
+            Err(error) => {
+                let _ = owner_tx.send(Some(Arc::new(Err(error.clone()))));
+            }
+        }
+        result
+    }
 
+    async fn await_execution(
+        council_id: &TemporaryCouncilId,
+        mut completion: tokio::sync::watch::Receiver<Option<CouncilPublish>>,
+    ) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
         // Awaiting a watch channel is cancel-safe for the CALLER only: the
         // owned task holds the sender and keeps running if this future drops.
         loop {
@@ -1388,9 +1478,8 @@ impl TemporaryCouncilCoordinator {
             if completion.changed().await.is_err() {
                 return Err(TemporaryCouncilError::CoordinatorUnavailable {
                     detail: format!(
-                        "the owned execution task for council {} ended without publishing an \
-                         outcome",
-                        validated.request.council_id
+                        "the owned execution task for council {council_id} ended without publishing an \
+                         outcome"
                     ),
                 });
             }
@@ -1405,6 +1494,7 @@ impl TemporaryCouncilCoordinator {
         attempt: TemporaryCouncilAttempt,
         detached_job: Option<TemporaryCouncilJobBinding>,
         convener: Option<TemporaryCouncilConvener>,
+        insertion: &mut CouncilInsertion,
         key: String,
         tx: tokio::sync::watch::Sender<Option<CouncilPublish>>,
         rx: tokio::sync::watch::Receiver<Option<CouncilPublish>>,
@@ -1466,7 +1556,10 @@ impl TemporaryCouncilCoordinator {
                 };
                 // Side effects start only AFTER the record is durable.
                 match store.insert_new(&record).await {
-                    Ok(inserted) => inserted,
+                    Ok(inserted) => {
+                        *insertion = CouncilInsertion::Confirmed;
+                        inserted
+                    }
                     Err(MobStoreError::CasConflict(_)) => {
                         let winner = store
                             .load(&council_id)
@@ -1495,7 +1588,12 @@ impl TemporaryCouncilCoordinator {
                         // than being misclassified as interrupted recovery.
                         winner
                     }
-                    Err(error) => return Err(TemporaryCouncilError::store(error)),
+                    Err(error) => {
+                        // A failed insert may have landed. Never substitute
+                        // the task's error for a possible durable terminal.
+                        *insertion = CouncilInsertion::Uncertain;
+                        return Err(TemporaryCouncilError::store(error));
+                    }
                 }
             }
         };
@@ -1579,6 +1677,7 @@ impl TemporaryCouncilCoordinator {
             async move {
                 let guard = InflightGuard::new(state.clone(), key);
                 let council_id = record.council_id.clone();
+                let fingerprint = record.request_fingerprint.clone();
                 let supervised = {
                     let run = CouncilRun {
                         state: state.clone(),
@@ -1595,7 +1694,7 @@ impl TemporaryCouncilCoordinator {
                         .catch_unwind()
                         .await
                 };
-                let published: CouncilPublish = Arc::new(match supervised {
+                let outcome = match supervised {
                     Ok(outcome) => outcome,
                     Err(panic) => {
                         let detail = panic_detail(&panic);
@@ -1605,6 +1704,12 @@ impl TemporaryCouncilCoordinator {
                             "temporary council execution panicked; sealing an interrupted terminal"
                         );
                         supervise_panicked_council(&state, &council_id, &claim, &detail).await
+                    }
+                };
+                let published: CouncilPublish = Arc::new(match outcome {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => {
+                        read_seal_after_error(&state, &council_id, &fingerprint, false, error).await
                     }
                 });
                 // Release the reservation BEFORE publishing. The outcome is
@@ -1641,34 +1746,26 @@ impl TemporaryCouncilCoordinator {
                 presented_fingerprint: validated.fingerprint.clone(),
             });
         }
-        if let Some(result) = existing.result.clone() {
-            let cleanup =
-                existing
-                    .cleanup
-                    .clone()
-                    .unwrap_or_else(|| TemporaryCouncilCleanupReceipt {
-                        attempted_at: existing.updated_at,
-                        attempts: 0,
-                        temporary_mob_destroyed: false,
-                        released_participants: Vec::new(),
-                        revoked_participants: Vec::new(),
-                        debts: vec![TemporaryCouncilCleanupDebt {
-                            subject: format!("council:{council_id}"),
-                            detail: "no cleanup attempt is durably recorded".to_string(),
-                        }],
-                        budget_exhausted: false,
-                    });
-            return Ok(Admission::Replay(Box::new(TemporaryCouncilOutcome {
-                result,
-                cleanup,
-                replayed: true,
-            })));
+        if existing.result.is_some() {
+            return Ok(Admission::Replay(Box::new(sealed_outcome(
+                &existing, true,
+            )?)));
         }
 
         // Same-id admission may recover exactly this record. It never sweeps
         // unrelated councils or exercises realm-wide admin authority through
         // the run surface.
-        self.recover_record(existing).await?;
+        if let Err(error) = self.recover_record(existing).await {
+            let outcome = read_seal_after_error(
+                &self.state,
+                &council_id,
+                &validated.fingerprint,
+                true,
+                error,
+            )
+            .await?;
+            return Ok(Admission::Replay(Box::new(outcome)));
+        }
         let recovered = self
             .store()
             .load(&council_id)
@@ -1677,33 +1774,9 @@ impl TemporaryCouncilCoordinator {
             .ok_or_else(|| TemporaryCouncilError::CoordinatorUnavailable {
                 detail: format!("council {council_id} disappeared after same-id recovery"),
             })?;
-        let result =
-            recovered
-                .result
-                .ok_or_else(|| TemporaryCouncilError::CoordinatorUnavailable {
-                    detail: format!(
-                        "council {council_id} recovery completed without sealing a result"
-                    ),
-                })?;
-        let cleanup = recovered
-            .cleanup
-            .unwrap_or_else(|| TemporaryCouncilCleanupReceipt {
-                attempted_at: recovered.updated_at,
-                attempts: 0,
-                temporary_mob_destroyed: false,
-                released_participants: Vec::new(),
-                revoked_participants: Vec::new(),
-                debts: vec![TemporaryCouncilCleanupDebt {
-                    subject: format!("council:{council_id}"),
-                    detail: "same-id recovery sealed no cleanup receipt".to_string(),
-                }],
-                budget_exhausted: false,
-            });
-        Ok(Admission::Replay(Box::new(TemporaryCouncilOutcome {
-            result,
-            cleanup,
-            replayed: true,
-        })))
+        Ok(Admission::Replay(Box::new(sealed_outcome(
+            &recovered, true,
+        )?)))
     }
 
     /// Converge every unfinished council record.
@@ -1795,6 +1868,8 @@ impl TemporaryCouncilCoordinator {
             return Ok(None);
         }
         let _guard = InflightGuard::new(self.state.clone(), key);
+        let council_id = record.council_id.clone();
+        let fingerprint = record.request_fingerprint.clone();
         match self.recover_record(record).await {
             Ok(report) => {
                 let publication = match store
@@ -1802,7 +1877,7 @@ impl TemporaryCouncilCoordinator {
                     .await
                     .map_err(TemporaryCouncilError::store)
                 {
-                    Ok(Some(record)) => replay_outcome(record),
+                    Ok(Some(record)) => sealed_outcome(&record, true),
                     Ok(None) => Err(TemporaryCouncilError::CoordinatorUnavailable {
                         detail: format!("council {} disappeared after recovery", report.council_id),
                     }),
@@ -1813,7 +1888,17 @@ impl TemporaryCouncilCoordinator {
                 Ok(Some(report))
             }
             Err(error) => {
-                let _ = tx.send(Some(Arc::new(Err(error.clone()))));
+                // A joining caller wants the result. The sweep still needs
+                // the cleanup error so it can report outstanding work.
+                let outcome = read_seal_after_error(
+                    &self.state,
+                    &council_id,
+                    &fingerprint,
+                    true,
+                    error.clone(),
+                )
+                .await;
+                let _ = tx.send(Some(Arc::new(outcome)));
                 Err(error)
             }
         }
@@ -1851,14 +1936,12 @@ impl TemporaryCouncilCoordinator {
                 });
             }
             ClaimOutcome::Settled => {
+                let (settled, cleanup) = reported_cleanup(&record);
                 return Ok(TemporaryCouncilRecoveryReport {
                     council_id: record.council_id.clone(),
                     sealed_interrupted_result: false,
-                    settled: true,
-                    cleanup: record
-                        .cleanup
-                        .clone()
-                        .unwrap_or_else(|| settled_receipt(&self.state)),
+                    settled,
+                    cleanup,
                 });
             }
         };
@@ -1891,24 +1974,10 @@ impl TemporaryCouncilCoordinator {
                 .await
                 .map_err(TemporaryCouncilError::store)?;
         }
-        let cleanup = cleanup_council(&self.state, &record, cleanup_budget(&self.state)).await;
+        let mut cleanup =
+            cleanup_council(&self.state, &mut record, cleanup_budget(&self.state)).await;
+        let settled = apply_cleanup_evidence(&mut record, &claim, &mut cleanup)?;
         record.cleanup = Some(cleanup.clone());
-        let (next, effects) = advance_machine(
-            &record.machine_state,
-            if cleanup.settled() {
-                TemporaryCouncilLifecycleInput::RecordCleanupSettled {
-                    claim_id: claim.claim_id.clone(),
-                    claim_epoch: claim.claim_epoch,
-                }
-            } else {
-                TemporaryCouncilLifecycleInput::RecordCleanupDebt {
-                    claim_id: claim.claim_id.clone(),
-                    claim_epoch: claim.claim_epoch,
-                }
-            },
-        )?;
-        reject_if_fenced(&record.council_id, &effects)?;
-        record.machine_state = next;
         let record = store
             .commit(&record)
             .await
@@ -1916,7 +1985,7 @@ impl TemporaryCouncilCoordinator {
         Ok(TemporaryCouncilRecoveryReport {
             council_id: record.council_id.clone(),
             sealed_interrupted_result,
-            settled: cleanup.settled(),
+            settled,
             cleanup,
         })
     }
@@ -1977,38 +2046,74 @@ async fn supervise_panicked_council(
             .map_err(TemporaryCouncilError::store)?;
     }
 
-    let cleanup = cleanup_council(state, &record, cleanup_budget(state)).await;
-    record.cleanup = Some(cleanup.clone());
-    let (next, effects) = advance_machine(
-        &record.machine_state,
-        if cleanup.settled() {
-            TemporaryCouncilLifecycleInput::RecordCleanupSettled {
-                claim_id: claim.claim_id.clone(),
-                claim_epoch: claim.claim_epoch,
-            }
-        } else {
-            TemporaryCouncilLifecycleInput::RecordCleanupDebt {
-                claim_id: claim.claim_id.clone(),
-                claim_epoch: claim.claim_epoch,
-            }
-        },
-    )?;
-    reject_if_fenced(council_id, &effects)?;
-    record.machine_state = next;
-    let record = store
-        .commit(&record)
-        .await
-        .map_err(TemporaryCouncilError::store)?;
+    finish_sealed_council(state, record, claim).await
+}
 
-    Ok(TemporaryCouncilOutcome {
-        result: record.result.clone().ok_or_else(|| {
-            TemporaryCouncilError::CoordinatorUnavailable {
-                detail: format!("council {council_id} sealed no result after a panic: {detail}"),
+/// Both live and recovery attempts present the same evidence. Only the
+/// generated council owner can declare the sealed council settled.
+fn apply_cleanup_evidence(
+    record: &mut TemporaryCouncilRecord,
+    claim: &CouncilClaim,
+    cleanup: &mut TemporaryCouncilCleanupReceipt,
+) -> Result<bool, TemporaryCouncilError> {
+    let input = record.cleanup_input(claim.claim_id.clone(), claim.claim_epoch, cleanup);
+    let (next, effects) = advance_machine(&record.machine_state, input)?;
+    reject_if_fenced(&record.council_id, &effects)?;
+    let settled = match effects.as_slice() {
+        [TemporaryCouncilLifecycleEffect::CleanupSettled { .. }] => true,
+        [TemporaryCouncilLifecycleEffect::CleanupDebtRecorded { .. }] => {
+            if cleanup.debts.is_empty() {
+                cleanup.debts.push(TemporaryCouncilCleanupDebt {
+                    subject: format!("council:{}", record.council_id),
+                    detail: "cleanup evidence does not cover all council obligations".into(),
+                });
             }
-        })?,
-        cleanup,
-        replayed: false,
-    })
+            false
+        }
+        _ => {
+            return Err(TemporaryCouncilError::Lifecycle {
+                detail: "the council owner did not confirm a cleanup verdict".into(),
+            });
+        }
+    };
+    record.machine_state = next;
+    Ok(settled)
+}
+
+/// The seal was acknowledged before cleanup. Only a committed receipt can
+/// change the cleanup observation we publish, even on a lost acknowledgement.
+async fn finish_sealed_council(
+    state: &Arc<MobMcpState>,
+    mut record: TemporaryCouncilRecord,
+    claim: &CouncilClaim,
+) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
+    let sealed = sealed_outcome(&record, false)?;
+    let store = state.temporary_council_store();
+    let attempt = async {
+        let mut cleanup = cleanup_council(state, &mut record, cleanup_budget(state)).await;
+        apply_cleanup_evidence(&mut record, claim, &mut cleanup)?;
+        record.cleanup = Some(cleanup);
+        record.claim_lease_expires_at = active_claim_lease_expiry(state, record.deadline);
+        store
+            .commit(&record)
+            .await
+            .map_err(TemporaryCouncilError::store)
+    };
+    match attempt.await {
+        Ok(committed) => sealed_outcome(&committed, false),
+        Err(error) => {
+            tracing::warn!(
+                council_id = %record.council_id, %error,
+                "council cleanup was not confirmed; preserving the sealed result"
+            );
+            if let Ok(Some(stored)) = store.load(&record.council_id).await
+                && stored.result.as_ref() == Some(&sealed.result)
+            {
+                return sealed_outcome(&stored, false);
+            }
+            Ok(sealed)
+        }
+    }
 }
 
 enum Admission {
@@ -2016,33 +2121,56 @@ enum Admission {
     Join(tokio::sync::watch::Receiver<Option<CouncilPublish>>),
 }
 
-pub(crate) fn replay_outcome(
-    record: TemporaryCouncilRecord,
+/// An unsuccessful write can still have landed. A matching owner seal is
+/// the only evidence that supersedes the task's error.
+async fn read_seal_after_error(
+    state: &MobMcpState,
+    council_id: &TemporaryCouncilId,
+    fingerprint: &str,
+    replayed: bool,
+    error: TemporaryCouncilError,
 ) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
-    let council_id = record.council_id.clone();
+    if let Ok(Some(record)) = state.temporary_council_store().load(council_id).await
+        && record.council_id == *council_id
+        && classify_open(&record.machine_state, fingerprint)?
+        && let Ok(outcome) = sealed_outcome(&record, replayed)
+    {
+        return Ok(outcome);
+    }
+    Err(error)
+}
+
+/// Project the lifecycle owner's sealed result and the cleanup receipt at
+/// this revision. A task's return value cannot establish a seal.
+pub(crate) fn sealed_outcome(
+    record: &TemporaryCouncilRecord,
+    replayed: bool,
+) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
+    let council_id = &record.council_id;
+    let verdict = record
+        .recovery_verdict()
+        .map_err(|error| TemporaryCouncilError::Lifecycle {
+            detail: format!("persisted council lifecycle state is not recoverable: {error:?}"),
+        })?;
+    let seal_matches =
+        verdict.result_sealed && classify_open(&record.machine_state, &record.request_fingerprint)?;
     let result = record
         .result
+        .as_ref()
+        .filter(|result| {
+            seal_matches
+                && result.council_id == record.council_id
+                && result.request_fingerprint == record.request_fingerprint
+                && result.temporary_mob_id == record.temporary_mob_id
+        })
         .ok_or_else(|| TemporaryCouncilError::CoordinatorUnavailable {
-            detail: format!("council {council_id} recovery completed without sealing a result"),
+            detail: format!("council {council_id} has no matching sealed result"),
         })?;
-    let cleanup = record
-        .cleanup
-        .unwrap_or_else(|| TemporaryCouncilCleanupReceipt {
-            attempted_at: record.updated_at,
-            attempts: 0,
-            temporary_mob_destroyed: false,
-            released_participants: Vec::new(),
-            revoked_participants: Vec::new(),
-            debts: vec![TemporaryCouncilCleanupDebt {
-                subject: format!("council:{council_id}"),
-                detail: "no cleanup attempt is durably recorded".to_string(),
-            }],
-            budget_exhausted: false,
-        });
+    let (_, cleanup) = reported_cleanup(record);
     Ok(TemporaryCouncilOutcome {
-        result,
+        result: result.clone(),
         cleanup,
-        replayed: true,
+        replayed,
     })
 }
 
@@ -2196,8 +2324,6 @@ struct DiscussionOutcome {
 
 impl CouncilRun {
     async fn execute(mut self) -> Result<TemporaryCouncilOutcome, TemporaryCouncilError> {
-        let store = self.state.temporary_council_store().clone();
-
         // 1. The record is already durable (admission persisted it before any
         //    side effect). Everything below is recorded as it happens.
         let seating = self.seat_participants().await;
@@ -2249,30 +2375,11 @@ impl CouncilRun {
             durability: self.record.durability,
             concluded_at: self.state.temporary_council_now(),
         };
-        self.record.result = Some(result.clone());
+        self.record.result = Some(result);
         self.advance(self.seal_input()).await?;
 
         // 7. Cleanup, reported separately from the result.
-        let cleanup = cleanup_council(&self.state, &self.record, cleanup_budget(&self.state)).await;
-        self.record.cleanup = Some(cleanup.clone());
-        let (next, effects) = advance_machine(
-            &self.record.machine_state,
-            self.cleanup_input(cleanup.settled()),
-        )?;
-        reject_if_fenced(&self.record.council_id, &effects)?;
-        self.record.machine_state = next;
-        self.record.claim_lease_expires_at =
-            active_claim_lease_expiry(&self.state, self.record.deadline);
-        self.record = store
-            .commit(&self.record)
-            .await
-            .map_err(TemporaryCouncilError::store)?;
-
-        Ok(TemporaryCouncilOutcome {
-            result,
-            cleanup,
-            replayed: false,
-        })
+        finish_sealed_council(&self.state, self.record, &self.claim).await
     }
 
     /// Advance the canonical machine under THIS executor's claim, then persist.
@@ -2308,20 +2415,6 @@ impl CouncilRun {
         TemporaryCouncilLifecycleInput::SealResult {
             claim_id: self.claim.claim_id.clone(),
             claim_epoch: self.claim.claim_epoch,
-        }
-    }
-
-    fn cleanup_input(&self, settled: bool) -> TemporaryCouncilLifecycleInput {
-        if settled {
-            TemporaryCouncilLifecycleInput::RecordCleanupSettled {
-                claim_id: self.claim.claim_id.clone(),
-                claim_epoch: self.claim.claim_epoch,
-            }
-        } else {
-            TemporaryCouncilLifecycleInput::RecordCleanupDebt {
-                claim_id: self.claim.claim_id.clone(),
-                claim_epoch: self.claim.claim_epoch,
-            }
         }
     }
 
@@ -3769,111 +3862,136 @@ fn budget_remaining(state: &MobMcpState, budget: DateTime<Utc>) -> Option<Durati
     (budget - state.temporary_council_now()).to_std().ok()
 }
 
-/// A settled receipt with no attempts, for a council that had nothing to do.
-fn settled_receipt(state: &MobMcpState) -> TemporaryCouncilCleanupReceipt {
-    TemporaryCouncilCleanupReceipt {
-        attempted_at: state.temporary_council_now(),
-        attempts: 0,
-        temporary_mob_destroyed: true,
-        released_participants: Vec::new(),
-        revoked_participants: Vec::new(),
-        debts: Vec::new(),
-        budget_exhausted: false,
-    }
-}
-
-/// What a cleanup finds under the council's temporary mob id.
-enum CouncilMob {
-    /// The council's own mob: cleanup retires its seats and destroys it.
-    Own(MobHandle),
-    /// The council's own mob is not there: it was never created, it is
-    /// destroyed, or the mob under the id is another one.
-    Gone,
-    /// A mob holds the id, and the record can neither call it its own nor
-    /// rule that out. It is left untouched and the council keeps its debt.
-    Unknown,
-    /// The lookup failed.
-    LookupFailed(String),
-}
-
-/// Decide which mob, if any, a cleanup of `record` may act on.
-///
-/// A mob id is free again once its mob is destroyed, and an ordinary mob can
-/// hold an id of the council form (one stored before the form was reserved,
-/// or one a host built itself), so the id never decides. What decides is the
-/// mob's incarnation, the fact its create minted and its handle reports,
-/// against the one the record names as created by this council.
-///
-/// A record that names no incarnation (written by a release that recorded
-/// none, or left `Creating` by a crash between the create and the next
-/// commit) falls back to the id, under two guards. A receipt that already
-/// says the temporary mob is destroyed is believed: whatever holds the id
-/// now is not the council's. Otherwise the mob is the council's only when
-/// it carries the council's own marks: every member of it runs on a session
-/// the record holds for a seat, or it has no member at all.
-async fn council_mob(state: &Arc<MobMcpState>, record: &TemporaryCouncilRecord) -> CouncilMob {
-    let custody = record.temporary_mob_custody;
-    if matches!(custody, Some(TemporaryCouncilMobCustody::NotCreated)) {
-        return CouncilMob::Gone;
-    }
-    let found = match state.handle_for(&record.temporary_mob_id).await {
-        Ok(handle) => handle,
-        Err(MobError::MobNotFound(_)) => return CouncilMob::Gone,
-        Err(error) => return CouncilMob::LookupFailed(error.to_string()),
+/// Read-only compatibility projection for sealed councils. A terminal claim
+/// prevents another execution. Only the owner's exact replay effect confirms
+/// that the stored receipt covers this attempt and every original slot.
+fn reported_cleanup(record: &TemporaryCouncilRecord) -> (bool, TemporaryCouncilCleanupReceipt) {
+    let (attempted_at, attempts, detail) = if let Some(receipt) = &record.cleanup {
+        // Preserve observed debt, including the reason and budget status.
+        if !receipt.settled() {
+            return (false, receipt.clone());
+        }
+        let state = &record.machine_state;
+        let input = record.cleanup_input(state.claim_id.clone(), state.claim_epoch, receipt);
+        if let Ok((_, effects)) = advance_machine(state, input)
+            && matches!(
+                effects.as_slice(),
+                [TemporaryCouncilLifecycleEffect::CleanupSettlementReplayed { attempts }]
+                    if *attempts == u64::from(receipt.attempts)
+            )
+        {
+            return (true, receipt.clone());
+        }
+        (
+            receipt.attempted_at,
+            receipt.attempts,
+            "the council owner could not confirm the stored cleanup evidence",
+        )
+    } else {
+        (
+            record.updated_at,
+            0,
+            "no cleanup attempt is durably recorded",
+        )
     };
-    if let Some(TemporaryCouncilMobCustody::Created { incarnation }) = custody {
-        return if found.incarnation() == incarnation {
-            CouncilMob::Own(found)
-        } else {
-            CouncilMob::Gone
-        };
-    }
-    if record
+    // Never publish unverified slot or destruction claims as successful.
+    // This view is not committed and does not reopen the terminal council.
+    (
+        false,
+        TemporaryCouncilCleanupReceipt {
+            attempted_at,
+            attempts,
+            temporary_mob_destroyed: false,
+            released_participants: Vec::new(),
+            revoked_participants: Vec::new(),
+            debts: vec![TemporaryCouncilCleanupDebt {
+                subject: format!("council:{}", record.council_id),
+                detail: detail.to_string(),
+            }],
+            budget_exhausted: false,
+        },
+    )
+}
+
+/// A live handle or unfinished destroy the council machine admitted.
+enum CouncilMob {
+    Own(MobHandle),
+    Retained(meerkat_core::service::MobIncarnationId),
+    Gone,
+}
+
+/// Both a live target and a retained console destroy need the council's
+/// creation receipt. A roster cannot recover a missing creation reply.
+async fn council_mob(
+    state: &Arc<MobMcpState>,
+    record: &TemporaryCouncilRecord,
+) -> Result<CouncilMob, String> {
+    if matches!(
+        record.temporary_mob_custody,
+        Some(TemporaryCouncilMobCustody::NotCreated)
+    ) || record
         .cleanup
         .as_ref()
         .is_some_and(|receipt| receipt.temporary_mob_destroyed)
     {
-        return CouncilMob::Gone;
+        return Ok(CouncilMob::Gone);
     }
-    if holds_only_council_seats(&found, record).await {
-        CouncilMob::Own(found)
-    } else {
-        CouncilMob::Unknown
-    }
-}
-
-/// Whether every member of `mob` runs on a session `record` holds for one
-/// of its seats (the session a seat resumed, or the fork session of a
-/// capability it acquired). A mob with no member qualifies. Read from the
-/// mob's roster projection: no store read and no actor round trip.
-async fn holds_only_council_seats(mob: &MobHandle, record: &TemporaryCouncilRecord) -> bool {
-    let seat_sessions: BTreeSet<&SessionId> = record
-        .participants
-        .iter()
-        .flat_map(|participant| {
-            participant.seated_session_id.iter().chain(
-                participant
-                    .capability_ref
-                    .as_ref()
-                    .map(ForkedParticipantRef::fork_session_id),
-            )
-        })
-        .collect();
-    for member in mob.list_members_observation_snapshot().await {
-        let known = mob
-            .resolve_bridge_session_id_observation(&member.agent_identity)
-            .await
-            .is_some_and(|session| seat_sessions.contains(&session));
-        if !known {
-            return false;
+    let (target, observed) = match state.handle_for(&record.temporary_mob_id).await {
+        Ok(handle) => {
+            let incarnation = handle.incarnation();
+            (CouncilMob::Own(handle), incarnation)
         }
+        Err(MobError::MobNotFound(_)) => {
+            // A destroyed mob may still owe storage cleanup. The console
+            // caller identifies the route, never the council that owns it.
+            match state
+                .retired_destroy_lookup(&record.temporary_mob_id, &crate::MobDestroyCaller::Console)
+                .await
+            {
+                crate::RetiredDestroyLookup::Caller(retired) if retired.cleanup_owed() => (
+                    CouncilMob::Retained(retired.incarnation),
+                    retired.incarnation,
+                ),
+                crate::RetiredDestroyLookup::OtherCaller => {
+                    return Err("temporary mob cleanup is owed to its destroy caller".to_string());
+                }
+                // The lookup restored durable mobs and found no live target
+                // or outstanding destroy. A create with no known outcome can
+                // still land, so its intent remains owed.
+                _ if matches!(
+                    record.temporary_mob_custody,
+                    Some(TemporaryCouncilMobCustody::Creating)
+                ) =>
+                {
+                    return Err("temporary mob creation outcome is unknown".to_string());
+                }
+                _ => return Ok(CouncilMob::Gone),
+            }
+        }
+        Err(error) => return Err(format!("temporary mob lookup failed: {error}")),
+    };
+    match record.owns_cleanup_target(observed) {
+        Ok(true) => Ok(target),
+        Ok(false)
+            if matches!(
+                record.temporary_mob_custody,
+                Some(TemporaryCouncilMobCustody::Created { .. })
+            ) =>
+        {
+            // The id is held by a successor. The destroy caller must still
+            // recheck any admitted target against replacement at execution.
+            Ok(CouncilMob::Gone)
+        }
+        Ok(false) => Err("temporary mob has no confirmed creation incarnation".to_string()),
+        Err(error) => Err(format!(
+            "temporary mob custody classification failed: {error:?}"
+        )),
     }
-    true
 }
 
 async fn cleanup_council(
     state: &Arc<MobMcpState>,
-    record: &TemporaryCouncilRecord,
+    record: &mut TemporaryCouncilRecord,
     budget: DateTime<Utc>,
 ) -> TemporaryCouncilCleanupReceipt {
     let attempts = record
@@ -3881,91 +3999,55 @@ async fn cleanup_council(
         .as_ref()
         .map(|previous| previous.attempts.saturating_add(1))
         .unwrap_or(1);
-    let mut released_participants = record
-        .cleanup
-        .as_ref()
-        .map(|previous| previous.released_participants.clone())
-        .unwrap_or_default();
-    let mut revoked_participants = record
-        .cleanup
-        .as_ref()
-        .map(|previous| previous.revoked_participants.clone())
-        .unwrap_or_default();
+    // Older writers could count a missing member or a pending revoke as
+    // released. Rebuild the summaries from exact evidence on every retry.
+    let mut released_participants = Vec::new();
+    let mut revoked_participants = Vec::new();
     let mut debts = Vec::new();
     let mut budget_exhausted = false;
 
-    // Everything below that touches a mob touches the council's own, and no
-    // other mob that holds the same id.
-    let (temporary, temporary_lookup_error, unknown_mob) = match council_mob(state, record).await {
-        CouncilMob::Own(handle) => (Some(handle), None, false),
-        CouncilMob::Gone => (None, None, false),
-        CouncilMob::Unknown => (None, None, true),
-        CouncilMob::LookupFailed(error) => (None, Some(error), false),
+    let (temporary, retained, gone) = match council_mob(state, record).await {
+        Ok(CouncilMob::Own(handle)) => (Some(handle), None, false),
+        Ok(CouncilMob::Retained(incarnation)) => (None, Some(incarnation), false),
+        Ok(CouncilMob::Gone) => (None, None, true),
+        Err(detail) => {
+            debts.push(TemporaryCouncilCleanupDebt {
+                subject: format!("mob:{}", record.temporary_mob_id),
+                detail,
+            });
+            (None, None, false)
+        }
     };
-    if let Some(error) = temporary_lookup_error.as_ref() {
-        debts.push(TemporaryCouncilCleanupDebt {
-            subject: format!("mob:{}", record.temporary_mob_id),
-            detail: format!("temporary mob lookup failed: {error}"),
-        });
-    }
-    if unknown_mob {
-        tracing::warn!(
-            council_id = %record.council_id,
-            mob_id = %record.temporary_mob_id,
-            "a mob with members this council's record does not know holds the council's \
-             temporary mob id; cleanup left it untouched and keeps its debt"
-        );
-        debts.push(TemporaryCouncilCleanupDebt {
-            subject: format!("mob:{}", record.temporary_mob_id),
-            detail: "a mob with members this council's record does not know holds the temporary \
-                     mob id; it was left untouched"
-                .to_string(),
-        });
-    }
 
-    if let Some(handle) = temporary.as_ref() {
-        for participant in record.participants.iter().filter(|p| p.seated) {
-            if released_participants.contains(&participant.order) {
-                continue;
-            }
-            let Some(remaining) = budget_remaining(state, budget) else {
+    for index in 0..record.participants.len() {
+        let participant = &record.participants[index];
+        if !participant.seated {
+            continue;
+        }
+        let order = participant.order;
+        let subject = format!("participant:{order}");
+        let Some(remaining) = budget_remaining(state, budget) else {
+            budget_exhausted = true;
+            debts.push(TemporaryCouncilCleanupDebt {
+                subject,
+                detail: "cleanup budget expired before checking the attachment".to_string(),
+            });
+            continue;
+        };
+        match tokio::time::timeout(
+            remaining,
+            confirm_seat_release(state, temporary.as_ref(), record, index),
+        )
+        .await
+        {
+            Ok(Ok(())) => released_participants.push(order),
+            Ok(Err(detail)) => debts.push(TemporaryCouncilCleanupDebt { subject, detail }),
+            Err(_) => {
                 budget_exhausted = true;
                 debts.push(TemporaryCouncilCleanupDebt {
-                    subject: format!("participant:{}", participant.order),
-                    detail: "cleanup budget expired before this member was retired".to_string(),
+                    subject,
+                    detail: "attachment release check exceeded the cleanup budget".to_string(),
                 });
-                continue;
-            };
-            match tokio::time::timeout(
-                remaining,
-                handle.retire(participant.target_identity.clone()),
-            )
-            .await
-            {
-                Ok(Ok(())) => released_participants.push(participant.order),
-                Ok(Err(MobError::MemberNotFound(_))) => {
-                    // Already gone: the association released with it.
-                    released_participants.push(participant.order);
-                }
-                // The debt is the retry anchor either way; a retirement still
-                // running past its budget is reported as such, not as failed.
-                Ok(Err(error)) if error.is_retirement_in_progress() => {
-                    debts.push(TemporaryCouncilCleanupDebt {
-                        subject: format!("participant:{}", participant.order),
-                        detail: format!("retire still in progress: {error}"),
-                    });
-                }
-                Ok(Err(error)) => debts.push(TemporaryCouncilCleanupDebt {
-                    subject: format!("participant:{}", participant.order),
-                    detail: format!("retire failed: {error}"),
-                }),
-                Err(_) => {
-                    budget_exhausted = true;
-                    debts.push(TemporaryCouncilCleanupDebt {
-                        subject: format!("participant:{}", participant.order),
-                        detail: "retire exceeded the bounded cleanup budget".to_string(),
-                    });
-                }
             }
         }
     }
@@ -3975,16 +4057,8 @@ async fn cleanup_council(
         .iter()
         .filter(|p| p.acquired_but_unattached())
     {
-        if revoked_participants.contains(&participant.order) {
-            continue;
-        }
-        let capability = match resolve_capability(state, participant).await {
-            Ok(Some(capability)) => capability,
-            Ok(None) => {
-                // No activated capability record: nothing to revoke.
-                revoked_participants.push(participant.order);
-                continue;
-            }
+        let capability = match participant.held_capability() {
+            Ok(capability) => capability,
             Err(error) => {
                 debts.push(TemporaryCouncilCleanupDebt {
                     subject: format!("capability:{}", participant.capability_request_id),
@@ -4099,7 +4173,20 @@ async fn cleanup_council(
             )
             .await
             {
-                Ok(Ok(_)) => {
+                Ok(Ok(ForkedParticipantRevocationOutcome::PendingAttachedRelease)) => {
+                    revocation_error = Some("awaiting the exact attachment release".to_string());
+                    break;
+                }
+                // A legacy V6 owner could report Converged on a duplicate
+                // while attached. Only a fresh terminal receipt resolves it.
+                Ok(Ok(ForkedParticipantRevocationOutcome::Converged))
+                    if matches!(capability.owner_route(), ForkedParticipantOwnerRoute::Host { .. }) =>
+                {
+                    revocation_error = Some("host replay did not confirm attachment release".to_string());
+                    break;
+                }
+                Ok(Ok(ForkedParticipantRevocationOutcome::Revoked { .. }
+                    | ForkedParticipantRevocationOutcome::Converged)) => {
                     revoked = true;
                     break;
                 }
@@ -4146,37 +4233,23 @@ async fn cleanup_council(
     // The destroy drains the temporary mob's database observer, which a
     // handle held here would still own: release it first.
     drop(temporary);
-    // A temporary mob this state no longer manages may be one it destroyed
-    // whose storage cleanup is still owed. Only that same (console) destroy
-    // continues it; it is never read as the mob being gone. A council that
-    // never issued its create has no such destroy.
-    let never_created = matches!(
-        record.temporary_mob_custody,
-        Some(TemporaryCouncilMobCustody::NotCreated)
-    );
-    let retained = if own_incarnation.is_some()
-        || temporary_lookup_error.is_some()
-        || unknown_mob
-        || never_created
-    {
-        crate::RetiredDestroyLookup::Ordinary
-    } else {
-        state
-            .retired_destroy_lookup(&record.temporary_mob_id, &crate::MobDestroyCaller::Console)
-            .await
-    };
-    // A retained destroy is the council's to continue when it destroyed the
-    // incarnation the record names; a record that names none continues the
-    // console's retained destroy under the id, as before.
-    let retained_own = match (&retained, record.temporary_mob_custody) {
-        (
-            crate::RetiredDestroyLookup::Caller(retired),
-            Some(TemporaryCouncilMobCustody::Created { incarnation }),
-        ) => (retired.incarnation == incarnation).then_some(incarnation),
-        (crate::RetiredDestroyLookup::Caller(retired), _) => Some(retired.incarnation),
-        _ => None,
-    };
-    let temporary_mob_destroyed = if let Some(incarnation) = own_incarnation.or(retained_own) {
+    // A local fork can prove its release from the source store even after
+    // destruction. For a host seat we need the original actor until its
+    // scoped acknowledgement is durable. An unknown route also keeps it.
+    let needs_host_barrier = record.participants.iter().any(|participant| {
+        participant.seated
+            && !released_participants.contains(&participant.order)
+            && !matches!(
+                participant
+                    .capability_ref
+                    .as_ref()
+                    .map(ForkedParticipantRef::owner_route),
+                Some(ForkedParticipantOwnerRoute::Local { .. })
+            )
+    });
+    let temporary_mob_destroyed = if needs_host_barrier {
+        gone
+    } else if let Some(incarnation) = own_incarnation.or(retained) {
         // Per-mob storage removal is owned by MobMcpState destroy semantics.
         // The destroy is admitted for that one incarnation: a mob that took
         // the id in the meantime is refused, not destroyed.
@@ -4220,26 +4293,8 @@ async fn cleanup_council(
                 false
             }
         }
-    } else if temporary_lookup_error.is_some() || unknown_mob {
-        false
-    } else if matches!(retained, crate::RetiredDestroyLookup::OtherCaller) {
-        debts.push(TemporaryCouncilCleanupDebt {
-            subject: format!("mob:{}", record.temporary_mob_id),
-            detail: "the temporary mob's storage cleanup is owed to the caller that destroyed it"
-                .to_string(),
-        });
-        false
     } else {
-        // The council's own mob is gone: it was never created, it was
-        // destroyed, or the mob under the id now is another one (which this
-        // cleanup never touched). `handle_for` performs durable restoration
-        // before returning `MobNotFound`, and this state owes no cleanup of
-        // the council's mob, so the absence is authoritative.
-        // `handle_for` performs durable restoration before returning
-        // `MobNotFound`, and this state owes no cleanup of it; authoritative
-        // absence therefore proves the mob was already destroyed or never
-        // reached creation.
-        true
+        gone
     };
 
     TemporaryCouncilCleanupReceipt {
@@ -4253,52 +4308,100 @@ async fn cleanup_council(
     }
 }
 
-/// Resolve the exact capability reference cleanup must present.
-///
-/// The council record's own custody is authoritative and placement-blind: it
-/// holds the FULL immutable reference persisted before the attach, so a
-/// HOST-owned capability resolves here exactly as a local one does. Realm-local
-/// capability custody is consulted only as a fallback for records written
-/// before the reference was persisted, and its absence is never fatal for a
-/// remote capability.
-#[derive(Debug, thiserror::Error)]
-enum CapabilityResolutionError {
-    #[error("capability custody read failed: {source}")]
-    Store {
-        #[source]
-        source: MobStoreError,
-    },
-    #[error(
-        "acquisition is ambiguous: the create call for {request_id} was issued but neither a held \
-         reference nor a realm-local record resolves it; the owner may still hold a capability"
-    )]
-    Ambiguous {
-        request_id: meerkat_mob::forked_participant::ForkedParticipantRequestId,
-    },
-}
-
-async fn resolve_capability(
-    state: &Arc<MobMcpState>,
-    participant: &TemporaryCouncilParticipantCustody,
-) -> Result<Option<ForkedParticipantRef>, CapabilityResolutionError> {
-    if let Some(capability) = participant.capability_ref.clone() {
-        return Ok(Some(capability));
+/// A destroy or a successor can explain why retirement is unavailable. Neither
+/// says whether the original fork association has been released.
+async fn confirm_seat_release(
+    state: &MobMcpState,
+    temporary: Option<&MobHandle>,
+    record: &mut TemporaryCouncilRecord,
+    index: usize,
+) -> Result<(), String> {
+    let participant = &record.participants[index];
+    let capability = participant.held_capability()?;
+    if participant.seated_session_id.as_ref() != Some(capability.fork_session_id()) {
+        return Err("the seated session does not match the held fork".to_string());
     }
-    // No held reference. For a `Pending` acquisition the create outcome is
-    // genuinely unknown, so reconcile by the deterministic request identity
-    // rather than reporting absence.
-    let record = state
-        .forked_participant_store()
-        .load_by_request_id(&participant.capability_request_id)
-        .await
-        .map_err(|source| CapabilityResolutionError::Store { source })?;
-    match record.and_then(|record| record.sidecar.capability_ref) {
-        Some(capability) => Ok(Some(capability)),
-        None if participant.acquisition == TemporaryCouncilAcquisition::Pending => {
-            Err(CapabilityResolutionError::Ambiguous {
-                request_id: participant.capability_request_id.clone(),
-            })
+    if matches!(
+        capability.owner_route(),
+        ForkedParticipantOwnerRoute::Host { .. }
+    ) {
+        if participant.host_release.as_ref() == Some(&participant.attachment_id) {
+            return Ok(());
         }
-        None => Ok(None),
+        let handle = temporary.ok_or("the exact host attachment release remains unconfirmed")?;
+        let scope = match &participant.host_retirement_scope {
+            Some(scope) => scope.clone(),
+            None => {
+                let scope = handle
+                    .capture_member_delivery_scope(&participant.target_identity)
+                    .await
+                    .map_err(|error| format!("could not scope the host seat: {error}"))?;
+                if scope.session_id() != capability.fork_session_id() {
+                    return Err("the host seat no longer names the held fork".to_string());
+                }
+                // The actor can replay this exact barrier after the member
+                // leaves the roster. Never issue it before saving its scope.
+                let mut next = record.clone();
+                next.participants[index].host_retirement_scope = Some(scope.clone());
+                *record = state
+                    .temporary_council_store()
+                    .commit(&next)
+                    .await
+                    .map_err(|error| format!("host retirement scope was not confirmed: {error}"))?;
+                scope
+            }
+        };
+        if scope.agent_identity() != &record.participants[index].target_identity
+            || scope.session_id() != capability.fork_session_id()
+            || scope.mob_incarnation() != meerkat_mob::ScopeIncarnation::Bound(handle.incarnation())
+        {
+            return Err("the host retirement scope does not match the original seat".to_string());
+        }
+        handle
+            .retire_at_scope(&scope)
+            .await
+            .map_err(|error| format!("scoped host retirement unconfirmed: {error}"))?;
+        // Keep the last acknowledged revision on timeout, write failure or
+        // lost acknowledgement. A later retry can reload the exact evidence.
+        let mut next = record.clone();
+        next.participants[index].host_release =
+            Some(record.participants[index].attachment_id.clone());
+        *record = state
+            .temporary_council_store()
+            .commit(&next)
+            .await
+            .map_err(|error| format!("host attachment receipt was not confirmed: {error}"))?;
+        return Ok(());
+    }
+    if let Some(handle) = temporary {
+        match handle
+            .capture_member_delivery_scope(&participant.target_identity)
+            .await
+        {
+            Ok(scope) if scope.session_id() == capability.fork_session_id() => {
+                handle
+                    .retire_at_scope(&scope)
+                    .await
+                    .map_err(|error| format!("scoped retirement unconfirmed: {error}"))?;
+            }
+            // Retirement can clear the binding while retaining the runtime
+            // generation and fence. In that case only the fork owner's
+            // exact attachment receipt below can confirm release.
+            Ok(_)
+            | Err(MobError::MemberNotFound(_) | MobError::DeliveryScopeUnavailable { .. }) => {}
+            Err(error) => return Err(format!("could not scope the seated member: {error}")),
+        }
+    }
+    if ForkedParticipantService::local_release_recorded(
+        state.forked_participant_store().as_ref(),
+        &capability,
+        &participant.attachment_id,
+    )
+    .await
+    .map_err(|error| format!("attachment receipt unavailable: {error}"))?
+    {
+        Ok(())
+    } else {
+        Err("the owner has not confirmed this attachment's release".to_string())
     }
 }

@@ -955,6 +955,83 @@ fn meerkat_semantic_model_renders_content_shape_wire_labels() {
 }
 
 #[test]
+fn mob_run_seed_quantifies_over_the_elements_of_each_dependency_sequence() {
+    let model = render_machine_semantic_model(&mob_machine()).expect("render MobMachine");
+    for action in ["RunFlowRunning", "CreateRunSeedRunning"] {
+        let body = model
+            .split_once(&format!("\n{action}("))
+            .expect("run seed action")
+            .1
+            .split_once("\n\n")
+            .expect("action body")
+            .0;
+        assert!(
+            body.contains(
+                r"\A candidate \in DOMAIN step_dependencies : (\A dependency \in SeqElements("
+            ),
+            "{action} must quantify over each dependency sequence's elements"
+        );
+        assert!(
+            body.contains(r"(dependency \in step_ids)"),
+            "{action} must still test membership in the tracked step set"
+        );
+    }
+}
+
+#[test]
+fn nested_collection_domains_preserve_the_item_type_and_strict_map_reads() {
+    use meerkat_machine_schema::identity::{FieldId, MachineId};
+    use meerkat_machine_schema::{
+        Expr, FieldDisclosure, FieldSchema, HelperSchema, Quantifier, TypeRef,
+    };
+
+    let mut schema = session_document_machine();
+    schema.machine = MachineId::parse("NestedDomainProbeMachine").expect("machine slug");
+    let probe = |name: &str, inner| HelperSchema {
+        name: name.into(),
+        params: vec![FieldSchema {
+            name: FieldId::parse("groups").expect("field"),
+            ty: TypeRef::Map(
+                Box::new(TypeRef::String),
+                Box::new(TypeRef::Seq(Box::new(inner))),
+            ),
+            disclosure: FieldDisclosure::Visible,
+        }],
+        returns: TypeRef::Bool,
+        body: Expr::Quantified {
+            quantifier: Quantifier::Any,
+            binding: "group".into(),
+            over: Box::new(Expr::MapValue {
+                map: Box::new(Expr::Binding("groups".into())),
+                key: Box::new(Expr::String("value".into())),
+            }),
+            body: Box::new(Expr::Contains {
+                collection: Box::new(Expr::Binding("group".into())),
+                value: Box::new(Expr::String("member".into())),
+            }),
+        },
+    };
+    schema.helpers.push(probe(
+        "nested_lists",
+        TypeRef::Seq(Box::new(TypeRef::String)),
+    ));
+    schema.helpers.push(probe(
+        "nested_sets",
+        TypeRef::Set(Box::new(TypeRef::String)),
+    ));
+    let model = render_machine_semantic_model(&schema).expect("render nested domains");
+    for (name, membership) in [
+        ("nested_lists", "SeqElements(group)"),
+        ("nested_sets", "group"),
+    ] {
+        let expected = format!(
+            r#"{name}(groups) == (\E group \in SeqElements((groups)["value"]) : ("member" \in {membership}))"#
+        );
+        assert!(model.contains(&expected), "expected {expected}");
+    }
+}
+
+#[test]
 fn mob_semantic_model_is_identity_and_runtime_native() {
     let rendered =
         render_machine_semantic_model(&mob_machine()).expect("render machine semantic model");

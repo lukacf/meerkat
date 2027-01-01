@@ -52,14 +52,16 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use meerkat_mob::store::TemporaryCouncilRecord;
-use meerkat_mob::temporary_council::{TemporaryCouncilId, TemporaryCouncilJobTerminal};
+use meerkat_mob::temporary_council::{
+    TemporaryCouncilId, TemporaryCouncilJobBinding, TemporaryCouncilJobTerminal,
+};
 
 use crate::MobMcpState;
 use crate::agent_tools::{TOOL_COUNCIL, council_outcome_json, council_terminal_status};
 use crate::detached_delivery::{
     DetachedCompletionDelivered, DetachedCompletionError, DetachedCompletionOwner,
 };
-use crate::temporary_council::replay_outcome;
+use crate::temporary_council::sealed_outcome;
 #[cfg(target_arch = "wasm32")]
 use crate::tokio;
 
@@ -314,33 +316,27 @@ pub async fn relink_council(
         job_id: job.job_id.clone(),
         action,
     };
-    let terminal = match job.terminal.clone() {
-        // The live custodian (or an earlier re-link) committed the outcome:
-        // it is delivered as recorded.
-        Some(terminal) => terminal,
-        None => {
-            if record.result.is_none() {
-                return report(CouncilRelinkAction::AwaitingSeal {
-                    claim_lease_expires_at: record.claim_lease_expires_at,
-                });
-            }
-            let outcome = match replay_outcome(record) {
-                Ok(outcome) => outcome,
-                Err(error) => return report(CouncilRelinkAction::Failed(error.to_string())),
-            };
-            match record_terminal(
-                state,
-                &council_id,
-                &job.job_id,
-                council_terminal_status(&outcome),
-                council_outcome_json(&outcome),
-            )
-            .await
-            {
-                Ok(terminal) => terminal,
-                Err(error) => return report(CouncilRelinkAction::Failed(error)),
-            }
+    match record.recovery_verdict() {
+        Ok(verdict) if !verdict.result_sealed => {
+            return report(CouncilRelinkAction::AwaitingSeal {
+                claim_lease_expires_at: record.claim_lease_expires_at,
+            });
         }
+        Ok(_) => {}
+        Err(error) => {
+            return report(CouncilRelinkAction::Failed(format!(
+                "could not classify the council seal: {error:?}"
+            )));
+        }
+    }
+    let terminal = match record_terminal(state, &council_id, &job, true).await {
+        Ok(Some(terminal)) => terminal,
+        Ok(None) => {
+            return report(CouncilRelinkAction::Failed(
+                "the council no longer holds this job".to_string(),
+            ));
+        }
+        Err(error) => return report(CouncilRelinkAction::Failed(error)),
     };
     let action = deliver(state, &job.owner_session_id, &job.job_id, &terminal).await;
     if matches!(
@@ -349,7 +345,7 @@ pub async fn relink_council(
             | CouncilRelinkAction::AlreadyDelivered
             | CouncilRelinkAction::OwnerGone
     ) {
-        mark_settled(state, &council_id).await;
+        mark_settled(state, &council_id, &job, &terminal.result_digest).await;
     }
     report(action)
 }
@@ -413,44 +409,79 @@ async fn deliver(
     }
 }
 
-/// Commit council `council_id`'s outcome for job `job_id` on its custody
-/// record, once: the outcome delivered to the convener and the committed
-/// digest a retained completion is confirmed against. A council that already
-/// has one keeps it, and that recorded terminal is returned.
+fn same_job(a: &TemporaryCouncilJobBinding, b: &TemporaryCouncilJobBinding) -> bool {
+    a.job_id == b.job_id
+        && a.owner_session_id == b.owner_session_id
+        && a.retained_work == b.retained_work
+}
+
+/// The same owner read supplies the binding, seal and cleanup observation
+/// for this CAS. A retry keeps the first terminal even after cleanup advances.
+/// A pre-admission failure or joined call has no binding of its own (None).
+/// For a bound job an unconfirmed seal or write leaves delivery owed.
 pub(crate) async fn record_terminal(
     state: &MobMcpState,
     council_id: &TemporaryCouncilId,
-    job_id: &str,
-    status: meerkat_core::event::BackgroundJobTerminalStatus,
-    outcome: serde_json::Value,
-) -> Result<TemporaryCouncilJobTerminal, String> {
-    let terminal = TemporaryCouncilJobTerminal {
-        status,
-        result_digest: meerkat_mob::detached_outcome_digest(&outcome),
-        outcome,
-    };
+    expected: &TemporaryCouncilJobBinding,
+    replayed: bool,
+) -> Result<Option<TemporaryCouncilJobTerminal>, String> {
     let store = state.temporary_council_store();
     for _ in 0..3 {
-        let mut record = store
+        let Some(mut record) = store
             .load(council_id)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("council {council_id} has no record"))?;
-        let Some(job) = record
-            .detached_job
-            .as_mut()
-            .filter(|job| job.job_id == job_id)
         else {
-            return Err(format!("council {council_id} is not bound to job {job_id}"));
+            return Ok(None);
         };
-        if let Some(recorded) = &job.terminal {
-            return Ok(recorded.clone());
+        let Some(mut job) = record
+            .detached_job
+            .take()
+            .filter(|job| job.job_id == expected.job_id)
+        else {
+            return Ok(None);
+        };
+        if record.council_id != *council_id || !same_job(&job, expected) {
+            return Err(format!(
+                "council {council_id} has a different owner or retained work"
+            ));
         }
+        let sealed = sealed_outcome(&record, replayed).map_err(|error| error.to_string())?;
+        let status = council_terminal_status(&sealed);
+        let outcome = council_outcome_json(&sealed);
+        if let Some(recorded) = job.terminal {
+            if recorded.status != status
+                || recorded.outcome.get("result") != outcome.get("result")
+                || recorded.result_digest != meerkat_mob::detached_outcome_digest(&recorded.outcome)
+            {
+                return Err(format!(
+                    "council {council_id}'s recorded terminal conflicts with its seal"
+                ));
+            }
+            return Ok(Some(recorded));
+        }
+        let terminal = TemporaryCouncilJobTerminal {
+            status,
+            result_digest: meerkat_mob::detached_outcome_digest(&outcome),
+            outcome,
+        };
         job.terminal = Some(terminal.clone());
+        record.detached_job = Some(job);
         match store.commit(&record).await {
-            Ok(_) => return Ok(terminal),
+            Ok(_) => return Ok(Some(terminal)),
             Err(meerkat_mob::store::MobStoreError::CasConflict(_)) => continue,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => {
+                // The write might have landed. Confirm exactly the terminal
+                // we attempted before the live custodian submits anything.
+                if let Ok(Some(stored)) = store.load(council_id).await
+                    && let Some(binding) = stored.detached_job
+                    && same_job(&binding, expected)
+                    && binding.terminal.as_ref() == Some(&terminal)
+                {
+                    return Ok(Some(terminal));
+                }
+                return Err(error.to_string());
+            }
         }
     }
     Err(format!(
@@ -461,7 +492,12 @@ pub(crate) async fn record_terminal(
 /// Mark the council's job settled so later restarts skip it. Best effort: a
 /// lost race leaves it unmarked, and the next re-link finds the job already
 /// delivered and marks it then.
-pub(crate) async fn mark_settled(state: &MobMcpState, council_id: &TemporaryCouncilId) {
+pub(crate) async fn mark_settled(
+    state: &MobMcpState,
+    council_id: &TemporaryCouncilId,
+    expected: &TemporaryCouncilJobBinding,
+    digest: &str,
+) {
     let store = state.temporary_council_store();
     for _ in 0..3 {
         let Ok(Some(mut record)) = store.load(council_id).await else {
@@ -470,7 +506,14 @@ pub(crate) async fn mark_settled(state: &MobMcpState, council_id: &TemporaryCoun
         let Some(job) = record.detached_job.as_mut() else {
             return;
         };
-        if job.settled_at.is_some() {
+        if record.council_id != *council_id
+            || !same_job(job, expected)
+            || job
+                .terminal
+                .as_ref()
+                .is_none_or(|terminal| terminal.result_digest != digest)
+            || job.settled_at.is_some()
+        {
             return;
         }
         job.settled_at = Some(state.temporary_council_now());

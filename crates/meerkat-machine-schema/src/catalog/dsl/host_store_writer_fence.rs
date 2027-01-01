@@ -522,6 +522,9 @@ machine! {
             // The realm holds what the store holds for the poisoned scope
             // `scope` and asks to serve the scope from it.
             RecoverScope { scope: String },
+            // One physical send under the shared fence gate. The pinned
+            // token comes from the batch and the clock from this attempt.
+            DispatchBatch { pinned: u64, in_window: bool },
         }
 
         effect HostStoreWriterFenceEffect {
@@ -561,6 +564,8 @@ machine! {
             ScopeRecovered { scope: String, generation: u64 },
             // A scope was not recovered. Nothing changed.
             ScopeRecoveryRefused { scope: String, reason: Enum<ScopeRecoveryRefusal> },
+            BatchDispatchGranted { pinned: u64 },
+            BatchDispatchRefused { pinned: u64 },
         }
 
         // An unopened writer holds no token and no attempt.
@@ -677,6 +682,34 @@ machine! {
         // cell, or mirrors the refusal in its answer.
         disposition ScopeRecovered => local seam SurfaceResultAlignment,
         disposition ScopeRecoveryRefused => local seam SurfaceResultAlignment,
+        disposition BatchDispatchGranted => local seam OwnerRealizationOnly,
+        disposition BatchDispatchRefused => local seam SurfaceResultAlignment,
+
+        transition DispatchBatchLive {
+            on input DispatchBatch { pinned, in_window }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "current_window" { self.token == pinned && in_window }
+            update {}
+            to Live
+            emit BatchDispatchGranted { pinned: pinned }
+        }
+
+        transition DispatchBatchStale {
+            on input DispatchBatch { pinned, in_window }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "stale_or_expired" { self.token != pinned || !in_window }
+            update {}
+            to Live
+            emit BatchDispatchRefused { pinned: pinned }
+        }
+
+        transition DispatchBatchNotLive {
+            per_phase [Unopened, Stopped, Acquiring, Proving, Resuming, WaitingOut, Lost]
+            on input DispatchBatch { pinned, in_window }
+            update {}
+            to Unopened
+            emit BatchDispatchRefused { pinned: pinned }
+        }
 
         // ------------------------------------------------------------------
         // Open

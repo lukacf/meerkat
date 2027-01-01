@@ -109,6 +109,49 @@ struct ResolvedScheduledSession {
     materialized_session_id: Option<SessionId>,
 }
 
+enum SessionResolution {
+    Resolved(ResolvedScheduledSession),
+    Dispatched(DeliveryDispatch),
+}
+
+/// A failed target or admission read leaves the dispatch reclaimable under
+/// its original key. Only a successful negative answer can prove absence.
+fn delivery_lookup_unavailable(error: impl std::fmt::Display) -> ScheduleDomainError {
+    ScheduleDomainError::DeliveryRepairDeferred {
+        detail: format!("scheduled delivery lookup unavailable: {error}"),
+    }
+}
+
+/// Classify only a session observation made before a scheduled admission.
+/// A failed read leaves any earlier admission unknown. A typed refusal of
+/// the session (including its stored settings) is still a refusal.
+pub fn schedule_session_read_error(
+    error: meerkat_core::service::SessionError,
+) -> ScheduleDomainError {
+    use meerkat_core::{AgentError, SessionStoreError, service::SessionError};
+    match error.primary_error() {
+        SessionError::NotFound { .. } => ScheduleDomainError::InvalidSchedule(error.to_string()),
+        SessionError::Store(source)
+            if matches!(
+                source.downcast_ref::<SessionStoreError>(),
+                Some(SessionStoreError::Corrupted(_) | SessionStoreError::Serialization(_))
+            ) || matches!(
+                source.downcast_ref::<meerkat_runtime::RuntimeStoreError>(),
+                Some(meerkat_runtime::RuntimeStoreError::Corrupt(_))
+            ) =>
+        {
+            ScheduleDomainError::Internal(error.to_string())
+        }
+        SessionError::Store(_)
+        | SessionError::Agent(AgentError::InternalError(_))
+        | SessionError::RuntimeUnavailable { .. }
+        | SessionError::HostingUnavailable { .. }
+        | SessionError::Busy { .. } => delivery_lookup_unavailable(error),
+        _ if error.is_runtime_teardown_in_progress() => delivery_lookup_unavailable(error),
+        _ => ScheduleDomainError::Internal(error.to_string()),
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum AcceptedScheduledInputCompletion {
     /// The admitted input's live completion. `outcome_read` reads the
@@ -309,26 +352,6 @@ struct WorkWaitWakeFacts<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 fn holder_is_not_given_the_item(wake: &meerkat_workgraph::WorkWaitWake) -> bool {
     wake.reason == meerkat_workgraph::WorkWaitWakeReason::ItemNotReadable
-        && wake.recipient.kind() == meerkat_workgraph::WorkWaitWakeRecipientKind::Owner
-}
-
-/// Whether `wake` is the one a wait owes the holder of its item, judged
-/// with the wait's details withheld and the item not
-/// ([`meerkat_workgraph::WorkWaitWakeReason::DetailsNotReadable`]).
-///
-/// Three judgments read so. One is decided: the holder is given the item
-/// and not every audience a wait on a checklist speaks of, and the reduced
-/// form names an item the holder may read. Two are not: the store could
-/// not say whether it keeps audiences, and the read that judges the holder
-/// failed. The wake does not say which. The host therefore judges the
-/// party it would tell alone before it tells it anything
-/// ([`meerkat_workgraph::WorkWaitHost::owed_wake_item_is_given_to`]): a
-/// party that is not given the item, or whose standing cannot be decided
-/// there either, is told nothing, as a holder that is known not to be
-/// given the item is ([`holder_is_not_given_the_item`]).
-#[cfg(not(target_arch = "wasm32"))]
-fn holder_is_withheld_the_details(wake: &meerkat_workgraph::WorkWaitWake) -> bool {
-    wake.reason == meerkat_workgraph::WorkWaitWakeReason::DetailsNotReadable
         && wake.recipient.kind() == meerkat_workgraph::WorkWaitWakeRecipientKind::Owner
 }
 
@@ -714,6 +737,20 @@ impl IdentityWakeDelivery {
 
 #[async_trait]
 pub trait SurfaceScheduleSessionHost: Send + Sync {
+    /// Read a prior admission on a displaced resident's original session.
+    /// This must neither start that session nor submit any input. A missing
+    /// record on an unavailable or retired session cannot establish absence.
+    async fn recover_resident_admission(
+        &self,
+        _session_id: &SessionId,
+        _occurrence: &Occurrence,
+        _identity: &ScheduleDeliveryIdentity,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        Err(delivery_lookup_unavailable(
+            "original resident admission unavailable",
+        ))
+    }
+
     async fn probe_session_target(
         &self,
         binding: &SessionTargetBinding,
@@ -1209,7 +1246,8 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
                 .map(ExistingDeliveryAnswer::Dispatch)),
             _ => Ok(self
                 .probe_identity_target(binding)
-                .await?
+                .await
+                .map_err(delivery_lookup_unavailable)?
                 .map(|_| ExistingDeliveryAnswer::NotAdmittedPastDeadline)),
         }
     }
@@ -2364,7 +2402,8 @@ impl SharedScheduleTargetAdapter {
         let Some(detail) = self
             .mandate_gate()
             .refuses_schedule(&occurrence.schedule_id)
-            .await?
+            .await
+            .map_err(delivery_lookup_unavailable)?
         else {
             return Ok(None);
         };
@@ -2384,60 +2423,58 @@ impl SharedScheduleTargetAdapter {
         occurrence: &Occurrence,
         delivery_identity: &ScheduleDeliveryIdentity,
         binding: &SessionTargetBinding,
-    ) -> Result<ResolvedScheduledSession, DeliveryDispatch> {
+    ) -> Result<SessionResolution, ScheduleDomainError> {
         match binding {
             SessionTargetBinding::ExactSession { session_id, .. }
             | SessionTargetBinding::ResumableSession { session_id, .. } => {
-                if let Ok(TargetProbeOutcome::Missing { .. }) =
-                    self.session_host.probe_session_target(binding).await
-                {
-                    let recovered = self
-                        .session_host
-                        .recover_session_target_identity(binding)
+                if matches!(
+                    self.session_host
+                        .probe_session_target(binding)
                         .await
-                        .map_err(|error| {
-                            immediate_delivery_failure(
+                        .map_err(delivery_lookup_unavailable)?,
+                    TargetProbeOutcome::Missing { .. }
+                ) && let Some(identity) = self
+                    .session_host
+                    .recover_session_target_identity(binding)
+                    .await
+                    .map_err(delivery_lookup_unavailable)?
+                {
+                    match self
+                        .mob_host
+                        .deliver_identity_target(occurrence, delivery_identity, &identity)
+                        .await
+                    {
+                        Ok(Some(dispatch)) => return Ok(SessionResolution::Dispatched(dispatch)),
+                        Ok(None) => {}
+                        Err(deferred @ ScheduleDomainError::DeliveryRepairDeferred { .. }) => {
+                            return Err(deferred);
+                        }
+                        Err(error) => {
+                            return Ok(SessionResolution::Dispatched(immediate_delivery_failure(
                                 occurrence,
                                 error.to_string(),
                                 DeliveryFailureReason::TargetMaterializationFailed,
                                 Some(delivery_identity.correlation_id.clone()),
                                 None,
-                            )
-                        })?;
-                    if let Some(identity) = recovered {
-                        if let Some(dispatch) = self
-                            .mob_host
-                            .deliver_identity_target(occurrence, delivery_identity, &identity)
-                            .await
-                            .map_err(|error| {
-                                immediate_delivery_failure(
-                                    occurrence,
-                                    error.to_string(),
-                                    DeliveryFailureReason::TargetMaterializationFailed,
-                                    Some(delivery_identity.correlation_id.clone()),
-                                    None,
-                                )
-                            })?
-                        {
-                            return Err(dispatch);
+                            )));
                         }
-                        return self
-                            .resolve_identity(occurrence, delivery_identity, &identity)
-                            .await;
                     }
+                    return self
+                        .resolve_identity(occurrence, delivery_identity, &identity)
+                        .await;
                 }
-                Ok(ResolvedScheduledSession {
+                Ok(SessionResolution::Resolved(ResolvedScheduledSession {
                     session_id: session_id.clone(),
                     materialized_session_id: None,
-                })
+                }))
             }
             SessionTargetBinding::MaterializeOnDemandSession {
                 bound_session_id: Some(session_id),
                 ..
-            } => Ok(ResolvedScheduledSession {
+            } => Ok(SessionResolution::Resolved(ResolvedScheduledSession {
                 session_id: session_id.clone(),
                 materialized_session_id: Some(session_id.clone()),
-            }),
+            })),
             SessionTargetBinding::MaterializeOnDemandSession {
                 create,
                 action: _,
@@ -2450,11 +2487,17 @@ impl SharedScheduleTargetAdapter {
                 // Re-read the authoritative binding for THIS occurrence before
                 // materializing; if a session is already bound, reuse it and
                 // never mint a second one.
-                if let Some(bound) = self.authoritative_bound_session_id(occurrence).await {
-                    return Ok(ResolvedScheduledSession {
+                if let Some(bound) = self.authoritative_bound_session_id(occurrence).await? {
+                    // A lookup can see a successor's session. Recheck the
+                    // dispatch that requested it before a fresh admission.
+                    self.schedule_service
+                        .bind_materialized_session_for_occurrence(occurrence, &bound)
+                        .await
+                        .map_err(delivery_lookup_unavailable)?;
+                    return Ok(SessionResolution::Resolved(ResolvedScheduledSession {
                         session_id: bound.clone(),
                         materialized_session_id: Some(bound),
-                    });
+                    }));
                 }
                 // The stored spec is judged where its session would be
                 // built, whoever wrote it and whenever: a member no writer
@@ -2468,13 +2511,13 @@ impl SharedScheduleTargetAdapter {
                     .fire_refusal(own_realm.as_ref())
                     .or_else(|| self.schedule_service.reserved_session_label_in(create))
                 {
-                    return Err(immediate_delivery_failure(
+                    return Ok(SessionResolution::Dispatched(immediate_delivery_failure(
                         occurrence,
                         format!("no session is created for this schedule: {refusal}"),
                         DeliveryFailureReason::TargetMaterializationFailed,
                         Some(delivery_identity.correlation_id.clone()),
                         None,
-                    ));
+                    )));
                 }
                 // The spec is handed to the session host as it is stored. A
                 // realm it names is the schedule's own, or the fire was
@@ -2491,26 +2534,22 @@ impl SharedScheduleTargetAdapter {
                             .bind_materialized_session_for_occurrence(occurrence, &session_id)
                             .await
                         {
-                            return Err(immediate_delivery_failure(
-                                occurrence,
-                                error.to_string(),
-                                DeliveryFailureReason::InternalError,
-                                Some(delivery_identity.correlation_id.clone()),
-                                Some(session_id),
-                            ));
+                            // Never admit a new prompt after losing the binding
+                            // transaction. Recovery rechecks the stable identity.
+                            return Err(delivery_lookup_unavailable(error));
                         }
-                        Ok(ResolvedScheduledSession {
+                        Ok(SessionResolution::Resolved(ResolvedScheduledSession {
                             session_id: session_id.clone(),
                             materialized_session_id: Some(session_id),
-                        })
+                        }))
                     }
-                    Err(error) => Err(immediate_delivery_failure(
+                    Err(error) => Ok(SessionResolution::Dispatched(immediate_delivery_failure(
                         occurrence,
                         error.to_string(),
                         DeliveryFailureReason::TargetMaterializationFailed,
                         Some(delivery_identity.correlation_id.clone()),
                         None,
-                    )),
+                    ))),
                 }
             }
         }
@@ -2519,34 +2558,130 @@ impl SharedScheduleTargetAdapter {
     /// Re-read the authoritative bound session id for `occurrence`.
     ///
     /// `bind_materialized_session_for_occurrence` commits the materialized id
-    /// to the schedule target (and pending occurrences). After a prior attempt
+    /// to the schedule, dispatch and pending occurrences. If a legacy attempt
     /// committed that bind but died before the in-flight snapshot was synced,
     /// the occurrence handed to `resolve_session` can still report
     /// `bound_session_id: None`. This consults the freshest authoritative
     /// state — the re-read occurrence first, then the schedule target — so the
     /// adapter never materializes a second session for an already-bound
-    /// occurrence. A read failure is treated as "no authoritative binding
-    /// known": the caller falls through to deterministic-id materialization,
-    /// which is itself create-or-reuse, so no orphan can result.
-    async fn authoritative_bound_session_id(&self, occurrence: &Occurrence) -> Option<SessionId> {
+    /// occurrence. An unreadable binding cannot justify materialization
+    /// or an absence report on redelivery.
+    async fn authoritative_bound_session_id(
+        &self,
+        occurrence: &Occurrence,
+    ) -> Result<Option<SessionId>, ScheduleDomainError> {
         let store = self.schedule_service.store();
 
-        if let Ok(Some(current)) = store.get_occurrence(&occurrence.occurrence_id).await
+        if let Some(current) = store
+            .get_occurrence(&occurrence.occurrence_id)
+            .await
+            .map_err(delivery_lookup_unavailable)?
             && let TargetBinding::Session(binding) = &current.target_snapshot
             && let Some(session_id) = binding.resolved_session_id()
         {
-            return Some(session_id.clone());
+            return Ok(Some(session_id.clone()));
         }
 
-        if let Ok(Some(schedule)) = store.get_schedule(&occurrence.schedule_id).await
+        if let Some(schedule) = store
+            .get_schedule(&occurrence.schedule_id)
+            .await
+            .map_err(delivery_lookup_unavailable)?
             && schedule.revision == occurrence.schedule_revision
             && let TargetBinding::Session(binding) = &schedule.target
             && let Some(session_id) = binding.resolved_session_id()
         {
-            return Some(session_id.clone());
+            return Ok(Some(session_id.clone()));
         }
 
-        None
+        Ok(None)
+    }
+
+    /// Only a successful lookup can establish that no session owns this identity.
+    async fn lookup_identity_session(
+        &self,
+        binding: &IdentityTargetBinding,
+    ) -> Result<Option<ResolvedScheduledSession>, ScheduleDomainError> {
+        let session = match self.mob_host.resolve_identity_target(binding).await {
+            Ok(None) => self.session_host.resolve_identity_target(binding).await,
+            answer => answer,
+        }
+        .map_err(delivery_lookup_unavailable)?;
+        Ok(session.map(|session_id| ResolvedScheduledSession {
+            session_id,
+            materialized_session_id: None,
+        }))
+    }
+
+    /// The projection names today's resident, while the occurrence owns
+    /// the session of a delivery already exposed to the runtime. Re-read the
+    /// occurrence even on same-claim retries: the driver can still have its
+    /// pre-delivery snapshot after losing the admission reply.
+    async fn resolve_resident_delivery(
+        &self,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        binding: &IdentityTargetBinding,
+        existing_only: bool,
+    ) -> Result<SessionResolution, ScheduleDomainError> {
+        let projection = self.lookup_identity_session(binding).await;
+        let store = self.schedule_service.store();
+        let current = store
+            .get_occurrence(&occurrence.occurrence_id)
+            .await
+            .map_err(delivery_lookup_unavailable)?
+            .ok_or_else(|| delivery_lookup_unavailable("resident occurrence unavailable"))?;
+        if current.target_snapshot != occurrence.target_snapshot
+            || current.attempt_count != occurrence.attempt_count
+            || ScheduleDeliveryIdentity::for_occurrence(&current) != *identity
+        {
+            return Err(delivery_lookup_unavailable("resident occurrence changed"));
+        }
+        let session = match projection {
+            Err(_) if current.has_resident_session() => None,
+            result => result?,
+        };
+        let token = occurrence
+            .claim_token()
+            .ok_or_else(|| delivery_lookup_unavailable("resident dispatch has no claim"))?;
+        let now = store
+            .get_store_time_utc()
+            .await
+            .map_err(delivery_lookup_unavailable)?;
+        let write = current
+            .resolve_resident_session(
+                token,
+                session.as_ref().map(|resolved| &resolved.session_id),
+                existing_only,
+                now,
+            )
+            .map_err(delivery_lookup_unavailable)?
+            .into_authorized_write();
+        let commit = store
+            .commit_occurrence_write(write)
+            .await
+            .map_err(delivery_lookup_unavailable)?;
+        let [
+            meerkat_schedule::OccurrenceLifecycleEffect::ResidentSessionResolved {
+                session_id,
+                observe_only,
+            },
+        ] = commit.effects()
+        else {
+            return Err(delivery_lookup_unavailable(
+                "missing resident session disposition",
+            ));
+        };
+        if *observe_only {
+            return self
+                .session_host
+                .recover_resident_admission(session_id, commit.successor(), identity)
+                .await
+                .map(SessionResolution::Dispatched);
+        }
+        Ok(SessionResolution::Resolved(ResolvedScheduledSession {
+            session_id: session_id.clone(),
+            materialized_session_id: None,
+        }))
     }
 
     async fn resolve_identity(
@@ -2554,30 +2689,10 @@ impl SharedScheduleTargetAdapter {
         occurrence: &Occurrence,
         delivery_identity: &ScheduleDeliveryIdentity,
         binding: &IdentityTargetBinding,
-    ) -> Result<ResolvedScheduledSession, DeliveryDispatch> {
-        let mob_owned = self
-            .mob_host
-            .resolve_identity_target(binding)
-            .await
-            .map_err(|error| {
-                immediate_delivery_failure(
-                    occurrence,
-                    error.to_string(),
-                    DeliveryFailureReason::TargetMaterializationFailed,
-                    Some(delivery_identity.correlation_id.clone()),
-                    None,
-                )
-            })?;
-        let resolved = match mob_owned {
-            Some(session_id) => Ok(Some(session_id)),
-            None => self.session_host.resolve_identity_target(binding).await,
-        };
-        match resolved {
-            Ok(Some(session_id)) => Ok(ResolvedScheduledSession {
-                session_id,
-                materialized_session_id: None,
-            }),
-            Ok(None) => Err(immediate_delivery_failure(
+    ) -> Result<SessionResolution, ScheduleDomainError> {
+        match self.lookup_identity_session(binding).await? {
+            Some(session) => Ok(SessionResolution::Resolved(session)),
+            None => Ok(SessionResolution::Dispatched(immediate_delivery_failure(
                 occurrence,
                 format!(
                     "scheduled identity target not found: {}",
@@ -2586,14 +2701,7 @@ impl SharedScheduleTargetAdapter {
                 DeliveryFailureReason::TargetMaterializationFailed,
                 Some(delivery_identity.correlation_id.clone()),
                 None,
-            )),
-            Err(error) => Err(immediate_delivery_failure(
-                occurrence,
-                error.to_string(),
-                DeliveryFailureReason::TargetMaterializationFailed,
-                Some(delivery_identity.correlation_id.clone()),
-                None,
-            )),
+            ))),
         }
     }
 
@@ -3019,9 +3127,9 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
         }
         match &occurrence.target_snapshot {
             TargetBinding::Session(binding) => {
-                let resolved = match self.resolve_session(occurrence, identity, binding).await {
-                    Ok(resolved) => resolved,
-                    Err(dispatch) => return Ok(dispatch),
+                let resolved = match self.resolve_session(occurrence, identity, binding).await? {
+                    SessionResolution::Resolved(resolved) => resolved,
+                    SessionResolution::Dispatched(dispatch) => return Ok(dispatch),
                 };
 
                 self.deliver_session_action(occurrence, identity, resolved, binding.action())
@@ -3029,16 +3137,24 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
             }
             TargetBinding::Identity(binding) => {
                 let wake = ScheduledWake::new(self, occurrence);
-                if let Some(dispatch) = self
-                    .mob_host
-                    .deliver_owned_occurrence_with_wake(occurrence, identity, &wake)
-                    .await?
+                if !occurrence.has_resident_session()
+                    && let Some(dispatch) = self
+                        .mob_host
+                        .deliver_owned_occurrence_with_wake(occurrence, identity, &wake)
+                        .await?
                 {
                     return Ok(dispatch);
                 }
-                let resolved = match self.resolve_identity(occurrence, identity, binding).await {
-                    Ok(resolved) => resolved,
-                    Err(dispatch) => return Ok(dispatch),
+                let resolution = if parse_mob_member_schedule_identity(binding.identity()).is_some()
+                {
+                    self.resolve_resident_delivery(occurrence, identity, binding, false)
+                        .await?
+                } else {
+                    self.resolve_identity(occurrence, identity, binding).await?
+                };
+                let resolved = match resolution {
+                    SessionResolution::Resolved(resolved) => resolved,
+                    SessionResolution::Dispatched(dispatch) => return Ok(dispatch),
                 };
                 self.deliver_session_action(occurrence, identity, resolved, binding.action())
                     .await
@@ -3125,18 +3241,28 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
                 .await
             }
             TargetBinding::Identity(binding) => {
-                if let Some(answer) = self
-                    .mob_host
-                    .deliver_existing_identity_target(occurrence, identity, binding, existing)
-                    .await?
+                if !occurrence.has_resident_session()
+                    && let Some(answer) = self
+                        .mob_host
+                        .deliver_existing_identity_target(occurrence, identity, binding, existing)
+                        .await?
                 {
                     return Ok(answer);
                 }
-                // An identity that no longer resolves holds no earlier
-                // admission to replay.
-                let Ok(resolved) = self.resolve_identity(occurrence, identity, binding).await
-                else {
-                    return Ok(existing_delivery_unknown(occurrence, identity, existing));
+                let resolved = if parse_mob_member_schedule_identity(binding.identity()).is_some() {
+                    match self
+                        .resolve_resident_delivery(occurrence, identity, binding, true)
+                        .await?
+                    {
+                        SessionResolution::Resolved(resolved) => resolved,
+                        SessionResolution::Dispatched(dispatch) => {
+                            return Ok(ExistingDeliveryAnswer::Dispatch(dispatch));
+                        }
+                    }
+                } else if let Some(resolved) = self.lookup_identity_session(binding).await? {
+                    resolved
+                } else {
+                    return Ok(existing_delivery_absent(occurrence, identity, existing));
                 };
                 self.deliver_existing_session_action(
                     occurrence,
@@ -3179,7 +3305,7 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
 /// admitted one fails with nothing admitted, an unproven late one was never
 /// admitted.
 #[cfg(not(target_arch = "wasm32"))]
-fn existing_delivery_unknown(
+fn existing_delivery_absent(
     occurrence: &Occurrence,
     identity: &ScheduleDeliveryIdentity,
     existing: ExistingDelivery,
@@ -3231,23 +3357,19 @@ impl SharedScheduleTargetAdapter {
     /// occurrence's own deterministic session
     /// ([`Occurrence::materialized_session_id`]) is probed read-only, since an
     /// earlier attempt that materialized and admitted into it while no bind
-    /// reached this occurrence left the admission only there. A session that
-    /// does not exist, or a probe that cannot read it, holds no admission this
-    /// redelivery can find.
+    /// reached this occurrence left the admission only there. Only a missing
+    /// session proves absence. An unavailable probe defers the redelivery.
     ///
     /// The dispatch reports the probed session as materialized only when the
     /// runtime found the earlier admission in it (deduplicated), so the
     /// driver binds and records it exactly as it does for an ordinary
     /// dispatch; a failure, or nothing admitted, binds nothing.
     ///
-    /// Known limitation: two overlapping occurrences of one on-demand
-    /// schedule can each materialize their own session before either bind
-    /// lands. The occurrence whose bind loses admits into its own session; if
-    /// its process stops before the driver records that session on it, its
-    /// reclaim copies the other occurrence's binding onto it (the reclaim's
-    /// target sync), and its redelivery looks only in that session, where its
-    /// admission is not. An admitted redelivery then ends delivery_failed and
-    /// an unproven late one misfires, although the input was admitted.
+    /// A fresh materialization binds the occurrence and schedule before
+    /// admission. A competing first bind defers submission. For a custom
+    /// adapter that has already admitted elsewhere, a recorded session
+    /// stays pinned to that occurrence across reclaim. Legacy admissions
+    /// lost before *any* session was recorded may still need repair.
     #[cfg(not(target_arch = "wasm32"))]
     async fn deliver_existing_unbound_session(
         &self,
@@ -3256,7 +3378,7 @@ impl SharedScheduleTargetAdapter {
         action: &ScheduledSessionAction,
         existing: ExistingDelivery,
     ) -> Result<ExistingDeliveryAnswer, ScheduleDomainError> {
-        if let Some(bound) = self.authoritative_bound_session_id(occurrence).await {
+        if let Some(bound) = self.authoritative_bound_session_id(occurrence).await? {
             let resolved = ResolvedScheduledSession {
                 session_id: bound.clone(),
                 materialized_session_id: Some(bound),
@@ -3270,19 +3392,15 @@ impl SharedScheduleTargetAdapter {
             session_id: session_id.clone(),
             action: action.clone(),
         };
-        match self.session_host.probe_session_target(&probe).await {
-            Ok(TargetProbeOutcome::Ready | TargetProbeOutcome::Busy { .. }) => {}
-            Ok(TargetProbeOutcome::Missing { .. }) => {
-                return Ok(existing_delivery_unknown(occurrence, identity, existing));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    occurrence_id = %occurrence.occurrence_id,
-                    %session_id,
-                    %error,
-                    "a redelivery could not probe its occurrence's own session; it finds no earlier admission"
-                );
-                return Ok(existing_delivery_unknown(occurrence, identity, existing));
+        match self
+            .session_host
+            .probe_session_target(&probe)
+            .await
+            .map_err(delivery_lookup_unavailable)?
+        {
+            TargetProbeOutcome::Ready | TargetProbeOutcome::Busy { .. } => {}
+            TargetProbeOutcome::Missing { .. } => {
+                return Ok(existing_delivery_absent(occurrence, identity, existing));
             }
         }
         let resolved = ResolvedScheduledSession {
@@ -5416,6 +5534,44 @@ async fn accept_existing_schedule_runtime_input(
     match scope {}
 }
 
+/// Read only the original resident's durable binding. The current host's
+/// projection is not an admission ledger and cannot prove a negative.
+#[cfg(any(test, feature = "session-store"))]
+pub(super) async fn recover_resident_runtime_admission(
+    runtime_adapter: &MeerkatMachine,
+    session_id: &SessionId,
+    occurrence: &Occurrence,
+    identity: &ScheduleDeliveryIdentity,
+) -> Result<DeliveryDispatch, ScheduleDomainError> {
+    let key = schedule_runtime_delivery_idempotency_key(
+        runtime_adapter,
+        session_id,
+        occurrence,
+        &identity.idempotency_key,
+    )
+    .await?;
+    let stored = runtime_adapter
+        .input_state_by_idempotency_key(session_id, &key)
+        .await
+        .map_err(delivery_lookup_unavailable)?
+        .ok_or_else(|| delivery_lookup_unavailable("original resident admission unproven"))?;
+    let existing_id = stored.state.input_id.clone();
+    runtime_delivery_dispatch_from_admission(
+        runtime_adapter,
+        session_id,
+        occurrence,
+        identity,
+        meerkat_runtime::AcceptOutcome::Deduplicated {
+            input_id: existing_id.clone(),
+            existing_id,
+            existing_seed: stored.seed,
+        },
+        None,
+        None,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_schedule_runtime_admission_binding(
     runtime_adapter: &MeerkatMachine,
@@ -5536,7 +5692,7 @@ pub async fn schedule_runtime_delivery_idempotency_key(
     let canonical = runtime_adapter
         .input_state_by_idempotency_key(session_id, &canonical_key)
         .await
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        .map_err(delivery_lookup_unavailable)?;
     if canonical.is_some() {
         return Ok(canonical_key);
     }
@@ -5545,7 +5701,7 @@ pub async fn schedule_runtime_delivery_idempotency_key(
         let predecessor = runtime_adapter
             .input_state_by_idempotency_key(session_id, &candidate_key)
             .await
-            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+            .map_err(delivery_lookup_unavailable)?;
         if predecessor.is_some() {
             if candidate_key != canonical_key {
                 tracing::info!(
@@ -5580,6 +5736,8 @@ mod tests {
     use super::*;
 
     mod expiry_member_rows;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod unavailable_lookup;
 
     #[tokio::test]
     async fn unpolled_schedule_host_shutdown_stops_blocked_supervisor() {
@@ -7715,6 +7873,23 @@ mod tests {
 
     #[async_trait]
     impl SurfaceScheduleSessionHost for OwnSessionHost {
+        async fn resolve_identity_target(
+            &self,
+            _binding: &IdentityTargetBinding,
+        ) -> Result<Option<SessionId>, ScheduleDomainError> {
+            Ok(self.present.clone())
+        }
+
+        async fn recover_resident_admission(
+            &self,
+            session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            recover_resident_runtime_admission(&self.runtime, session_id, occurrence, identity)
+                .await
+        }
+
         fn decides_existing_admission(&self) -> bool {
             true
         }
@@ -7834,6 +8009,52 @@ mod tests {
             additional_instructions: Vec::new(),
             materialized_session_id: None,
         }
+    }
+
+    /// Direct adapter tests run each planned fire at its due time. Commit
+    /// the generated claim and dispatch receipt before calling the adapter.
+    async fn start_materializing_dispatch(
+        service: &ScheduleService,
+        planned: &Occurrence,
+    ) -> Occurrence {
+        use meerkat_schedule::{AdmissionEvidence, OccurrenceLifecycleInput};
+
+        let store = service.store();
+        let at_utc = planned.due_at_utc;
+        let claim = store
+            .transition_occurrence_if_current(
+                &planned.occurrence_id,
+                planned.attempt_count,
+                None,
+                OccurrenceLifecycleInput::Claim {
+                    owner_id: "materializing-test".into(),
+                    at_utc,
+                    lease_expires_at_utc: at_utc + ChronoDuration::minutes(5),
+                    claim_token: uuid::Uuid::now_v7(),
+                    admission_evidence: AdmissionEvidence::None,
+                },
+            )
+            .await
+            .expect("claim the planned fire")
+            .expect("the pending occurrence is current");
+        let claimed = claim.successor();
+        let identity = ScheduleDeliveryIdentity::for_occurrence(claimed);
+        let started = store
+            .transition_occurrence_with_receipt_if_current(
+                &claimed.occurrence_id,
+                claimed.attempt_count,
+                claimed.claim_token(),
+                OccurrenceLifecycleInput::DispatchStarted {
+                    correlation_id: Some(identity.correlation_id),
+                    at_utc,
+                },
+                None,
+            )
+            .await
+            .expect("record the dispatch intent")
+            .expect("the claim is current");
+        assert_eq!(started.successor().phase, OccurrencePhase::Dispatching);
+        started.successor().clone()
     }
 
     #[tokio::test]
@@ -8030,8 +8251,19 @@ mod tests {
         let service = ScheduleService::new(
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>
         );
-        let planned = unbound_on_demand_occurrences(&service, "redelivery-binds", 2).await;
-        let (first, later) = (&planned[0], &planned[1]);
+        let planned = unbound_on_demand_occurrences(&service, "redelivery-binds", 3).await;
+        assert!(matches!(
+            service
+                .bind_materialized_session_for_occurrence(
+                    &planned[0],
+                    &planned[0].materialized_session_id(),
+                )
+                .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        let first = &start_materializing_dispatch(&service, &planned[0]).await;
+        let competitor = start_materializing_dispatch(&service, &planned[1]).await;
+        let later = &planned[2];
         let session_id = first.materialized_session_id();
         let runtime = Arc::new(MeerkatMachine::ephemeral());
         runtime
@@ -8072,12 +8304,29 @@ mod tests {
             .materialized_session_id
             .clone()
             .expect("the found admission reports its session");
-        // What the driver does with a dispatch that reports its session.
+        // The competing fire already holds a different, unbound dispatch.
+        // Only the first binder may publish a session for later fires.
         service
             .bind_materialized_session_for_occurrence(first, &reported)
             .await
-            .expect("the driver's bind");
+            .expect("the first dispatch binds its session");
+        assert!(matches!(
+            service
+                .bind_materialized_session_for_occurrence(
+                    &competitor,
+                    &competitor.materialized_session_id(),
+                )
+                .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
 
+        let rejected = service
+            .store()
+            .get_occurrence(&competitor.occurrence_id)
+            .await
+            .expect("read the losing dispatch")
+            .expect("the competing fire remains");
+        assert_eq!(rejected, competitor, "the loser published no binding");
         let later = service
             .list_occurrences(&later.schedule_id)
             .await
@@ -8085,6 +8334,12 @@ mod tests {
             .into_iter()
             .find(|occurrence| occurrence.occurrence_id == later.occurrence_id)
             .expect("the later occurrence is still planned");
+        assert_eq!(later.phase, OccurrencePhase::Pending);
+        assert_eq!(
+            bound_target_session_id(&later.target_snapshot).as_ref(),
+            Some(&session_id)
+        );
+        let later = start_materializing_dispatch(&service, &later).await;
         let later_dispatch = adapter
             .deliver_occurrence(&later, &ScheduleDeliveryIdentity::for_occurrence(&later))
             .await
@@ -8096,10 +8351,13 @@ mod tests {
         assert_eq!(admitted_input_count(&runtime, &session_id).await, 2);
         assert_eq!(materialize_calls.load(Ordering::SeqCst), 0);
 
-        service
-            .bind_materialized_session_for_occurrence(first, &SessionId::new())
-            .await
-            .expect("a second bind answers");
+        assert!(
+            service
+                .bind_materialized_session_for_occurrence(first, &SessionId::new())
+                .await
+                .is_err(),
+            "the winning dispatch cannot rebind itself either"
+        );
         let schedule = service.get(&first.schedule_id).await.expect("the schedule");
         let TargetBinding::Session(binding) = &schedule.target else {
             panic!("a session target");
@@ -8180,6 +8438,207 @@ mod tests {
                 "this host delivers prompts only".to_string(),
             ))
         }
+    }
+
+    /// Delete after the session is bound and the adapter holds a real
+    /// admission, before the driver records its admission receipt.
+    #[tokio::test]
+    async fn delete_after_first_materialized_admission_keeps_the_runtime_reply() {
+        struct DeleteAfterAdmission {
+            service: ScheduleService,
+            host: OwnAdmissionHost,
+            swept: std::sync::OnceLock<(Occurrence, Vec<DeliveryReceipt>)>,
+        }
+
+        #[async_trait]
+        impl SurfaceScheduleSessionHost for DeleteAfterAdmission {
+            async fn probe_session_target(
+                &self,
+                binding: &SessionTargetBinding,
+            ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+                self.host.probe_session_target(binding).await
+            }
+
+            async fn materialize_session(
+                &self,
+                occurrence: &Occurrence,
+                _create: &SessionMaterializationSpec,
+            ) -> Result<SessionId, ScheduleDomainError> {
+                let id = occurrence.materialized_session_id();
+                self.host
+                    .runtime
+                    .register_session(id.clone())
+                    .await
+                    .unwrap();
+                Ok(id)
+            }
+
+            async fn deliver_prompt(
+                &self,
+                session_id: &SessionId,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                dispatch: ScheduledPromptDispatch,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                let accepted = self
+                    .host
+                    .deliver_prompt(session_id, occurrence, identity, dispatch)
+                    .await?;
+                assert_eq!(
+                    accepted.receipt.stage,
+                    DeliveryReceiptStage::DispatchAccepted
+                );
+                assert_eq!(
+                    accepted.receipt.runtime_outcome,
+                    Some(meerkat_schedule::RuntimeDeliveryOutcome::AdmissionAccepted)
+                );
+                assert_eq!(accepted.materialized_session_id.as_ref(), Some(session_id));
+
+                // The dispatch and schedule already share the binding before
+                // the driver receives the admission reply.
+                let schedule = self.service.get(&occurrence.schedule_id).await?;
+                assert_eq!(
+                    bound_target_session_id(&schedule.target).as_ref(),
+                    Some(session_id)
+                );
+                let store = self.service.store();
+                let current = store
+                    .get_occurrence(&occurrence.occurrence_id)
+                    .await?
+                    .unwrap();
+                assert_eq!(current.phase, OccurrencePhase::Dispatching);
+                assert_eq!(current.attempt_count, 1);
+                assert_eq!(
+                    bound_target_session_id(&current.target_snapshot).as_ref(),
+                    Some(session_id)
+                );
+                let deleted = self.service.delete(&occurrence.schedule_id).await?;
+                assert!(
+                    deleted
+                        .superseded_ack_ids
+                        .contains(&occurrence.occurrence_id)
+                );
+                self.swept
+                    .set((
+                        store
+                            .get_occurrence(&occurrence.occurrence_id)
+                            .await?
+                            .unwrap(),
+                        store.list_receipts(&occurrence.occurrence_id).await?,
+                    ))
+                    .expect("only one admission");
+                Ok(accepted)
+            }
+
+            async fn deliver_event(
+                &self,
+                session_id: &SessionId,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+                dispatch: ScheduledEventDispatch,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                self.host
+                    .deliver_event(session_id, occurrence, identity, dispatch)
+                    .await
+            }
+        }
+
+        let store: Arc<dyn ScheduleStore> = Arc::new(meerkat_schedule::MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let runtime = Arc::new(MeerkatMachine::ephemeral());
+        let host = Arc::new(DeleteAfterAdmission {
+            service: service.clone(),
+            host: OwnAdmissionHost {
+                runtime: runtime.clone(),
+                deliveries: Arc::new(AtomicUsize::new(0)),
+            },
+            swept: std::sync::OnceLock::new(),
+        });
+        let adapter = Arc::new(SharedScheduleTargetAdapter::new(
+            service.clone(),
+            host.clone(),
+            Arc::new(NoopScheduleMobHost::new("no mob targets")),
+        ));
+        let first = unbound_on_demand_occurrences(&service, "delete-after-materialize", 1)
+            .await
+            .remove(0);
+        let driver = host_runnable_driver(service.clone(), store.clone(), adapter);
+        let tick = driver.tick_once().await.unwrap();
+        let (after_delete, swept) = host
+            .swept
+            .get()
+            .expect("delete committed inside the admission");
+        assert_eq!(
+            swept.iter().map(|r| r.stage).collect::<Vec<_>>(),
+            [
+                DeliveryReceiptStage::DispatchStarted,
+                DeliveryReceiptStage::Superseded
+            ]
+        );
+        assert_eq!(tick.claimed_occurrences, 1);
+        assert_eq!(tick.fault_count(), 0, "{tick:?}");
+        assert_eq!(tick.terminalized_occurrences, 0);
+
+        // End the exact queued input after the handoff. Its completion
+        // records a late result without appending a new terminal receipt.
+        let session = first.materialized_session_id();
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&first);
+        let input = runtime
+            .input_state_by_idempotency_key(&session, &identity.idempotency_key)
+            .await
+            .unwrap()
+            .expect("the original prompt was admitted");
+        assert!(
+            runtime
+                .cancel_input_if_present(&session, &input.state.input_id, "cancel queued prompt")
+                .await
+                .unwrap()
+        );
+        let late = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = store
+                    .get_occurrence(&first.occurrence_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let wire = serde_json::to_value(&row).unwrap();
+                if let Some(resolution) =
+                    wire["machine_state"]["late_completion_resolution"].as_str()
+                {
+                    // Cancelling a queued input before it owns a run
+                    // publishes RuntimeTerminated to its completion handle.
+                    assert_eq!(resolution, "runtime_transport_error");
+                    assert!(
+                        wire["machine_state"]["late_completion_detail"]
+                            .as_str()
+                            .is_some_and(|detail| detail.contains("cancel queued prompt")),
+                        "{wire}"
+                    );
+                    break row;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the runtime reply reached the superseded occurrence");
+        let deleted = service.get(&first.schedule_id).await.unwrap();
+        assert_eq!(deleted.phase, meerkat_schedule::SchedulePhase::Deleted);
+        assert_eq!(late.phase, OccurrencePhase::Superseded);
+        assert_eq!(late.superseded_by_revision, Some(deleted.revision));
+        assert_eq!(late.attempt_count, 1);
+        // The sweep appends its own terminal receipt. It does not replace
+        // the last dispatch receipt in the occurrence's checkpoint.
+        assert_eq!(late.last_receipt, after_delete.last_receipt);
+        assert_eq!(
+            late.delivery_receipt_from_authority(None).unwrap(),
+            *swept.last().unwrap()
+        );
+        assert_eq!(driver.tick_once().await.unwrap().claimed_occurrences, 0);
+        assert_eq!(host.host.deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            &store.list_receipts(&first.occurrence_id).await.unwrap(),
+            swept
+        );
     }
 
     /// A planned occurrence (ordinal `ordinal`) whose target is the exact
@@ -8743,18 +9202,14 @@ mod tests {
             .next()
             .expect("schedule should have planned one occurrence");
 
-        // A prior attempt materialized and committed the bound id to the
-        // authoritative schedule target (and pending occurrences).
-        let bound_id = SessionId::new();
+        // Keep the actual unbound dispatch snapshot while the bind commits.
+        let stale = start_materializing_dispatch(&service, &occurrence).await;
+        let bound_id = stale.materialized_session_id();
         service
-            .bind_materialized_session_for_occurrence(&occurrence, &bound_id)
+            .bind_materialized_session_for_occurrence(&stale, &bound_id)
             .await
             .expect("bind should commit the materialized session id");
 
-        // The in-flight occurrence snapshot is STALE: it still reports
-        // `bound_session_id: None`, exactly the window the residual described.
-        let mut stale = occurrence.clone();
-        stale.target_snapshot = materialize_on_demand_target();
         let TargetBinding::Session(binding) = &stale.target_snapshot else {
             panic!("expected a session target binding");
         };
@@ -8770,16 +9225,19 @@ mod tests {
         let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
             "mob targets unsupported in this test",
         ));
-        let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host);
+        let adapter = SharedScheduleTargetAdapter::new(service.clone(), session_host, mob_host);
 
         let TargetBinding::Session(stale_binding) = &stale.target_snapshot else {
             panic!("expected a session target binding");
         };
         let delivery_identity = ScheduleDeliveryIdentity::for_occurrence(&stale);
-        let resolved = adapter
+        let SessionResolution::Resolved(resolved) = adapter
             .resolve_session(&stale, &delivery_identity, stale_binding)
             .await
-            .expect("reuse guard should resolve without a delivery failure");
+            .expect("reuse guard should resolve without a delivery failure")
+        else {
+            panic!("expected the bound session");
+        };
 
         assert_eq!(resolved.session_id, bound_id);
         assert_eq!(resolved.materialized_session_id, Some(bound_id));
@@ -8788,6 +9246,15 @@ mod tests {
             0,
             "Layer B guard must reuse the bound id, never call materialize_session"
         );
+
+        service.delete(&stale.schedule_id).await.unwrap();
+        assert!(matches!(
+            adapter
+                .resolve_session(&stale, &delivery_identity, stale_binding)
+                .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert_eq!(materialize_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -8834,6 +9301,7 @@ mod tests {
             .into_iter()
             .next()
             .expect("planned occurrence");
+        let occurrence = start_materializing_dispatch(&service, &occurrence).await;
         let materialized_config_prompt = Arc::new(Mutex::new(None));
         let dispatched_turn_prompt = Arc::new(Mutex::new(None));
         let session_host: Arc<dyn SurfaceScheduleSessionHost> =
@@ -9017,7 +9485,7 @@ mod tests {
             2,
             "the redefinition planned its own two occurrences"
         );
-        let occurrence = current.remove(1);
+        let occurrence = start_materializing_dispatch(&service, &current[1]).await;
 
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RecordingWakeHost {
@@ -9250,6 +9718,13 @@ mod tests {
         /// host took: the authored prompt and the turn's request-only
         /// context.
         async fn deliver(&self, occurrence: &Occurrence) -> (String, String) {
+            let dispatching;
+            let occurrence = if matches!(&occurrence.target_snapshot, TargetBinding::Session(_)) {
+                dispatching = start_materializing_dispatch(&self.service, occurrence).await;
+                &dispatching
+            } else {
+                occurrence
+            };
             let identity = ScheduleDeliveryIdentity::for_occurrence(occurrence);
             let dispatch = self
                 .adapter
@@ -12596,21 +13071,27 @@ mod tests {
         planned_commissioned_occurrence_due_at(
             service,
             chrono::Utc::now() - ChronoDuration::seconds(1),
+            materialize_on_demand_target(),
         )
         .await
     }
 
-    /// As [`planned_commissioned_occurrence`], due at `due_at_utc`.
+    async fn dispatch_commissioned_occurrence(service: &ScheduleService) -> Occurrence {
+        let planned = planned_commissioned_occurrence(service).await;
+        start_materializing_dispatch(service, &planned).await
+    }
+
     async fn planned_commissioned_occurrence_due_at(
         service: &ScheduleService,
         due_at_utc: chrono::DateTime<chrono::Utc>,
+        target: TargetBinding,
     ) -> Occurrence {
         let schedule = service
             .create(meerkat_schedule::CreateScheduleRequest {
                 name: Some("commissioned".to_string()),
                 description: None,
                 trigger: meerkat_schedule::TriggerSpec::Once { due_at_utc },
-                target: materialize_on_demand_target(),
+                target,
                 misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
                 overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
                 missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
@@ -12762,7 +13243,7 @@ mod tests {
             let store =
                 Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
             let service = ScheduleService::new(store);
-            let planned = planned_commissioned_occurrence(&service).await;
+            let planned = dispatch_commissioned_occurrence(&service).await;
             let occurrence = with_stored_create_spec(planned.clone(), write);
 
             let (phase, reason, detail, materialized) =
@@ -12798,7 +13279,7 @@ mod tests {
         let store =
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let service = ScheduleService::new(store);
-        let planned = planned_commissioned_occurrence(&service).await;
+        let planned = dispatch_commissioned_occurrence(&service).await;
         let occurrence = with_stored_create_spec(planned, |spec| {
             spec.comms_name = Some("scheduled-worker".into());
             spec.labels.insert("team".into(), "infra".into());
@@ -12840,7 +13321,7 @@ mod tests {
                 Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
             let service = ScheduleService::new(store);
             service.stand_in_realm(stated.map(realm));
-            let planned = planned_commissioned_occurrence(&service).await;
+            let planned = dispatch_commissioned_occurrence(&service).await;
             let occurrence = with_stored_create_spec(planned.clone(), |spec| {
                 spec.realm_id = named.map(str::to_string);
             });
@@ -12956,7 +13437,7 @@ mod tests {
                 Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
             let service = ScheduleService::new(store);
             service.stand_in_realm(stated.map(realm));
-            let planned = planned_commissioned_occurrence(&service).await;
+            let planned = dispatch_commissioned_occurrence(&service).await;
             let occurrence = with_stored_create_spec(planned, |spec| {
                 spec.realm_id = named.map(str::to_string);
             });
@@ -13026,7 +13507,7 @@ mod tests {
                 let store = Arc::new(meerkat_schedule::MemoryScheduleStore::new())
                     as Arc<dyn ScheduleStore>;
                 let service = ScheduleService::new(store);
-                let planned = planned_commissioned_occurrence(&service).await;
+                let planned = dispatch_commissioned_occurrence(&service).await;
                 if kept {
                     service.reserve_session_label("desk.owner");
                 }
@@ -13065,7 +13546,7 @@ mod tests {
         let store =
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let service = ScheduleService::new_commissioned(store, mandate_agent("agent-a"));
-        let occurrence = planned_commissioned_occurrence(&service).await;
+        let occurrence = dispatch_commissioned_occurrence(&service).await;
 
         let (phase, reason, _detail, materialized) =
             deliver_under_host_agent(service, Some(mandate_agent("agent-a")), &occurrence).await;
@@ -13081,7 +13562,7 @@ mod tests {
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let commissioning =
             ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-b"));
-        let occurrence = planned_commissioned_occurrence(&commissioning).await;
+        let occurrence = dispatch_commissioned_occurrence(&commissioning).await;
         let host_service = ScheduleService::new_commissioned(store, mandate_agent("agent-a"));
 
         let (phase, reason, detail, materialized) =
@@ -13109,7 +13590,7 @@ mod tests {
         let store =
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let occurrence =
-            planned_commissioned_occurrence(&ScheduleService::new(Arc::clone(&store))).await;
+            dispatch_commissioned_occurrence(&ScheduleService::new(Arc::clone(&store))).await;
         let host_service = ScheduleService::new_commissioned(store, mandate_agent("agent-a"));
 
         let (phase, reason, detail, materialized) =
@@ -13137,7 +13618,7 @@ mod tests {
         let store =
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let service = ScheduleService::new_commissioned(store, mandate_agent("agent-a"));
-        let occurrence = planned_commissioned_occurrence(&service).await;
+        let occurrence = dispatch_commissioned_occurrence(&service).await;
 
         let (phase, reason, _detail, materialized) =
             deliver_under_host_agent(service, None, &occurrence).await;
@@ -13155,7 +13636,7 @@ mod tests {
         let store =
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let service = ScheduleService::new(store);
-        let occurrence = planned_commissioned_occurrence(&service).await;
+        let occurrence = dispatch_commissioned_occurrence(&service).await;
 
         let (phase, reason, _detail, materialized) =
             deliver_under_host_agent(service, None, &occurrence).await;
@@ -13221,27 +13702,22 @@ mod tests {
         );
     }
 
-    /// Bind `occurrence`'s materialize-on-demand target to a session, as an
-    /// earlier fire does: the pending occurrence carries the bound session.
-    async fn bind_pending_target(service: &ScheduleService, occurrence: &Occurrence) {
-        service
-            .bind_materialized_session_for_occurrence(occurrence, &SessionId::new())
-            .await
-            .expect("bind the materialized session");
-        let pending = service
-            .list_occurrences(&occurrence.schedule_id)
-            .await
-            .expect("list occurrences")
-            .into_iter()
-            .find(|candidate| candidate.occurrence_id == occurrence.occurrence_id)
-            .expect("pending occurrence");
-        let TargetBinding::Session(binding) = &pending.target_snapshot else {
-            panic!("expected a session target binding");
-        };
-        assert!(
-            binding.resolved_session_id().is_some(),
-            "the pending occurrence carries the bound session"
+    /// Plan against a target that already carries an earlier fire's
+    /// binding. No pending occurrence authorizes a new materialization.
+    async fn planned_bound_occurrence(
+        service: &ScheduleService,
+        due_at_utc: chrono::DateTime<chrono::Utc>,
+    ) -> Occurrence {
+        let mut target = materialize_on_demand_target();
+        let session = SessionId::new();
+        assert!(target.bind_materialized_session(&session));
+        let pending = planned_commissioned_occurrence_due_at(service, due_at_utc, target).await;
+        assert_eq!(pending.phase, OccurrencePhase::Pending);
+        assert_eq!(
+            bound_target_session_id(&pending.target_snapshot),
+            Some(session)
         );
+        pending
     }
 
     /// An adapter over `host_service` for a governed host acting as `agent`,
@@ -13274,8 +13750,11 @@ mod tests {
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let commissioning =
             ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-b"));
-        let planned = planned_commissioned_occurrence(&commissioning).await;
-        bind_pending_target(&commissioning, &planned).await;
+        let planned = planned_bound_occurrence(
+            &commissioning,
+            chrono::Utc::now() - ChronoDuration::seconds(1),
+        )
+        .await;
 
         let host_service =
             ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-a"));
@@ -13326,12 +13805,11 @@ mod tests {
             Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
         let unrecorded = ScheduleService::new(Arc::clone(&store));
         // Due first, so claimed first.
-        let legacy = planned_commissioned_occurrence_due_at(
+        let legacy = planned_bound_occurrence(
             &unrecorded,
             chrono::Utc::now() - ChronoDuration::seconds(10),
         )
         .await;
-        bind_pending_target(&unrecorded, &legacy).await;
         let host_service =
             ScheduleService::new_commissioned(Arc::clone(&store), mandate_agent("agent-a"));
         let own = planned_commissioned_occurrence(&host_service).await;

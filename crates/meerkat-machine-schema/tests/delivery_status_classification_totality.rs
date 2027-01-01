@@ -15,8 +15,8 @@
 //! facts and requires exactly one arm to hold. A mutant that drops one negation
 //! must be refused by the same check, so the check itself cannot go vacuous.
 //!
-//! The six arms, the source-sequence conflict rejection and the repeated
-//! refusal observation are also pinned read-only: each has an empty
+//! The six arms, the address and route queries, the source-sequence conflict
+//! rejection and the repeated refusal observation each have an empty
 //! `update {}`. A rejection that rewrote the
 //! stored source sequence passes every bounded TLC check and witness (the
 //! witnesses cannot name a map value), so this static pin is what refuses it.
@@ -253,11 +253,23 @@ fn a_classify_guard_missing_one_negation_is_refused() {
     );
 }
 
+// The joint model evaluates these as enabled read-only queries on the
+// enrollment snapshot. Carrying their effects must never require a write.
+const ROUTE_QUERIES: [&str; 5] = [
+    "PrepareDeliveryAddress",
+    "HoldDeliveryAddress",
+    "AdmitDeliveryRecipientRoute",
+    "HoldLegacyDeliveryRecipient",
+    "HoldRepointedDeliveryRecipient",
+];
 const CONFLICT_REJECTION: &str = "RejectSourceSequenceConflict";
 const REFUSAL_OBSERVATION: &str = "ObserveAlreadyRefusedDelivery";
 
 fn is_read_only_arm(name: &str) -> bool {
-    ARMS.contains(&name) || name == CONFLICT_REJECTION || name == REFUSAL_OBSERVATION
+    ARMS.contains(&name)
+        || ROUTE_QUERIES.contains(&name)
+        || name == CONFLICT_REJECTION
+        || name == REFUSAL_OBSERVATION
 }
 
 /// The read-only arms among `transitions` that update any state.
@@ -278,11 +290,15 @@ fn classify_arms_and_the_conflict_rejection_leave_state_unchanged() {
         .iter()
         .filter(|transition| is_read_only_arm(transition.name.as_ref()))
         .count();
-    assert_eq!(pinned, ARMS.len() + 2, "every read-only arm is present");
+    assert_eq!(
+        pinned,
+        ARMS.len() + ROUTE_QUERIES.len() + 2,
+        "every read-only arm is present"
+    );
     assert_eq!(
         mutating_read_only_arms(&schema.transitions),
         Vec::<String>::new(),
-        "classification, the conflict rejection and the refusal observation must have an empty update"
+        "classification, route queries, the conflict rejection and the refusal observation must have an empty update"
     );
 }
 

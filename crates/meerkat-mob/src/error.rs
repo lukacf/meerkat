@@ -1789,9 +1789,9 @@ pub enum MobError {
     },
 
     /// A scope-bound submit named a member session that is no longer the
-    /// member's current session binding. Generated SubmitWork authority
-    /// refused it before any admission effect; nothing was delivered, and
-    /// the submit was never retargeted to the current session.
+    /// member's current session binding. The binding changed before SubmitWork
+    /// or during wake, before runtime admission. Nothing was delivered or
+    /// redirected to the replacement session.
     #[error(
         "stale delivery scope for {agent_identity}: expected session {expected_session}, current {}",
         actual_session.as_ref().map_or_else(|| "none".to_string(), ToString::to_string)

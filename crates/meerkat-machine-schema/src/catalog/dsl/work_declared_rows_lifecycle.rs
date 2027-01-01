@@ -34,9 +34,9 @@
 //! - **Whether the launch speaks.** It keeps no answer of its own. Each
 //!   read of the record states whether the launch speaks for its
 //!   composition, and that statement stands until the next read begins.
-//! - **How a row stands in a load.** A row of the image is in force only
-//!   for the seat it records, while that seat is the one its mob seats the
-//!   member in. That is a reading of the mob, made where it is asked.
+//! - **The observations of a load.** The mob supplies seat, image, clock
+//!   and grant observations under its own guards. Read-only helpers of
+//!   this machine rank them for every read and hold of the same image.
 //!
 //! # References
 //!
@@ -459,6 +459,51 @@ pub enum WorkDeclaredRowsLifecycleInvalid {
     NotASuccession,
 }
 
+/// A load's observation of a row in the published image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkImagePlace {
+    NoImage,
+    Present,
+    Used,
+    Omitted,
+    Absent,
+}
+
+/// The answer for one row, before choosing between rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkRowRead {
+    Unknown,
+    CandidateLaunch,
+    SeatEnded,
+    Used,
+    InForce,
+    MemberNotSeated,
+    Expired,
+}
+
+/// What the ordered scan should do with this row. Only succession
+/// scans may defer an answer while looking for a row still in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkRowChoice {
+    Skip,
+    Select,
+    StopUnknown,
+    RememberUnknown,
+    RememberUsed,
+}
+
+/// Observations about the recorded seat in this load. No negative
+/// inference from a missing seat or an unavailable roster read.
+pub struct WorkRowObservation {
+    pub speaks: bool,
+    pub seated: bool,
+    pub same_seat: bool,
+    pub other_incarnation: bool,
+    pub ended: bool,
+    pub end_unknown: bool,
+    pub place: WorkImagePlace,
+}
+
 machine! {
     machine WorkDeclaredRowsLifecycleMachine {
         version: 1,
@@ -692,6 +737,89 @@ machine! {
             InputRefused { reason: Enum<WorkDeclaredRowsLifecycleRefusal> },
             // The input is no input of the lifecycle.
             InputInvalid { reason: Enum<WorkDeclaredRowsLifecycleInvalid> },
+        }
+
+        // Read-only handoff to the load. A known end outranks even a
+        // spent row. Lack of a seat, by itself, never means an end.
+        helper work_row_read(
+            speaks: bool, seated: bool, same_seat: bool,
+            other_incarnation: bool, ended: bool, end_unknown: bool,
+            place: Enum<WorkImagePlace>
+        ) -> Enum<WorkRowRead> {
+            if speaks == false {
+                WorkRowRead::CandidateLaunch
+            } else {
+            if ended || other_incarnation {
+                WorkRowRead::SeatEnded
+            } else {
+            if place == WorkImagePlace::NoImage {
+                WorkRowRead::Unknown
+            } else {
+            if place == WorkImagePlace::Used {
+                WorkRowRead::Used
+            } else {
+            if same_seat && place == WorkImagePlace::Present {
+                WorkRowRead::InForce
+            } else {
+            if seated || end_unknown || place == WorkImagePlace::Omitted {
+                WorkRowRead::Unknown
+            } else {
+                WorkRowRead::MemberNotSeated
+            }}}}}}
+        }
+
+        helper work_grants_conflict(
+            restricted: bool, other_restricted: bool, same_name: bool,
+            same_holder: bool, same_work: bool, overlap: bool
+        ) -> bool {
+            (restricted || other_restricted) && same_name == false
+                && same_holder && same_work && overlap
+        }
+
+        helper work_grant_read(
+            seat: Enum<WorkRowRead>, conflict: bool, deadline_reached: bool
+        ) -> Enum<WorkRowRead> {
+            if seat != WorkRowRead::InForce {
+                seat
+            } else {
+            if conflict {
+                WorkRowRead::Unknown
+            } else {
+            if deadline_reached {
+                WorkRowRead::Expired
+            } else {
+                WorkRowRead::InForce
+            }}}
+        }
+
+        // Grants are visited in name order. Successions are visited in
+        // generation order. A live succession wins over an earlier open
+        // write, but a used row can never settle an unknown read.
+        helper work_row_choice(
+            kind: Enum<WorkDeclaredRowKind>, prior_unknown: bool, reading: Enum<WorkRowRead>
+        ) -> Enum<WorkRowChoice> {
+            if reading == WorkRowRead::InForce {
+                WorkRowChoice::Select
+            } else {
+            if reading == WorkRowRead::Unknown {
+                if kind == WorkDeclaredRowKind::Grant {
+                    WorkRowChoice::StopUnknown
+                } else {
+                    WorkRowChoice::RememberUnknown
+                }
+            } else {
+            if kind == WorkDeclaredRowKind::Succession && reading == WorkRowRead::Used
+                && prior_unknown == false {
+                WorkRowChoice::RememberUsed
+            } else {
+                WorkRowChoice::Skip
+            }}}
+        }
+
+        helper work_used_generation(
+            reading: Enum<WorkRowRead>, observed: u64, requested: u64
+        ) -> bool {
+            reading == WorkRowRead::Used && observed == requested
         }
 
         // The slot holds a row of this authority.
@@ -2255,5 +2383,59 @@ machine! {
             to Closed
             emit InputInvalid { reason: WorkDeclaredRowsLifecycleInvalid::OutOfOrder }
         }
+    }
+}
+
+// Pure reads use the same generated operators as the joint check. They
+// borrow caller observations, never a copy of the host's record.
+impl WorkRowObservation {
+    pub fn read(&self) -> WorkRowRead {
+        WorkDeclaredRowsLifecycleMachineAuthority::work_row_read(
+            &self.speaks,
+            &self.seated,
+            &self.same_seat,
+            &self.other_incarnation,
+            &self.ended,
+            &self.end_unknown,
+            &self.place,
+        )
+    }
+}
+
+pub fn grants_conflict(
+    restricted: bool,
+    other_restricted: bool,
+    same_name: bool,
+    same_holder: bool,
+    same_work: bool,
+    overlap: bool,
+) -> bool {
+    WorkDeclaredRowsLifecycleMachineAuthority::work_grants_conflict(
+        &restricted,
+        &other_restricted,
+        &same_name,
+        &same_holder,
+        &same_work,
+        &overlap,
+    )
+}
+
+impl WorkRowRead {
+    pub fn grant(self, conflict: bool, deadline_reached: bool) -> Self {
+        WorkDeclaredRowsLifecycleMachineAuthority::work_grant_read(
+            &self,
+            &conflict,
+            &deadline_reached,
+        )
+    }
+
+    pub fn choice(self, kind: WorkDeclaredRowKind, prior_unknown: bool) -> WorkRowChoice {
+        WorkDeclaredRowsLifecycleMachineAuthority::work_row_choice(&kind, &prior_unknown, &self)
+    }
+
+    pub fn confirms_use(self, observed: u64, requested: u64) -> bool {
+        WorkDeclaredRowsLifecycleMachineAuthority::work_used_generation(
+            &self, &observed, &requested,
+        )
     }
 }

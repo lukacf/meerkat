@@ -3360,6 +3360,231 @@ async fn a_forgotten_mob_keeps_no_pass_and_its_writes_are_told_to_nobody() {
     pursued.mob.handle.shutdown().await.expect("shutdown");
 }
 
+/// Keep the ledger, witness and session ID. A lost reply is recoverable
+/// on the original SQLite history. Even after a replacement store has
+/// established its own history, it cannot admit this attempt.
+#[tokio::test]
+async fn store_presence_does_not_prove_attention_handover_continuity() {
+    use crate::runtime::workgraph_pursuit::{continuation_of_started_turn, hand_over_target};
+    use meerkat::{AttentionTurnHandOverAgain as Again, AttentionTurnHandOverDeduplication};
+    use meerkat_runtime::{
+        AcceptOutcome, Input, MeerkatMachine, SessionServiceRuntimeExt, SqliteRuntimeStore,
+    };
+
+    // Lose the reply after real keyed admission. The ledger sees only
+    // Failed. Keep the runtime answer in the error for the test to inspect.
+    struct LostReply<'a> {
+        runtime: MeerkatMachine,
+        session: &'a SessionId,
+        projection: &'a meerkat::AttentionContextProjection,
+    }
+
+    #[async_trait]
+    impl meerkat::AttentionTurnHandOver for LostReply<'_> {
+        type Error = AcceptOutcome;
+
+        async fn hand_over(
+            &self,
+            turn: &meerkat::StartedAttentionTurn,
+        ) -> Result<(), meerkat::AttentionTurnHandOverError<Self::Error>> {
+            let prepared = meerkat::surface::workgraph_attention_continuation(self.projection)
+                .expect("prepare a fresh continuation");
+            let input = Input::Continuation(continuation_of_started_turn(prepared, turn));
+            let outcome = self
+                .runtime
+                .accept_input(self.session, input)
+                .await
+                .expect("runtime admission");
+            Err(meerkat::AttentionTurnHandOverError::Failed(outcome))
+        }
+    }
+
+    let pursued = Pursued::new("pursuit-replaced-runtime", false).await;
+    let mob = &pursued.mob;
+    let (member, session) = mob.spawn("owner").await;
+    let goal = mob
+        .goal("work for the owner", mob.owner_target(&member))
+        .await;
+    let projection = mob.projection(&goal).await;
+    let directory = tempfile::tempdir().expect("runtime directory");
+    let open = |name: &str| {
+        let store = SqliteRuntimeStore::new_whole_blob(directory.path().join(name))
+            .expect("open runtime store");
+        LostReply {
+            runtime: MeerkatMachine::persistent_without_blobs(Arc::new(store))
+                .expect("persistent machine"),
+            session: &session,
+            projection: &projection,
+        }
+    };
+    let first = open("original.sqlite");
+    first
+        .runtime
+        .register_session(session.clone())
+        .await
+        .expect("register");
+    let target = hand_over_target(Some(&first.runtime), &session).await;
+    assert_eq!(
+        target.deduplication,
+        AttentionTurnHandOverDeduplication::NotStated
+    );
+    assert_ne!(target.name, session.to_string());
+    let (attempt, original) = match mob
+        .workgraph
+        .offer_owed_attention_turn(&goal.item, &goal.attention, &target.name, &first)
+        .await
+        .expect("record start")
+    {
+        meerkat::AttentionTurnStart::HandOverFailed {
+            attempt,
+            error: AcceptOutcome::Accepted { input_id, .. },
+            ..
+        } => (attempt, input_id),
+        other => panic!("expected lost reply after admission, got {other:?}"),
+    };
+    drop(first);
+
+    for (name, expected) in [
+        (
+            "original.sqlite",
+            AttentionTurnHandOverDeduplication::DurableForTheTarget,
+        ),
+        (
+            "replacement.sqlite",
+            AttentionTurnHandOverDeduplication::NotStated,
+        ),
+        (
+            "replacement.sqlite",
+            AttentionTurnHandOverDeduplication::DurableForTheTarget,
+        ),
+    ] {
+        let next = open(name);
+        next.runtime
+            .register_session(session.clone())
+            .await
+            .expect("recover");
+        let observed = hand_over_target(Some(&next.runtime), &session).await;
+        assert_eq!(observed.deduplication, expected);
+        let retry = async |statement| {
+            mob.workgraph
+                .hand_over_attention_turn_again(&attempt, &observed.name, statement, &next)
+                .await
+                .expect("classify outstanding attempt")
+        };
+        if name == "original.sqlite" {
+            assert_eq!(observed.name, target.name);
+            assert!(matches!(
+                retry(AttentionTurnHandOverDeduplication::NotStated).await,
+                Again::NotHandedOver(meerkat::AttentionTurnNotHandedOverAgain::DoNotResubmit)
+            ));
+            match retry(observed.deduplication).await {
+                Again::HandOverFailed {
+                    error: AcceptOutcome::Deduplicated { existing_id, .. },
+                } => assert_eq!(existing_id, original),
+                other => panic!("expected original admission, got {other:?}"),
+            }
+        } else {
+            assert_ne!(observed.name, target.name);
+            assert!(matches!(
+                retry(observed.deduplication).await,
+                Again::NotHandedOver(meerkat::AttentionTurnNotHandedOverAgain::AnotherTarget)
+            ));
+        }
+    }
+    assert_eq!(
+        weighing_row(&pursued, &goal).await,
+        (
+            meerkat::AttentionWeighingRecordValue::Started,
+            1,
+            goal.item.revision
+        )
+    );
+    mob.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_memory_store_cannot_attest_a_durable_attention_target() {
+    let runtime = meerkat_runtime::MeerkatMachine::persistent_without_blobs(Arc::new(
+        meerkat_runtime::store::InMemoryRuntimeStore::new(),
+    ))
+    .expect("a configured store");
+    assert!(runtime.has_runtime_persistence());
+    let session = SessionId::new();
+    for _ in 0..2 {
+        let target =
+            crate::runtime::workgraph_pursuit::hand_over_target(Some(&runtime), &session).await;
+        assert_eq!(target.name, session.to_string());
+        assert_eq!(
+            target.deduplication,
+            meerkat::AttentionTurnHandOverDeduplication::NotStated
+        );
+    }
+}
+
+/// A start can commit before admission reaches the runtime. The intact
+/// history supports that first delivery after restart. A legacy start for
+/// the bare session has no such binding, even beside the same store.
+#[tokio::test]
+async fn only_a_start_bound_to_the_reopened_history_can_recover_before_admission() {
+    use crate::runtime::workgraph_pursuit::hand_over_target;
+    use meerkat::{AttentionTurnHandOverAgain as Again, AttentionTurnStart as Start};
+    use meerkat_runtime::{MeerkatMachine, SqliteRuntimeStore};
+
+    // The owner can have just one active attention binding in this
+    // namespace. Exercise both histories with their own real owner.
+    for legacy_start in [false, true] {
+        let pursued = Pursued::new("pursuit-before-admission", false).await;
+        let mob = &pursued.mob;
+        let (member, session) = mob.spawn("owner").await;
+        let directory = tempfile::tempdir().expect("runtime directory");
+        let open = || {
+            let store = SqliteRuntimeStore::new_whole_blob(directory.path().join("runtime.sqlite"))
+                .expect("open runtime");
+            MeerkatMachine::persistent_without_blobs(Arc::new(store)).expect("persistent machine")
+        };
+        let first = open();
+        let bound = hand_over_target(Some(&first), &session).await;
+        let legacy = meerkat::workgraph_attention_session_handover_target(&session);
+        let name = if legacy_start { &legacy } else { &bound.name };
+        let turn = {
+            let goal = mob.goal("held start", mob.owner_target(&member)).await;
+            match mob
+                .workgraph
+                .offer_owed_attention_turn(&goal.item, &goal.attention, name, &HeldBeforeAdmission)
+                .await
+                .expect("start")
+            {
+                Start::HandedOver(turn) => turn,
+                other => panic!("expected a held start, got {other:?}"),
+            }
+        };
+        drop(first);
+
+        let reopened = open();
+        let target = hand_over_target(Some(&reopened), &session).await;
+        let retried = {
+            mob.workgraph
+                .hand_over_attention_turn_again(
+                    turn.attempt(),
+                    &target.name,
+                    target.deduplication,
+                    &HeldBeforeAdmission,
+                )
+                .await
+                .expect("classify outstanding start")
+        };
+        if legacy_start {
+            assert!(matches!(
+                retried,
+                Again::NotHandedOver(meerkat::AttentionTurnNotHandedOverAgain::AnotherTarget)
+            ));
+        } else {
+            assert!(matches!(retried, Again::HandedOver(recovered) if recovered == turn));
+        }
+        mob.handle.shutdown().await.expect("shutdown");
+    }
+}
+
 /// The hand-over of a started turn. The prepared continuation of a
 /// binding's projection becomes the hand-over of one start: it is keyed by
 /// that start's attempt (the WorkGraph's own key for it, in place of the

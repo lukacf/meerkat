@@ -32,12 +32,9 @@ use meerkat_core::approval::decision::{
 /// whether a commit landed under it. Its owner, the executor, keeps these:
 ///
 /// - **One executor per decision.** One executor (one process) holds the
-///   permit of a decision at a time. Authorizing again before the deadline
-///   answers an equal permit for that executor's own retry, never for a
-///   second executor. Authorize again only when the previous permit object
-///   is gone (a crash, or a settlement call that failed): never hold two
-///   permits of one decision, since settling one leaves its twin able to
-///   pass [`Self::binds`] and [`Self::admits_commit_at`].
+///   permit of a decision at a time. The machine refuses another
+///   authorization while a permit is outstanding. After a crash, settle
+///   the original attempt from the owner's record before retrying.
 /// - **Never release after a commit.** Once a commit landed under the
 ///   permit, its only settlement is `record_executed`, accepted at any
 ///   time. A release or a refusal after a commit would let the decision
@@ -91,9 +88,9 @@ impl DecisionExecutionPermit {
         }
     }
 
-    /// Consume the permit for its settlement: the decision it settles.
-    pub(super) fn into_decision_id(self) -> DecisionId {
-        self.decision_id
+    /// Consume the permit without losing the binding the machine issued.
+    pub(super) fn into_binding(self) -> (DecisionId, DecisionOperationId, Sha256Digest) {
+        (self.decision_id, self.operation_id, self.request_digest)
     }
 
     /// The decision this permit executes.

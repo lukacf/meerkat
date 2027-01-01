@@ -530,81 +530,21 @@ pub(crate) fn member_standing(
     incarnation: MobIncarnationId,
     identity: &AgentIdentity,
 ) -> MemberStanding {
-    // A destroyed mob places nobody, whatever its maps still hold.
-    if state.destroy_admitted || state.lifecycle_phase == mob_dsl::MobPhase::Destroyed {
-        return MemberStanding::NoStanding;
-    }
-    let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
-    // A member this host cannot bind has no standing here. The mob binds a
-    // member's WorkGraph service where it builds the member's session
-    // (`member_bound_workgraph_service`), and that is on this host only:
-    // a member placed on a member host is built there, by that host, and a
-    // member with no session here (a backend peer in its own process) is
-    // built by nobody here. Nothing can act from such a member's seat on
-    // this host's work graph, so work offered to it could never be
-    // accepted: it is given no seat, an offer to it is refused, and it
-    // holds nothing an order could wait on.
-    //
-    // One kind of placed member does stand here: a member whose placed
-    // spawn MobMachine admitted with member work orders
-    // (`placed_members_with_work_orders`, written by the remote opener of
-    // that spawn, restored from its committed carrier at a start, and
-    // removed with the member's placement). Its order inputs reach this
-    // host on the member upcall lane, where the mob binds its WorkGraph
-    // service to the member the machine admitted, so it can receive an
-    // offer and answer it from its seat. Every other placed member has no
-    // standing, as before.
-    //
-    // Two limits of this read, as they stand. A backend peer that is
-    // bridged to a session on this host has a session binding and keeps
-    // its seat; whether its build is one this mob binds was not
-    // established. And a holder whose session binding is gone while its
-    // generation stands (a rebind or a rotation under way) has no seat
-    // until the binding is back: its own inputs are refused meanwhile and
-    // its order is not severed, since its seat has not ended (`seat_end`
-    // answers from the generation alone); nothing is written in between,
-    // and both resume when the machine's state moves on.
-    if state.member_placement.contains_key(&dsl_identity) {
-        if !state
-            .placed_members_with_work_orders
-            .contains(&dsl_identity)
-        {
-            return MemberStanding::NoStanding;
-        }
-    } else if !state.member_session_bindings.contains_key(&dsl_identity) {
-        return MemberStanding::NoStanding;
-    }
-    // The roster as applied: the identities MobMachine holds bound to a
-    // runtime. The binding is removed when a retirement is finished.
-    let Some(runtime_id) = state.identity_to_runtime.get(&dsl_identity) else {
+    // Runtime ids are opaque to the DSL. Supply the exact domain id for
+    // the generation recorded here. MobMachine judges the binding, local
+    // session or placed capability, and lifecycle in the same snapshot.
+    let member = mob_dsl::AgentIdentity::from_domain(identity);
+    let Some(generation) = state.identity_runtime_generations.get(&member) else {
         return MemberStanding::NoStanding;
     };
-    // The generation history outlives a retirement; the runtime binding
-    // does not. A seat is read only where the binding names the incarnation
-    // at exactly the recorded generation.
-    let Some(generation) = state.identity_runtime_generations.get(&dsl_identity) else {
-        return MemberStanding::NoStanding;
-    };
-    let generation = Generation::new(generation.0);
-    let current = AgentRuntimeId::new(identity.clone(), generation);
-    if mob_dsl::AgentRuntimeId::from_domain(&current) != *runtime_id {
-        return MemberStanding::NoStanding;
-    }
-    match state.member_lifecycle_for_identity(&dsl_identity).status {
-        // A member whose restore failed keeps its place: the mob holds it
-        // seated and repairs it there.
-        mob_dsl::MobMemberLifecycleStatus::Active | mob_dsl::MobMemberLifecycleStatus::Broken => {
-            MemberStanding::Placed {
-                seat: WorkMemberSeat::new(incarnation, generation.get()),
-            }
+    let expected = AgentRuntimeId::new(identity.clone(), Generation::new(generation.0));
+    let runtime = mob_dsl::AgentRuntimeId::from_domain(&expected);
+    if state.work_order_seat_stands(&member, &runtime, generation) {
+        MemberStanding::Placed {
+            seat: WorkMemberSeat::new(incarnation, generation.0),
         }
-        // A member being retired acts no more and takes no new work: it has
-        // no standing from the start of its retirement, though its seat has
-        // not ended yet (`seat_end` says so until the retirement is on
-        // record).
-        mob_dsl::MobMemberLifecycleStatus::Retiring
-        | mob_dsl::MobMemberLifecycleStatus::Completed
-        | mob_dsl::MobMemberLifecycleStatus::Unknown => MemberStanding::NoStanding,
+    } else {
+        MemberStanding::NoStanding
     }
 }
 

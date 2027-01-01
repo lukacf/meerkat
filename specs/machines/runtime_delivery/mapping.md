@@ -70,6 +70,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyMixed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PrepareDeliveryAddress`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `HoldDeliveryAddress`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `AdmitDeliveryRecipientRoute`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `HoldLegacyDeliveryRecipient`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `HoldRepointedDeliveryRecipient`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
 - `BindNewDeliveryRecipients`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -90,6 +105,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 
 ### Effects
+- `DeliveryAddressReady`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `DeliveryAddressHeld`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `DeliveryRecipientRouteAdmitted`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `DeliveryRecipientSessionUnknown`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
+- `DeliveryRecipientRepointed`
+  - anchors: `runtime_delivery_authority`
+  - scenarios: (unclaimed)
 - `DeliveryRecipientsBound`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

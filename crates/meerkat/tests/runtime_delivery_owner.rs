@@ -1554,6 +1554,17 @@ impl RuntimeDeliveryHost for RepointedMemberHost {
         ))
     }
 
+    async fn observe_member_session(
+        &self,
+        address: &meerkat_runtime::LogicalRuntimeId,
+    ) -> meerkat::AddressResolution {
+        if address == &self.member {
+            meerkat::AddressResolution::Session(self.successor.clone())
+        } else {
+            meerkat::AddressResolution::NotServed
+        }
+    }
+
     async fn resolve_address(
         &self,
         address: &meerkat_runtime::LogicalRuntimeId,

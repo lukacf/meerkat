@@ -30,8 +30,9 @@ use meerkat_core::{PrincipalRef, ToolDispatchContext};
 use serde::{Deserialize, Serialize};
 
 use super::body::{
-    GrantChildRequest, OfferedOperation, approval_branch_principal, approved_work_id,
-    branch_controller_grant_id, grant_child_operation_id, grant_child_subject_key, render,
+    ApprovalBranchKey, GrantChildRequest, OfferedOperation, approval_branch_principal,
+    approved_work_id, branch_controller_grant_id, grant_child_operation_id,
+    grant_child_subject_key, render,
 };
 use super::seams::{ApprovalGranteeBasis, ApprovalOrigin};
 use super::{ApprovalGrants, GRANT_CHILD_REQUEST_FORMAT};
@@ -291,19 +292,33 @@ pub(crate) fn branch_controller_request(branch: &PrincipalRef) -> ExecutionRestr
 /// The intent of the controller grant of `branch`, the approval branch of
 /// the grantee `grantee` (whose own side is `basis`) for `decision`.
 pub(crate) fn branch_controller_intent(
-    decision: &DecisionId,
+    key: &ApprovalBranchKey,
     grantee: &PrincipalRef,
     basis: &ApprovalGranteeBasis,
     branch: &PrincipalRef,
 ) -> Option<ChildGrantIntent> {
-    Some(ChildGrantIntent {
+    Some(controller_intent_for_id(
+        branch_controller_grant_id(key)?,
+        grantee,
+        basis,
+        branch,
+    ))
+}
+
+fn controller_intent_for_id(
+    id: meerkat_authorization_contracts::evidence::EvidenceId,
+    grantee: &PrincipalRef,
+    basis: &ApprovalGranteeBasis,
+    branch: &PrincipalRef,
+) -> ChildGrantIntent {
+    ChildGrantIntent {
         issuer: grantee.clone(),
         parent_lineage: basis.controller_grant_lineage.clone(),
-        id: branch_controller_grant_id(decision)?,
+        id,
         grantee: branch.clone(),
         represented_subject: basis.represented_subject.clone(),
         requested: branch_controller_request(branch),
-    })
+    }
 }
 
 /// The terms of the approval-carried child of `parent` the offer `request`
@@ -546,23 +561,6 @@ impl ApprovalGrants {
         let branch = approval_branch_principal(&grantee, &decision_id).ok_or_else(|| {
             AccessOfferError::InvalidArguments("the asking agent has no qualified principal".into())
         })?;
-        let intent = branch_controller_intent(&decision_id, &grantee, &basis, &branch)
-            .ok_or_else(|| AccessOfferError::Unavailable("no branch controller id".into()))?;
-        inner
-            .grants
-            .child_admissible(
-                &intent,
-                &[ProcessorRef::Principal {
-                    principal: branch.clone(),
-                }],
-            )
-            .map_err(|refusal| match refusal {
-                ChildGrantRefusal::Denied => {
-                    branch_unavailable(AccessOfferRefusalReason::ControllerCannotAdmitChild)
-                }
-                _ => AccessOfferError::Unavailable("the grant owner cannot say now".into()),
-            })?;
-
         // The exact terms the grant would be issued with now.
         let now_ms = self
             .now_ms()
@@ -652,6 +650,7 @@ impl ApprovalGrants {
         let request = GrantChildRequest {
             format: GRANT_CHILD_REQUEST_FORMAT.to_owned(),
             parent_lineage,
+            controller_lineage: basis.controller_grant_lineage.clone(),
             approval_branch_of: grantee,
             duration_ms,
             terms,
@@ -665,6 +664,27 @@ impl ApprovalGrants {
         let rendering = render(&request, &rule.approver_id).ok_or_else(|| {
             AccessOfferError::InvalidArguments("the offer cannot be rendered".into())
         })?;
+        // The owner previews lineage and restrictions only. No controller
+        // can be named until a person has actually decided this request.
+        let preview = crate::decision::effect::derived_id(&decision_id, "controller-preview")
+            .ok_or_else(|| AccessOfferError::Unavailable("no controller preview id".into()))?;
+        let intent =
+            controller_intent_for_id(preview, &request.approval_branch_of, &basis, &branch);
+        inner
+            .grants
+            .child_admissible(
+                &intent,
+                &[ProcessorRef::Principal {
+                    principal: branch.clone(),
+                }],
+            )
+            .map_err(|refusal| match refusal {
+                ChildGrantRefusal::Denied => {
+                    branch_unavailable(AccessOfferRefusalReason::ControllerCannotAdmitChild)
+                }
+                _ => AccessOfferError::Unavailable("the grant owner cannot say now".into()),
+            })?;
+
         let requester = DecisionPrincipalKey::of(&calling.requester).map_err(|error| {
             AccessOfferError::InvalidArguments(format!("the requester has no key: {error}"))
         })?;

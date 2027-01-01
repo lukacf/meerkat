@@ -1554,14 +1554,13 @@ fn project_optional_terminal(
         ));
     }
     job.terminal_result = Some(result.clone());
-    job.outbox.push(JobOutboxEntry {
-        job_id: job.job_id.clone(),
-        delivery_id: "terminal".to_string(),
+    let entry = JobOutboxEntry::committed(
+        job,
+        "terminal".to_string(),
         delivery_sequence,
-        payload: JobOutboxPayload::Terminal(result.clone()),
-        targets: job.subscriptions.clone(),
-        applied: false,
-    });
+        JobOutboxPayload::Terminal(result.clone()),
+    )?;
+    job.outbox.push(entry);
     Ok(true)
 }
 
@@ -1675,14 +1674,13 @@ fn project_notification(
             "notification delivery sequence {delivery_sequence} is already committed"
         )));
     }
-    job.outbox.push(JobOutboxEntry {
-        job_id: job.job_id.clone(),
-        delivery_id: notification_id.to_string(),
+    let entry = JobOutboxEntry::committed(
+        job,
+        notification_id.to_string(),
         delivery_sequence,
-        payload: JobOutboxPayload::Notification(notification.clone()),
-        targets: job.subscriptions.clone(),
-        applied: false,
-    });
+        JobOutboxPayload::Notification(notification.clone()),
+    )?;
+    job.outbox.push(entry);
     Ok(())
 }
 

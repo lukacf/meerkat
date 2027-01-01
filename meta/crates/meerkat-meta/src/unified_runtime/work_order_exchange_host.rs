@@ -2090,21 +2090,10 @@ impl RuntimeOrderFacts {
             };
             // The operator's apply in this load of the mob, and nothing else:
             // a declaration the launch carried marks no member.
-            let answer = exchange.offer_answer(self.mob.mob_id().as_str(), &member);
-            // The roster is read for every name alike, whatever an apply
-            // marked: the reads this answer makes for a member private to a
-            // person are the reads it makes for a name no member holds.
-            match self.may_be_a_party(&member).await {
-                // The mob could not answer for the member: nothing was read.
-                None => WorkOfferApplyFact::NotKnown,
-                // No apply stands for a member private to a person, whatever
-                // seat of it an apply marked: the answer is the one for a
-                // declared name no member holds.
-                Some(false) if matches!(answer, OfferAnswer::AppliedInThisLoad(_)) => {
-                    WorkOfferApplyFact::NotApplied
-                }
-                Some(_) => apply_fact(answer),
-            }
+            let facts = exchange.offer_facts(self.mob.mob_id().as_str(), &member);
+            // Ask the roster for every name alike. The exchange handoff
+            // receives both pins and the roster's answer before deciding.
+            apply_fact(facts.for_party(self.may_be_a_party(&member).await))
         })
     }
 

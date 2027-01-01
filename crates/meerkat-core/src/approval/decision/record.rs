@@ -395,6 +395,36 @@ pub struct StoredDecision {
 }
 
 impl StoredDecision {
+    /// The provenance sealed by an execution permit and checked against
+    /// an operation receipt during settlement. This projection grants no
+    /// authority to execute the request.
+    #[must_use]
+    pub fn decided_consent(&self) -> Option<ConsentProvenance> {
+        if !matches!(
+            self.state.phase,
+            DecisionPhase::Approved | DecisionPhase::Executed
+        ) {
+            return None;
+        }
+        self.recorded_consent()
+    }
+
+    /// Historical provenance for locating resources after expiry or refusal.
+    /// This evidence by itself cannot authorize an execution.
+    #[must_use]
+    pub fn recorded_consent(&self) -> Option<ConsentProvenance> {
+        let outcome = self.outcome.as_ref()?;
+        Some(ConsentProvenance::Decided {
+            decision_id: self.decision_id.clone(),
+            subject_digest: self.descriptor.subject_digest.clone(),
+            renderer: self.descriptor.renderer.clone(),
+            tier: outcome.tier,
+            approver_id: self.descriptor.approver_id.clone(),
+            decided_at_ms: self.state.decided_at_ms?,
+            evidence: outcome.evidence.clone(),
+        })
+    }
+
     /// The row a hold creates: `descriptor`, under the id it derives, and
     /// the machine state the hold left, at revision 1, with no records
     /// beside them yet.

@@ -712,6 +712,122 @@ async fn a_dropped_pass_leaves_its_permit_to_the_next_pass() {
     }
 }
 
+async fn assert_outstanding_after_pass(
+    service: &DurableDecisionService,
+    decision_id: &DecisionId,
+    executor: &mut DecisionExecutorLoop,
+) {
+    assert_eq!(
+        executor.pass().await.outcomes,
+        vec![(
+            decision_id.clone(),
+            DecisionPassOutcome::Deferred(DecisionDeferral::RecordUnavailable)
+        )]
+    );
+    let pending = service.get(decision_id).expect("outstanding decision");
+    assert_eq!(pending.state.phase, DecisionPhase::Approved);
+    assert!(pending.state.permit_issued);
+}
+
+/// The owner returned without knowing if its write committed. Even if its
+/// record is readable now, only a later pass may settle the permit.
+async fn execute_indeterminate(
+    service: &DurableDecisionService,
+    owner: &ScriptedOwner,
+    executor: &mut DecisionExecutorLoop,
+) -> DecisionId {
+    let decision_id = approved(service, &rendering());
+    owner.script(&decision_id, [DecisionExecution::Indeterminate]);
+    assert_outstanding_after_pass(service, &decision_id, executor).await;
+    assert_eq!(owner.calls(), vec![("execute", decision_id.clone())]);
+    decision_id
+}
+
+#[tokio::test]
+async fn an_indeterminate_write_retries_only_after_a_negative_lookup() {
+    let (store, _clock, service) = fixture();
+    let owner = ScriptedOwner::release();
+    let mut executor = start(&service, &[&owner], &Approvers::current()).expect("start");
+    let decision_id = execute_indeterminate(&service, &owner, &mut executor).await;
+
+    owner.set_record_readable(false);
+    assert_outstanding_after_pass(&service, &decision_id, &mut executor).await;
+    owner.set_record_readable(true);
+    assert_eq!(
+        executor.pass().await.outcomes,
+        vec![
+            (decision_id.clone(), DecisionPassOutcome::SettledReleased),
+            (decision_id.clone(), DecisionPassOutcome::Executed),
+        ]
+    );
+    let executed = store.stored(&decision_id);
+    assert_eq!(executed.state.phase, DecisionPhase::Executed);
+    assert!(!executed.state.permit_issued);
+    assert_eq!(
+        owner.calls(),
+        vec![
+            ("execute", decision_id.clone()),
+            ("committed", decision_id.clone()),
+            ("committed", decision_id.clone()),
+            ("execute", decision_id),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_indeterminate_write_awaits_the_record_even_after_restart_and_expiry() {
+    for (committed, outcome, phase) in [
+        (
+            true,
+            DecisionPassOutcome::SettledExecuted,
+            DecisionPhase::Executed,
+        ),
+        (
+            false,
+            DecisionPassOutcome::SettledReleased,
+            DecisionPhase::Expired,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = ScriptedOwner::release();
+        let approvers = Approvers::current();
+        let decision_id = {
+            let service = sqlite_service(dir.path());
+            let mut executor = start(&service, &[&owner], &approvers).expect("start");
+            execute_indeterminate(&service, &owner, &mut executor).await
+        };
+        if committed {
+            owner.committed_before_the_stop(&decision_id);
+        }
+
+        let service = DurableDecisionService::with_clock(
+            Arc::new(SqliteDecisionStore::in_store_path(dir.path())),
+            ManualClock::at(DEADLINE + 5),
+        );
+        let mut executor = start(&service, &[&owner], &approvers).expect("restart");
+        owner.set_record_readable(false);
+        assert_outstanding_after_pass(&service, &decision_id, &mut executor).await;
+
+        owner.set_record_readable(true);
+        assert_eq!(
+            executor.pass().await.outcomes,
+            vec![(decision_id.clone(), outcome)]
+        );
+        let settled = service.get(&decision_id).expect("settled decision");
+        assert_eq!(settled.state.phase, phase);
+        assert!(!settled.state.permit_issued);
+        assert_eq!(settled.state.notice, DecisionNotice::Owed);
+        assert_eq!(
+            owner.calls(),
+            vec![
+                ("execute", decision_id.clone()),
+                ("committed", decision_id.clone()),
+                ("committed", decision_id),
+            ]
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_owner_answers_settle_each_attempt() {
     let (store, _clock, service) = fixture();

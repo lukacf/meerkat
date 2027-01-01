@@ -101,10 +101,10 @@
 //! poisons the whole realm. An unknown
 //! outcome is always settled (by retrying the same batch, or by reading the
 //! head's commit id) before a scope's next version is written, and a
-//! poisoned scope writes no next version at all. A batch is sent, the first
-//! time or again, only while the realm holds its fence and before the
-//! self-fence deadline of the token it carries; a settle still unknown at
-//! that deadline stops there, typed ([`SpiError::UnsettledAtFenceWindow`]),
+//! poisoned scope writes no next version at all. Each send requires the
+//! realm to hold its fence and the token's self-fence window to be open.
+//! A failed renew closes it immediately. A settle still unknown when the
+//! window closes stops there, typed ([`SpiError::UnsettledAtFenceWindow`]),
 //! and poisons its scopes like any batch whose outcome stays unknown. A
 //! settle whose retry budget runs out first stops typed as well
 //! ([`SpiError::UnsettledPastRetryBudget`]). A
@@ -293,10 +293,9 @@ pub struct SpiRealmConfig {
     /// the last.
     pub renew_timeout: Duration,
     /// How long an unknown or unavailable commit is retried before the
-    /// scopes it touched are poisoned. No attempt is sent past the
-    /// self-fence deadline of the token the batch carries, so while renews
-    /// fail a longer budget is cut at the self-fence window
-    /// ([`FenceTiming::self_fence_window`]).
+    /// scopes it touched are poisoned. A failed renew or the end of the
+    /// token's self-fence window prevents further attempts even within
+    /// this budget (see [`SelfFence::window`]).
     pub commit_retry_budget: Duration,
 }
 
@@ -4091,13 +4090,12 @@ impl SpiRealm {
     /// its first call outlasts the host's declared longest commit, the
     /// settle counts in [`Self::slow_settles`] until it ends.
     ///
-    /// A batch is sent, the first time or again, only while the realm holds
-    /// its fence and before the self-fence deadline of the token it carries
-    /// ([`Self::fence_deadline`]): the token's lease at the store may end
-    /// soon after that deadline, and another writer may then acquire. Past
-    /// it the settle stops with [`SpiError::UnsettledAtFenceWindow`]: the
-    /// batch's outcome is unknown, never taken as landed. A head read that
-    /// shows the batch still settles it as landed, whenever it is made. A
+    /// The shared fence gate pins the batch's token until settlement, but
+    /// a renew can still stop the writer. Ask the fence owner before
+    /// every send, including the first send of each chunk and the final
+    /// head. A closed window stops the settle with
+    /// [`SpiError::UnsettledAtFenceWindow`]. A head read that shows the batch
+    /// still settles it as landed, whenever it is made. A
     /// settle whose retry budget runs out first stops with
     /// [`SpiError::UnsettledPastRetryBudget`], its outcome unknown the same
     /// way.
@@ -4109,15 +4107,30 @@ impl SpiRealm {
         let mut attempt: u32 = 0;
         let mut last: Option<HostStoreError> = None;
         loop {
-            self.check_realm()?;
-            if Instant::now() >= self.fence_deadline() {
-                return Err(SpiError::UnsettledAtFenceWindow {
-                    token: batch.fence(),
-                    attempts: attempt,
-                    last,
-                });
-            }
-            let mut call = self.host.commit(batch);
+            // select! may yield for cooperative scheduling before it polls
+            // either branch. Ask the writer once, on the first poll of this
+            // attempt, and enter the host in that same poll. A later poll
+            // settles the call already handed off, even after a stop.
+            let mut call = std::pin::pin!(async move {
+                self.check_realm()?;
+                let pinned = batch.fence().get();
+                let effects = {
+                    let mut fence = lock(&self.writer_fence);
+                    let in_window = self.lease_started().elapsed() < self.self_fence_window;
+                    fence.apply(FenceInput::DispatchBatch { pinned, in_window }, |_| {
+                        "unexpected realm loss during batch dispatch".to_owned()
+                    })
+                };
+                if !matches!(effects.as_slice(), [FenceEffect::BatchDispatchGranted { pinned: authorized }] if *authorized == pinned)
+                {
+                    return Err(SpiError::UnsettledAtFenceWindow {
+                        token: batch.fence(),
+                        attempts: attempt,
+                        last,
+                    });
+                }
+                Ok(self.host.commit(batch).await)
+            });
             let answer = if slow.is_some() {
                 call.await
             } else {
@@ -4129,7 +4142,7 @@ impl SpiRealm {
                         call.await
                     }
                 }
-            };
+            }?;
             let error = match answer {
                 Ok(()) => return Ok(()),
                 Err(HostStoreError::Indeterminate(detail)) => {
@@ -4156,16 +4169,6 @@ impl SpiRealm {
             last = Some(error);
             tokio::time::sleep(backoff).await;
         }
-    }
-
-    /// The instant from which no batch carrying this writer's current token
-    /// is sent: the start of its last successful acquire or renew plus the
-    /// self-fence window, before the lease the store recorded from that call
-    /// can end. A renew of the token moves it later; a failed renew does not
-    /// move it at all. A settle in flight holds the fence gate, so no
-    /// re-acquire changes the token under it.
-    fn fence_deadline(&self) -> Instant {
-        self.lease_started() + self.self_fence_window
     }
 
     /// A surviving head identifies the whole atomic batch. A deletion

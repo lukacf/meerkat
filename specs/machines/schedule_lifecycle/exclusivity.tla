@@ -17,6 +17,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Expire " \o IF ((0..2) # {}) THE
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SetExpiry " \o IF ((OptionU64Values) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ChooseOverdue " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordExpiryTold " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PermitWaitTimerRetirement " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
@@ -53,6 +54,16 @@ GuardEnabled_PauseActiveOrPaused ==
 
 GuardEnabled_ResumeActiveOrPaused ==
     /\ phase = "Active" \/ phase = "Paused"
+
+GuardEnabled_PermitWaitTimerRetirementActive(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended) ==
+    /\ phase = "Active"
+    /\ (~(has_dispatching) /\ ~(has_awaiting_completion))
+    /\ (IF settled THEN TRUE ELSE (has_ended /\ ~(has_pending) /\ ~(has_claimed)))
+
+GuardEnabled_PermitWaitTimerRetirementPaused(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended) ==
+    /\ phase = "Paused"
+    /\ (~(has_dispatching) /\ ~(has_awaiting_completion))
+    /\ (IF settled THEN TRUE ELSE (has_ended /\ ~(has_pending) /\ ~(has_claimed)))
 
 GuardEnabled_DeleteActive ==
     /\ phase = "Active"
@@ -211,6 +222,14 @@ Checked_PauseActiveOrPaused(at_utc_ms) ==
 
 Checked_ResumeActiveOrPaused(at_utc_ms) ==
     /\ ResumeActiveOrPaused(at_utc_ms)
+    /\ ambiguous_transition' = FALSE
+
+Checked_PermitWaitTimerRetirementActive(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended) ==
+    /\ PermitWaitTimerRetirementActive(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended)
+    /\ ambiguous_transition' = FALSE
+
+Checked_PermitWaitTimerRetirementPaused(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended) ==
+    /\ PermitWaitTimerRetirementPaused(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended)
     /\ ambiguous_transition' = FALSE
 
 Checked_DeleteActive(at_utc_ms) ==
@@ -414,6 +433,8 @@ ExclusivityNext ==
     \/ (phase = "Paused") /\ \E arg_target_binding_key \in TargetBindingIdValues : Checked_SyncTargetSnapshotPaused(arg_target_binding_key)
     \/ (phase = "Active" \/ phase = "Paused") /\ \E at_utc_ms \in 0..2 : Checked_PauseActiveOrPaused(at_utc_ms)
     \/ (phase = "Active" \/ phase = "Paused") /\ \E at_utc_ms \in 0..2 : Checked_ResumeActiveOrPaused(at_utc_ms)
+    \/ (phase = "Active") /\ \E settled \in BOOLEAN : \E has_pending \in BOOLEAN : \E has_claimed \in BOOLEAN : \E has_ended \in BOOLEAN : Checked_PermitWaitTimerRetirementActive(settled, has_pending, has_claimed, FALSE, FALSE, has_ended)
+    \/ (phase = "Paused") /\ \E settled \in BOOLEAN : \E has_pending \in BOOLEAN : \E has_claimed \in BOOLEAN : \E has_ended \in BOOLEAN : Checked_PermitWaitTimerRetirementPaused(settled, has_pending, has_claimed, FALSE, FALSE, has_ended)
     \/ (phase = "Active") /\ \E at_utc_ms \in 0..2 : Checked_DeleteActive(at_utc_ms)
     \/ (phase = "Paused") /\ \E at_utc_ms \in 0..2 : Checked_DeletePaused(at_utc_ms)
     \/ (phase = "Deleted") /\ \E at_utc_ms \in 0..2 : Checked_DeleteDeleted(at_utc_ms)

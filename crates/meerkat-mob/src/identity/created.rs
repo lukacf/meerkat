@@ -2128,8 +2128,8 @@ impl IdentityChangeReceiptEntry {
 
 /// The receipt of one identity change: one per operation, keyed by its id in
 /// its mob, inserted once, in the same store transaction as the change. A
-/// retry with the same id and request digest replays it; another digest
-/// under the same id is refused, and nothing changes. It records who asked
+/// retry with the same id and request digest replays it. A retry under a
+/// decision permit must also match the sealed consent. It records who asked
 /// and the consent the change committed under, for every change (an
 /// identity's row keeps only the provenance of the operation that wrote it
 /// first, and its removal's).
@@ -2154,6 +2154,14 @@ pub struct IdentityChangeReceipt {
 }
 
 impl IdentityChangeReceipt {
+    /// Whether this receipt sealed the exact consent of a decision's
+    /// permit. A policy or import can carry the same request digest.
+    #[must_use]
+    pub fn matches_decided_consent(&self, expected: &ConsentProvenance) -> bool {
+        matches!(&self.consent, IdentityChangeConsent::Decided { provenance }
+            if provenance == expected)
+    }
+
     /// A sealed receipt of a change the host plane committed under an allow
     /// rule ([`Self::with_attribution`] records another requester and
     /// consent).

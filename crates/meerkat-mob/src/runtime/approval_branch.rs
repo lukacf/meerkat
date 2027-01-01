@@ -31,7 +31,7 @@
 use std::collections::BTreeMap;
 
 use meerkat_core::SessionId;
-use meerkat_core::approval::decision::{APPROVAL_BRANCH_LABEL, DecisionId};
+use meerkat_core::approval::decision::{APPROVAL_BRANCH_LABEL, DecisionId, Sha256Digest};
 
 use super::handle::{MobHandle, SpawnMemberSpec, SpawnSource};
 use crate::error::MobError;
@@ -102,7 +102,8 @@ pub(crate) fn admit_approval_branch_reservation(
                 .map(String::as_str)
                 == Some(decision.as_str());
             if labelled
-                && spec.identity == MobHandle::approval_branch_identity(decision)
+                && (spec.identity == MobHandle::approval_branch_identity(decision)
+                    || MobHandle::approval_branch_binding(decision, &spec.identity).is_some())
                 && spec.placement.is_none()
                 && matches!(
                     source,
@@ -148,6 +149,54 @@ impl MobHandle {
         AgentIdentity::from(format!("{APPROVAL_BRANCH_IDENTITY_PREFIX}{digest}"))
     }
 
+    /// A branch for one exact held request. The durable identity binds the
+    /// request, while the typed creation source and label name the decision.
+    #[must_use]
+    pub fn bound_approval_branch_identity(
+        decision: &DecisionId,
+        binding: &Sha256Digest,
+    ) -> AgentIdentity {
+        let base = Self::approval_branch_identity(decision);
+        let digest = binding
+            .as_str()
+            .strip_prefix("sha256:")
+            .unwrap_or(binding.as_str());
+        AgentIdentity::from(format!("{}-{digest}", base.as_str()))
+    }
+
+    /// Read a bound branch's key from its typed roster entry. A legacy
+    /// decision-only member has no request binding.
+    #[must_use]
+    pub fn approval_branch_binding(
+        decision: &DecisionId,
+        identity: &AgentIdentity,
+    ) -> Option<Sha256Digest> {
+        let base = Self::approval_branch_identity(decision);
+        let digest = identity
+            .as_str()
+            .strip_prefix(base.as_str())?
+            .strip_prefix('-')?;
+        Sha256Digest::new(format!("sha256:{digest}")).ok()
+    }
+
+    /// Open or recover only this decision's branch for this exact request.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::open_approval_branch`].
+    pub async fn open_bound_approval_branch(
+        &self,
+        grantee: &AgentIdentity,
+        decision: &DecisionId,
+        binding: &Sha256Digest,
+    ) -> Result<(AgentIdentity, SessionId), MobError> {
+        self.open_approval_branch_at(
+            grantee,
+            decision,
+            Self::bound_approval_branch_identity(decision, binding),
+        )
+        .await
+    }
+
     /// Open the one-time approval branch of `grantee` for `decision`: the
     /// grantee forked at an empty prefix ([`Self::fork_member_at_empty_prefix`]),
     /// seated as a member of the grantee's role labelled
@@ -168,7 +217,16 @@ impl MobHandle {
         grantee: &AgentIdentity,
         decision: &DecisionId,
     ) -> Result<(AgentIdentity, SessionId), MobError> {
-        let identity = Self::approval_branch_identity(decision);
+        self.open_approval_branch_at(grantee, decision, Self::approval_branch_identity(decision))
+            .await
+    }
+
+    async fn open_approval_branch_at(
+        &self,
+        grantee: &AgentIdentity,
+        decision: &DecisionId,
+        identity: AgentIdentity,
+    ) -> Result<(AgentIdentity, SessionId), MobError> {
         if let Some(entry) = self.get_member(&identity).await? {
             adopted_branch(&entry, decision)?;
             let session = self
@@ -203,6 +261,19 @@ impl MobHandle {
     /// The retirement's own errors.
     pub async fn retire_approval_branch(&self, decision: &DecisionId) -> Result<(), MobError> {
         self.retire(Self::approval_branch_identity(decision)).await
+    }
+
+    /// Retire only this bound branch, including on a repeated cleanup.
+    ///
+    /// # Errors
+    /// The retirement's own errors.
+    pub async fn retire_bound_approval_branch(
+        &self,
+        decision: &DecisionId,
+        binding: &Sha256Digest,
+    ) -> Result<(), MobError> {
+        self.retire(Self::bound_approval_branch_identity(decision, binding))
+            .await
     }
 
     /// Every open approval branch of this mob, with the decision it runs:

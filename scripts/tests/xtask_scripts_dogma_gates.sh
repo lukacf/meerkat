@@ -378,6 +378,138 @@ fi
 # succeeds.
 tlc_env_tmp="$(mktemp -d "${TMPDIR:-/tmp}/machine-verify-java-options.XXXXXX")"
 trap 'rm -rf "$tlc_env_tmp"' EXIT
+
+# Keep these expectations independent of the runners. Their real config
+# writers still run. The stand-in refuses an unlisted case or a mismatched
+# defect, and the shard check below compares every line the runners report.
+# joint_contract SHARD MODEL marks|traces "witness ..." defect:invariant ...
+export TLC_JOINT_FIXTURES="$tlc_env_tmp/joints"
+mkdir "$TLC_JOINT_FIXTURES"
+joint_contract() {
+  local shard="$1" model="$2" kind="$3" witnesses="$4" item name check cfg label
+  local dir="$TLC_JOINT_FIXTURES/$2"
+  shift 4
+  mkdir "$dir"
+  echo "$shard" > "$dir/shard"
+  echo "1 states generated ($model safety)" > "$dir/expected"
+  if [ "$kind" = marks ]; then
+    if [ "$model" = dispatch_joint ]; then
+      echo "none $witnesses" > "$dir/safety.cfg"
+    else
+      echo "safety $witnesses" > "$dir/safety.cfg"
+    fi
+    for name in $witnesses; do
+      echo "$model reached $name" >> "$dir/expected"
+    done
+  elif [ "$kind" = traces ]; then
+    echo "none" > "$dir/safety.cfg"
+    for name in $witnesses; do
+      cfg="$name" label="$name" check="Never$name"
+      case "$model" in
+        runtime_admission_joint) cfg="$check" label=none ;;
+        instruction_placement_joint) check=Unreached ;;
+      esac
+      echo "none $check" > "$dir/$cfg.cfg"
+      echo "$model $label reached $check" >> "$dir/expected"
+    done
+  else
+    bad "unknown joint witness kind for $model: $kind"
+    return 1
+  fi
+  for item in "$@"; do
+    name="${item%%:*}" check="${item#*:}" cfg="${item%%:*}"
+    if [ "$model" = runtime_admission_joint ]; then cfg="$check"; fi
+    echo "$name $check" > "$dir/$cfg.cfg"
+    echo "$model $name reached $check" >> "$dir/expected"
+  done
+}
+joint_contract audits-ax recovery_joint marks \
+  "Preview Repaired Held Receipted Unavailable StaleReview LateReceipt StaleRows LostReply Restarted \
+   Continue Completed Stopped Absent ArchiveHeld ForeignLease OtherRun LeaseChange Writer LaterReceipt \
+   WrongRun Swapped ArchiveIdle ArchiveRetired StoppedWithoutLease NotHeld ReplacedCandidate StaleRuntime \
+   MatchesCandidateMissingRow MatchesCandidateIdle MatchesCandidateRetired MatchesCandidateStopped \
+   DivergesFromCandidateMissingRow DivergesFromCandidateIdle DivergesFromCandidateRetired DivergesFromCandidateStopped \
+   PrefixReplayMissingRow PrefixReplayIdle PrefixReplayRetired PrefixReplayStopped \
+   OrdinaryMatchesCandidate OrdinaryDivergesFromCandidate OperatorMatchesCandidate OperatorDivergesFromCandidate \
+   AfterCrashMatchesCandidate AfterCrashDivergesFromCandidate CompletedStopped InterruptedRetired CandidateRun \
+   ReceiptRace NoWitness WrongSequence WrongIds WrongReceipt WrongTarget WrongHead CompleteRetire AlreadyArchived \
+   OrdinaryReplay OperatorReplay" \
+  substituteReview:ExactReview staleReceipts:ReceiptFence requeueAfterCommit:OneBoundary \
+  staleRows:CurrentVersions forceRetired:PhysicalObservation wrongLease:ArchiveAuthority miskey:ProofIdentity \
+  postCommitProbe:RetainsCommitted anyLease:ArchiveAuthority skipAbsence:ReceiptFence \
+  acceptMatch:PriorFence acceptDivergence:PriorFence acceptStale:RetainsCommitted reviveOnRestart:ArchiveAuthority
+joint_contract audits-an job_recipient_joint marks \
+  "EmptyThenOrigin LegacyOrigin DistinctJobs LostInsert LostEffect LostThenRefused LostThenUnavailable HoldBeforeBind RepointBeforeBind RepointAfterLoss ReturnToOriginal PeerFirst OriginFirst Mixed LegacyHeld" \
+  inventOrigin:ExactAudience dropLegacy:ExactAudience skipEmpty:EmptyCanAdvance \
+  crossAck:AcknowledgedOnlyAfterCommit producerAdvance:OnlyGroupsAdvance retrySuccessor:OneSessionPerEffect \
+  movePeer:ExactBoundSession staleRoute:CurrentAtEntry falseReceipt:SettlementHasEvidence \
+  creditPrior:SettlementHasEvidence skipPreCheck:ValidatedPreparation allowLegacy:KnownSessionOnly
+joint_contract audits-as runtime_admission_joint traces \
+  "Recovered DeadlineReplay Misfired KnownReplay StaleRecovery Rejected RenewedInFlight ReclaimedInFlight \
+   ResidentReplay ResidentLate LegacyHeld MissingBound \
+   LegacyStartedMissing LegacyLateMissing LegacyAcceptedMissing \
+   SweepBeforeReceipt SweepOnReplay SweepBeforeAwait SweepWithWaiter SweepAtCommit FastRefusal LateRefusal SweepOnAbsence \
+   MaterializedSuccess MaterializedDeleted MaterializedReceiptRace MaterializedWithheld MaterializedReclaimed \
+   ReplyBindDeleted ReplyBindSuccess CompetingRecovery" \
+  staleReply:CurrentTicket staleClock:NoLateRetry unavailableAsFailure:UnavailableDefers \
+  unavailableAsAbsent:ProvenAbsence secondKey:OneAdmission wrongInput:ExactAcknowledgement \
+  acceptIsCompletion:NoPrematureTerminal retagCall:OriginalTicket oldExpiry:CurrentLease \
+  retargetFresh:NoResidentRetarget retargetLate:NoForeignAbsence rebindLegacy:LegacyUnproven \
+  missingIsAbsent:BoundMissingCustody \
+  startedNotResident:StartedMissingCustody acceptedNotResident:AcceptedMissingCustody \
+  dropAccepted:PendingAdmission dropAwait:AwaitAfterSweep stalePin:PinnedRefusal \
+  lateReceipt:SingleTerminalReceipt receiptOnNoop:NoReceiptOnNoop absenceAsFailure:AbsencePreservesSweep \
+  splitBind:PairedBinding staleBind:BindClaim requirePublication:BoundWaiter \
+  stripPendingGuard:PendingBinding stripClaimedGuard:ClaimedBinding
+joint_contract audits-ab dispatch_joint marks \
+  "Both LateRevoke Cancelled Family NonOverlap Revoked After Delayed Forward Revision Stale ReplacedGate Due" \
+  split:NoSplitEntry staleVersion:CheckedEarlier omitCalled:CalledRequired omitBound:BoundRequired \
+  oldClock:BeforeDeadline oldGate:GateAtEntry oldRevision:GateAtEntry phaseOnly:CurrentAtEntry \
+  oldRun:CurrentAtEntry endSuccessor:SuccessorIntact
+joint_contract audits-ao council_fork_joint marks \
+  "FencedRetry BoundJob LostCreate ReplacedAfterCheck PendingReplay ReleaseAfterDebt SealedDebt OriginalDigest \
+   LostHostReply LostHostWrite PersistedHost UnavailableHost SuccessorStillAttached MissingReference BothSlots RetiredLocalReplay \
+   RegisteredReply CancelledDelivery CancelledClaim ReservedJoin AbsentInsert RecoveredInsert RecoveredClaim \
+   LoserExecutes LoserDenied SealDuringClaim InlineReplay" \
+  roster:ExactDestroy skipFence:ExactDestroy pendingReplay:ExactRelease wrongRelease:ExactRelease \
+  rebindClaim:ClaimFenced ignoreDebt:SettlementHasEvidence earlyTerminal:StableOutcome taskError:StableOutcome \
+  otherJob:ExactDelivery resnapshot:ExactDelivery \
+  prematureDestroy:StoredBeforeDestroy foreignReservation:ForeignReservationIntact \
+  creditSuccessor:SettlementHasEvidence omitSlot:SettlementHasEvidence wrongScope:ExactHostReceipt \
+  requireBinding:LocalReplayEnabled \
+  earlyPromise:TruthfulPromise afterClaim:TruthfulPromise promiseAmbiguous:TruthfulPromise \
+  omitRetryId:ExactAdmission promiseJoin:JoinHasNoJob promiseLoser:JoinHasNoJob \
+  waitForSeal:JoinCanAnswer waitRival:JoinCanAnswer waitPublished:CanPublish \
+  cancelDrops:CancellationKeepsOwner abandonDelivery:CancellationKeepsOwner
+joint_contract audits-au flow_joint marks \
+  "Unavailable ForeignFailure ForeignRun MissingRun StaleAbandon Fenced RecoveredFailure LateRun ReplacedAfterEvidence ReplacedBeforeAbandon FreshRetry PolicyRefusal IndependentClose RecoveredClosure \
+   FenceWon PendingFailure Compensating Compensated PersistedLate" \
+  secondBegin:OneRealizer staleAbandon:ExactFailure missingMeansFailed:ExactFailure \
+  foreignFailure:ExactFailure omitRecovery:RecoveryEnabled otherRun:ExactRun missingRun:ExactRun \
+  otherEvidence:ExactEvidence staleClose:FreshClose bypassPolicy:GraphOwnsClosure \
+  dispatchAbandoned:FailureFenced dropRunFailure:RecoveryEnabled preferRun:ExactFailure
+joint_contract audits-ae attention_retry_joint marks \
+  "Confirmed Repaired Missed LostReply Readers Fresh Retained OtherSession Memory Legacy Unreadable Moved Absent \
+   ReplacedPending ReplacedAtDoor ReopenedAtDoor" \
+  sessionOnly:SameHistory storePresent:RetainedOnly bypassWitness:ConfirmedStart newKey:OneInput \
+  wrongReceipt:ReplayIsExact followWake:NoRetarget carryApproval:NoBorrowedApproval
+joint_contract audits-ay wait_timer_joint traces \
+  "TimeoutFirst CloseFirst Recovery Redrive LostOutage Reduced EarlyDenied AgedDenied AgedAbsent DispatchRace GuardedFinish ClaimedDelete Orphan Replacement \
+   ReleasedCarrier UnknownCarrier StaleUnpaid StaleSettled DuplicateUnpaid DuplicateSettled" \
+  guessGranted:EvidenceRequired guessDenied:EvidenceRequired staleAbsence:EvidenceRequired \
+  loseRetry:CanRecover skipLost:CanRecover dropReduced:CanRecover rekey:PaidOnlyOnce \
+  dropOwner:WaitDebtProtected staleCensus:NoRunningDeletion \
+  ignoreRevision:NoReplacementDeletion guessOrphan:PositiveOrphanEvidence \
+  assumeReleased:CarrierRequiresBinding pointerMismatch:CarrierRequiresSettlement
+joint_contract audits-ap order_seat_joint marks \
+  "Split Refused Rebound Recovered AwaitingAccept AwaitingClose Closed Severed Replaced Joined" \
+  idOnly:OfferSound currentHolder:SeatBound retarget:SeatBound guessedClose:ProvenFeedback staleUse:ExactUse \
+  staleSeat:ExactUse
+joint_contract audits-aq instruction_placement_joint traces \
+  "Recorded Replaced Rebound Released Superseded Retry Lost Applied Revoked" \
+  Legacy:ExactFeedback OldSeat:ExactFeedback OldBinding:ExactFeedback OldAttempt:ExactFeedback \
+  Lower:ExactFeedback Higher:ExactFeedback StampCurrent:ExactFeedback Stale:ExactFeedback Resume:RunBoundary
+
 # The fake reports TLC's success line: the lane's direct audit runners
 # (durable_in_turn_steer_audit.sh, live_context_outbox_audit.sh) require it
 # before they accept a run. live_context_outbox_audit.sh also requires each of
@@ -526,12 +658,16 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # input_controller_holds_are_kept_unstaged_governed_inputs invariant violated.
 # durable_decision_audit.sh requires a final distinct-state count at or above
 # its floor, a coverage block in which each of its covered actions (of module
-# durable_decision_audit) generated a state, its twenty-two witnesses violated,
+# durable_decision_audit) generated a state, its twenty-eight witnesses violated,
 # and with --mutants each seeded defect's invariant violated (the generated
 # first_presentation_is_a_reading included).
+# The joint decision and stopped writer runners require a clean safety run and a trace with
+# exit 12 and the expected invariant for each defect. Identity checks
+# reachability marks in the safety run. The grant and writer runners check separate
+# witness traces with exit 12.
 # approval_grant_audit.sh (grant_authority) requires a final distinct-state
 # count at or above its floor, a coverage block in which each of its covered
-# actions (of module approval_grant_audit) generated a state, its fourteen
+# actions (of module approval_grant_audit) generated a state, its fifteen
 # witnesses violated, and with --mutants each seeded defect's invariant
 # violated.
 # instruction_boundary_audit.sh (session_document) requires its seven
@@ -554,7 +690,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # witnesses violated, and with --mutants each seeded defect's target
 # invariant violated.
 # operator_instruction_delivery_audit.sh (mob_machine) requires a final
-# distinct-state count for each of its three runs (write, seat, fork), a
+# distinct-state count for its write, seat, fork and attempt runs, a
 # coverage block in which each covered action of every run generated a state
 # (the replay and the end of an identity's life read under their wrappers'
 # names, AuditReplay and AuditEndLife, by the runner's closed alias table),
@@ -638,6 +774,89 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"tool_grant_joint.tla"|*"approval_joint.tla"|*"identity_joint.tla"|*"stopped_writer_dispatch.tla"|*"dormant_demand.tla")' \
+  '  for arg in "$@"; do case "$arg" in *.cfg) cfg="$arg" ;; *.tla) model="${arg%.tla}" ;; esac; done' \
+  '  case "$model/$cfg" in' \
+  '    */safety.cfg)' \
+  '      echo "Model checking completed. No error has been found."; echo "1 states generated ($model safety)"' \
+  '      if [ "$model" = identity_joint ]; then' \
+  '        for mark in QueuedRead LateWrite LostQueue Recovered PendingLate OtherDigest OtherDecision Policy Expired Refused Replay RestoredCommit RestoredAbsence LostCommit ReplacementMiss ReplacementHit StaleOperation; do' \
+  '          printf "\"Reached%s\"\n" "$mark"' \
+  '        done' \
+  '      fi; exit 0 ;;' \
+  '    dormant_demand/substitute.cfg) expected=DemandRespected ;;' \
+  '    dormant_demand/assumeRunning.cfg|dormant_demand/pathOnly.cfg) expected=ReadIsCurrent ;;' \
+  '    dormant_demand/timeoutBusy.cfg|dormant_demand/ignoreActor.cfg|dormant_demand/ignoreAttempt.cfg) expected=PendingHolds ;;' \
+  '    dormant_demand/skipCensus.cfg) expected=ListedBeforeWork ;;' \
+  '    dormant_demand/stall.cfg) expected=CanProgress ;;' \
+  '    dormant_demand/earlyRetire.cfg) expected=ExitFirst ;;' \
+  '    dormant_demand/disableStopped.cfg)' \
+  '      grep -FxA1 "RequestLoadDormantStopped(trigger, arg_begin) ==" model.tla | grep -Fxq "    /\\ FALSE" || exit 2' \
+  '      expected=AnswersExist ;;' \
+  '    tool_grant_joint/idOnly.cfg) expected=ExecutionHasReceipt ;;' \
+  '    tool_grant_joint/activeOnly.cfg) expected=ReceiptNeverLost ;;' \
+  '    tool_grant_joint/dropPending.cfg) expected=UnreadableKeepsPermit ;;' \
+  '    approval_joint/skipDebt.cfg) expected=CleanupPrecedesEffects ;;' \
+  '    approval_joint/controllerOnly.cfg|approval_joint/skipSubject.cfg) expected=ExecutionRequiresChild ;;' \
+  '    approval_joint/usableOnly.cfg) expected=IssuedChildSurvives ;;' \
+  '    approval_joint/earlySettlement.cfg) expected=SettledAfterUndo ;;' \
+  '    identity_joint/cachedClock.cfg) expected=PermitAdmittedInTime ;;' \
+  '    identity_joint/snapshot.cfg) expected=WriteKeepsPermit ;;' \
+  '    identity_joint/skipConsent.cfg|identity_joint/skipDigest.cfg) expected=ExecutionHasExactReceipt ;;' \
+  '    identity_joint/dropPending.cfg|identity_joint/loseCommit.cfg|identity_joint/forgetRestored.cfg|identity_joint/acceptReplacement.cfg|identity_joint/releaseReplacement.cfg|identity_joint/relabelOperation.cfg) expected=PendingKeepsPermit ;;' \
+  '    stopped_writer_dispatch/firstLostOnly.cfg|stopped_writer_dispatch/eagerGrant.cfg|stopped_writer_dispatch/retryLostOnly.cfg|stopped_writer_dispatch/publishLostOnly.cfg) expected=AuthorizedSend ;;' \
+  '    stopped_writer_dispatch/versionOnly.cfg) expected=OnlyLandedAccepted ;;' \
+  '    stopped_writer_dispatch/disable*.cfg)' \
+  '      case "$cfg" in' \
+  '        disableLive.cfg) arm=DispatchBatchLive ;;' \
+  '        disableStopped.cfg) arm=DispatchBatchNotLiveStopped ;;' \
+  '        disableStale.cfg) arm=DispatchBatchStale ;;' \
+  '        *) exit 2 ;;' \
+  '      esac' \
+  '      grep -FxA1 "$arm(pinned, in_window) ==" model.tla | grep -Fxq "    /\\ FALSE" || exit 2' \
+  '      expected=DispatchAnswered ;;' \
+  '    stopped_writer_dispatch/ignoreToken.cfg)' \
+  '      grep -FxA2 "DispatchBatchLive(pinned, in_window) ==" model.tla | grep -Fxq "    /\\ in_window" || exit 2' \
+  '      expected=StaleTokenDenied ;;' \
+  '    stopped_writer_dispatch/ignoreClock.cfg)' \
+  '      grep -FxA2 "DispatchBatchLive(pinned, in_window) ==" model.tla | grep -Fxq "    /\\ (token = pinned)" || exit 2' \
+  '      expected=AuthorizedSend ;;' \
+  '    *) expected="Never${cfg%.cfg}"; grep -qx "INVARIANT $expected" "$cfg" || exit 2 ;;' \
+  '  esac' \
+  '  echo "Error: Invariant $expected is violated."; echo "State 2: witness"; exit 12 ;; esac' \
+  'case "$*" in *"_joint.tla")' \
+  '  for arg in "$@"; do case "$arg" in *.cfg) cfg="$arg" ;; *.tla) model="${arg%.tla}" ;; esac; done' \
+  '  read -r defect expected < "$TLC_JOINT_FIXTURES/$model/$cfg" || exit 2' \
+  '  grep -Eq "^(CONSTANT |  )Defect = \"$defect\"$" "$cfg" || exit 2' \
+  '  if [ "$cfg" = safety.cfg ]; then' \
+  '    echo "Model checking completed. No error has been found."; echo "1 states generated ($model safety)"' \
+  '    prefix=Reached' \
+  '    if [ "$model" = dispatch_joint ]; then' \
+  '      grep -Fxq "INVARIANT ProgressWitnesses" "$cfg" || exit 2' \
+  '      prefix="dispatch_joint witness "' \
+  '    fi' \
+  '    for mark in $expected; do printf "\"%s%s\"\n" "$prefix" "$mark"; done; exit 0' \
+  '  fi' \
+  '  case "$expected" in' \
+  '    Never*|Unreached) grep -Fxq "INVARIANT $expected" "$cfg" || exit 2 ;;' \
+  '    "") exit 2 ;;' \
+  '  esac' \
+  '  if [ "$expected" = Unreached ]; then grep -Fxq "CONSTANT Goal = \"${cfg%.cfg}\"" "$cfg" || exit 2; fi' \
+  '  echo "Error: Invariant $expected is violated."; echo "State 2: witness"; exit 12 ;; esac' \
+  'case "$*" in *"scheduled_flow_recovery_audit.tla")' \
+  '  for arg in "$@"; do case "$arg" in *.cfg) cfg="$arg" ;; esac; done' \
+  '  grep -Fxq "  AuditRecoveryTable" "$cfg" || exit 2' \
+  '  case "${cfg##*/}" in' \
+  '    safety.cfg)' \
+  '      echo "Model checking completed. No error has been found."' \
+  '      echo "The coverage statistics at 00:00:00"' \
+  '      for arm in ObserveExistingScheduledFlowRunning RedriveReplayableScheduledFlowRunning DeferUncertainScheduledFlowRunning; do' \
+  '        echo "<$arm line 1, col 1 to line 1, col 2 of module model>: 1:1"' \
+  '      done; exit 0 ;;' \
+  '    mutant-observe.cfg|mutant-redrive.cfg|mutant-defer.cfg)' \
+  '      echo "Error: Invariant AuditRecoveryTable is violated by the initial state:"; exit 12 ;;' \
+  '    *) exit 2 ;;' \
+  '  esac ;; esac' \
   'case "$*" in *"live_playback_composition.tla")' \
   '  for arg in "$@"; do case "$arg" in *.cfg) cfg="$arg" ;; esac; done' \
   '  case "$cfg" in' \
@@ -655,12 +874,12 @@ printf '%s\n' \
   '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
   '  case "$cfg" in */*-inputs/audit.cfg) cfg="${cfg%/audit.cfg}"; cfg="${cfg%-inputs}.cfg" ;; esac' \
-  '  case "$cfg" in' \
-  '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
-  '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
-  '    */terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
-  '    */mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
-  '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
+  '  case "${cfg##*/}" in' \
+  '    safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  '    witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
+  '    mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
+  '    mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
   '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
   '  esac ;;' \
   'esac' \
@@ -1428,7 +1647,7 @@ printf '%s\n' \
   'echo "Error: Action property AuditResumedRunWaitsForDestination is violated."' \
   'echo "Error: Action property AuditResumedRunBindsItsDestination is violated."' \
   'echo "Error: Invariant input_controller_holds_are_kept_unstaged_governed_inputs is violated."' \
-  'for action in AuditHoldHuman AuditHoldReview AuditHoldRefusedWindow AuditHoldRefusedSelfReview AuditHoldReplayed AuditHoldConflict AuditPresentAtDeadline AuditPresentRefusedSubjectChanged AuditPresentRefusedIncomplete AuditPresentToApprover AuditPresentRefusedUntimed AuditPresentRefusedWrongApproverAudience AuditPresentToReviewer AuditPresentRefusedWrongReviewerAudience AuditPresentRefusedNotOpen AuditDecideAtDeadline AuditDecideRefusedReviewStage AuditDecideRefusedEvidenceRequired AuditDecideRefusedSubjectChanged AuditDecideRefusedNotEligible AuditDecideRefusedSelfApproval AuditDecideRefusedPresentationIncomplete AuditDecideRefusedDecidedBeforePresentation AuditDecideApproved AuditDecideRejected AuditDecideRefusedNotOpen AuditReviewAtDeadline AuditReviewRefusedHumanStage AuditReviewRefusedWrongReviewer AuditReviewRefusedEvidenceRequired AuditReviewRefusedSubjectChanged AuditReviewRefusedPresentationIncomplete AuditReviewAllowed AuditReviewDenied AuditReviewEscalated AuditReviewRefusedNotOpen AuditWithdrawAtDeadline AuditWithdrawByHost AuditWithdrawByRequester AuditWithdrawRefusedNotRequester AuditWithdrawRefusedNotOpen AuditExpireOpenDue AuditExpireOpenNotDue AuditExpireApprovedDue AuditExpireApprovedSettlementOwed AuditExpireApprovedNotDue AuditExpireSettled AuditAuthorizeExecution AuditAuthorizeExecutionAtDeadline AuditAuthorizeExecutionRefusedSettlementOwed AuditAuthorizeExecutionRefusedBinding AuditAuthorizeExecutionRefusedNotApproved AuditAuthorizeExecutionRefusedApproverRevoked AuditAuthorizeExecutionRefusedRevokedSettlementOwed AuditReleaseExecution AuditReleaseExecutionAtDeadline AuditReleaseExecutionRefusedNotAuthorized AuditReleaseExecutionRefusedNotApproved AuditRecordExecuted AuditRecordExecutedRefusedNotAuthorized AuditRecordExecutedRefusedBinding AuditRecordExecutedReplayed AuditRecordExecutedReplayRefusedBinding AuditRecordExecutedRefusedNotApproved AuditCloseRefused AuditCloseRefusedWithPermit AuditCloseRefusedAtDeadline AuditCloseRefusedNotApproved AuditSettleNoticeDelivered AuditSettleNoticeFailed AuditSettleNoticeReplayed AuditSettleNoticeRefused AuditSettleNoticeRefusedNotEnded AuditOweCleanup AuditOweCleanupReplayed AuditOweCleanupRefusedNotAuthorized AuditOweCleanupRefusedNotApproved AuditSettleCleanup AuditSettleCleanupRefusedNotOwed AuditSettleCleanupRefusedNotEnded AuditSettleReply AuditSettleReplyReplayed AuditSettleReplyRefusedOther AuditSettleReplyRefusedNotExecuted AuditCommit; do echo "<$action line 1, col 1 to line 1, col 2 of module durable_decision_audit>: 1:1"; done' \
+  'for action in AuditHoldHuman AuditHoldReview AuditHoldRefusedWindow AuditHoldRefusedSelfReview AuditHoldReplayed AuditHoldConflict AuditPresentAtDeadline AuditPresentRefusedSubjectChanged AuditPresentRefusedIncomplete AuditPresentToApprover AuditPresentRefusedUntimed AuditPresentRefusedWrongApproverAudience AuditPresentToReviewer AuditPresentRefusedWrongReviewerAudience AuditPresentRefusedNotOpen AuditDecideAtDeadline AuditDecideRefusedReviewStage AuditDecideRefusedEvidenceRequired AuditDecideRefusedSubjectChanged AuditDecideRefusedNotEligible AuditDecideRefusedSelfApproval AuditDecideRefusedPresentationIncomplete AuditDecideRefusedDecidedBeforePresentation AuditDecideApproved AuditDecideRejected AuditDecideRefusedNotOpen AuditReviewAtDeadline AuditReviewRefusedHumanStage AuditReviewRefusedWrongReviewer AuditReviewRefusedEvidenceRequired AuditReviewRefusedSubjectChanged AuditReviewRefusedPresentationIncomplete AuditReviewAllowed AuditReviewDenied AuditReviewEscalated AuditReviewRefusedNotOpen AuditWithdrawAtDeadline AuditWithdrawByHost AuditWithdrawByRequester AuditWithdrawRefusedNotRequester AuditWithdrawRefusedNotOpen AuditExpireOpenDue AuditExpireOpenNotDue AuditExpireApprovedDue AuditExpireApprovedSettlementOwed AuditExpireApprovedNotDue AuditExpireSettled AuditPlanInspectReceipt AuditPlanSeekAuthorization AuditPlanDeliverNotice AuditPlanIdle AuditAuthorizeExecution AuditAuthorizeExecutionAtDeadline AuditAuthorizeExecutionRefusedSettlementOwed AuditAuthorizeExecutionRefusedBinding AuditAuthorizeExecutionRefusedNotApproved AuditAuthorizeExecutionRefusedApproverRevoked AuditAuthorizeExecutionRefusedRevokedSettlementOwed AuditAwaitExecutionReceipt AuditObservationRefusedNotAuthorized AuditObservationRefusedNotApproved AuditExecutionObservationMismatch AuditReleaseExecution AuditReleaseExecutionAtDeadline AuditReleaseExecutionRefusedNotAuthorized AuditReleaseExecutionRefusedNotApproved AuditRecordExecuted AuditRecordExecutedRefusedNotAuthorized AuditRecordExecutedRefusedBinding AuditRecordExecutedReplayed AuditRecordExecutedReplayRefusedBinding AuditRecordExecutedRefusedNotApproved AuditCloseRefused AuditCloseRefusedWithPermit AuditCloseRefusedAtDeadline AuditCloseRefusedNotApproved AuditSettleNoticeDelivered AuditSettleNoticeFailed AuditSettleNoticeReplayed AuditSettleNoticeRefused AuditSettleNoticeRefusedNotEnded AuditOweCleanup AuditOweCleanupReplayed AuditOweCleanupRefusedNotAuthorized AuditOweCleanupRefusedNotApproved AuditSettleCleanup AuditSettleCleanupRefusedNotOwed AuditSettleCleanupRefusedNotEnded AuditSettleReply AuditSettleReplyReplayed AuditSettleReplyRefusedOther AuditSettleReplyRefusedNotExecuted AuditCommit; do echo "<$action line 1, col 1 to line 1, col 2 of module durable_decision_audit>: 1:1"; done' \
   'echo "Error: Invariant NotAuditWitnessHumanApprovalExecutedAndNoticed is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetriedAfterRelease is violated."' \
   'echo "Error: Invariant NotAuditWitnessExecutionRefused is violated."' \
@@ -1451,6 +1670,12 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessReplySettledThenAnotherRefused is violated."' \
   'echo "Error: Invariant NotAuditWitnessLinkedPresentationThenApproved is violated."' \
   'echo "Error: Invariant NotAuditWitnessUncountedCarriedThenApproved is violated."' \
+  'echo "Error: Invariant NotAuditWitnessReleasedPlansAuthorization is violated."' \
+  'echo "Error: Invariant NotAuditWitnessCommittedPlansInspectionAcrossDeadline is violated."' \
+  'echo "Error: Invariant NotAuditWitnessExecutedPlansNotice is violated."' \
+  'echo "Error: Invariant NotAuditWitnessDeliveredPlansIdle is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnreadableBeforeCommit is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnreadableAfterCommitAtDeadline is violated."' \
   'echo "Error: Invariant AuditTerminalsLatch is violated."' \
   'echo "Error: Invariant AuditApprovalIsAttested is violated."' \
   'echo "Error: Invariant AuditRejectionIsAttested is violated."' \
@@ -1469,8 +1694,12 @@ printf '%s\n' \
   'echo "Error: Invariant AuditCleanupOwedUnderPermit is violated."' \
   'echo "Error: Invariant AuditCleanupSettledAfterTheEnd is violated."' \
   'echo "Error: Invariant AuditReplySettledOnce is violated."' \
+  'echo "Error: Invariant AuditPlanMatchesDecision is violated."' \
+  'echo "Error: Invariant AuditPlanIsReadOnly is violated."' \
+  'echo "Error: Invariant AuditUnknownReceiptPreservesDecision is violated."' \
+  'echo "Error: Invariant AuditOutstandingPermitBlocksRetry is violated."' \
   'echo "Error: Invariant first_presentation_is_a_reading is violated."' \
-  'for action in AuditConfigure AuditIssueRoot AuditIssueChild AuditRevoke AuditResolve AuditSpend AuditSpendRefusedApproverRevoked AuditSpendUncertain AuditRestart AuditPrepare AuditEnter AuditEnterStale; do echo "<$action line 1, col 1 to line 1, col 2 of module approval_grant_audit>: 1:1"; done' \
+  'for action in AuditConfigure AuditIssueRoot AuditIssueChild AuditRevoke AuditResolve AuditSpend AuditSpendRefusedApproverRevoked AuditSpendUncertain AuditReleaseUncertain AuditRetry AuditRestart AuditPrepare AuditEnter AuditEnterStale; do echo "<$action line 1, col 1 to line 1, col 2 of module approval_grant_audit>: 1:1"; done' \
   'echo "Error: Invariant NotAuditWitnessApprovalChildIssued is violated."' \
   'echo "Error: Invariant NotAuditWitnessUsedOnce is violated."' \
   'echo "Error: Invariant NotAuditWitnessSecondUseRefused is violated."' \
@@ -1485,6 +1714,7 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessRacingSecondAttemptRefused is violated."' \
   'echo "Error: Invariant NotAuditWitnessPlainChildRefusedUnderRule is violated."' \
   'echo "Error: Invariant NotAuditWitnessUncertainSpendNotEntered is violated."' \
+  'echo "Error: Invariant NotAuditWitnessUnlandedSpendRetried is violated."' \
   'echo "Error: Invariant AuditNoUseBeyondUses is violated."' \
   'echo "Error: Invariant AuditUseOnlyExactOperation is violated."' \
   'echo "Error: Invariant AuditUseOnlyBoundRequesterAndWork is violated."' \
@@ -1496,6 +1726,9 @@ printf '%s\n' \
   'echo "Error: Invariant AuditOneGrantPerDecision is violated."' \
   'echo "Error: Invariant AuditSpendAdvancesPublication is violated."' \
   'echo "Error: Invariant AuditSpentSurvivesRestart is violated."' \
+  'echo "Error: Invariant AuditUncertainOwnerUnchanged is violated."' \
+  'echo "Error: Invariant AuditRetryNeedsRecovery is violated."' \
+  'echo "Error: Invariant AuditLandedSpendRetained is violated."' \
   'echo "Error: Invariant unseated_entry_is_not_a_member is violated."' \
   'echo "Error: Invariant retiring_entry_is_a_declared_entry is violated."' \
   'echo "Error: Invariant marked_entry_has_no_spawn_in_flight is violated."' \
@@ -1749,6 +1982,7 @@ printf '%s\n' \
   'echo "Error: Invariant AuditDoorsAtMostOne is violated."' \
   'echo "Error: Invariant AuditDoorsEntryExactlyOne is violated."' \
   'for action in SetOperatorInstructionNewRunning SetOperatorInstructionAdvanceRunning SetOperatorInstructionDuplicateRunning SetOperatorInstructionStaleRunning SetOperatorInstructionConflictRunning RevokeOperatorInstructionUnknownSlotRunning RevokeOperatorInstructionStaleRunning RevokeOperatorInstructionDuplicateRunning RevokeOperatorInstructionConflictRunning RevokeOperatorInstructionAdvanceRunning PrepareMemberInstructionDeliveryNotOwedRunning PrepareMemberInstructionDeliveryDeliverRunning PrepareMemberInstructionDeliveryUnbornRunning PrepareMemberInstructionDeliveryUnboundRunning RecordMemberInstructionTargetNotOwedRunning RecordMemberInstructionTargetStaleSessionRunning RecordMemberInstructionTargetSupersededRunning RecordMemberInstructionTargetCurrentRunning RecordMemberInstructionTargetUnmintedRunning RefuseMemberInstructionTargetNotOwedRunning RefuseMemberInstructionTargetStaleSessionRunning RefuseMemberInstructionTargetSupersededRunning RefuseMemberInstructionTargetBlockedRunning PrepareMemberInstructionDeliveryRetiringRunning RetireRunningReleasingArchiveOnly ResolveMemberInstructionReleaseAuthorizedRunning ResolveMemberInstructionReleaseNotNeededRunning RecordMemberInstructionLineageRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
+  'for action in BindMemberInstructionAttemptRunning BindMemberInstructionAttemptStopped; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
   'echo "<AuditReplay line 1, col 1 to line 1, col 2 of module operator_instruction_delivery_audit>: 1:1"' \
   'echo "<AuditEndLife line 1, col 1 to line 1, col 2 of module operator_instruction_delivery_audit>: 1:1"' \
   'echo "Error: Action property NotAuditWitnessProfileWriteOwesOne is violated."' \
@@ -2043,7 +2277,9 @@ show_tail() { printf '%s\n' "$2" | tail -n 12 | sed "s/^/    $1| /"; }
 # in <name>.captured and <name>.captured-jdk.
 witness_run() {
   local name="$1" options="$2" rc=0
-  PATH="$tlc_env_tmp:$PATH" \
+  # Exercise finite admission under witness-runs. Only the config basename
+  # may select the witness outcome, even when its parent matches witness-*.
+  PATH="$tlc_env_tmp:$PATH" TMPDIR="$witness_runs" \
     TLC_JAVA_OPTIONS_CAPTURE="$witness_runs/$name.captured" \
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$witness_runs/$name.captured-jdk" \
     JAVA_TOOL_OPTIONS="$options" \
@@ -2359,6 +2595,33 @@ census_tmp="$(mktemp -d)"
 find specs -type f -name '*.sh' | LC_ALL=C sort > "$census_tmp/tree-files"
 lane_census_run "$census_tmp/main" "$lane_script" "$census_tmp/tree-files"
 lane_census_findings "$census_tmp/main"
+# The census sees invocations, so separately check that each joint runner
+# in the tree is scheduled. Preflight must also reject an unexecutable
+# runner even when the selected part does not call it.
+joint_failures=""
+while IFS= read -r joint; do
+  case "$joint" in
+    specs/machines/*/*_joint.sh|specs/machines/*/dormant_demand.sh) joint_run="$joint" ;;
+    specs/machines/mob_machine/scheduled_flow_recovery_audit.sh) joint_run="$joint --mutants" ;;
+    *) continue ;;
+  esac
+  runner="$census_tmp/main/src/tree/$joint"
+  chmod -x "$runner"
+  rc=0
+  PATH="$tlc_env_tmp:$PATH" TEST_SRCDIR="$census_tmp/main/src" TEST_WORKSPACE=tree \
+    LANE_CENSUS_ROOT="$census_tmp/main/src/tree" LANE_CENSUS_RECORD=/dev/null \
+    bash "$lane_script" --part audits-bd > "$census_tmp/refusal" 2>&1 || rc=$?
+  chmod +x "$runner"
+  if [ "$rc" != 1 ] || ! grep -Fq "$runner" "$census_tmp/refusal" \
+    || ! grep -Fxq "$joint_run" "$census_tmp/main/shard-runs"; then
+    joint_failures+=" $joint"
+  fi
+done < "$census_tmp/tree-files"
+if [ -z "$joint_failures" ]; then
+  ok "TLC joint audits are registered and refuse non-executable runners"
+else
+  bad "TLC joint audit missing from shards or missing its preflight:$joint_failures"
+fi
 # The shard runs of the lane itself, kept for the exactly-once rows below
 # (the census cases judge other records).
 cp "$census_tmp/main/shard-runs" "$census_tmp/lane-shard-runs"
@@ -2558,8 +2821,8 @@ PATH="$tlc_env_tmp:$PATH" \
   || decision_unknown_part_rc=$?
 if [ "$decision_whole_rc" = 0 ] \
   && [ "$(printf '%s\n' "$decision_whole_runs" | grep -cx 'safety')" -eq 1 ] \
-  && printf '%s\n' "$decision_whole_runs" | pipe_has '^witness ' \
-  && printf '%s\n' "$decision_whole_runs" | pipe_has '^mutant ' \
+  && [ "$(printf '%s\n' "$decision_whole_runs" | grep -c '^witness ')" -eq 28 ] \
+  && [ "$(printf '%s\n' "$decision_whole_runs" | grep -c '^mutant ')" -eq 45 ] \
   && [ -z "$(printf '%s\n' "$decision_shard_runs" | uniq -d)" ] \
   && [ "$decision_shard_runs" = "$decision_whole_runs" ] \
   && [ "$decision_unknown_part_rc" = 2 ]; then
@@ -2567,6 +2830,126 @@ if [ "$decision_whole_rc" = 0 ] \
 else
   bad "TLC lane parts drop or repeat a durable decision run, or the runner accepts an unknown part (whole runner rc=$decision_whole_rc, unknown part rc=$decision_unknown_part_rc; runs only the whole runner has:$(comm -23 <(printf '%s\n' "$decision_whole_runs") <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'); runs only the shards have or repeat:$(comm -13 <(printf '%s\n' "$decision_whole_runs" | sort -u) <(printf '%s\n' "$decision_shard_runs") | tr '\n' ';'))"
   [ "$decision_whole_rc" = 0 ] || show_tail durable-decision-whole "$decision_whole_out"
+fi
+
+# The census counts each joint runner as one invocation. Check the individual
+# cases too, including the invariant that must catch each receipt defect.
+joint_expected="$({
+  echo "1 states generated (tool_grant_joint safety)"
+  for witness in Retry Late Revoked Conflict Other Withheld Expired Renotify; do
+    echo "tool_grant_joint $witness reached Never$witness"
+  done
+  echo "tool_grant_joint idOnly reached ExecutionHasReceipt"
+  echo "tool_grant_joint activeOnly reached ReceiptNeverLost"
+  echo "tool_grant_joint dropPending reached UnreadableKeepsPermit"
+  echo "1 states generated (approval_joint safety)"
+  for witness in Branch Controller Exact Revoked Late Other Legacy Undo; do
+    echo "approval_joint $witness reached Never$witness"
+  done
+  echo "approval_joint skipDebt reached CleanupPrecedesEffects"
+  echo "approval_joint controllerOnly reached ExecutionRequiresChild"
+  echo "approval_joint skipSubject reached ExecutionRequiresChild"
+  echo "approval_joint usableOnly reached IssuedChildSurvives"
+  echo "approval_joint earlySettlement reached SettledAfterUndo"
+  echo "1 states generated (identity_joint safety)"
+  for mark in QueuedRead LateWrite LostQueue Recovered PendingLate OtherDigest OtherDecision Policy Expired Refused Replay RestoredCommit RestoredAbsence LostCommit ReplacementMiss ReplacementHit StaleOperation; do
+    echo "identity_joint reached $mark"
+  done
+  echo "identity_joint cachedClock reached PermitAdmittedInTime"
+  echo "identity_joint snapshot reached WriteKeepsPermit"
+  echo "identity_joint skipConsent reached ExecutionHasExactReceipt"
+  echo "identity_joint skipDigest reached ExecutionHasExactReceipt"
+  for defect in dropPending loseCommit forgetRestored acceptReplacement releaseReplacement relabelOperation; do
+    echo "identity_joint $defect reached PendingKeepsPermit"
+  done
+} | LC_ALL=C sort)"
+joint_runs="$(for shard in $audit_shards; do
+  grep -E '^(1 states generated \()?(tool_grant|approval|identity)_joint ' "$shard_outputs/$shard" || true
+done | LC_ALL=C sort)"
+if [ "$joint_runs" = "$joint_expected" ]; then
+  ok "TLC lane parts: three joint decision safety runs, sixteen witness traces, seventeen reachability marks and eighteen seeded defects checked exactly once"
+else
+  bad "TLC lane parts: unexpected joint decision runs"
+  diff -u <(printf '%s\n' "$joint_expected") <(printf '%s\n' "$joint_runs") || true
+fi
+
+recovery_expected="$({
+  for arm in ObserveExistingScheduledFlowRunning RedriveReplayableScheduledFlowRunning DeferUncertainScheduledFlowRunning; do
+    echo "covered $arm: 1 successor states"
+  done
+  for mutant in observe redrive defer; do
+    echo "rejected mutant-$mutant by AuditRecoveryTable"
+  done
+} | LC_ALL=C sort)"
+recovery_runs="$(grep -E '^covered .*ScheduledFlowRunning:|^rejected .* by AuditRecoveryTable$' "$shard_outputs/audits-e" | LC_ALL=C sort || true)"
+if [ "$recovery_runs" = "$recovery_expected" ]; then
+  ok "TLC audits-e checks each scheduled flow recovery arm and rejects each mutant once"
+else
+  bad "TLC audits-e scheduled flow recovery coverage or mutants changed"
+  diff -u <(printf '%s\n' "$recovery_expected") <(printf '%s\n' "$recovery_runs") || true
+fi
+
+# Each new joint runner belongs to one part. The census checks invocation
+# counts, while these comparisons check the individual TLC cases within it.
+for joint_dir in "$TLC_JOINT_FIXTURES"/*; do
+  joint_model="${joint_dir##*/}"
+  joint_shard="$(cat "$joint_dir/shard")"
+  grep -E "^(1 states generated \\()?$joint_model " "$shard_outputs/$joint_shard" > "$joint_dir/actual" || true
+  if diff -u <(LC_ALL=C sort "$joint_dir/expected") <(LC_ALL=C sort "$joint_dir/actual"); then
+    ok "TLC $joint_shard runs every $joint_model check exactly once"
+  else
+    bad "TLC $joint_shard omits or repeats $joint_model checks"
+  fi
+done
+
+# The dispatch runner shares audits-u with the generated writer fence.
+# Check its per-case output and the shard so moving it cannot silently
+# remove the check from the fence's affected-tests selection.
+dispatch_expected="$({
+  echo "1 states generated (stopped_writer_dispatch safety)"
+  for witness in First Retry Inflight Publish Receipt Missed PreTakeover Extended LiveRetry Fenced Recovery Stale ClosedClock SuspendedHead; do
+    echo "stopped_writer_dispatch $witness reached Never$witness"
+  done
+  for defect in firstLostOnly eagerGrant retryLostOnly publishLostOnly; do
+    echo "stopped_writer_dispatch $defect reached AuthorizedSend"
+  done
+  echo "stopped_writer_dispatch versionOnly reached OnlyLandedAccepted"
+  for defect in disableLive disableStopped disableStale; do
+    echo "stopped_writer_dispatch $defect reached DispatchAnswered"
+  done
+  echo "stopped_writer_dispatch ignoreToken reached StaleTokenDenied"
+  echo "stopped_writer_dispatch ignoreClock reached AuthorizedSend"
+} | LC_ALL=C sort)"
+dispatch_runs="$(grep -E '^(1 states generated \()?stopped_writer_dispatch ' "$shard_outputs/audits-u" | LC_ALL=C sort || true)"
+if [ "$dispatch_runs" = "$dispatch_expected" ]; then
+  ok "TLC audits-u runs the stopped writer safety check, fourteen witnesses and ten seeded defects exactly once"
+else
+  bad "TLC audits-u omits or repeats stopped writer checks"
+  diff -u <(printf '%s\n' "$dispatch_expected") <(printf '%s\n' "$dispatch_runs") || true
+fi
+demand_expected="$({
+  echo "1 states generated (dormant_demand safety)"
+  for witness in Unknown Retry Stopped Lookup Race Lost Recovered Served Retired Discarded OldActor OldAttempt Relisted; do
+    echo "dormant_demand $witness reached Never$witness"
+  done
+  echo "dormant_demand substitute reached DemandRespected"
+  for defect in assumeRunning pathOnly; do
+    echo "dormant_demand $defect reached ReadIsCurrent"
+  done
+  for defect in timeoutBusy ignoreActor ignoreAttempt; do
+    echo "dormant_demand $defect reached PendingHolds"
+  done
+  echo "dormant_demand skipCensus reached ListedBeforeWork"
+  echo "dormant_demand stall reached CanProgress"
+  echo "dormant_demand earlyRetire reached ExitFirst"
+  echo "dormant_demand disableStopped reached AnswersExist"
+} | LC_ALL=C sort)"
+demand_runs="$(grep -E '^(1 states generated \()?dormant_demand ' "$shard_outputs/audits-u" | LC_ALL=C sort || true)"
+if [ "$demand_runs" = "$demand_expected" ]; then
+  ok "TLC audits-u runs dormant demand safety, thirteen witnesses and ten seeded defects exactly once"
+else
+  bad "TLC audits-u omits or repeats dormant demand checks"
+  diff -u <(printf '%s\n' "$demand_expected") <(printf '%s\n' "$demand_runs") || true
 fi
 }
 

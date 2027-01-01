@@ -31,6 +31,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordWakeNeverDeliveredHere`(recipient: WorkWaitWakeRecipient, observed_at_utc_ms: u64)
 - `ObserveEvidenceCount`(evidence_count: u64, at_utc_ms: u64)
 - `ObserveItemClosed`(at_utc_ms: u64)
+- `ClassifyWakeObservation`(evidence: WorkWaitWakeEvidence, fresh: Bool)
+- `ClassifyWakeAge`(deadline_ms: u64, observed_at_utc_ms: u64)
+- `DecideWake`(recipient: WorkWaitWakeRecipient, form: WorkWaitWakeForm, standing: WorkWaitWakeStanding, access: WorkWaitWakeAccess, fresh: Bool, mandate: Bool, aged: Bool)
+- `PermitWaitTimerRetirement`
 
 ## Signals
 
@@ -42,6 +46,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OwnerWakeOwed`(reason: WorkWaitWakeCause)
 - `WakeDeliveryObserved`(verdict: WorkWaitWakeDeliveryVerdict)
 - `WaitEvidenceObserved`(verdict: WorkWaitEvidenceVerdict)
+- `WakeObservationClassified`(report: WorkWaitWakeReport, retry: Bool, carrier_at_age: Bool)
+- `WakeAgeClassified`(reached: Bool)
+- `WakeDecided`(action: WorkWaitWakeAction)
 
 ## Invariants
 - `waiting_has_no_end`
@@ -59,6 +66,190 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `item_closed_is_a_wait_for_evidence_its_items_close_ended`
 
 ## Transitions
+### `PermitWaitTimerRetirementSatisfied`
+- From: `Satisfied`
+- On: `PermitWaitTimerRetirement`()
+- Guards:
+  - `waiter_settled`
+  - `owner_settled`
+- To: `Satisfied`
+
+### `PermitWaitTimerRetirementTimedOut`
+- From: `TimedOut`
+- On: `PermitWaitTimerRetirement`()
+- Guards:
+  - `waiter_settled`
+  - `owner_settled`
+- To: `TimedOut`
+
+### `PermitWaitTimerRetirementItemClosed`
+- From: `ItemClosed`
+- On: `PermitWaitTimerRetirement`()
+- Guards:
+  - `waiter_settled`
+  - `owner_settled`
+- To: `ItemClosed`
+
+### `WakeObservationOwnerMissing`
+- From: `Waiting`
+- On: `ClassifyWakeObservation`(evidence, fresh)
+- Guards:
+  - ``
+- Emits: `WakeObservationClassified`
+- To: `Waiting`
+
+### `WakeObservationHolderRefused`
+- From: `Waiting`
+- On: `ClassifyWakeObservation`(evidence, fresh)
+- Guards:
+  - ``
+- Emits: `WakeObservationClassified`
+- To: `Waiting`
+
+### `WakeObservationCachedForAge`
+- From: `Waiting`
+- On: `ClassifyWakeObservation`(evidence, fresh)
+- Guards:
+  - ``
+- Emits: `WakeObservationClassified`
+- To: `Waiting`
+
+### `WakeObservationSessionRefused`
+- From: `Waiting`
+- On: `ClassifyWakeObservation`(evidence, fresh)
+- Guards:
+  - ``
+- Emits: `WakeObservationClassified`
+- To: `Waiting`
+
+### `WakeObservationRetry`
+- From: `Waiting`
+- On: `ClassifyWakeObservation`(evidence, fresh)
+- Guards:
+  - ``
+- Emits: `WakeObservationClassified`
+- To: `Waiting`
+
+### `WakeObservationKeep`
+- From: `Waiting`
+- On: `ClassifyWakeObservation`(evidence, fresh)
+- Guards:
+  - ``
+- Emits: `WakeObservationClassified`
+- To: `Waiting`
+
+### `WakeAgeReached`
+- From: `Waiting`
+- On: `ClassifyWakeAge`(deadline_ms, observed_at_utc_ms)
+- Guards:
+  - ``
+- Emits: `WakeAgeClassified`
+- To: `Waiting`
+
+### `WakeAgeBefore`
+- From: `Waiting`
+- On: `ClassifyWakeAge`(deadline_ms, observed_at_utc_ms)
+- Guards:
+  - ``
+- Emits: `WakeAgeClassified`
+- To: `Waiting`
+
+### `DecideWakeBlocked`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeRetain`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeRetry`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeUnanswered`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeLookup`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeNameCutoff`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeDenied`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeDeliver`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeReduced`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeReportAbsent`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeReportRefused`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
+### `DecideWakeReportGone`
+- From: `Waiting`
+- On: `DecideWake`(recipient, form, standing, access, fresh, mandate, aged)
+- Guards:
+  - ``
+- Emits: `WakeDecided`
+- To: `Waiting`
+
 ### `Open`
 - From: `Waiting`
 - On: `Open`(deadline_utc_ms, evidence_baseline, over_entries)
@@ -1116,7 +1307,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ## Coverage
 ### Code Anchors
-- `work_wait_lifecycle` (machine `WorkWaitLifecycleMachine`): `crates/meerkat-workgraph/src/wait_machine.rs` — WorkWaitMachine domain-facing lifecycle transition seam over Open, ObserveDeadline, ObserveConditionMet, RecordWakeDelivered, RecordWakeUndeliverable, RecordWakeOwnerNotFound, RecordWakeNeverDeliveredHere, ObserveEvidenceCount, and ObserveItemClosed; effects WaitOpened, WaitDeadlineObserved, WaitConditionObserved, WaiterWakeOwed, OwnerWakeOwed, WakeDeliveryObserved, WaitEvidenceObserved; invariants waiting_has_no_end, ended_wait_records_its_end, timeout_never_precedes_its_deadline, owner_wake_only_at_timeout, delivered_wake_was_owed, undeliverable_wake_was_owed, no_wake_is_both_delivered_and_undeliverable, owner_not_found_wake_was_owed, owner_not_found_wake_has_no_other_end, evidence_baseline_only_on_an_opened_wait, judged_over_entries_only_on_an_opened_wait, close_first_wake_only_ends_a_wait_for_evidence_or_over_entries, item_closed_is_a_wait_for_evidence_its_items_close_ended; the fixed deadline, the evidence baseline of a wait for evidence, whether a wait is judged over its item's entries, the one ending of a wait, the wakes that ending owes, and how each of them ends: delivered, undeliverable, or because its owner was not found until the deadline plus a fixed age had passed
+- `work_wait_lifecycle` (machine `WorkWaitLifecycleMachine`): `crates/meerkat-workgraph/src/wait_machine.rs` — WorkWaitMachine domain-facing lifecycle transition seam over Open, ObserveDeadline, ObserveConditionMet, RecordWakeDelivered, RecordWakeUndeliverable, RecordWakeOwnerNotFound, RecordWakeNeverDeliveredHere, ObserveEvidenceCount, and ObserveItemClosed; effects WaitOpened, WaitDeadlineObserved, WaitConditionObserved, WaiterWakeOwed, OwnerWakeOwed, WakeDeliveryObserved, WaitEvidenceObserved; invariants waiting_has_no_end, ended_wait_records_its_end, timeout_never_precedes_its_deadline, owner_wake_only_at_timeout, delivered_wake_was_owed, undeliverable_wake_was_owed, no_wake_is_both_delivered_and_undeliverable, owner_not_found_wake_was_owed, owner_not_found_wake_has_no_other_end, evidence_baseline_only_on_an_opened_wait, judged_over_entries_only_on_an_opened_wait, close_first_wake_only_ends_a_wait_for_evidence_or_over_entries, item_closed_is_a_wait_for_evidence_its_items_close_ended; the fixed deadline, the evidence baseline of a wait for evidence, whether a wait is judged over its item's entries, the one ending of a wait, the wakes that ending owes, and how each of them ends: delivered, undeliverable, or because its owner was not found until the deadline plus a fixed age had passed. It authorizes timer retirement and decides each wake from the observation, age, recipient and delivery evidence.
 
 ### Scenarios
 - `work_wait_deadline_or_condition` — A wait opened with a fixed deadline ends exactly once, by its condition being met or by a deadline observation at or after the deadline; a wait opened with an evidence baseline is satisfied by the first observed evidence count above that baseline and is ended by the close of its item with a wake cause that says the close came first, a count at or below the baseline changes nothing, and each kind of wait refuses the inputs of the other kind; a wait for evidence that the close of its item ends before its condition is met ends in a phase of its own, ItemClosed, in which every report about its waiter's wake has the arm phase Satisfied has; a wait for a close judged over its item's entries is ended by the close of the item itself as Satisfied with the same close-first cause, and a wait for the close of the item itself refuses that input; the ending owes the waiter one wake and, at a timeout while an owner holds the item, that owner one wake; an early deadline observation and every later observation of either kind change nothing and owe no wake; each owed wake is recorded as delivered once, and a report for a wake that is not owed or already delivered changes nothing; an owed wake whose recipient can never be woken ends as undeliverable once, is never delivered afterwards, and a delivered wake is never labelled undeliverable; an owed wake whose owner no host finds stays owed until an observation at or after the deadline plus seven days, then ends once as owner not found; an owed wake that a host which holds its recipient states it will never deliver stays owed until an observation at or after the deadline plus seven days, then ends once as undeliverable; and a wake that ended one way is never relabelled

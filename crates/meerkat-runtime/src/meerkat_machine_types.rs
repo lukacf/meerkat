@@ -1825,6 +1825,15 @@ meerkat_machine_later_runtime_internal_inputs!(
     InputQueueLifecycle => [
         ClassifyBuildReleaseIngress,
     ],
+    FailureRecoveryLifecycle => [
+        RouteOperatorTailRepair,
+        ClassifyOperatorTailRow,
+        AuthorizeArchiveTailRecovery,
+        AuthorizeStrandedTailRepair,
+    ],
+    RunExecutionLifecycle => [
+        CheckToolGrantRun,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::dsl::{
     GrantAuthorityEffect, GrantAuthorityInput, GrantAuthorityMachineAuthority,
-    GrantAuthorityMachineMutator, GrantPrincipal, GrantRecord,
+    GrantAuthorityMachineMutator, GrantAuthorityMachineTransition, GrantPrincipal, GrantRecord,
 };
 use super::{GrantRefusal, LocalGrantAuthority, LocalGrantConfiguration};
 use crate::clock::LocalAuthorizationClock;
@@ -128,8 +128,8 @@ pub enum GrantStoreError {
 /// The host supplies the store and its location. Implementations must be
 /// local: the owner calls `append` while it holds its publication writer, so a
 /// store must not perform network round trips. Appends happen only for rare
-/// administrative issuance and revocation; resolution and dispatch never touch
-/// the store.
+/// administrative issuance and revocation, and for approval spends at entry.
+/// Resolution alone never touches the store.
 ///
 /// A store grants one exclusive owner lease. A `load` that returns an owner,
 /// or a successful `create`, takes the lease and fixes the expected next
@@ -285,42 +285,50 @@ impl DurableCustody {
         publication: &mut LocalPublicationGuard<'_>,
         guard: &AdmissionGuard,
         input: GrantAuthorityInput,
-    ) -> Result<(), GrantRefusal> {
+    ) -> Result<GrantAuthorityMachineTransition, GrantRefusal> {
         let store = self.leased()?;
         let mut candidate =
             GrantAuthorityMachineAuthority::recover_from_state(owner.state().clone())
                 .map_err(|_| GrantRefusal::Unavailable)?;
         let revision = candidate.state().revision;
         let transition = candidate.apply(input).map_err(|_| GrantRefusal::Denied)?;
-        if candidate.state().revision != revision {
-            let kind = match transition.effects() {
-                [GrantAuthorityEffect::Issued { record }] => GrantOwnerChangeKind::Issued {
-                    record: record.clone(),
-                },
-                [GrantAuthorityEffect::Revoked { grant_id }] => GrantOwnerChangeKind::Revoked {
-                    grant_id: grant_id.clone(),
-                },
-                [GrantAuthorityEffect::UseConsumed { leaf }] => GrantOwnerChangeKind::Consumed {
-                    grant_id: leaf.id.clone(),
-                },
-                _ => return Err(GrantRefusal::Unavailable),
-            };
-            let change = GrantOwnerChange {
-                revision: candidate.state().revision,
-                kind,
-            };
-            match store.append(guard, &change) {
-                Ok(()) => {}
-                Err(GrantStoreError::Refused) => return Err(GrantRefusal::Unavailable),
-                Err(GrantStoreError::AdmissionFence) => return Err(GrantRefusal::AdmissionFence),
-                Err(_) => {
-                    record_uncertain_append(owner, publication);
-                    return Err(GrantRefusal::Unavailable);
-                }
+        let kind = match transition.effects() {
+            // Neither an approver refusal nor a repeated revoke writes the
+            // journal. A spend always requires its own acknowledgement.
+            [GrantAuthorityEffect::UseRefusedApproverNotCurrent { .. }]
+                if candidate.state() == owner.state() =>
+            {
+                return Ok(transition);
+            }
+            [GrantAuthorityEffect::Revoked { .. }] if candidate.state().revision == revision => {
+                return Ok(transition);
+            }
+            [GrantAuthorityEffect::Issued { record }] => GrantOwnerChangeKind::Issued {
+                record: record.clone(),
+            },
+            [GrantAuthorityEffect::Revoked { grant_id }] => GrantOwnerChangeKind::Revoked {
+                grant_id: grant_id.clone(),
+            },
+            [GrantAuthorityEffect::UseConsumed { leaf }] => GrantOwnerChangeKind::Consumed {
+                grant_id: leaf.id.clone(),
+            },
+            _ => return Err(GrantRefusal::Unavailable),
+        };
+        let change = GrantOwnerChange {
+            revision: candidate.state().revision,
+            kind,
+        };
+        match store.append(guard, &change) {
+            Ok(()) => {}
+            Err(GrantStoreError::Refused) => return Err(GrantRefusal::Unavailable),
+            Err(GrantStoreError::AdmissionFence) => return Err(GrantRefusal::AdmissionFence),
+            Err(_) => {
+                record_uncertain_append(owner, publication);
+                return Err(GrantRefusal::Unavailable);
             }
         }
         *owner = candidate;
-        Ok(())
+        Ok(transition)
     }
 }
 

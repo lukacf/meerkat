@@ -100,6 +100,10 @@ use meerkat::{
     WorkSuccessionUseAnswer, WorkSuccessionUseRefusal,
 };
 
+use meerkat_machine_schema::catalog::dsl::work_declared_rows_lifecycle::{
+    WorkDeclaredRowKind, WorkImagePlace, WorkRowChoice, WorkRowObservation, WorkRowRead,
+};
+
 use crate::ids::MobId;
 use crate::work_order_host::{MobWorkOrderHostFacts, MobWorkOrderMemberAnswer};
 
@@ -249,6 +253,21 @@ enum Placed {
     LeftOut(WorkDeclaredLeftOut),
     /// The image is stated and does not name the row.
     Absent,
+}
+
+impl From<WorkRowRead> for MobWorkDeclaredRowStanding {
+    fn from(read: WorkRowRead) -> Self {
+        use MobWorkDeclaredRowNotInForce as Reason;
+        match read {
+            WorkRowRead::Unknown => Self::NotKnown,
+            WorkRowRead::InForce => Self::InForce,
+            WorkRowRead::CandidateLaunch => Self::NotInForce(Reason::CandidateLaunch),
+            WorkRowRead::SeatEnded => Self::NotInForce(Reason::SeatEnded),
+            WorkRowRead::Used => Self::NotInForce(Reason::Used),
+            WorkRowRead::MemberNotSeated => Self::NotInForce(Reason::MemberNotSeated),
+            WorkRowRead::Expired => Self::NotInForce(Reason::Expired),
+        }
+    }
 }
 
 /// The grant the register records for the row of `grant` at `generation`:
@@ -700,50 +719,31 @@ impl MobWorkRegisterHostFacts {
     /// A row whose release is owed has no word of its own: its incarnation
     /// may stand. It reads `SeatEnded` where its seat is known to have
     /// ended (3) and not known otherwise (6, 7).
-    fn standing_of(&self, member: &WorkOrderParty, placed: Placed) -> MobWorkDeclaredRowStanding {
-        use MobWorkDeclaredRowNotInForce as Reason;
-        use MobWorkDeclaredRowStanding as Standing;
-
+    fn standing_of(&self, member: &WorkOrderParty, placed: Placed) -> WorkRowRead {
         let Some((key, seat)) = self.member_party(member) else {
-            return Standing::NotKnown;
+            return WorkRowRead::Unknown;
         };
-        if !self.members.speaks_for_its_composition() {
-            return Standing::NotInForce(Reason::CandidateLaunch);
-        }
+        let speaks = self.members.speaks_for_its_composition();
         let now = self.members.standing(key).seat();
-        let stands = now == Some(seat);
-        let end = if stands {
-            WorkSeatEndFact::Stands
-        } else {
-            self.members.seat_end_of(key, seat)
-        };
-        let another_incarnation =
-            now.is_some_and(|now| now.mob_incarnation != seat.mob_incarnation);
-        if matches!(end, WorkSeatEndFact::Ended) || another_incarnation {
-            return Standing::NotInForce(Reason::SeatEnded);
+        // The positive seat answer already observes that generation. Do
+        // not combine it with a second, later observation of its end.
+        let end = (now != Some(seat)).then(|| self.members.seat_end_of(key, seat));
+        WorkRowObservation {
+            speaks,
+            seated: now.is_some(),
+            same_seat: now == Some(seat),
+            other_incarnation: now.is_some_and(|now| now.mob_incarnation != seat.mob_incarnation),
+            ended: end == Some(WorkSeatEndFact::Ended),
+            end_unknown: end == Some(WorkSeatEndFact::NotKnown),
+            place: match placed {
+                Placed::NoImage => WorkImagePlace::NoImage,
+                Placed::InImage => WorkImagePlace::Present,
+                Placed::Absent => WorkImagePlace::Absent,
+                Placed::LeftOut(WorkDeclaredLeftOut::Used) => WorkImagePlace::Used,
+                Placed::LeftOut(_) => WorkImagePlace::Omitted,
+            },
         }
-        match placed {
-            Placed::NoImage => return Standing::NotKnown,
-            Placed::LeftOut(WorkDeclaredLeftOut::Used) => {
-                return Standing::NotInForce(Reason::Used);
-            }
-            Placed::InImage | Placed::LeftOut(_) | Placed::Absent => {}
-        }
-        if stands {
-            return if placed == Placed::InImage {
-                Standing::InForce
-            } else {
-                Standing::NotKnown
-            };
-        }
-        if matches!(end, WorkSeatEndFact::NotKnown) || matches!(placed, Placed::LeftOut(_)) {
-            return Standing::NotKnown;
-        }
-        if now.is_none() {
-            Standing::NotInForce(Reason::MemberNotSeated)
-        } else {
-            Standing::NotKnown
-        }
+        .read()
     }
 
     /// How `row` stands in this load of the mob. This is the one reading
@@ -771,6 +771,7 @@ impl MobWorkRegisterHostFacts {
             WorkDeclaredContent::Grant(grant) => self.grant_standing(&table, grant, placed),
             _ => self.standing_of(row.content.member(), placed),
         }
+        .into()
     }
 
     /// Use the same seat, grant and deadline checks for reads, answers and
@@ -781,27 +782,18 @@ impl MobWorkRegisterHostFacts {
         table: &Table,
         grant: &WorkDeclaredGrant,
         placed: Placed,
-    ) -> MobWorkDeclaredRowStanding {
-        use MobWorkDeclaredRowStanding as Standing;
+    ) -> WorkRowRead {
         let seat = self.standing_of(grant.holder(), placed);
-        if seat != Standing::InForce {
-            return seat;
-        }
-        if table.named().is_some_and(|mut rows| {
+        let conflict = table.named().is_some_and(|mut rows| {
             rows.any(|(row, _)| {
-            matches!(&row.content, WorkDeclaredContent::Grant(other) if grant.conflicts_with(other))
-        })
-        }) {
-            return Standing::NotKnown;
-        }
-        if grant
+                matches!(&row.content, WorkDeclaredContent::Grant(other) if grant.conflicts_with(other))
+            })
+        });
+        let deadline_reached = grant
             .terms()
             .and_then(meerkat::WorkDecisionTerms::deadline)
-            .is_some_and(|end| chrono::Utc::now() >= end)
-        {
-            return Standing::NotInForce(MobWorkDeclaredRowNotInForce::Expired);
-        }
-        Standing::InForce
+            .is_some_and(|end| chrono::Utc::now() >= end);
+        seat.grant(conflict, deadline_reached)
     }
 
     /// The grant that answers the question, by the one standing: the
@@ -817,21 +809,25 @@ impl MobWorkRegisterHostFacts {
         scope: &WorkDecisionScope,
     ) -> Held<WorkDecisionGrant> {
         let Some(grants) = table.grants_for(party, work, scope) else {
-            return match self.standing_of(party, Placed::NoImage) {
+            return match MobWorkDeclaredRowStanding::from(self.standing_of(party, Placed::NoImage))
+            {
                 MobWorkDeclaredRowStanding::NotInForce(_) => Held::No,
                 _ => Held::NotKnown,
             };
         };
         for (grant, generation, placed) in grants {
-            match self.grant_standing(table, grant, placed) {
-                MobWorkDeclaredRowStanding::InForce => {
+            let read = self.grant_standing(table, grant, placed);
+            match read.choice(WorkDeclaredRowKind::Grant, false) {
+                WorkRowChoice::Select => {
                     return match answered_grant(grant, generation) {
                         Some(grant) => Held::Yes(grant),
                         None => Held::NotKnown,
                     };
                 }
-                MobWorkDeclaredRowStanding::NotKnown => return Held::NotKnown,
-                MobWorkDeclaredRowStanding::NotInForce(_) => {}
+                WorkRowChoice::Skip => {}
+                WorkRowChoice::StopUnknown
+                | WorkRowChoice::RememberUnknown
+                | WorkRowChoice::RememberUsed => return Held::NotKnown,
             }
         }
         Held::No
@@ -851,24 +847,22 @@ impl MobWorkRegisterHostFacts {
         later: &WorkOrderParty,
     ) -> SuccessionStanding {
         let Some(successions) = table.successions_of(work, earlier, later) else {
-            return match self.standing_of(later, Placed::NoImage) {
+            return match MobWorkDeclaredRowStanding::from(self.standing_of(later, Placed::NoImage))
+            {
                 MobWorkDeclaredRowStanding::NotInForce(_) => SuccessionStanding::No,
                 _ => SuccessionStanding::NotKnown,
             };
         };
         let mut answer = SuccessionStanding::No;
         for (generation, placed) in successions {
-            match self.standing_of(later, placed) {
-                MobWorkDeclaredRowStanding::InForce => {
-                    return SuccessionStanding::InForce(generation);
-                }
-                MobWorkDeclaredRowStanding::NotKnown => answer = SuccessionStanding::NotKnown,
-                MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::Used) => {
-                    if !matches!(answer, SuccessionStanding::NotKnown) {
-                        answer = SuccessionStanding::Used(generation);
-                    }
-                }
-                MobWorkDeclaredRowStanding::NotInForce(_) => {}
+            let read = self.standing_of(later, placed);
+            let unknown = matches!(answer, SuccessionStanding::NotKnown);
+            match read.choice(WorkDeclaredRowKind::Succession, unknown) {
+                WorkRowChoice::Select => return SuccessionStanding::InForce(generation),
+                WorkRowChoice::StopUnknown => return SuccessionStanding::NotKnown,
+                WorkRowChoice::RememberUnknown => answer = SuccessionStanding::NotKnown,
+                WorkRowChoice::RememberUsed => answer = SuccessionStanding::Used(generation),
+                WorkRowChoice::Skip => {}
             }
         }
         answer
@@ -916,10 +910,12 @@ impl MobWorkRegisterHostFacts {
         };
         let table = self.records.read();
         let Some(mut named) = table.named() else {
-            return Err(match self.standing_of(later, Placed::NoImage) {
-                Standing::NotInForce(_) => Answer::Refused(Refusal::NoSuchRow),
-                _ => Answer::NotKnown,
-            });
+            return Err(
+                match MobWorkDeclaredRowStanding::from(self.standing_of(later, Placed::NoImage)) {
+                    Standing::NotInForce(_) => Answer::Refused(Refusal::NoSuchRow),
+                    _ => Answer::NotKnown,
+                },
+            );
         };
         let asked = named.find(|(row, _)| {
             row.generation == generation
@@ -934,7 +930,7 @@ impl MobWorkRegisterHostFacts {
         let Some((row, placed)) = asked else {
             return Err(Answer::Refused(Refusal::NoSuchRow));
         };
-        match self.standing_of(later, placed) {
+        match Standing::from(self.standing_of(later, placed)) {
             Standing::InForce => {}
             Standing::NotKnown => return Err(Answer::NotKnown),
             Standing::NotInForce(Reason::Used) => {
@@ -961,7 +957,7 @@ impl MobWorkRegisterHostFacts {
         let table = self.records.read();
         matches!(
             self.succession_standing(&table, work, earlier, later),
-            SuccessionStanding::Used(used) if used == generation
+            SuccessionStanding::Used(used) if WorkRowRead::Used.confirms_use(used, generation)
         )
     }
 }
@@ -1201,7 +1197,8 @@ impl WorkRegisterHostFacts for MobWorkRegisterHostFacts {
                         return WorkOrderHoldAnswer::NotCurrent;
                     };
                     match self.succession_standing(&table, work, earlier, later) {
-                        SuccessionStanding::Used(current) if current == *generation => {}
+                        SuccessionStanding::Used(current)
+                            if WorkRowRead::Used.confirms_use(current, *generation) => {}
                         SuccessionStanding::NotKnown => return WorkOrderHoldAnswer::CouldNotHold,
                         _ => return WorkOrderHoldAnswer::NotCurrent,
                     }

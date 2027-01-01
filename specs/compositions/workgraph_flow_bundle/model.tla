@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated composition model for workgraph_flow_bundle.
 
-CONSTANTS BooleanValues, NatValues, StringValues, WorkExecutionEvidenceKindValues
+CONSTANTS BooleanValues, NatValues, StringValues, WorkExecutionDeliveryActionValues, WorkExecutionDeliveryValues, WorkExecutionEvidenceKindValues, WorkExecutionRunValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -164,6 +164,8 @@ WitnessInit_workgraph_flow_launch_quarantine ==
     /\ observed_inputs = {[machine |-> "work_execution", variant |-> "Bind", payload |-> [binding_id |-> "binding_1", run_id |-> "run_1"], source_kind |-> "entry", source_route |-> "witness:workgraph_flow_launch_quarantine:1", source_machine |-> "external_entry", source_effect |-> "Bind", effect_id |-> 0]}
     /\ witness_current_script_input = [machine |-> "work_execution", variant |-> "Bind", payload |-> [binding_id |-> "binding_1", run_id |-> "run_1"], source_kind |-> "entry", source_route |-> "witness:workgraph_flow_launch_quarantine:1", source_machine |-> "external_entry", source_effect |-> "Bind", effect_id |-> 0]
     /\ witness_remaining_script_inputs = <<>>
+
+work_execution__delivery_action(launch_requested, delivery, observed_run, realizing_run_id, selected_run_id, after_repair) == (IF (delivery = "Failed") THEN "ReportFailure" ELSE (IF (observed_run = "Absent") THEN (IF (IF ~(launch_requested) THEN TRUE ELSE (IF after_repair THEN TRUE ELSE (delivery = "Begun"))) THEN "Await" ELSE (IF (delivery = "Absent") THEN "Begin" ELSE (IF (delivery = "Completed") THEN "ReportMissingRun" ELSE "Quarantine"))) ELSE (IF (delivery = "Absent") THEN "RejectUntrackedRun" ELSE (IF (delivery = "Completed") THEN "Admit" ELSE (IF ((delivery = "Begun") /\ ~(after_repair)) THEN "Repair" ELSE (IF ((delivery = "Realizing") /\ ~(after_repair) /\ (realizing_run_id = selected_run_id) /\ (observed_run = "Started")) THEN "CompleteRealization" ELSE "Quarantine"))))))
 
 work_execution_BindExecution(arg_binding_id, arg_run_id) ==
     /\ \E packet \in SeqElements(pending_inputs) :
@@ -798,6 +800,314 @@ work_execution_RecordWorkClosureRefusal(arg_detail) ==
        /\ model_step_count' = model_step_count + 1
 
 
+work_execution_ClassifyRequestedDeliveryLaunchRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "LaunchRequested"
+       /\ work_execution_phase' = "LaunchRequested"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(TRUE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyRequestedDeliveryLaunchRequested"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyRequestedDeliveryLaunchRequested", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "LaunchRequested"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryLaunchUncertain(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "LaunchUncertain"
+       /\ work_execution_phase' = "LaunchUncertain"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryLaunchUncertain"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryLaunchUncertain", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "LaunchUncertain"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryLaunchQuarantined(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "LaunchQuarantined"
+       /\ work_execution_phase' = "LaunchQuarantined"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryLaunchQuarantined"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryLaunchQuarantined", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "LaunchQuarantined"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryRunning(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "Running"
+       /\ work_execution_phase' = "Running"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryRunning", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "EvidenceProjectionRequested"
+       /\ work_execution_phase' = "EvidenceProjectionRequested"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryEvidenceProjectionRequested"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryEvidenceProjectionRequested", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "EvidenceProjectionRequested"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "FailureEvidenceProjectionRequested"
+       /\ work_execution_phase' = "FailureEvidenceProjectionRequested"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "FailureEvidenceProjectionRequested"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "CancellationEvidenceProjectionRequested"
+       /\ work_execution_phase' = "CancellationEvidenceProjectionRequested"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "CancellationEvidenceProjectionRequested"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "LaunchFailureEvidenceProjectionRequested"
+       /\ work_execution_phase' = "LaunchFailureEvidenceProjectionRequested"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "LaunchFailureEvidenceProjectionRequested"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryWorkClosureRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "WorkClosureRequested"
+       /\ work_execution_phase' = "WorkClosureRequested"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryWorkClosureRequested"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryWorkClosureRequested", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "WorkClosureRequested"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryFlowFailed(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "FlowFailed"
+       /\ work_execution_phase' = "FlowFailed"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryFlowFailed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryFlowFailed", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "FlowFailed"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryFlowCanceled(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "FlowCanceled"
+       /\ work_execution_phase' = "FlowCanceled"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryFlowCanceled"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryFlowCanceled", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "FlowCanceled"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryEvidenceProjected(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "EvidenceProjected"
+       /\ work_execution_phase' = "EvidenceProjected"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryEvidenceProjected"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryEvidenceProjected", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "EvidenceProjected"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryWorkClosed(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "WorkClosed"
+       /\ work_execution_phase' = "WorkClosed"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryWorkClosed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryWorkClosed", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "WorkClosed"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
+work_execution_ClassifyOutstandingDeliveryLaunchFailed(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "work_execution"
+       /\ packet.variant = "ClassifyDelivery"
+       /\ packet.payload.delivery = arg_delivery
+       /\ packet.payload.observed_run = arg_observed_run
+       /\ packet.payload.realizing_run_id = arg_realizing_run_id
+       /\ packet.payload.after_repair = arg_after_repair
+       /\ ~HigherPriorityReady("work_execution_authority")
+       /\ work_execution_phase = "LaunchFailed"
+       /\ work_execution_phase' = "LaunchFailed"
+       /\ UnchangedFrame_d029cf0d3e83cf55
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "work_execution", variant |-> "DeliveryClassified", payload |-> [action |-> work_execution__delivery_action(FALSE, packet.payload.delivery, packet.payload.observed_run, packet.payload.realizing_run_id, work_execution_run_id, packet.payload.after_repair)], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyOutstandingDeliveryLaunchFailed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "work_execution", transition |-> "ClassifyOutstandingDeliveryLaunchFailed", actor |-> "work_execution_authority", step |-> (model_step_count + 1), from_phase |-> work_execution_phase, to_phase |-> "LaunchFailed"]}
+       /\ UnchangedFrame_7ca0a3794d2bfdc6
+       /\ model_step_count' = model_step_count + 1
+
+
 work_execution_ClassifyRetryEligibilityTerminalFlowFailed ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "work_execution"
@@ -1071,6 +1381,8 @@ work_execution_ClassifyRetryEligibilityLiveWorkClosureRequested ==
 work_execution_identified_after_bind == (IF (work_execution_phase = "Absent") THEN TRUE ELSE ((work_execution_binding_id # "") /\ (work_execution_run_id # "")))
 work_execution_evidence_projection_is_typed == (IF ((work_execution_phase # "EvidenceProjectionRequested") /\ (work_execution_phase # "FailureEvidenceProjectionRequested") /\ (work_execution_phase # "CancellationEvidenceProjectionRequested") /\ (work_execution_phase # "LaunchFailureEvidenceProjectionRequested")) THEN TRUE ELSE (work_execution_evidence_kind # None))
 
+work_execution__entry_packet__delivery_action(launch_requested, delivery, observed_run, realizing_run_id, selected_run_id, after_repair) == (IF (delivery = "Failed") THEN "ReportFailure" ELSE (IF (observed_run = "Absent") THEN (IF (IF ~(launch_requested) THEN TRUE ELSE (IF after_repair THEN TRUE ELSE (delivery = "Begun"))) THEN "Await" ELSE (IF (delivery = "Absent") THEN "Begin" ELSE (IF (delivery = "Completed") THEN "ReportMissingRun" ELSE "Quarantine"))) ELSE (IF (delivery = "Absent") THEN "RejectUntrackedRun" ELSE (IF (delivery = "Completed") THEN "Admit" ELSE (IF ((delivery = "Begun") /\ ~(after_repair)) THEN "Repair" ELSE (IF ((delivery = "Realizing") /\ ~(after_repair) /\ (realizing_run_id = selected_run_id) /\ (observed_run = "Started")) THEN "CompleteRealization" ELSE "Quarantine"))))))
+
 EntryPacketAdmissible_work_execution(packet) ==
     \/ /\ (packet.variant = "Bind") /\ (work_execution_phase = "Absent") /\ (((packet.payload.binding_id # "") /\ (packet.payload.run_id # "")))
     \/ /\ (packet.variant = "Recover") /\ (work_execution_phase = "LaunchRequested")
@@ -1103,6 +1415,20 @@ EntryPacketAdmissible_work_execution(packet) ==
     \/ /\ (packet.variant = "ConfirmFlowCancellationEvidenceProjected") /\ (work_execution_phase = "CancellationEvidenceProjectionRequested")
     \/ /\ (packet.variant = "ConfirmWorkClosed") /\ (work_execution_phase = "WorkClosureRequested")
     \/ /\ (packet.variant = "RefuseWorkClosure") /\ (work_execution_phase = "WorkClosureRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "LaunchRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "LaunchUncertain")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "LaunchQuarantined")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "Running")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "EvidenceProjectionRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "FailureEvidenceProjectionRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "CancellationEvidenceProjectionRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "LaunchFailureEvidenceProjectionRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "WorkClosureRequested")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "FlowFailed")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "FlowCanceled")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "EvidenceProjected")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "WorkClosed")
+    \/ /\ (packet.variant = "ClassifyDelivery") /\ (work_execution_phase = "LaunchFailed")
     \/ /\ (packet.variant = "ClassifyRetryEligibility") /\ (work_execution_phase = "FlowFailed")
     \/ /\ (packet.variant = "ClassifyRetryEligibility") /\ (work_execution_phase = "FlowCanceled")
     \/ /\ (packet.variant = "ClassifyRetryEligibility") /\ (work_execution_phase = "EvidenceProjected")
@@ -1517,6 +1843,20 @@ CoreNext ==
     \/ work_execution_CommitFlowCancellationEvidenceProjection
     \/ work_execution_CommitWorkClosure
     \/ \E arg_detail \in StringValues : work_execution_RecordWorkClosureRefusal(arg_detail)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyRequestedDeliveryLaunchRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryLaunchUncertain(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryLaunchQuarantined(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryRunning(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryWorkClosureRequested(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryFlowFailed(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryFlowCanceled(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryEvidenceProjected(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryWorkClosed(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
+    \/ \E arg_delivery \in WorkExecutionDeliveryValues : \E arg_observed_run \in WorkExecutionRunValues : \E arg_realizing_run_id \in StringValues : \E arg_after_repair \in BOOLEAN : work_execution_ClassifyOutstandingDeliveryLaunchFailed(arg_delivery, arg_observed_run, arg_realizing_run_id, arg_after_repair)
     \/ work_execution_ClassifyRetryEligibilityTerminalFlowFailed
     \/ work_execution_ClassifyRetryEligibilityTerminalFlowCanceled
     \/ work_execution_ClassifyRetryEligibilityTerminalEvidenceProjected

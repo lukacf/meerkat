@@ -35,6 +35,264 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Session repair.** `rkat session resolve-held-tail` now requires a
+  reviewed token after `--apply`. In `meerkat-runtime`, pass `None` or
+  `Some(token)` as the third argument of `resolve_held_durable_tail`
+  instead of a boolean. `HeldTailRepair.plan_token` carries the token.
+  `recover_durable_tail_for_session_archive` now takes a single-use
+  `&MachineSessionArchiveScope` in place of the store. Obtain it through
+  `MeerkatMachine::prepare_session_archive_scope_before`.
+- **Decision recovery.** `DurableDecisionService::release_after_restart`
+  and `DurableDecisionService::close_refused_after_restart` require
+  `&DecisionOperationId` and `&Sha256Digest` after `&DecisionId` and
+  before any refusal reference. Handle `DecisionExecution::Indeterminate`.
+  **Behavior:** a permit awaiting settlement prevents a second execution
+  even after its deadline. Only certify release once a commit is impossible.
+- **Approval branches.** Replace `ApprovalBranchRequest.decision` with
+  `ApprovalBranchRequest.key`. Use `ApprovalBranchKey::of` on the stored
+  decision. `ApprovalBranchHost::seat`, `ApprovalBranchHost::admit`,
+  `ApprovalBranchHost::retire` and `branch_controller_grant_id` take
+  `&ApprovalBranchKey`. `ApprovalBranchHost::open_branches` returns keys.
+  Implement `ApprovalBranchHost::admission` to recover an existing admission
+  and its completion observer. Only proven absence permits a new admission.
+  Include `GrantChildRequest.controller_lineage` in new requests.
+- **Grants.** `LocalGrantAuthority::issue_approval_child` adds a final
+  `deadline_at_ms: u64` (exclusive). Supply `GrantApproval.consent_digest`.
+  Handle `ApprovalChildRefusal::MissingConsentDigest` and
+  `ApprovalChildRefusal::DeadlineReached`. `StoredToolGrant` adds a private
+  `approval_request_digest` field, so external struct literals no longer
+  compile. Pass `&StoredDecision` instead of `&DecisionId` to
+  `ToolGrantService::issued_for`.
+  `ToolGrantServiceError::ApprovalBinding` means issuance remains uncertain.
+  **Behavior change.** Connect cannot use an active approval grant without
+  the original request digest to attach a tool or confirm reapproval.
+- **Tool dispatch.** Implement the required async
+  `SessionToolGrants::admit_dispatch` taking `ToolGrantDispatch<'_>` and
+  returning `Result<(), ToolGrantDispatchRefusal>`. Check every target
+  against the same grants, run and instant. `SessionToolGrants::admit_call`
+  now defaults to a single-call dispatch.
+- **Job delivery.** `JobOutboxEntry.targets`,
+  `JobTerminalDeliveryPayload.targets` and `JobNotificationDeliveryPayload.targets`
+  now take `meerkat_jobs::JobDeliveryTargets`. Wrap existing vectors in
+  `JobDeliveryTargets::Subscriptions`. **Behavior:** member delivery can
+  remain held if the original session is unknown or has changed. Handle
+  `MemberNotServed`, `MemberSessionUnknown` and `MemberRepointed` in
+  `BlockedDeliveryReason` and `JobOutboxProjectionError`.
+- **Schedule adapters.** **Behavior change.** Claim the occurrence and
+  enter `Dispatching` before calling
+  `ScheduleService::bind_materialized_session_for_occurrence` or
+  `ScheduleService::record_dispatch_materialization`. An unclaimed or
+  planned occurrence returns `ScheduleDomainError::DeliveryRepairDeferred`,
+  even when recording the same session again. Stop before submitting work
+  if the dispatch loses its claim.
+- **Schedules and councils.** Handle `OccurrenceLifecycleEffect::ResidentSessionResolved`,
+  `OccurrenceLifecycleEffect::DeferredRedriveClassified`,
+  `OccurrenceLifecycleError::InvalidDeferredRedriveClassification` and
+  `OccurrenceLifecycleError::MissingResidentSession`. Include
+  `TemporaryCouncilParticipantCustody.host_retirement_scope` and
+  `TemporaryCouncilParticipantCustody.host_release` in literals. Start new
+  slots with both fields set to `None`.
+- **Direct machine consumers.** Update exhaustive input, effect, signal and
+  transition matches. `AuthorizeOperatorDurableTailRepair` adds `plan_token`
+  and `reviewed_plan_token`. Durable decision `Input` replaces
+  `ReleaseExecution`, `RecordExecuted` and `CloseRefused` with
+  `ObserveExecution` and adds `PlanExecutor`. Council `Input` replaces
+  `RecordCleanupSettled` and `RecordCleanupDebt` with `RecordCleanup`.
+  Occurrence `ResolveTargetProbe` adds `resident_identity`. Occurrence
+  `State` and the schema type `OccurrenceLifecycleMachineState` add
+  `resident_session_id` and `resident_binding_open`. Mob `State` and the
+  schema type `MobMachineState` add `member_instruction_attempts` and
+  `member_instruction_prepared_generations`. In the generated `inputs`
+  modules, replace the `ReleaseExecution`, `RecordExecuted` and
+  `CloseRefused` structs with `ObserveExecution`, and `RecordCleanupSettled`
+  and `RecordCleanupDebt` with `RecordCleanup`. Migrate any private snapshots
+  of raw machine state before restoring them.
+- **Mob hosts and waits.** Handle `MobMachineCatalogInput::ClassifyScheduledFlowRecovery`.
+  Check `WorkWaitOwedWake.item_access` before presenting the wake.
+  `WorkWaitItemAccess::Withheld` limits what you can report and
+  `WorkWaitItemAccess::Unavailable` keeps the wake owed.
+- **Machine enum changes for Rust integrators.** The following lists cover
+  schema enums, their variant tags and the corresponding generated kernels.
+  Each input, effect or signal change also applies to the matching kernel
+  `Input`, `Effect` or `Signal` and its `InputKind`, `EffectKind` or
+  `SignalKind`. Rebuild ordinal lookups where positions change. The
+  `meerkat` list also applies to `meerkat_typed`.
+  - `durable_decision`
+    - `DurableDecisionInput` and `DurableDecisionInputVariant` add `PlanExecutor`,
+      `ObserveExecution`.
+    - `DurableDecisionInput` and `DurableDecisionInputVariant` remove `ReleaseExecution`,
+      `RecordExecuted`, `CloseRefused`.
+    - `DurableDecisionEffect` and `DurableDecisionEffectVariant` add `InspectReceipt`,
+      `SeekAuthorization`, `DeliverNotice`, `ExecutorIdle`, `ReceiptPending`.
+    - `TransitionId` adds `PlanInspectReceipt`, `PlanSeekAuthorization`,
+      `PlanDeliverNoticeRejected`, `PlanDeliverNoticeExpired`, `PlanDeliverNoticeWithdrawn`,
+      `PlanDeliverNoticeExecuted`, `PlanDeliverNoticeExecutionRefused`, `PlanIdleOpen`,
+      `PlanIdleRejected`, `PlanIdleExpired`, `PlanIdleWithdrawn`, `PlanIdleExecuted`,
+      `PlanIdleExecutionRefused`, `AwaitExecutionReceipt`,
+      `ObservationRefusedNotAuthorized`, `ObservationRefusedNotApprovedOpen`,
+      `ObservationRefusedNotApprovedRejected`, `ObservationRefusedNotApprovedExpired`,
+      `ObservationRefusedNotApprovedWithdrawn`, `ObservationRefusedNotApprovedExecuted`,
+      `ObservationRefusedNotApprovedExecutionRefused`, `ExecutionObservationMismatch`.
+    - Ordinal changes affect `DurableDecisionInput::*`, `DurableDecisionInputVariant::*`,
+      `Input::*`, `InputKind::*`, `DurableDecisionEffect::*`,
+      `DurableDecisionEffectVariant::*`, `Effect::*`, `EffectKind::*`, `TransitionId::*`.
+  - `grant_authority`
+    - `GrantAuthorityEffect` and `GrantAuthorityEffectVariant` add
+      `UseRefusedApproverNotCurrent`.
+  - `host_store_writer_fence`
+    - `HostStoreWriterFenceInput` and `HostStoreWriterFenceInputVariant` add
+      `DispatchBatch`.
+    - `HostStoreWriterFenceEffect` and `HostStoreWriterFenceEffectVariant` add
+      `BatchDispatchGranted`, `BatchDispatchRefused`.
+    - `TransitionId` adds `DispatchBatchLive`, `DispatchBatchStale`,
+      `DispatchBatchNotLiveUnopened`, `DispatchBatchNotLiveStopped`,
+      `DispatchBatchNotLiveAcquiring`, `DispatchBatchNotLiveProving`,
+      `DispatchBatchNotLiveResuming`, `DispatchBatchNotLiveWaitingOut`,
+      `DispatchBatchNotLiveLost`.
+    - Ordinal changes affect `TransitionId::*`.
+  - `meerkat`
+    - `MeerkatMachineInput` and `MeerkatMachineInputVariant` add `RouteOperatorTailRepair`,
+      `ClassifyOperatorTailRow`, `AuthorizeArchiveTailRecovery`,
+      `AuthorizeStrandedTailRepair`, `CheckToolGrantRun`.
+    - `MeerkatMachineEffect` and `MeerkatMachineEffectVariant` add `OperatorTailPreview`,
+      `OperatorTailRouted`, `SessionArchiveTailCommitAuthorized`,
+      `OperatorTailRowClassified`.
+    - `TransitionId` adds `RouteOperatorTailRepairIdle`, `ClassifyOperatorTailRowIdle`,
+      `AuthorizeStrandedTailRepairPreviewIdle`,
+      `AuthorizeOperatorDurableTailRepairPreviewIdle`,
+      `AuthorizeOperatorDurableTailRepairPreviewRetired`,
+      `AuthorizeStrandedTailRepairHoldIdle`, `AuthorizeStrandedTailRepairRefuseIdle`,
+      `AuthorizeStrandedTailRepairIdle`, `AuthorizeArchiveTailRecoveryRefuseIdle`,
+      `AuthorizeArchiveTailRecoveryHoldIdle`, `AuthorizeArchiveTailRecoveryCommitIdle`,
+      `CheckToolGrantRun`.
+  - `mob`
+    - `MobMachineInput` and `MobMachineInputVariant` add `ClassifyScheduledFlowRecovery`.
+    - `MobMachineSignal` and `MobMachineSignalVariant` add `BindMemberInstructionAttempt`,
+      `AuthorizeMemberInstructionFeedback`.
+    - `MobMachineEffect` and `MobMachineEffectVariant` add `ObserveScheduledFlow`,
+      `RedriveScheduledFlow`, `DeferScheduledFlow`, `MemberInstructionFeedbackAuthorized`.
+    - `TransitionId` adds `ObserveExistingScheduledFlowRunning`,
+      `RedriveReplayableScheduledFlowRunning`, `DeferUncertainScheduledFlowRunning`,
+      `BindMemberInstructionAttemptRunning`, `BindMemberInstructionAttemptStopped`,
+      `AuthorizeMemberInstructionFeedbackCurrentRunning`,
+      `AuthorizeMemberInstructionFeedbackCurrentStopped`,
+      `AuthorizeMemberInstructionFeedbackCurrentCompleted`,
+      `AuthorizeMemberInstructionFeedbackCurrentDestroyed`,
+      `AuthorizeMemberInstructionFeedbackStaleRunning`,
+      `AuthorizeMemberInstructionFeedbackStaleStopped`,
+      `AuthorizeMemberInstructionFeedbackStaleCompleted`,
+      `AuthorizeMemberInstructionFeedbackStaleDestroyed`.
+    - Ordinal changes affect `MobMachineInput::*`, `MobMachineInputVariant::*`, `Input::*`,
+      `InputKind::*`, `MobMachineSignal::*`, `MobMachineSignalVariant::*`, `Signal::*`,
+      `SignalKind::*`, `MobMachineEffect::*`, `MobMachineEffectVariant::*`, `Effect::*`,
+      `EffectKind::*`, `TransitionId::*`.
+  - `occurrence_lifecycle`
+    - `OccurrenceLifecycleInput` and `OccurrenceLifecycleInputVariant` add
+      `ClassifyDeferredRedrive`, `ResolveResidentSession`.
+    - `OccurrenceLifecycleEffect` and `OccurrenceLifecycleEffectVariant` add
+      `DeferredRedriveClassified`, `ResidentSessionResolved`.
+    - `TransitionId` adds `DispatchAcceptedAfterSupersession`,
+      `TargetProbeMissingBoundResident`, `UnprovenLateNotAdmittedAfterSupersession`,
+      `BindResidentSession`, `ResolveBoundResidentSession`, `DeferredRedriveAllowed`,
+      `DeferredRedriveStopped`.
+    - Ordinal changes affect `TransitionId::*`.
+  - `runtime_delivery`
+    - `RuntimeDeliveryInput` and `RuntimeDeliveryInputVariant` add `CheckDeliveryAddress`,
+      `CheckDeliveryRecipientRoute`.
+    - `RuntimeDeliveryEffect` and `RuntimeDeliveryEffectVariant` add `DeliveryAddressReady`,
+      `DeliveryAddressHeld`, `DeliveryRecipientRouteAdmitted`,
+      `DeliveryRecipientSessionUnknown`, `DeliveryRecipientRepointed`.
+    - `TransitionId` adds `PrepareDeliveryAddress`, `HoldDeliveryAddress`,
+      `AdmitDeliveryRecipientRoute`, `HoldLegacyDeliveryRecipient`,
+      `HoldRepointedDeliveryRecipient`.
+    - Ordinal changes affect `RuntimeDeliveryInput::*`, `RuntimeDeliveryInputVariant::*`,
+      `Input::*`, `InputKind::*`, `RuntimeDeliveryEffect::*`,
+      `RuntimeDeliveryEffectVariant::*`, `Effect::*`, `EffectKind::*`, `TransitionId::*`.
+  - `schedule_lifecycle`
+    - `ScheduleLifecycleInput` and `ScheduleLifecycleInputVariant` add
+      `PermitWaitTimerRetirement`.
+    - `TransitionId` adds `PermitWaitTimerRetirementActive`,
+      `PermitWaitTimerRetirementPaused`.
+    - Ordinal changes affect `TransitionId::*`.
+  - `temporary_council_lifecycle`
+    - `TemporaryCouncilLifecycleInput` and `TemporaryCouncilLifecycleInputVariant` add
+      `RecordCleanup`, `ClassifyCleanupTarget`.
+    - `TemporaryCouncilLifecycleInput` and `TemporaryCouncilLifecycleInputVariant` remove
+      `RecordCleanupSettled`, `RecordCleanupDebt`.
+    - `TemporaryCouncilLifecycleEffect` and `TemporaryCouncilLifecycleEffectVariant` add
+      `CleanupTargetClassified`.
+    - `TransitionId` adds `RecordCleanupNotSealedEmpty`, `RecordCleanupNotSealedPreparing`,
+      `RecordCleanupNotSealedRunning`, `RecordCleanupNotSealedMerging`,
+      `RecordCleanupFencedPreparing`, `RecordCleanupFencedRunning`,
+      `RecordCleanupFencedMerging`, `RecordCleanupFencedConcluded`,
+      `RecordCleanupFencedCleanupDebt`, `RecordCleanupFencedSettled`,
+      `CleanupTargetUnprovedEmpty`, `CleanupTargetUnprovedPreparing`,
+      `CleanupTargetUnprovedRunning`, `CleanupTargetUnprovedMerging`,
+      `CleanupTargetMatchConcluded`, `CleanupTargetUnprovedConcluded`,
+      `CleanupTargetMatchCleanupDebt`, `CleanupTargetUnprovedCleanupDebt`,
+      `CleanupTargetUnprovedSettled`.
+    - `TransitionId` removes `RecordCleanupSettledNotSealedEmpty`,
+      `RecordCleanupSettledNotSealedPreparing`, `RecordCleanupSettledNotSealedRunning`,
+      `RecordCleanupSettledNotSealedMerging`, `RecordCleanupDebtNotSealedEmpty`,
+      `RecordCleanupDebtNotSealedPreparing`, `RecordCleanupDebtNotSealedRunning`,
+      `RecordCleanupDebtNotSealedMerging`, `RecordCleanupSettledFencedPreparing`,
+      `RecordCleanupSettledFencedRunning`, `RecordCleanupSettledFencedMerging`,
+      `RecordCleanupSettledFencedConcluded`, `RecordCleanupSettledFencedCleanupDebt`,
+      `RecordCleanupSettledFencedSettled`, `RecordCleanupDebtFencedPreparing`,
+      `RecordCleanupDebtFencedRunning`, `RecordCleanupDebtFencedMerging`,
+      `RecordCleanupDebtFencedConcluded`, `RecordCleanupDebtFencedCleanupDebt`,
+      `RecordCleanupDebtFencedSettled`.
+    - Ordinal changes affect `TemporaryCouncilLifecycleInput::*`,
+      `TemporaryCouncilLifecycleInputVariant::*`, `Input::*`, `InputKind::*`,
+      `TemporaryCouncilLifecycleEffect::*`, `TemporaryCouncilLifecycleEffectVariant::*`,
+      `Effect::*`, `EffectKind::*`, `TransitionId::*`.
+  - `work_execution_lifecycle`
+    - `WorkExecutionLifecycleInput` and `WorkExecutionLifecycleInputVariant` add
+      `ClassifyDelivery`.
+    - `WorkExecutionLifecycleEffect` and `WorkExecutionLifecycleEffectVariant` add
+      `DeliveryClassified`.
+    - `TransitionId` adds `ClassifyRequestedDeliveryLaunchRequested`,
+      `ClassifyOutstandingDeliveryLaunchUncertain`,
+      `ClassifyOutstandingDeliveryLaunchQuarantined`, `ClassifyOutstandingDeliveryRunning`,
+      `ClassifyOutstandingDeliveryEvidenceProjectionRequested`,
+      `ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested`,
+      `ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested`,
+      `ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested`,
+      `ClassifyOutstandingDeliveryWorkClosureRequested`,
+      `ClassifyOutstandingDeliveryFlowFailed`, `ClassifyOutstandingDeliveryFlowCanceled`,
+      `ClassifyOutstandingDeliveryEvidenceProjected`,
+      `ClassifyOutstandingDeliveryWorkClosed`, `ClassifyOutstandingDeliveryLaunchFailed`.
+    - Ordinal changes affect `TransitionId::*`.
+  - `work_wait_lifecycle`
+    - `WorkWaitLifecycleInput` and `WorkWaitLifecycleInputVariant` add
+      `ClassifyWakeObservation`, `ClassifyWakeAge`, `DecideWake`,
+      `PermitWaitTimerRetirement`.
+    - `WorkWaitLifecycleEffect` and `WorkWaitLifecycleEffectVariant` add
+      `WakeObservationClassified`, `WakeAgeClassified`, `WakeDecided`.
+    - `TransitionId` adds `PermitWaitTimerRetirementSatisfied`,
+      `PermitWaitTimerRetirementTimedOut`, `PermitWaitTimerRetirementItemClosed`,
+      `WakeObservationOwnerMissing`, `WakeObservationHolderRefused`,
+      `WakeObservationCachedForAge`, `WakeObservationSessionRefused`,
+      `WakeObservationRetry`, `WakeObservationKeep`, `WakeAgeReached`, `WakeAgeBefore`,
+      `DecideWakeBlocked`, `DecideWakeRetain`, `DecideWakeRetry`, `DecideWakeUnanswered`,
+      `DecideWakeLookup`, `DecideWakeNameCutoff`, `DecideWakeDenied`, `DecideWakeDeliver`,
+      `DecideWakeReduced`, `DecideWakeReportAbsent`, `DecideWakeReportRefused`,
+      `DecideWakeReportGone`.
+    - Ordinal changes affect `TransitionId::*`.
+
+### Upgrade notes
+
+- Drain outstanding effects with their original owners. Stop all clients
+  and back up the complete store set before first open. Upgrade readers
+  first and keep explicit-empty recipient writers disabled. Older readers
+  can reject newly approved grants and older workers cannot resume new
+  member bindings even when job targets still use arrays.
+- Update repair automation to review `repair.plan_token` on a
+  `would_repair` preview. Follow the [recovery guide](https://docs.rkat.ai/guides/upgrading#unreleased-changes-to-recovery)
+  for adapter contracts, checks and rollback from a compatible snapshot.
+
 ## [0.9.42] - 2026-12-31
 
 ### Breaking

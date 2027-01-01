@@ -1153,6 +1153,183 @@ async fn fork_off_and_council_are_not_cut_by_the_core_tool_deadline() {
     fixture.teardown().await;
 }
 
+/// Drop the tool future after insertion but before the first claim commits.
+/// The coordinator and completion custodian must already own their work.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_council_survives_caller_drop_before_claim_commit() {
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let store = Arc::new(GatedClaimCouncilStore::new(
+        Arc::new(meerkat_mob::store::InMemoryTemporaryCouncilStore::new()),
+        Arc::clone(&gate),
+    ));
+    let fixture = CouncilFixture::new_runtime_backed_with(
+        routed_script(RequestLog::default(), Vec::new()),
+        move |state, _root| state.with_temporary_council_store(store),
+    );
+    fixture.seed_source_mob(&["convener", "alice", "bob"]).await;
+    let convener = convener_surface(&fixture, "convener").await;
+    let id = fixture.council_id("cancel-before-claim");
+    let args = council_args(&fixture, Some("cancel-before-claim"));
+    // The losing future is dropped before we release the store gate.
+    tokio::select! {
+        biased;
+        early = call(&convener.surface, "council", args) => panic!("reply before claim commit: {early:?}"),
+        () = gate.wait_entered(1) => {}
+    }
+    let inserted = council_record(&fixture.state, &id).await;
+    assert!(inserted.result.is_none());
+    let pending = inserted
+        .detached_job
+        .expect("binding persisted before claim");
+    assert_eq!(pending.owner_session_id, convener.session);
+    assert!(pending.terminal.is_none() && pending.settled_at.is_none());
+    gate.open();
+
+    // No retry or recovery drives this delivery.
+    let delivered = wait_for_completion(&fixture, &convener.session, &pending.job_id).await;
+    assert_eq!(delivered.status, BackgroundJobTerminalStatus::Completed);
+    let sealed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = council_record(&fixture.state, &id).await;
+            if record
+                .detached_job
+                .as_ref()
+                .is_some_and(|job| job.settled_at.is_some())
+            {
+                break record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the live custodian settled the original job");
+    let job = sealed.detached_job.expect("settled binding");
+    assert_eq!(job.job_id, pending.job_id);
+    assert_eq!(job.owner_session_id, pending.owner_session_id);
+    assert_eq!(job.retained_work, pending.retained_work);
+    let terminal = job.terminal.expect("recorded terminal");
+    assert_eq!(terminal.status, delivered.status);
+    assert_eq!(
+        terminal.outcome["result"],
+        json!(sealed.result.expect("owner seal"))
+    );
+    assert_eq!(
+        terminal.result_digest,
+        meerkat_mob::detached_outcome_digest(&terminal.outcome)
+    );
+    assert_eq!(
+        terminal.outcome,
+        serde_json::from_str::<Value>(&delivered.detail).expect("delivered outcome")
+    );
+    assert_one_completion_record(
+        &persisted_messages(fixture.service.as_ref(), &convener.session).await,
+        "council",
+        &pending.job_id,
+        "COUNCIL-SUMMARY-9Z",
+    );
+    fixture.teardown().await;
+}
+
+/// With the store offline, an initial read failure leaves no job to
+/// recover. A lost insertion acknowledgment or first claim failure
+/// requires the owner's seal, even if the job binding is present.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_council_promises_a_job_only_after_confirmed_insertion() {
+    use support::CouncilCommitFault;
+    for fault in [
+        CouncilCommitFault::AdmissionReadUnavailable,
+        CouncilCommitFault::LostInsertAck,
+        CouncilCommitFault::BeforeCommit(0),
+    ] {
+        let store = Arc::new(OneShotFailingCouncilStore::with_fault(
+            Arc::new(meerkat_mob::store::InMemoryTemporaryCouncilStore::new()),
+            fault,
+        ));
+        let injected = Arc::clone(&store);
+        let fixture = CouncilFixture::new_runtime_backed_with(
+            routed_script(RequestLog::default(), Vec::new()),
+            move |state, _root| state.with_temporary_council_store(injected),
+        );
+        fixture.seed_source_mob(&["convener", "alice", "bob"]).await;
+        let convener = convener_surface(&fixture, "convener").await;
+        let error = call(&convener.surface, "council", council_args(&fixture, None))
+            .await
+            .expect_err("an unconfirmed job cannot be reported running");
+        assert!(store.fired());
+        if matches!(fault, CouncilCommitFault::AdmissionReadUnavailable) {
+            assert!(
+                error
+                    .to_string()
+                    .contains("council admission read unavailable"),
+                "{error}"
+            );
+            assert_eq!(owed_council_jobs(&fixture).await, 0);
+        } else {
+            assert!(
+                error
+                    .to_string()
+                    .contains("admission could not be confirmed"),
+                "{error}"
+            );
+            let data = error.structured_data().expect("retry identity");
+            let id = meerkat_mob::temporary_council::TemporaryCouncilId::new(
+                data["council_id"].as_str().expect("derived council id"),
+            )
+            .expect("valid council id");
+            assert!(error.to_string().contains(id.as_str()), "{error}");
+            assert!(data.get("job_id").is_none());
+            let inserted = council_record(&fixture.state, &id).await;
+            let job = inserted.detached_job.expect("the write landed");
+            assert!(job.terminal.is_none() && job.settled_at.is_none());
+            // Recovery can race the end of the live admission task. Its
+            // reservation must be released before the sweep can claim it.
+            let sealed = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    fixture
+                        .state
+                        .temporary_council()
+                        .recover_unfinished()
+                        .await
+                        .expect("recover");
+                    let record = council_record(&fixture.state, &id).await;
+                    if record.result.is_some() {
+                        break record;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the owner sealed the interrupted execution");
+            let mut retry = council_args(&fixture, None);
+            retry["council_id"] = data["council_id"].clone();
+            let replay = call(&convener.surface, "council", retry)
+                .await
+                .expect("retry by emitted id");
+            assert_eq!(replay["replayed"], true, "{replay}");
+            assert_eq!(
+                replay["result"]["exit_reason"]["reason"],
+                "coordinator_interrupted"
+            );
+            assert!(replay.get("job_id").is_none(), "{replay}");
+            assert_eq!(owed_council_jobs(&fixture).await, 1);
+            meerkat_mob_mcp::council_relink::relink_council(&fixture.state, sealed).await;
+            let completion = wait_for_completion(&fixture, &convener.session, &job.job_id).await;
+            assert!(
+                completion.detail.contains("coordinator_interrupted"),
+                "{completion:?}"
+            );
+            assert_one_completion_record(
+                &persisted_messages(fixture.service.as_ref(), &convener.session).await,
+                "council",
+                &job.job_id,
+                "coordinator_interrupted",
+            );
+        }
+        fixture.teardown().await;
+    }
+}
+
 /// A council that fails (every participant's provider call errors) completes
 /// its job as failed, and the durable record carries the typed outcome.
 #[tokio::test(flavor = "multi_thread")]
@@ -4865,6 +5042,112 @@ fn gated_rounds_script(
         }
         ScriptedTurn::Text(FOLLOW_UP_REPLY.to_string())
     }
+}
+
+/// An authorized second presentation answers while the original execution
+/// is gated. It gets neither a new job nor the other convener's binding.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_council_join_returns_while_execution_is_gated() {
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let fixture = CouncilFixture::new_runtime_backed(gated_rounds_script(Arc::clone(&gate)));
+    fixture
+        .seed_source_mob(&["convener", "second", "alice", "bob"])
+        .await;
+    let first = convener_surface(&fixture, "convener").await;
+    let second = convener_surface(&fixture, "second").await;
+    let args = council_args(&fixture, Some("detached-join"));
+    let started = call(&first.surface, "council", args.clone())
+        .await
+        .expect("first call");
+    assert_eq!(started["status"], "running", "{started}");
+    let job_id = started["job_id"].as_str().expect("first job");
+    gate.wait_entered(1).await;
+    for surface in [&second.surface, &first.surface] {
+        let joined = tokio::time::timeout(
+            Duration::from_secs(10),
+            call(surface, "council", args.clone()),
+        )
+        .await
+        .expect("join must not wait for execution")
+        .expect("join");
+        assert_eq!(joined["status"], "in_flight", "{joined}");
+        assert_eq!(joined["council_id"], args["council_id"]);
+        assert!(joined.get("job_id").is_none(), "{joined}");
+        assert!(!joined.to_string().contains(job_id), "{joined}");
+    }
+    let mut conflict = args.clone();
+    conflict["topic"] = json!("A different question");
+    call(&second.surface, "council", conflict)
+        .await
+        .expect_err("different request cannot join");
+    let owned = council_record(&fixture.state, &fixture.council_id("detached-join")).await;
+    assert!(owned.result.is_none());
+    let job = owned.detached_job.expect("original job");
+    assert_eq!(job.owner_session_id, first.session);
+    assert_eq!(job.job_id, job_id);
+    gate.open();
+    let completion = wait_for_completion(&fixture, &first.session, job_id).await;
+    assert_eq!(completion.status, BackgroundJobTerminalStatus::Completed);
+    let replay = call(&second.surface, "council", args)
+        .await
+        .expect("sealed replay");
+    assert_eq!(replay["replayed"], true, "{replay}");
+    assert!(replay.get("job_id").is_none(), "{replay}");
+    assert_eq!(gate.entered(), 2, "one round per participant");
+    fixture.teardown().await;
+}
+
+/// Execution and job custody can belong to different coordinators.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_council_losing_insert_can_claim_execution_without_claiming_the_job() {
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let store = Arc::new(OneShotFailingCouncilStore::with_fault(
+        Arc::new(meerkat_mob::store::InMemoryTemporaryCouncilStore::new()),
+        support::CouncilCommitFault::OtherInsert,
+    ));
+    let injected = Arc::clone(&store);
+    let fixture = CouncilFixture::new_runtime_backed_with(
+        gated_rounds_script(Arc::clone(&gate)),
+        move |state, _root| state.with_temporary_council_store(injected),
+    );
+    fixture.seed_source_mob(&["convener", "alice", "bob"]).await;
+    let second = convener_surface(&fixture, "convener").await;
+    let args = council_args(&fixture, Some("lost-insert"));
+    let joined = tokio::time::timeout(
+        Duration::from_secs(10),
+        call(&second.surface, "council", args.clone()),
+    )
+    .await
+    .expect("claiming the execution must not block the tool")
+    .expect("join");
+    assert!(store.fired());
+    assert_eq!(joined["status"], "in_flight", "{joined}");
+    assert_eq!(joined["council_id"], args["council_id"]);
+    assert!(joined.get("job_id").is_none(), "{joined}");
+    assert!(!joined.to_string().contains("other-coordinator-job"));
+    gate.wait_entered(1).await;
+    let id = fixture.council_id("lost-insert");
+    let running = council_record(&fixture.state, &id).await;
+    assert!(running.result.is_none());
+    let job = running.detached_job.expect("other coordinator's job");
+    assert_ne!(job.owner_session_id, second.session);
+    assert_eq!(job.job_id, "other-coordinator-job");
+    gate.open();
+    let sealed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = council_record(&fixture.state, &id).await;
+            if record.result.is_some() {
+                break record;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the registered execution seals");
+    assert_eq!(sealed.detached_job.as_ref(), Some(&job));
+    fixture.teardown().await;
 }
 
 /// A council convened through the `council` tool tells the host's create

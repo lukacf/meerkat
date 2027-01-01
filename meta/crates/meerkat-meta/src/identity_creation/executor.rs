@@ -1731,20 +1731,23 @@ pub async fn committed_outcome(
 }
 
 /// Whether `request` itself committed as `operation_id` in `mob`: Core
-/// holds a receipt under the operation id, and it is of this request. A
-/// receipt of another request under the id (the requester asked something
-/// else with the same request id, and that committed) is not this
-/// request's commit.
+/// holds a receipt for this request under the operation id, sealed with
+/// the consent the decision's permit carried.
 pub(super) async fn committed_as(
     mob: &MobHandle,
     operation_id: &OperationId,
     request: &IdentityRequest,
+    consent: &meerkat_core::approval::decision::ConsentProvenance,
 ) -> Result<bool, ExecutorError> {
-    let Some(receipt) = committed_receipt(mob, operation_id).await? else {
-        return Ok(false);
-    };
+    // A cancelled caller may have left its write in the actor's queue.
+    // Only an ordered read can establish absence for permit settlement.
     let digest = request.request_digest().map_err(ExecutorError::Request)?;
-    Ok(receipt.request_digest == digest.as_str())
+    let operation = IdentityOperation::new(operation_id.as_str(), digest.as_str());
+    let receipt = mob
+        .ordered_identity_receipt(operation)
+        .await
+        .map_err(|error| ExecutorError::Core(Box::new(error)))?;
+    Ok(receipt.is_some_and(|row| row.matches_decided_consent(consent)))
 }
 
 /// Core's receipt of the change that committed as `operation_id` in `mob`,

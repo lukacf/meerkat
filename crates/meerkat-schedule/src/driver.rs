@@ -17,7 +17,6 @@ use crate::types::{
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::Future;
-use futures::FutureExt as _;
 use futures::future::{self, Either};
 use meerkat_core::SessionId;
 use std::fmt;
@@ -375,6 +374,8 @@ pub struct ScheduleTickReport {
     pub executor_lockout: Option<ScheduleExecutorLockout>,
     pub planned_occurrences: usize,
     pub claimed_occurrences: usize,
+    /// New terminal outcomes committed by this tick. A transition that
+    /// preserves an earlier sweep's terminal receipt does not count again.
     pub terminalized_occurrences: usize,
     /// Schedule or Pending-occurrence rows the bounded refill scan skipped as
     /// typed per-row faults instead of failing the tick wholesale.
@@ -553,7 +554,7 @@ pub struct ScheduleDriver {
     dispatcher: OccurrenceDispatcher,
     /// Dropped with the driver, which ends the tasks that redrive deferred
     /// deliveries.
-    _redrives_stop: futures::channel::oneshot::Sender<()>,
+    _redrives_stop: crate::tokio::sync::watch::Receiver<()>,
     owner_id: String,
     executor_owner_id: String,
     executor_lease: crate::tokio::sync::Mutex<Option<ScheduleExecutorLease>>,
@@ -571,7 +572,7 @@ impl ScheduleDriver {
         config: ScheduleDriverConfig,
     ) -> Self {
         let owner_id = owner_id.into();
-        let (redrives_stop, driver_stopped) = futures::channel::oneshot::channel::<()>();
+        let (driver_lifetime, redrives_stop) = crate::tokio::sync::watch::channel(());
         let dispatcher = OccurrenceDispatcher {
             service: service.clone(),
             store: Arc::clone(&store),
@@ -579,7 +580,7 @@ impl ScheduleDriver {
             lease_duration: config.lease_duration,
             redrives: Arc::new(DeferredRedrives {
                 claims: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-                driver_stopped: driver_stopped.shared(),
+                driver_lifetime,
             }),
         };
         Self {
@@ -1056,15 +1057,13 @@ impl ScheduleDriver {
                         terminalized: false,
                     });
                 };
-                if commit.successor().phase != OccurrencePhase::Pending
-                    || !commit
-                        .effects()
-                        .iter()
-                        .any(|effect| matches!(effect, OccurrenceLifecycleEffect::LeaseExpired))
-                {
+                if !committed_or_superseded(
+                    &commit,
+                    OccurrencePhase::Pending,
+                    OccurrenceLifecycleEffect::LeaseExpired,
+                ) {
                     return Err(ScheduleDomainError::Internal(
-                        "paused-schedule lease release committed without a Pending successor and LeaseExpired effect"
-                            .to_string(),
+                        "unexpected committed paused-schedule lease release".to_string(),
                     ));
                 }
                 return Ok(ClaimedDispatchStart::Ended {
@@ -1075,7 +1074,8 @@ impl ScheduleDriver {
                 occurrence,
                 superseded_by_revision,
             } => {
-                self.dispatcher
+                let terminalized = self
+                    .dispatcher
                     .terminalize_occurrence(
                         occurrence,
                         OccurrenceLifecycleInput::Supersede {
@@ -1085,7 +1085,7 @@ impl ScheduleDriver {
                         None,
                     )
                     .await?;
-                return Ok(ClaimedDispatchStart::Ended { terminalized: true });
+                return Ok(ClaimedDispatchStart::Ended { terminalized });
             }
         };
 
@@ -1181,7 +1181,8 @@ impl ScheduleDriver {
                 detail,
             } => {
                 self.dispatcher
-                    .redrive_deferred(dispatching, delivery_identity, existing, &detail);
+                    .redrive_deferred(dispatching, delivery_identity, existing, &detail)
+                    .await;
                 Ok(false)
             }
         }
@@ -1220,8 +1221,9 @@ struct OccurrenceDispatcher {
 struct DeferredRedrives {
     /// One entry per claim (occurrence id and attempt) with a live task.
     claims: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
-    /// Resolves when the driver is dropped.
-    driver_stopped: future::Shared<futures::channel::oneshot::Receiver<()>>,
+    /// The driver owns the only receiver. Its drop wakes every waiting task
+    /// and is observable synchronously by tasks returning from store I/O.
+    driver_lifetime: crate::tokio::sync::watch::Sender<()>,
 }
 
 impl DeferredRedrives {
@@ -1318,39 +1320,45 @@ impl OccurrenceDispatcher {
             }
             Err(error) => {
                 let detail = error.to_string();
-                self.terminalize_occurrence(
-                    dispatching,
-                    OccurrenceLifecycleInput::ResolveDeliveryFailure {
-                        reason: DeliveryFailureReason::TransportError,
-                        detail: Some(detail),
-                        at_utc: store_now_utc,
-                    },
-                    None,
-                )
-                .await?;
-                return Ok(Delivered::Settled { terminalized: true });
+                let terminalized = self
+                    .terminalize_occurrence(
+                        dispatching,
+                        OccurrenceLifecycleInput::ResolveDeliveryFailure {
+                            reason: DeliveryFailureReason::TransportError,
+                            detail: Some(detail),
+                            at_utc: store_now_utc,
+                        },
+                        None,
+                    )
+                    .await?;
+                return Ok(Delivered::Settled { terminalized });
             }
         };
 
-        if let Some(materialized_session_id) = dispatch.materialized_session_id.clone() {
+        // Check the reply against the target the original dispatch could
+        // bind, before publishing anything on behalf of the adapter. This
+        // projection is never written back as a durable occurrence.
+        let mut proposed = dispatching.target_snapshot.clone();
+        if let Some(session) = dispatch.materialized_session_id.as_ref() {
+            proposed.bind_materialized_session(session);
+        }
+        let admission_outcome =
+            validate_dispatch_receipt(&dispatching, delivery_identity, &dispatch, &proposed)?;
+        if let Some(session) = dispatch.materialized_session_id.as_ref() {
+            // Even if a sweep or reclaim has fenced the binding, hand the
+            // reply to the generated transitions under the ORIGINAL claim.
+            // Only the former can still receive the completion.
             self.service
-                .bind_materialized_session_for_occurrence(&dispatching, &materialized_session_id)
-                .await?;
-            dispatching = self
-                .service
-                .record_dispatch_materialization(dispatching, &materialized_session_id)
+                .bind_returned_session(&dispatching, session)
                 .await?;
         }
-
-        let admission_outcome =
-            validate_dispatch_receipt(&dispatching, delivery_identity, &dispatch)?;
         if dispatch.receipt.stage == crate::DeliveryReceiptStage::DispatchAccepted {
             let admission_outcome = admission_outcome.ok_or_else(|| {
                 ScheduleDomainError::Internal(
                     "dispatch-accepted receipt omitted a successful admission outcome".to_string(),
                 )
             })?;
-            let Some(accepted_commit) = self
+            let Some(commit) = self
                 .store
                 .transition_occurrence_with_receipt_if_current(
                     &dispatching.occurrence_id,
@@ -1368,95 +1376,52 @@ impl OccurrenceDispatcher {
                     terminalized: false,
                 });
             };
-            let has_dispatch_accepted = accepted_commit
-                .effects()
-                .iter()
-                .any(|effect| matches!(effect, OccurrenceLifecycleEffect::DispatchAccepted));
-            // Both admission outcomes leave the occurrence Dispatching. A
-            // deduplicated admission proves only that the target admitted
-            // this stable identity once: the occurrence waits for that
-            // input's own terminal outcome exactly as it waits for an
-            // accepted one, through the completion the adapter returned.
-            let accepted_shape_is_valid = accepted_commit.successor().phase
-                == OccurrencePhase::Dispatching
-                && has_dispatch_accepted;
-            if !accepted_shape_is_valid || !accepted_commit.supersession_acks().is_empty() {
+            // Deduplicated and fresh admissions both need the terminal
+            // result. A sweep can also win before this write. The machine
+            // then keeps the sweep receipt and still permits the waiter.
+            if !committed_or_superseded(
+                &commit,
+                OccurrencePhase::Dispatching,
+                OccurrenceLifecycleEffect::DispatchAccepted,
+            ) {
                 return Err(ScheduleDomainError::Internal(
-                    "committed dispatch-accepted transition carried an incomplete or invalid lifecycle result"
-                        .to_string(),
+                    "unexpected committed admission result".to_string(),
                 ));
             }
-            dispatching = accepted_commit.successor().clone();
         }
 
-        let refetched_id = dispatching.occurrence_id.clone();
-        let await_mutator = dispatching
-            .apply(OccurrenceLifecycleInput::AwaitCompletion {
-                at_utc: store_now_utc,
-            })
-            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        // 0.7.2 D1/D2a item 5: a schedule-commit sweep can supersede the
-        // occurrence between the dispatch commit and the refetch/await-commit.
-        // Two sub-cases:
-        //
-        // a) Refetch returned Superseded → AwaitCompletion is a machine no-op
-        //    (AwaitCompletionAfterSupersession). Commit the no-op and proceed to
-        //    spawn the waiter; the waiter's delivery resolution will land as a
-        //    typed late-arrival record via AlreadySuperseded → fall-through.
-        //
-        // b) Refetch returned Dispatching (sweep hadn't run yet) but the sweep
-        //    ran between refetch and commit → commit_occurrence_write returns
-        //    Concurrency. Refetch again; if now Superseded, spawn the waiter
-        //    (same late-arrival path); otherwise propagate the real error.
-        let dispatching = match self
+        // The target may have durably pinned the resident session even
+        // when admission was refused. Apply to the current row under the
+        // original claim, never a snapshot taken before the target ran.
+        let Some(commit) = self
             .store
-            .commit_occurrence_write(await_mutator.into_authorized_write())
-            .await
-        {
-            Ok(commit) => {
-                let await_shape_is_valid = match commit.successor().phase {
-                    OccurrencePhase::AwaitingCompletion => commit.effects().iter().any(|effect| {
-                        matches!(effect, OccurrenceLifecycleEffect::AwaitingCompletion)
-                    }),
-                    OccurrencePhase::Superseded => {
-                        commit.effects().is_empty() && commit.supersession_acks().is_empty()
-                    }
-                    _ => false,
-                };
-                if !await_shape_is_valid {
-                    return Err(ScheduleDomainError::Internal(
-                        "committed await-completion transition carried an incomplete or invalid lifecycle result"
-                            .to_string(),
-                    ));
-                }
-                commit.successor().clone()
-            }
-            Err(ScheduleStoreError::Concurrency(_)) => {
-                // The sweep raced the await commit. Re-read the current state.
-                let current = self
-                    .store
-                    .get_occurrence(&refetched_id)
-                    .await?
-                    .ok_or_else(|| ScheduleStoreError::OccurrenceNotFound {
-                        occurrence_id: refetched_id.clone(),
-                    })?;
-                if current.phase != OccurrencePhase::Superseded {
-                    return Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
-                        format!(
-                            "await-completion commit failed with non-superseded current phase {:?}",
-                            current.phase
-                        ),
-                    )));
-                }
-                // Benign stop: sweep already revoked the claim. Spawn the
-                // waiter so the dispatched delivery's resolution is recorded
-                // as a typed late-arrival fact.
-                current
-            }
-            Err(other) => return Err(ScheduleDomainError::Store(other)),
+            .transition_occurrence_if_current(
+                &dispatching.occurrence_id,
+                dispatching.attempt_count,
+                dispatching.claim_token(),
+                OccurrenceLifecycleInput::AwaitCompletion {
+                    at_utc: store_now_utc,
+                },
+            )
+            .await?
+        else {
+            return Ok(Delivered::Settled {
+                terminalized: false,
+            });
         };
-
-        self.spawn_completion_waiter(dispatching, dispatch.completion);
+        // AwaitCompletionAfterSupersession is a no-op. The waiter still
+        // delivers the actual resolution as a typed late arrival.
+        if !committed_or_superseded(
+            &commit,
+            OccurrencePhase::AwaitingCompletion,
+            OccurrenceLifecycleEffect::AwaitingCompletion,
+        ) {
+            return Err(ScheduleDomainError::Internal(
+                "committed await-completion transition carried an incomplete or invalid lifecycle result"
+                    .to_string(),
+            ));
+        }
+        self.spawn_completion_waiter(commit.successor().clone(), dispatch.completion);
         Ok(Delivered::Settled {
             terminalized: false,
         })
@@ -1469,7 +1434,7 @@ impl OccurrenceDispatcher {
     /// unproven dispatch start past the misfire deadline): that claim keeps
     /// its lease and the late rules decide, as before. A claim that already
     /// has a task gets no second one.
-    fn redrive_deferred(
+    async fn redrive_deferred(
         &self,
         dispatching: Occurrence,
         delivery_identity: ScheduleDeliveryIdentity,
@@ -1480,7 +1445,12 @@ impl OccurrenceDispatcher {
             dispatching.occurrence_id.to_string(),
             dispatching.attempt_count,
         );
-        let redriven = existing != Some(ExistingDelivery::UnprovenLate)
+        // The delivery itself may have taken the rest of the window.
+        // Read the store's clock again before arranging another attempt.
+        let Some(token) = dispatching.claim_token() else {
+            return;
+        };
+        let redriven = self.redrive_preflight(&dispatching, token, existing).await
             && self.redrives.claims().insert(claim.clone());
         tracing::warn!(
             occurrence_id = %dispatching.occurrence_id,
@@ -1503,6 +1473,46 @@ impl OccurrenceDispatcher {
                 .redrive(dispatching, delivery_identity, existing)
                 .await;
         });
+    }
+
+    async fn redrive_preflight(
+        &self,
+        dispatching: &Occurrence,
+        claim_token: uuid::Uuid,
+        existing: Option<ExistingDelivery>,
+    ) -> bool {
+        match self.store.get_store_time_utc().await {
+            Ok(now) => Self::redrive_allowed(dispatching, claim_token, existing, now),
+            Err(error) => {
+                tracing::warn!(
+                    occurrence_id = %dispatching.occurrence_id,
+                    attempt = dispatching.attempt_count,
+                    %error,
+                    "the store's time could not be read; the deferred claim lapses with its lease"
+                );
+                false
+            }
+        }
+    }
+
+    fn redrive_allowed(
+        dispatching: &Occurrence,
+        claim_token: uuid::Uuid,
+        existing: Option<ExistingDelivery>,
+        store_now_utc: DateTime<Utc>,
+    ) -> bool {
+        match dispatching.allows_deferred_redrive(claim_token, existing, store_now_utc) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                tracing::warn!(
+                    occurrence_id = %dispatching.occurrence_id,
+                    attempt = dispatching.attempt_count,
+                    %error,
+                    "the occurrence could not authorize a deferred delivery"
+                );
+                false
+            }
+        }
     }
 
     /// Ask the target again for a delivery it deferred, under the same claim.
@@ -1546,28 +1556,21 @@ impl OccurrenceDispatcher {
         else {
             return;
         };
-        let misfire_deadline = dispatching
-            .misfire_policy
-            .misfire_deadline_utc(dispatching.due_at_utc);
         let mut tries = 0_u32;
         loop {
             tries = tries.saturating_add(1);
             let wait = deferred_redrive_wait(tries, self.lease_duration)
                 .to_std()
                 .unwrap_or_default();
-            let driver_stopped = self.redrives.driver_stopped.clone();
-            let (stopped, renewed) = run_with_lease_renewal(
-                &self.store,
-                &dispatching,
-                self.lease_duration,
-                async move {
-                    let wait = Box::pin(crate::tokio::time::sleep(wait));
-                    // The stop is read first: a driver that was dropped by
-                    // the time the wait ran out is asked for nothing more.
-                    matches!(future::select(driver_stopped, wait).await, Either::Left(_))
-                },
-            )
-            .await;
+            let (stopped, renewed) =
+                run_with_lease_renewal(&self.store, &dispatching, self.lease_duration, async {
+                    crate::tokio::select! {
+                        biased;
+                        () = self.redrives.driver_lifetime.closed() => true,
+                        () = crate::tokio::time::sleep(wait) => false,
+                    }
+                })
+                .await;
             if let Some(renewed) = renewed {
                 dispatching = renewed;
             }
@@ -1579,25 +1582,12 @@ impl OccurrenceDispatcher {
                 );
                 return;
             }
-            let store_now_utc = match self.store.get_store_time_utc().await {
-                Ok(store_now_utc) => store_now_utc,
-                Err(error) => {
-                    tracing::warn!(
-                        %occurrence_id,
-                        attempt,
-                        %error,
-                        "the store's time could not be read; the deferred delivery is asked no more and its claim lapses with its lease"
-                    );
-                    return;
-                }
-            };
-            if misfire_deadline.is_some_and(|deadline| deadline < store_now_utc) {
-                tracing::warn!(
-                    %occurrence_id,
-                    attempt,
-                    tries,
-                    "the target deferred the delivery until its misfire window closed; its claim lapses with its lease"
-                );
+            // Avoid extending the lease once recovery should take over.
+            if !self
+                .redrive_preflight(&dispatching, claim_token, existing)
+                .await
+                || self.redrives.driver_lifetime.is_closed()
+            {
                 return;
             }
             // No ask without the live claim: one renewal proves the claim is
@@ -1636,6 +1626,16 @@ impl OccurrenceDispatcher {
                     return;
                 }
             };
+            // The store can cross the deadline during renewal. Only the
+            // committed successor and its own store time can permit this ask.
+            // Shutdown can also arrive during renewal. Check at the handoff,
+            // then let an ask already in flight record its answer even if
+            // the driver is dropped while the target is admitting it.
+            if !Self::redrive_allowed(&dispatching, claim_token, existing, store_now_utc)
+                || self.redrives.driver_lifetime.is_closed()
+            {
+                return;
+            }
             match self
                 .deliver(dispatching, &delivery_identity, store_now_utc, existing)
                 .await
@@ -1731,11 +1731,28 @@ impl OccurrenceDispatcher {
         occurrence: Occurrence,
         lifecycle: OccurrenceLifecycleInput,
         receipt: Option<DeliveryReceipt>,
-    ) -> Result<(), ScheduleDomainError> {
-        let _ =
+    ) -> Result<bool, ScheduleDomainError> {
+        let stale_trigger = match &lifecycle {
+            OccurrenceLifecycleInput::Supersede { .. } => {
+                Some(StaleCompletionArrivalTrigger::Supersede)
+            }
+            OccurrenceLifecycleInput::ResolveDeliveryFailure { .. } => {
+                Some(StaleCompletionArrivalTrigger::ResolveDeliveryFailure)
+            }
+            _ => None,
+        };
+        let id = occurrence.occurrence_id.clone();
+        let outcome =
             terminalize_occurrence_inner(self.store.clone(), occurrence, lifecycle, receipt, None)
                 .await?;
-        Ok(())
+        if outcome == TerminalizeOutcome::StaleClaim
+            && let Some(trigger) = stale_trigger
+        {
+            classify_stale_arrival(self.store.clone(), &id, trigger).await;
+        }
+        // Only a fresh terminal receipt counts toward this tick. The sweep
+        // already owns the terminal receipt for a late resolution.
+        Ok(outcome == TerminalizeOutcome::Applied)
     }
 
     /// The target holds no admission of a redelivery that had to find one.
@@ -1770,8 +1787,7 @@ impl OccurrenceDispatcher {
             },
         };
         self.terminalize_occurrence(dispatching, lifecycle, None)
-            .await?;
-        Ok(true)
+            .await
     }
 }
 
@@ -2046,10 +2062,28 @@ fn claim_scan_contract_violation(
     ScheduleDomainError::Internal(detail)
 }
 
+/// Validate a committed result at a handoff where the occurrence machine
+/// also admits a no-op after supersession. Never infer a successful write
+/// from the phase observed in a later read.
+fn committed_or_superseded(
+    commit: &crate::OccurrenceTransitionCommit,
+    expected: OccurrencePhase,
+    effect: OccurrenceLifecycleEffect,
+) -> bool {
+    let row = commit.successor();
+    commit.supersession_acks().is_empty()
+        && ((row.phase == expected && commit.effects().contains(&effect))
+            || matches!(
+                row.supersession_arrival(commit.effects()),
+                Some(crate::store::SupersessionArrival::IdempotentNoop)
+            ))
+}
+
 fn validate_dispatch_receipt(
     occurrence: &Occurrence,
     identity: &ScheduleDeliveryIdentity,
     dispatch: &DeliveryDispatch,
+    proposed_target: &crate::TargetBinding,
 ) -> Result<Option<DeliveryAdmissionOutcome>, ScheduleDomainError> {
     let receipt = &dispatch.receipt;
     if receipt.occurrence_id != occurrence.occurrence_id
@@ -2074,7 +2108,7 @@ fn validate_dispatch_receipt(
     }
     if receipt.materialized_session_id != dispatch.materialized_session_id
         || receipt.materialized_session_id
-            != crate::types::target_materialized_session_id(&occurrence.target_snapshot)
+            != crate::types::target_materialized_session_id(proposed_target)
     {
         return Err(ScheduleDomainError::Internal(format!(
             "delivery adapter returned materialized target inconsistent with occurrence {}",
@@ -2562,182 +2596,76 @@ async fn terminalize_occurrence_inner(
     _receipt: Option<DeliveryReceipt>,
     runtime_outcome: Option<RuntimeDeliveryOutcome>,
 ) -> Result<TerminalizeOutcome, ScheduleDomainError> {
-    let _ = _receipt;
-    // Route on the *current* durable phase rather than the (possibly stale)
-    // waiter snapshot. A commit-time supersession sweep (schedule delete/update,
-    // 0.7.2 D1) moves the durable row to `Superseded` *without* changing the
-    // claim evidence (`SupersedePendingOrLive` leaves attempt/token intact), so
-    // the fresh phase read is authoritative for the genuine-terminal vs.
-    // late-after-supersession split, while the claim screen inside the chosen
-    // store method still guards the actual commit against a concurrent reclaim.
-    let current_phase = store
-        .get_occurrence(&occurrence.occurrence_id)
+    use crate::store::SupersessionArrival;
+
+    let allow_noop = matches!(
+        &lifecycle,
+        OccurrenceLifecycleInput::Supersede { .. }
+            | OccurrenceLifecycleInput::ResolveUnprovenLateNotAdmitted { .. }
+    );
+    // The same transaction screens the original attempt and token, applies
+    // the transition, and uses its effects to decide whether to append a
+    // receipt. Never retry an old completion under a newer attempt's claim.
+    let Some(commit) = store
+        .transition_occurrence_with_receipt_if_current(
+            &occurrence.occurrence_id,
+            occurrence.attempt_count,
+            occurrence.claim_token(),
+            lifecycle,
+            runtime_outcome,
+        )
         .await?
-        .map(|current| current.phase);
-
-    match current_phase {
-        None => {
-            // Row gone entirely — a genuine stale arrival.
-            Ok(TerminalizeOutcome::StaleClaim)
-        }
-        Some(OccurrencePhase::Superseded) => {
-            // The completion resolved after the supersession sweep already
-            // moved the row to Superseded and minted the canonical superseded
-            // receipt. Apply the terminal input through the effects-returning
-            // claim screen so the occurrence authority records it through its
-            // `Late*AfterSupersession` transitions
-            // (`LateCompletionResolutionRecorded`) without minting a second
-            // receipt. A `Supersede` landing on an already-superseded row is the
-            // idempotent no-op (`SupersedeAlreadySuperseded`, zero effects).
-            let Some(commit) = store
-                .transition_occurrence_if_current(
-                    &occurrence.occurrence_id,
-                    occurrence.attempt_count,
-                    occurrence.claim_token(),
-                    lifecycle.clone(),
-                )
-                .await?
-            else {
-                // Claim evidence was revoked between the read and the apply;
-                // fall back to the current-row late handling (no claim
-                // precondition) so a genuine late arrival is still recorded.
-                return terminalize_late_completion_on_superseded(store, &occurrence, lifecycle)
-                    .await;
-            };
-            let late_recorded = commit.effects().iter().any(|e| {
-                matches!(
-                    e,
-                    OccurrenceLifecycleEffect::LateCompletionResolutionRecorded { .. }
-                )
-            });
-            if late_recorded {
-                Ok(TerminalizeOutcome::LateRecorded)
-            } else if commit.effects().is_empty() {
-                Ok(TerminalizeOutcome::IdempotentNoop)
-            } else {
-                // A terminal transition unexpectedly succeeded on a Superseded
-                // row (no late-arrival record, non-empty effects). This is not a
-                // reachable occurrence-authority transition; surface it as a
-                // typed internal fault rather than minting an out-of-band
-                // receipt.
-                Err(ScheduleDomainError::Internal(
-                    "terminal transition resolved on a superseded occurrence without a \
-                     late-completion record"
-                        .to_string(),
-                ))
-            }
-        }
-        Some(_) => {
-            // Genuine terminal: the row is still live for the terminal
-            // transition. Apply it and mint the canonical receipt atomically
-            // inside the store transaction (D1). The receipt is written through
-            // the claim-screened store seam, never a separate raw receipt write,
-            // so a partial receipt-append failure cannot leave a terminalized
-            // occurrence without its receipt.
-            let updated = store
-                .transition_occurrence_with_receipt_if_current(
-                    &occurrence.occurrence_id,
-                    occurrence.attempt_count,
-                    occurrence.claim_token(),
-                    lifecycle,
-                    runtime_outcome,
-                )
-                .await?;
-            match updated {
-                Some(commit) => {
-                    let has_required_effect = match commit.successor().phase {
-                        OccurrencePhase::Completed => commit
-                            .effects()
-                            .iter()
-                            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Completed)),
-                        OccurrencePhase::Skipped => commit
-                            .effects()
-                            .iter()
-                            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Skipped)),
-                        OccurrencePhase::Misfired => commit
-                            .effects()
-                            .iter()
-                            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Misfired)),
-                        OccurrencePhase::Superseded => commit
-                            .effects()
-                            .iter()
-                            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Superseded)),
-                        OccurrencePhase::DeliveryFailed => commit.effects().iter().any(|effect| {
-                            matches!(effect, OccurrenceLifecycleEffect::DeliveryFailed)
-                        }),
-                        other => {
-                            return Err(ScheduleDomainError::Internal(format!(
-                                "terminal transition committed non-terminal successor phase {other:?}"
-                            )));
-                        }
-                    };
-                    if !has_required_effect {
-                        return Err(ScheduleDomainError::Internal(format!(
-                            "terminal transition committed {:?} without its required lifecycle effect",
-                            commit.successor().phase
-                        )));
-                    }
-                    Ok(TerminalizeOutcome::Applied)
-                }
-                None => Ok(TerminalizeOutcome::StaleClaim),
-            }
-        }
-    }
-}
-
-/// A completion whose claim evidence was screened out by
-/// [`terminalize_occurrence_inner`]'s claim precondition. Refetch the current
-/// row and, only when it is terminally `Superseded`, apply the same terminal
-/// `lifecycle` input directly on the current row (no claim precondition) so the
-/// occurrence authority records it through its `Late*AfterSupersession`
-/// transitions (`LateCompletionResolutionRecorded`). The commit-time
-/// supersession sweep already minted the canonical superseded receipt, so this
-/// records the typed late-arrival fact without minting a second receipt
-/// (`LateRecorded`). Any non-`Superseded` phase is a genuine stale arrival and
-/// is returned as `StaleClaim` for the caller's stale-arrival classification.
-async fn terminalize_late_completion_on_superseded(
-    store: Arc<dyn ScheduleStore>,
-    occurrence: &Occurrence,
-    lifecycle: OccurrenceLifecycleInput,
-) -> Result<TerminalizeOutcome, ScheduleDomainError> {
-    let Some(current) = store.get_occurrence(&occurrence.occurrence_id).await? else {
+    else {
         return Ok(TerminalizeOutcome::StaleClaim);
     };
-    if current.phase != OccurrencePhase::Superseded {
-        return Ok(TerminalizeOutcome::StaleClaim);
+    match commit.successor().supersession_arrival(commit.effects()) {
+        Some(SupersessionArrival::LateCompletion) => return Ok(TerminalizeOutcome::LateRecorded),
+        Some(SupersessionArrival::IdempotentNoop) if allow_noop => {
+            return Ok(TerminalizeOutcome::IdempotentNoop);
+        }
+        None => {}
+        Some(SupersessionArrival::IdempotentNoop) => {
+            return Err(ScheduleDomainError::Internal(
+                "terminal transition resolved on a superseded occurrence without a late-completion record"
+                    .to_string(),
+            ));
+        }
     }
 
-    let mutator = current
-        .apply(lifecycle)
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-    let late_recorded = mutator.effects().iter().any(|e| {
-        matches!(
-            e,
-            OccurrenceLifecycleEffect::LateCompletionResolutionRecorded { .. }
-        )
-    });
-    if !late_recorded {
-        // The current-row apply produced no late-completion record (e.g. a
-        // no-op self-loop): the supersession already accounts for the
-        // delivery and there is nothing new to commit. Surface it as the
-        // benign stale arrival the claim screen first detected.
-        return Ok(TerminalizeOutcome::StaleClaim);
+    let has_required_effect = match commit.successor().phase {
+        OccurrencePhase::Completed => commit
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Completed)),
+        OccurrencePhase::Skipped => commit
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Skipped)),
+        OccurrencePhase::Misfired => commit
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Misfired)),
+        OccurrencePhase::Superseded => commit
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::Superseded)),
+        OccurrencePhase::DeliveryFailed => commit
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, OccurrenceLifecycleEffect::DeliveryFailed)),
+        other => {
+            return Err(ScheduleDomainError::Internal(format!(
+                "terminal transition committed non-terminal successor phase {other:?}"
+            )));
+        }
+    };
+    if !has_required_effect {
+        return Err(ScheduleDomainError::Internal(format!(
+            "terminal transition committed {:?} without its required lifecycle effect",
+            commit.successor().phase
+        )));
     }
-    let commit = store
-        .commit_occurrence_write(mutator.into_authorized_write())
-        .await?;
-    if commit.effects().iter().any(|effect| {
-        matches!(
-            effect,
-            OccurrenceLifecycleEffect::LateCompletionResolutionRecorded { .. }
-        )
-    }) {
-        Ok(TerminalizeOutcome::LateRecorded)
-    } else {
-        Err(ScheduleDomainError::Internal(
-            "committed late completion transition lost its generated lifecycle effect".to_string(),
-        ))
-    }
+    Ok(TerminalizeOutcome::Applied)
 }
 
 #[cfg(test)]
@@ -2958,6 +2886,127 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reclaimed_concurrent_admission_keeps_its_session_over_the_schedule_default()
+    -> Result<(), ScheduleDomainError> {
+        use crate::types::target_materialized_session_id;
+
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let now = Utc::now();
+        let schedule = service
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc: now - Duration::seconds(11),
+                    every_seconds: 10,
+                    end_at_utc: Some(now),
+                }),
+                planning_horizon_occurrences: Some(2),
+                ..skip_once_request("concurrent-materializations", Duration::seconds(1))
+            })
+            .await?;
+        let first = claim_and_start_dispatch_without_waiter(&store, Duration::minutes(5)).await?;
+        let second =
+            claim_and_start_dispatch_without_waiter(&store, Duration::milliseconds(50)).await?;
+        assert_ne!(first.occurrence_id, second.occurrence_id);
+        for row in [&first, &second] {
+            assert_eq!(row.schedule_id, schedule.schedule_id);
+            assert_eq!(row.phase, OccurrencePhase::Dispatching);
+            assert_eq!(target_materialized_session_id(&row.target_snapshot), None);
+        }
+
+        // Both adapters have admitted before either reply publishes its session.
+        let a = MaterializingDelivery
+            .deliver_occurrence(&first, &ScheduleDeliveryIdentity::for_occurrence(&first))
+            .await?;
+        let b = MaterializingDelivery
+            .deliver_occurrence(&second, &ScheduleDeliveryIdentity::for_occurrence(&second))
+            .await?;
+        let default = a.materialized_session_id.as_ref().expect("first session");
+        let admitted = b.materialized_session_id.as_ref().expect("second session");
+        assert_ne!(default, admitted);
+        for (row, reply) in [(&first, &a), (&second, &b)] {
+            let session = reply.materialized_session_id.as_ref().expect("session");
+            service.bind_returned_session(row, session).await?;
+            let accepted = store
+                .transition_occurrence_with_receipt_if_current(
+                    &row.occurrence_id,
+                    row.attempt_count,
+                    row.claim_token(),
+                    OccurrenceLifecycleInput::DispatchAccepted {
+                        admission_outcome: DeliveryAdmissionOutcome::Accepted,
+                        at_utc: store.get_store_time_utc().await?,
+                    },
+                    reply.receipt.runtime_outcome.clone(),
+                )
+                .await?
+                .expect("original dispatch claim");
+            let current = accepted.successor();
+            assert_eq!(
+                target_materialized_session_id(&current.target_snapshot).as_ref(),
+                Some(session)
+            );
+            let receipts = store.list_receipts(&row.occurrence_id).await?;
+            let receipt = receipts.last().expect("admission receipt");
+            assert_eq!(receipt.stage, DeliveryReceiptStage::DispatchAccepted);
+            assert_eq!(receipt.materialized_session_id.as_ref(), Some(session));
+            assert_eq!(current.last_receipt.as_ref(), Some(receipt));
+        }
+
+        // Crash after the receipt, before installing the completion waiter.
+        let expiry = second.lease_expires_at_utc.expect("second dispatch lease");
+        let deadline = std::time::Instant::now() + FACT_WAIT;
+        while store.get_store_time_utc().await? <= expiry {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second lease did not expire"
+            );
+            sleep(FACT_POLL).await;
+        }
+        let executor = test_executor_lease(&store).await;
+        let claims = store
+            .claim_due_occurrences(
+                &executor,
+                ClaimDueRequest {
+                    owner_id: "replacement".into(),
+                    limit: 1,
+                    lease_duration: Duration::minutes(5),
+                },
+            )
+            .await?;
+        store.release_executor_lease(executor).await?;
+        assert!(claims.row_faults.is_empty(), "{:?}", claims.row_faults);
+        assert_eq!(claims.transitions.len(), 1);
+        let reclaim = &claims.transitions[0];
+        assert!(
+            reclaim
+                .effects()
+                .contains(&OccurrenceLifecycleEffect::ReclaimedAfterAdmission)
+        );
+        let claimed = reclaim.successor();
+        assert_eq!(claimed.occurrence_id, second.occurrence_id);
+        assert_eq!(claimed.attempt_count, 2);
+        assert_ne!(claimed.claim_token(), second.claim_token());
+        assert_eq!(
+            target_materialized_session_id(&claimed.target_snapshot).as_ref(),
+            Some(admitted)
+        );
+        let synced = service
+            .sync_occurrence_target_with_schedule(claimed.clone())
+            .await?;
+        assert_eq!(synced, *claimed);
+        assert_eq!(
+            store.get_occurrence(&second.occurrence_id).await?.as_ref(),
+            Some(claimed)
+        );
+        let current = service.get(&schedule.schedule_id).await?;
+        assert_eq!(
+            target_materialized_session_id(&current.target).as_ref(),
+            Some(default)
+        );
+        Ok(())
+    }
+
     /// Completes like [`CompletingDelivery`], except that the dispatch for an
     /// occurrence of `faulty_schedule` rewrites the stable correlation
     /// identity: an adapter fault the driver refuses.
@@ -2978,6 +3027,10 @@ mod tests {
                 .deliver_occurrence(occurrence, identity)
                 .await?;
             if occurrence.schedule_id == self.faulty_schedule {
+                // A plausible new binding must not escape a malformed reply.
+                let session = occurrence.materialized_session_id();
+                dispatch.materialized_session_id = Some(session.clone());
+                dispatch.receipt.materialized_session_id = Some(session);
                 dispatch.receipt.correlation_id = Some("rewritten".into());
                 dispatch.correlation_id = Some("rewritten".into());
             }
@@ -3042,6 +3095,23 @@ mod tests {
         AnotherHolder,
     }
 
+    /// Hold one store call or accepted reply until the driver is dropped.
+    #[derive(Default)]
+    struct RedrivePause {
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl RedrivePause {
+        async fn pause_if_armed(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+        }
+    }
+
     /// Wrapper store that loses executor-lease replies the way a dropped
     /// connection does: the inner store commits and the caller sees a
     /// transport error. A release, a schedule read and chosen occurrence
@@ -3064,6 +3134,10 @@ mod tests {
         fail_next_receipt_read: std::sync::atomic::AtomicBool,
         /// How many occurrence writes asked to give a claim back.
         release_writes: AtomicUsize,
+        /// Optional clock readings for the redrive preflight and its CAS.
+        redrive_clock: Mutex<Option<(DateTime<Utc>, DateTime<Utc>)>>,
+        clock_pause: RedrivePause,
+        renewal_pause: RedrivePause,
     }
 
     impl ReplyLossStore {
@@ -3080,6 +3154,9 @@ mod tests {
                 fail_next_schedule_read: std::sync::atomic::AtomicBool::new(false),
                 fail_next_receipt_read: std::sync::atomic::AtomicBool::new(false),
                 release_writes: AtomicUsize::new(0),
+                redrive_clock: Mutex::new(None),
+                clock_pause: RedrivePause::default(),
+                renewal_pause: RedrivePause::default(),
             }
         }
 
@@ -3182,6 +3259,10 @@ mod tests {
         }
 
         async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, ScheduleStoreError> {
+            self.clock_pause.pause_if_armed().await;
+            if let Some((now, _)) = *self.redrive_clock.lock().await {
+                return Ok(now);
+            }
             self.inner.get_store_time_utc().await
         }
 
@@ -3314,6 +3395,35 @@ mod tests {
             &self,
             request: crate::RenewOccurrenceLeaseRequest,
         ) -> Result<crate::RenewOccurrenceLeaseResult, ScheduleStoreError> {
+            self.renewal_pause.pause_if_armed().await;
+            // Commit the actual renewal through the inner store's token and
+            // attempt CAS at the injected store time. Its successor and the
+            // time returned to the driver must describe the same write.
+            let mut clock = self.redrive_clock.lock().await;
+            if let Some((now, at)) = clock.as_mut() {
+                *now = *at;
+                let commit = self
+                    .inner
+                    .transition_occurrence_if_current(
+                        &request.occurrence_id,
+                        request.expected_attempt,
+                        Some(request.claim_token),
+                        OccurrenceLifecycleInput::RenewLease {
+                            claim_token: request.claim_token,
+                            lease_expires_at_utc: *at + request.lease_duration,
+                            at_utc: *at,
+                        },
+                    )
+                    .await?;
+                return Ok(crate::RenewOccurrenceLeaseResult {
+                    store_now_utc: *at,
+                    outcome: commit.map_or(
+                        RenewOccurrenceLeaseOutcome::StaleClaim,
+                        RenewOccurrenceLeaseOutcome::Renewed,
+                    ),
+                });
+            }
+            drop(clock);
             self.inner.renew_occurrence_lease_if_current(request).await
         }
 
@@ -5784,6 +5894,18 @@ mod tests {
             ),
             other => panic!("the adapter fault must still fail the tick: {other:?}"),
         }
+        let schedule = service.get(&faulty.schedule_id).await?;
+        let occurrence = service
+            .list_occurrences(&faulty.schedule_id)
+            .await?
+            .into_iter()
+            .find(|row| row.occurrence_id == faulty_occurrence.occurrence_id)
+            .expect("the faulty dispatch must remain observable");
+        assert_eq!(schedule.target, faulty.target);
+        assert_eq!(
+            occurrence.target_snapshot,
+            faulty_occurrence.target_snapshot
+        );
         Ok(())
     }
 
@@ -10070,6 +10192,351 @@ mod tests {
         }
     }
 
+    fn resident_probe_request(missing: MissingTargetPolicy) -> CreateScheduleRequest {
+        let mut request = skip_once_request("resident-probe", Duration::seconds(1));
+        request.missing_target_policy = missing;
+        request.overlap_policy = OverlapPolicy::SkipIfRunning;
+        let TargetBinding::Session(binding) = &request.target else {
+            panic!("prompt fixture")
+        };
+        request.target = TargetBinding::identity(crate::IdentityTargetBinding::resumable(
+            r#"mob_member:{"schema":"meerkat.schedule.mob_member_identity.v2","mob_id":"crew","member":"scout"}"#,
+            binding.action().clone(),
+        ));
+        request
+    }
+
+    #[tokio::test]
+    async fn fast_resident_rejection_survives_the_session_binding_commit()
+    -> Result<(), ScheduleDomainError> {
+        struct RejectResident {
+            store: Arc<dyn ScheduleStore>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ScheduleTargetDelivery for RejectResident {
+            async fn deliver_occurrence(
+                &self,
+                occurrence: &Occurrence,
+                identity: &ScheduleDeliveryIdentity,
+            ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert!(!occurrence.has_resident_session());
+                // Like the resident adapter, commit the session before asking
+                // the runtime. The rejection arrives before any lease renewal.
+                let write = occurrence
+                    .clone()
+                    .resolve_resident_session(
+                        occurrence.claim_token().expect("active dispatch"),
+                        Some(&SessionId::new()),
+                        false,
+                        self.store.get_store_time_utc().await?,
+                    )
+                    .expect("first resident binding")
+                    .into_authorized_write();
+                let bound = self.store.commit_occurrence_write(write).await?;
+                assert!(bound.successor().has_resident_session());
+
+                let mut receipt = DeliveryReceipt::new(
+                    occurrence.occurrence_id.clone(),
+                    occurrence.attempt_count,
+                    DeliveryReceiptStage::DispatchStarted,
+                );
+                receipt.correlation_id = Some(identity.correlation_id.clone());
+                Ok(DeliveryDispatch {
+                    receipt,
+                    correlation_id: Some(identity.correlation_id.clone()),
+                    materialized_session_id: None,
+                    completion: Box::pin(async {
+                        Ok(DeliveryTerminal::delivery_failed(
+                            "resident refused the input",
+                            DeliveryFailureReason::RuntimeRejected,
+                        ))
+                    }),
+                })
+            }
+        }
+
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(resident_probe_request(MissingTargetPolicy::Skip))
+            .await?;
+        let delivery = Arc::new(RejectResident {
+            store: store.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+        let report = driver.tick_once().await?;
+        assert_eq!(report.claimed_occurrences, 1);
+        assert_eq!(report.fault_count(), 0);
+        let failed = wait_for_occurrence_phase(
+            &service,
+            &schedule.schedule_id,
+            OccurrencePhase::DeliveryFailed,
+        )
+        .await?;
+        assert!(failed.has_resident_session());
+        assert_eq!(failed.attempt_count, 1);
+        assert_eq!(
+            failed.failure_class,
+            Some(OccurrenceFailureClass::RuntimeRejected)
+        );
+        assert_eq!(
+            failed.failure_detail.as_deref(),
+            Some("resident refused the input")
+        );
+        let receipts = store.list_receipts(&failed.occurrence_id).await?;
+        assert!(
+            receipts
+                .iter()
+                .all(|r| r.stage != DeliveryReceiptStage::DispatchAccepted)
+        );
+        assert_eq!(
+            receipts.last().map(|r| &r.stage),
+            Some(&DeliveryReceiptStage::DeliveryFailed)
+        );
+        assert_eq!(driver.tick_once().await?.claimed_occurrences, 0);
+        assert_eq!(delivery.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    // A legacy dispatch may have reached the runtime before its resident
+    // session was pinned. The missing member cannot settle it on any retry.
+    // At exhaustion the outcome describes the scheduler's evidence only.
+    #[tokio::test]
+    async fn missing_resident_keeps_uncertain_and_recorded_dispatch_until_reclaim_cap()
+    -> Result<(), ScheduleDomainError> {
+        let cap = crate::lifecycle::ADMITTED_RECLAIM_ATTEMPT_CAP;
+        for recorded in [false, true] {
+            let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+            let service = ScheduleService::new(store.clone());
+            let mut request = resident_probe_request(MissingTargetPolicy::Skip);
+            request.trigger = TriggerSpec::Once {
+                due_at_utc: Utc::now() - Duration::milliseconds(200),
+            };
+            request.misfire_policy = MisfirePolicy::CatchUpWithin { window_seconds: 1 };
+            let schedule = service.create(request).await?;
+            let delivery = Arc::new(ExistingOnlyKeyedDelivery::default());
+            let driver = default_config_driver(
+                &service,
+                store.clone(),
+                Arc::new(StaticProbe(TargetProbeOutcome::Missing { detail: None })),
+                delivery.clone(),
+            );
+            let lease_duration = Duration::milliseconds(100);
+            let first = claim_and_start_dispatch_without_waiter(&store, lease_duration).await?;
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&first);
+            drop(delivery.keyed.deliver_occurrence(&first, &identity).await?);
+            if recorded {
+                let _accepted = store
+                    .transition_occurrence_with_receipt_if_current(
+                        &first.occurrence_id,
+                        first.attempt_count,
+                        first.claim_token(),
+                        OccurrenceLifecycleInput::DispatchAccepted {
+                            admission_outcome: DeliveryAdmissionOutcome::Accepted,
+                            at_utc: Utc::now(),
+                        },
+                        Some(RuntimeDeliveryOutcome::AdmissionAccepted),
+                    )
+                    .await?
+                    .expect("record first admission");
+            }
+            sleep(std::time::Duration::from_millis(1_200)).await;
+            for attempt in 2..=cap {
+                let lease = test_executor_lease(&store).await;
+                let scan = store
+                    .claim_due_occurrences(
+                        &lease,
+                        ClaimDueRequest {
+                            owner_id: "restarted".into(),
+                            limit: 1,
+                            lease_duration,
+                        },
+                    )
+                    .await?;
+                store.release_executor_lease(lease).await?;
+                assert!(scan.row_faults.is_empty(), "{:?}", scan.row_faults);
+                let claim = scan
+                    .transitions
+                    .iter()
+                    .find(|commit| commit.successor().phase == OccurrencePhase::Claimed)
+                    .expect("reclaimed before exhaustion");
+                let (effect, existing) = if recorded {
+                    (
+                        OccurrenceLifecycleEffect::ReclaimedAfterAdmission,
+                        ExistingDelivery::Admitted,
+                    )
+                } else {
+                    (
+                        OccurrenceLifecycleEffect::ReclaimedAfterUnprovenDispatch,
+                        ExistingDelivery::UnprovenLate,
+                    )
+                };
+                assert!(claim.effects().contains(&effect));
+                let result = driver
+                    .start_claimed_dispatch(
+                        claim.successor().clone(),
+                        scan.store_now_utc,
+                        Some(existing),
+                    )
+                    .await?;
+                assert!(matches!(result, ClaimedDispatchStart::Started { .. }));
+                let stored = only_occurrence(&service, &schedule.schedule_id).await?;
+                assert_eq!(stored.attempt_count, attempt);
+                assert_eq!(stored.phase, OccurrencePhase::Dispatching);
+                assert!(!stored.has_resident_session());
+                assert_eq!(
+                    ScheduleDeliveryIdentity::for_occurrence(&stored).idempotency_key,
+                    identity.idempotency_key
+                );
+                // Crash after the missing probe, before the existing input can be recovered.
+                sleep(std::time::Duration::from_millis(150)).await;
+            }
+            let report = driver.tick_once().await?;
+            assert_eq!(report.fault_count(), 0);
+            assert_eq!(report.claimed_occurrences, 0);
+            let ended = only_occurrence(&service, &schedule.schedule_id).await?;
+            assert_eq!(ended.attempt_count, cap);
+            if recorded {
+                assert_eq!(ended.phase, OccurrencePhase::DeliveryFailed);
+                assert_eq!(ended.failure_class, Some(OccurrenceFailureClass::LeaseLost));
+            } else {
+                assert_eq!(ended.phase, OccurrencePhase::Misfired);
+            }
+            assert!(delivery.existing_calls.lock().await.is_empty());
+            assert_eq!(
+                delivery.keyed.admissions.lock().await.as_slice(),
+                &[RuntimeDeliveryOutcome::AdmissionAccepted]
+            );
+        }
+        Ok(())
+    }
+
+    /// A pre-pin dispatch can have a durable start or acceptance but no
+    /// session. Exercise the driver's real probe before asking the owner
+    /// whether this claim can bind today's session.
+    #[tokio::test]
+    async fn resident_probe_preserves_unpinned_prior_dispatch_and_fresh_policy()
+    -> Result<(), ScheduleDomainError> {
+        use crate::AdmissionEvidence;
+        for (probe, missing, fresh_phase) in [
+            (
+                TargetProbeOutcome::Missing { detail: None },
+                MissingTargetPolicy::Skip,
+                OccurrencePhase::Skipped,
+            ),
+            (
+                TargetProbeOutcome::Missing { detail: None },
+                MissingTargetPolicy::MarkMisfired,
+                OccurrencePhase::Misfired,
+            ),
+            (
+                TargetProbeOutcome::Busy { detail: None },
+                MissingTargetPolicy::Skip,
+                OccurrencePhase::Skipped,
+            ),
+        ] {
+            for evidence in [
+                AdmissionEvidence::None,
+                AdmissionEvidence::Started,
+                AdmissionEvidence::Accepted,
+            ] {
+                let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+                let service = ScheduleService::new(store.clone());
+                let request = resident_probe_request(missing.clone());
+                let schedule = service.create(request).await?;
+                if evidence != AdmissionEvidence::None {
+                    let first =
+                        claim_and_start_dispatch_without_waiter(&store, Duration::milliseconds(25))
+                            .await?;
+                    if evidence == AdmissionEvidence::Accepted {
+                        let _accepted = store
+                            .transition_occurrence_with_receipt_if_current(
+                                &first.occurrence_id,
+                                first.attempt_count,
+                                first.claim_token(),
+                                OccurrenceLifecycleInput::DispatchAccepted {
+                                    admission_outcome: DeliveryAdmissionOutcome::Accepted,
+                                    at_utc: Utc::now(),
+                                },
+                                Some(RuntimeDeliveryOutcome::AdmissionAccepted),
+                            )
+                            .await?
+                            .expect("record first admission");
+                    }
+                    sleep(std::time::Duration::from_millis(40)).await;
+                }
+                let lease = test_executor_lease(&store).await;
+                let scan = store
+                    .claim_due_occurrences(
+                        &lease,
+                        ClaimDueRequest {
+                            owner_id: "restarted".into(),
+                            limit: 1,
+                            lease_duration: Duration::seconds(30),
+                        },
+                    )
+                    .await?;
+                store.release_executor_lease(lease).await?;
+                let claim = scan
+                    .transitions
+                    .iter()
+                    .find(|commit| commit.successor().phase == OccurrencePhase::Claimed)
+                    .expect("live claim");
+                let existing = claim
+                    .effects()
+                    .contains(&OccurrenceLifecycleEffect::ReclaimedAfterAdmission)
+                    .then_some(ExistingDelivery::Admitted);
+                assert_eq!(existing.is_some(), evidence == AdmissionEvidence::Accepted);
+                let driver = default_config_driver(
+                    &service,
+                    store.clone(),
+                    Arc::new(StaticProbe(probe.clone())),
+                    Arc::new(CompletingDelivery::default()),
+                );
+                let result = driver
+                    .start_claimed_dispatch(claim.successor().clone(), scan.store_now_utc, existing)
+                    .await?;
+                let stored = only_occurrence(&service, &schedule.schedule_id).await?;
+                if evidence == AdmissionEvidence::None {
+                    assert!(matches!(
+                        result,
+                        ClaimedDispatchStart::Ended { terminalized: true }
+                    ));
+                    assert_eq!(stored.phase, fresh_phase);
+                    continue;
+                }
+                assert!(
+                    matches!(result, ClaimedDispatchStart::Started { .. }),
+                    "{probe:?} {evidence:?}"
+                );
+                assert_eq!(stored.phase, OccurrencePhase::Dispatching);
+                assert!(!stored.has_resident_session());
+                let token = stored.claim_token().expect("live dispatch token");
+                assert!(
+                    stored
+                        .resolve_resident_session(
+                            token,
+                            Some(&meerkat_core::SessionId::new()),
+                            existing.is_some(),
+                            scan.store_now_utc
+                        )
+                        .is_err(),
+                    "no replacement can acquire the legacy delivery"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A driver with the shipped defaults: a 60 s claim lease, which outlasts
     /// the 30 s `skip` grace.
     fn default_config_driver(
@@ -10562,6 +11029,7 @@ mod tests {
         /// an admission the driver has no receipt of, which a late question
         /// finds.
         admitted_behind_a_lost_reply: bool,
+        accepted_pause: RedrivePause,
         completing: CompletingDelivery,
     }
 
@@ -10573,6 +11041,7 @@ mod tests {
                 fresh_asks: std::sync::Mutex::new(Vec::new()),
                 existing_asks: AtomicUsize::new(0),
                 admitted_behind_a_lost_reply: false,
+                accepted_pause: RedrivePause::default(),
                 completing: CompletingDelivery::default(),
             }
         }
@@ -10626,9 +11095,12 @@ mod tests {
             if Self::defers_this_ask(&self.fresh_deferrals_left) {
                 return Err(Self::deferred());
             }
-            self.completing
+            let dispatch = self
+                .completing
                 .deliver_occurrence(occurrence, identity)
-                .await
+                .await?;
+            self.accepted_pause.pause_if_armed().await;
+            Ok(dispatch)
         }
 
         async fn deliver_existing_occurrence(
@@ -10707,6 +11179,106 @@ mod tests {
             .iter()
             .filter(|receipt| receipt.stage == DeliveryReceiptStage::Misfired)
             .count()
+    }
+
+    /// The target becomes ready immediately after deferring once. The
+    /// preflight or the renewal can cross the deadline while the original
+    /// lease is still live.
+    async fn redrive_at_renewal_time(
+        preflight_offset: Duration,
+        renewal_offset: Duration,
+    ) -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(ReplyLossStore::new(Arc::new(MemoryScheduleStore::new())));
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request("deferred-renewal", Duration::seconds(1)))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(1, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+        let TriggerSpec::Once { due_at_utc } = schedule.trigger else {
+            panic!("a one-shot schedule")
+        };
+        let deadline = schedule
+            .misfire_policy
+            .misfire_deadline_utc(due_at_utc)
+            .expect("skip deadline");
+        let renewal = deadline + renewal_offset;
+        *store.redrive_clock.lock().await = Some((deadline + preflight_offset, renewal));
+        driver.tick_once().await?;
+        let deferred = only_occurrence(&service, &schedule.schedule_id).await?;
+        assert!(renewal < deferred.lease_expires_at_utc.expect("live lease"));
+        if preflight_offset > Duration::zero() {
+            assert!(
+                driver.dispatcher.redrives.claims().is_empty(),
+                "no task after the first delivery consumed the window"
+            );
+            assert_eq!(delivery.fresh_asks().len(), 1);
+            assert_eq!(deferred.phase, OccurrencePhase::Dispatching);
+            return Ok(());
+        }
+        wait_for_no_redrive(&driver.dispatcher.redrives).await;
+        let asks = delivery.fresh_asks();
+        expect_one_identity_under_the_first_attempt(&asks, &deferred);
+        assert_eq!(delivery.existing_asks.load(Ordering::SeqCst), 0);
+        if renewal_offset == Duration::zero() {
+            assert_eq!(asks.len(), 2, "the deadline millisecond permits one retry");
+            let completed = wait_for_occurrence_phase(
+                &service,
+                &schedule.schedule_id,
+                OccurrencePhase::Completed,
+            )
+            .await?;
+            assert_eq!(completed.attempt_count, 1);
+        } else {
+            assert_eq!(
+                asks.len(),
+                1,
+                "no fresh delivery after renewal crossed the deadline"
+            );
+            let current = only_occurrence(&service, &schedule.schedule_id).await?;
+            assert_eq!(current.phase, OccurrencePhase::Dispatching);
+            assert_eq!(current.claim_token(), deferred.claim_token());
+            assert_eq!(current.attempt_count, 1);
+            assert_eq!(
+                current
+                    .lease_expires_at_utc
+                    .expect("renewed lease")
+                    .timestamp_millis(),
+                (renewal + driver.dispatcher.lease_duration).timestamp_millis(),
+                "the lease renewal committed before the driver stopped"
+            );
+            assert!(
+                store
+                    .list_receipts(&current.occurrence_id)
+                    .await?
+                    .iter()
+                    .all(|receipt| receipt.stage != DeliveryReceiptStage::DispatchAccepted)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_redrive_renewal_at_the_deadline_repeats_once()
+    -> Result<(), ScheduleDomainError> {
+        redrive_at_renewal_time(Duration::zero(), Duration::zero()).await
+    }
+
+    #[tokio::test]
+    async fn deferred_redrive_renewal_past_the_deadline_stops_before_delivery()
+    -> Result<(), ScheduleDomainError> {
+        redrive_at_renewal_time(Duration::zero(), Duration::milliseconds(1)).await
+    }
+
+    #[tokio::test]
+    async fn deferred_redrive_rereads_the_clock_after_the_first_delivery()
+    -> Result<(), ScheduleDomainError> {
+        redrive_at_renewal_time(Duration::milliseconds(1), Duration::milliseconds(1)).await
     }
 
     /// Under the shipped defaults (60 s lease, 30 s `skip` grace) a claim
@@ -11388,6 +11960,104 @@ mod tests {
         Ok(())
     }
 
+    enum RedriveDropPoint {
+        ClockRead,
+        Renewal,
+        AcceptedReply,
+    }
+
+    async fn drop_during_redrive(point: RedriveDropPoint) -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(ReplyLossStore::new(Arc::new(MemoryScheduleStore::new())));
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request(
+                "drop-during-redrive",
+                Duration::seconds(1),
+            ))
+            .await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(1, 0));
+        let driver = default_config_driver(
+            &service,
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery.clone(),
+        );
+        let redrives = Arc::clone(&driver.dispatcher.redrives);
+        let pause = match point {
+            RedriveDropPoint::ClockRead => &store.clock_pause,
+            RedriveDropPoint::Renewal => &store.renewal_pause,
+            RedriveDropPoint::AcceptedReply => &delivery.accepted_pause,
+        };
+
+        // The first ask and its inline preflight have returned. Pause the
+        // detached task at the chosen boundary on the same claim.
+        driver.tick_once().await?;
+        pause.armed.store(true, Ordering::SeqCst);
+        tokio::time::timeout(FACT_WAIT, pause.entered.notified())
+            .await
+            .expect("the deferred task reached the selected boundary");
+        let before_drop = only_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(before_drop.phase, OccurrencePhase::Dispatching);
+        drop(driver);
+        pause.resume.notify_one();
+        wait_for_no_redrive(&redrives).await;
+
+        let accepted = matches!(point, RedriveDropPoint::AcceptedReply);
+        let asks = delivery.fresh_asks();
+        assert_eq!(asks.len(), if accepted { 2 } else { 1 });
+        expect_one_identity_under_the_first_attempt(&asks, &before_drop);
+        assert_eq!(delivery.existing_asks.load(Ordering::SeqCst), 0);
+        let current = if accepted {
+            wait_for_occurrence_phase(&service, &schedule.schedule_id, OccurrencePhase::Completed)
+                .await?
+        } else {
+            let left = only_occurrence(&service, &schedule.schedule_id).await?;
+            assert_eq!(left.phase, OccurrencePhase::Dispatching);
+            assert_eq!(left.claim_token(), before_drop.claim_token());
+            if matches!(point, RedriveDropPoint::ClockRead) {
+                assert_eq!(
+                    left.lease_expires_at_utc, before_drop.lease_expires_at_utc,
+                    "a clock reply after shutdown must not start a renewal"
+                );
+            } else {
+                assert!(
+                    left.lease_expires_at_utc > before_drop.lease_expires_at_utc,
+                    "a renewal already in flight can commit"
+                );
+            }
+            left
+        };
+        assert_eq!(current.attempt_count, 1);
+        let receipts = store.list_receipts(&current.occurrence_id).await?;
+        assert_eq!(
+            receipts
+                .iter()
+                .filter(|r| r.stage == DeliveryReceiptStage::DispatchAccepted)
+                .count(),
+            usize::from(accepted),
+            "an admission in flight must still be recorded exactly once"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_redrive_drop_during_clock_read_skips_renewal()
+    -> Result<(), ScheduleDomainError> {
+        drop_during_redrive(RedriveDropPoint::ClockRead).await
+    }
+
+    #[tokio::test]
+    async fn deferred_redrive_drop_during_renewal_skips_delivery() -> Result<(), ScheduleDomainError>
+    {
+        drop_during_redrive(RedriveDropPoint::Renewal).await
+    }
+
+    #[tokio::test]
+    async fn deferred_redrive_drop_after_admission_records_the_reply()
+    -> Result<(), ScheduleDomainError> {
+        drop_during_redrive(RedriveDropPoint::AcceptedReply).await
+    }
+
     /// A claim has one task that asks its deferred delivery again, however
     /// often the deferral is reported for it. One task asks after each of
     /// its waits (half a second, then a second); a second task would ask
@@ -11413,7 +12083,8 @@ mod tests {
         let identity = ScheduleDeliveryIdentity::for_occurrence(&deferred);
         driver
             .dispatcher
-            .redrive_deferred(deferred, identity, None, INJECTED_DEFERRAL);
+            .redrive_deferred(deferred, identity, None, INJECTED_DEFERRAL)
+            .await;
         assert_eq!(
             driver.dispatcher.redrives.claims().len(),
             1,
@@ -11538,6 +12209,14 @@ mod tests {
             .clone();
         service.delete(&schedule.schedule_id).await?;
 
+        let swept = store.list_receipts(&occurrence.occurrence_id).await?;
+        assert_eq!(
+            swept
+                .iter()
+                .filter(|r| r.stage == DeliveryReceiptStage::Superseded)
+                .count(),
+            1
+        );
         let terminalized = driver
             .handle_claimed_occurrence(occurrence.clone(), claimed.store_now_utc, None)
             .await?;
@@ -11548,7 +12227,11 @@ mod tests {
             .find(|item| item.occurrence_id == occurrence.occurrence_id)
             .expect("occurrence should still exist");
 
-        assert!(terminalized, "deleted claimed work should supersede");
+        assert!(
+            !terminalized,
+            "the delete sweep already terminalized the claim"
+        );
+        assert_eq!(store.list_receipts(&occurrence.occurrence_id).await?, swept);
         assert_eq!(current.phase, OccurrencePhase::Superseded);
         assert_eq!(*probe.calls.lock().await, 0, "delete should block probes");
         assert_eq!(
@@ -11627,6 +12310,14 @@ mod tests {
             )
             .await?;
 
+        let swept = store.list_receipts(&occurrence.occurrence_id).await?;
+        assert_eq!(
+            swept
+                .iter()
+                .filter(|r| r.stage == DeliveryReceiptStage::Superseded)
+                .count(),
+            1
+        );
         let terminalized = driver
             .handle_claimed_occurrence(occurrence.clone(), claimed.store_now_utc, None)
             .await?;
@@ -11637,7 +12328,11 @@ mod tests {
             .find(|item| item.occurrence_id == occurrence.occurrence_id)
             .expect("occurrence should still exist");
 
-        assert!(terminalized, "stale claimed work should supersede");
+        assert!(
+            !terminalized,
+            "the revision sweep already terminalized the claim"
+        );
+        assert_eq!(store.list_receipts(&occurrence.occurrence_id).await?, swept);
         assert_eq!(current.phase, OccurrencePhase::Superseded);
         assert_eq!(
             current.superseded_by_revision,
@@ -12188,6 +12883,77 @@ mod tests {
             recorded.machine_state.stale_completion_arrivals, 1,
             "the screened stale arrival must be recorded as a typed machine fact"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_completion_after_reclaim_and_delete_preserves_the_winners_late_result()
+    -> Result<(), ScheduleDomainError> {
+        use crate::machines::occurrence_lifecycle::LateCompletionResolutionClass;
+
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let schedule = service
+            .create(skip_once_request(
+                "reclaim-then-delete",
+                Duration::seconds(1),
+            ))
+            .await?;
+        let stale = claim_and_dispatch_without_waiter(&store, Duration::milliseconds(25)).await?;
+        sleep(std::time::Duration::from_millis(35)).await;
+
+        let delivery = Arc::new(ControlledCompletionDelivery::default());
+        let driver = restarted_driver(&service, &store, delivery.clone());
+        assert_eq!(driver.tick_once().await?.fault_count(), 0);
+        wait_for_sender_count(&delivery, 1).await;
+        let current = the_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(current.phase, OccurrencePhase::AwaitingCompletion);
+        assert_eq!(current.occurrence_id, stale.occurrence_id);
+        assert_eq!(current.attempt_count, 2);
+        assert_ne!(current.claim_token(), stale.claim_token());
+
+        let deleted = service.delete(&schedule.schedule_id).await?;
+        let receipts = store.list_receipts(&current.occurrence_id).await?;
+        assert_eq!(
+            receipts
+                .iter()
+                .filter(|receipt| receipt.stage == DeliveryReceiptStage::Superseded)
+                .count(),
+            1
+        );
+
+        // The sweep preserves attempt 2's claim for its late completion.
+        let sender = delivery.senders.lock().await.remove(0);
+        sender
+            .send(DeliveryTerminal::completed(None))
+            .expect("attempt 2 is waiting");
+        let late = wait_for_late_completion_record(&service, &schedule.schedule_id).await?;
+        assert_eq!(
+            late.machine_state.late_completion_resolution,
+            Some(LateCompletionResolutionClass::DeliveryCompleted)
+        );
+        assert_eq!(late.machine_state.stale_completion_arrivals, 0);
+
+        // Attempt 1 now reports a conflicting result under its original claim.
+        complete_dispatched_occurrence(
+            store.clone(),
+            stale,
+            Ok(DeliveryTerminal::delivery_failed(
+                "attempt 1 rejected",
+                DeliveryFailureReason::RuntimeRejected,
+            )),
+        )
+        .await?;
+        let after = the_occurrence(&service, &schedule.schedule_id).await?;
+        assert_eq!(after.phase, OccurrencePhase::Superseded);
+        assert_eq!(after.superseded_by_revision, Some(deleted.revision));
+        assert_eq!(after.attempt_count, 2);
+        assert_eq!(
+            after.machine_state.late_completion_resolution,
+            Some(LateCompletionResolutionClass::DeliveryCompleted)
+        );
+        assert_eq!(after.machine_state.stale_completion_arrivals, 1);
+        assert_eq!(store.list_receipts(&current.occurrence_id).await?, receipts);
         Ok(())
     }
 

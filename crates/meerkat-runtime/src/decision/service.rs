@@ -42,8 +42,9 @@ use serde::{Deserialize, Serialize};
 use super::dsl::{
     DecisionDigest, DecisionParty, DurableDecisionCleanup, DurableDecisionEffect,
     DurableDecisionInput, DurableDecisionMachineAuthority, DurableDecisionMachineMutator,
-    DurableDecisionMachineState, DurableDecisionNotice, DurableDecisionPhase,
-    DurableDecisionRefusal, DurableDecisionReviewVerdict, DurableDecisionStage,
+    DurableDecisionMachineState, DurableDecisionNotice, DurableDecisionObservation,
+    DurableDecisionPhase, DurableDecisionRefusal, DurableDecisionReviewVerdict,
+    DurableDecisionStage,
 };
 use super::permit::DecisionExecutionPermit;
 use super::{DecisionClock, DecisionWriteMode, SystemDecisionClock};
@@ -568,6 +569,53 @@ fn transition(
     Ok((effects, stored_state(authority.state())?))
 }
 
+/// The generated step for one executor pass. Reading the plan never changes
+/// the stored row. The service still checks the binding and revision when the
+/// executor brings back the result of that step.
+pub(super) enum ExecutorStep {
+    InspectReceipt,
+    SeekAuthorization,
+    DeliverNotice,
+    Idle,
+}
+
+pub(super) fn executor_step(row: &StoredDecision) -> Result<ExecutorStep, DecisionError> {
+    let id = row.decision_id.as_str();
+    let loaded = check_row(id, row.clone())?;
+    let (effects, state) = transition(&loaded, DurableDecisionInput::PlanExecutor {})?;
+    if state != row.state {
+        return Err(DecisionError::Machine(format!(
+            "decision {id}: planning changed the row"
+        )));
+    }
+    match effects.as_slice() {
+        [DurableDecisionEffect::InspectReceipt { decision_id }] if decision_id == id => {
+            Ok(ExecutorStep::InspectReceipt)
+        }
+        [DurableDecisionEffect::SeekAuthorization { decision_id }] if decision_id == id => {
+            Ok(ExecutorStep::SeekAuthorization)
+        }
+        [DurableDecisionEffect::DeliverNotice { decision_id }] if decision_id == id => {
+            Ok(ExecutorStep::DeliverNotice)
+        }
+        [DurableDecisionEffect::ExecutorIdle { decision_id }] if decision_id == id => {
+            Ok(ExecutorStep::Idle)
+        }
+        _ => Err(DecisionError::Machine(format!(
+            "decision {id}: invalid executor plan"
+        ))),
+    }
+}
+
+/// A projection of the generated settlement effects. A pending observation
+/// has no successor row and therefore cannot consume a revision.
+pub(super) enum Settlement {
+    Committed,
+    Released,
+    Refused,
+    Pending,
+}
+
 /// The machine's refusal among `effects`, if any.
 fn refusal_of(effects: &[DurableDecisionEffect]) -> Option<DecisionRefusal> {
     effects.iter().find_map(|effect| match effect {
@@ -717,42 +765,35 @@ pub(super) fn issued_permit(
 ) -> Result<DecisionExecutionPermit, DecisionError> {
     let machine =
         |what: &str| DecisionError::Machine(format!("decision {}: {what}", row.decision_id));
-    let Some((operation_id, request_digest, deadline_at_ms)) =
-        effects.iter().find_map(|effect| match effect {
-            DurableDecisionEffect::ExecutionAuthorized {
-                decision_id,
-                operation_id,
-                request_digest,
-                deadline_at_ms,
-            } if decision_id.as_str() == row.decision_id.as_str() => {
-                Some((operation_id, request_digest, *deadline_at_ms))
-            }
-            _ => None,
-        })
+    let [
+        DurableDecisionEffect::ExecutionAuthorized {
+            decision_id,
+            operation_id,
+            request_digest,
+            deadline_at_ms,
+        },
+    ] = effects
     else {
-        return Err(machine("the machine authorized no execution"));
+        return Err(machine("expected exactly one execution authorization"));
     };
-    let operation_id = DecisionOperationId::new(operation_id.as_str())
-        .map_err(|_| machine("the authorization names an invalid operation id"))?;
-    let request_digest = Sha256Digest::new(request_digest.0.as_str())
-        .map_err(|_| machine("the authorization names an invalid request digest"))?;
-    let (Some(outcome), Some(decided_at_ms)) = (&row.outcome, row.state.decided_at_ms) else {
-        return Err(machine("the authorized decision has no outcome"));
-    };
+    let binding = &row.descriptor;
+    if decision_id != row.decision_id.as_str()
+        || operation_id != binding.operation_id.as_str()
+        || request_digest != &machine_digest(&binding.request_digest)
+        || *deadline_at_ms != binding.deadline_at_ms
+        || !row.state.permit_issued
+    {
+        return Err(machine("authorization disagrees with its stored permit"));
+    }
+    let consent: ConsentProvenance = row
+        .decided_consent()
+        .ok_or_else(|| machine("the authorized decision has no outcome"))?;
     Ok(DecisionExecutionPermit::new(
         row.decision_id.clone(),
-        operation_id,
-        request_digest,
-        deadline_at_ms,
-        ConsentProvenance::Decided {
-            decision_id: row.decision_id.clone(),
-            subject_digest: row.descriptor.subject_digest.clone(),
-            renderer: row.descriptor.renderer.clone(),
-            tier: outcome.tier,
-            approver_id: row.descriptor.approver_id.clone(),
-            decided_at_ms,
-            evidence: outcome.evidence.clone(),
-        },
+        binding.operation_id.clone(),
+        binding.request_digest.clone(),
+        *deadline_at_ms,
+        consent,
     ))
 }
 
@@ -1333,8 +1374,8 @@ impl DurableDecisionService {
     /// binding must be the held one, the clock before the deadline, and the
     /// approver who decided still current. The decision records the permit
     /// as outstanding, and from then on waits for its settlement instead of
-    /// expiring. Authorizing again before the deadline (an owner retrying
-    /// after a crash) gives the same permit. The permit is minted from the
+    /// expiring. Every retry must first settle its old permit, including
+    /// before the deadline. The permit is minted from the
     /// machine's authorization alone: its binding and deadline are the ones
     /// the machine's `ExecutionAuthorized` effect names.
     ///
@@ -1359,8 +1400,7 @@ impl DurableDecisionService {
     /// [`DecisionError::Refused`] with `BindingMismatch`, `NotApproved`,
     /// `NotEligible` (the answer refused the party that decided: the decision
     /// ended refused), `SettlementOwed` (a permit is outstanding and no new
-    /// one may be issued: at or after the deadline, or with the party
-    /// refused) or `Expired` (at or after the deadline, with none: the expiry
+    /// one may be issued) or `Expired` (at or after the deadline, with none: the expiry
     /// is recorded); [`DecisionError::Unsettled`] for an unsettled answer,
     /// evidence no longer current when the authorization commits, or an
     /// answer of a kind this version does not know (nothing is applied);
@@ -1487,7 +1527,8 @@ impl DurableDecisionService {
         &self,
         permit: DecisionExecutionPermit,
     ) -> Result<StoredDecision, DecisionError> {
-        self.release(&permit.into_decision_id())
+        let (decision, operation, digest) = permit.into_binding();
+        self.release_after_restart(&decision, &operation, &digest)
     }
 
     /// Settle the outstanding permit of `decision_id` that the executor no
@@ -1497,13 +1538,13 @@ impl DurableDecisionService {
     /// Only for recovery and retry: while the executor holds the permit, it
     /// settles with [`Self::release_execution`] (or [`Self::close_refused`]).
     /// The caller asserts that no live executor holds a permit object for
-    /// this decision (one executor per decision): a settlement by id clears
+    /// this decision (one executor per decision). Concurrent settlement clears
     /// that holder's permit, and a commit it then makes is orphaned. For a
     /// kind a [`DecisionExecutorLoop`](super::DecisionExecutorLoop)
     /// executes, only that loop calls this.
     ///
     /// Settle first: before anything else for the decision, the executor
-    /// reads its own record of the operation, and calls this only when no
+    /// supplies the operation and digest from its own record only when no
     /// commit landed under the permit; a landed commit is recorded with
     /// [`Self::record_executed`].
     ///
@@ -1512,16 +1553,118 @@ impl DurableDecisionService {
     pub fn release_after_restart(
         &self,
         decision_id: &DecisionId,
+        operation_id: &DecisionOperationId,
+        request_digest: &Sha256Digest,
     ) -> Result<StoredDecision, DecisionError> {
-        self.release(decision_id)
+        self.observe_execution(
+            decision_id,
+            operation_id,
+            request_digest,
+            super::DecisionExecution::Released,
+        )
+        .map(|(row, _)| row)
     }
 
-    fn release(&self, decision_id: &DecisionId) -> Result<StoredDecision, DecisionError> {
-        self.commit_row(decision_id, |loaded, now_ms| {
-            let (effects, state) =
-                transition(loaded, DurableDecisionInput::ReleaseExecution { now_ms })?;
-            Ok(Step::of(&effects, successor(loaded, state, |_| {})))
+    /// Inline and recovered executions report the same facts. The generated
+    /// transition owns settlement, including an unreadable receipt. Every
+    /// caller supplies the observed binding. Reading it back from the target
+    /// instead would let a receipt for another request settle this one.
+    fn observe_execution(
+        &self,
+        decision_id: &DecisionId,
+        operation: &DecisionOperationId,
+        digest: &Sha256Digest,
+        observation: super::DecisionExecution,
+    ) -> Result<(StoredDecision, Settlement), DecisionError> {
+        use super::DecisionExecution;
+        use DurableDecisionEffect as Effect;
+        let fact = match &observation {
+            DecisionExecution::Committed => DurableDecisionObservation::Committed,
+            DecisionExecution::Indeterminate => DurableDecisionObservation::Unavailable,
+            DecisionExecution::Released => DurableDecisionObservation::Absent,
+            DecisionExecution::Refused(_) => DurableDecisionObservation::Refused,
+        };
+        let mut settlement = None;
+        let row = self.commit_row(decision_id, |loaded, now_ms| {
+            let (effects, state) = transition(
+                loaded,
+                DurableDecisionInput::ObserveExecution {
+                    observation: fact,
+                    operation_id: operation.as_str().to_owned(),
+                    request_digest: machine_digest(digest),
+                    now_ms,
+                },
+            )?;
+            let invalid = || {
+                DecisionError::Machine(format!("decision {decision_id}: invalid receipt effects"))
+            };
+            let id = decision_id.as_str();
+            let mut refusal = None;
+            settlement = match effects.as_slice() {
+                [
+                    Effect::Executed {
+                        decision_id,
+                        operation_id,
+                        request_digest,
+                        ..
+                    },
+                ] if decision_id == id
+                    && operation_id == operation.as_str()
+                    && request_digest == &machine_digest(digest) =>
+                {
+                    Some(Settlement::Committed)
+                }
+                [Effect::ExecutionReplayed { decision_id }] if decision_id == id => {
+                    Some(Settlement::Committed)
+                }
+                [Effect::ExecutionReleased { decision_id }] if decision_id == id => {
+                    Some(Settlement::Released)
+                }
+                [
+                    Effect::ExecutionReleased { decision_id },
+                    Effect::Expired {
+                        decision_id: expired,
+                        ..
+                    },
+                ] if decision_id == id && expired == id => Some(Settlement::Released),
+                [Effect::ExecutionRefused { decision_id, .. }] if decision_id == id => {
+                    let DecisionExecution::Refused(reference) = &observation else {
+                        return Err(invalid());
+                    };
+                    refusal = Some(reference.clone());
+                    Some(Settlement::Refused)
+                }
+                [Effect::ReceiptPending { decision_id }]
+                    if decision_id == id && state == loaded.row.state =>
+                {
+                    Some(Settlement::Pending)
+                }
+                _ if refusal_of(&effects).is_some() => None,
+                _ => return Err(invalid()),
+            };
+            let next = successor(loaded, state, |row| {
+                if let Some(reference) = refusal {
+                    row.execution_refusal = Some(reference);
+                }
+            });
+            Ok(Step::of(&effects, next))
+        })?;
+        settlement.map(|result| (row, result)).ok_or_else(|| {
+            DecisionError::Machine(format!("decision {decision_id}: no settlement effect"))
         })
+    }
+
+    pub(super) fn settle_observation(
+        &self,
+        row: &StoredDecision,
+        observation: super::DecisionExecution,
+    ) -> Result<(StoredDecision, Settlement), DecisionError> {
+        self.observe_execution(
+            &row.decision_id,
+            &row.descriptor.operation_id,
+            &row.descriptor.request_digest,
+            observation,
+        )
     }
 
     /// Settle a commit of the held request under the outstanding permit:
@@ -1540,15 +1683,13 @@ impl DurableDecisionService {
         operation_id: &DecisionOperationId,
         request_digest: &Sha256Digest,
     ) -> Result<StoredDecision, DecisionError> {
-        self.commit_row(decision_id, |loaded, now_ms| {
-            let input = DurableDecisionInput::RecordExecuted {
-                operation_id: operation_id.as_str().to_owned(),
-                request_digest: machine_digest(request_digest),
-                now_ms,
-            };
-            let (effects, state) = transition(loaded, input)?;
-            Ok(Step::of(&effects, successor(loaded, state, |_| {})))
-        })
+        self.observe_execution(
+            decision_id,
+            operation_id,
+            request_digest,
+            super::DecisionExecution::Committed,
+        )
+        .map(|(row, _)| row)
     }
 
     /// Close the approved decision of `permit` on the owner's typed
@@ -1575,7 +1716,8 @@ impl DurableDecisionService {
         permit: DecisionExecutionPermit,
         refusal: &DecisionReference,
     ) -> Result<StoredDecision, DecisionError> {
-        self.close(&permit.into_decision_id(), refusal)
+        let (decision, operation, digest) = permit.into_binding();
+        self.close_refused_after_restart(&decision, &operation, &digest, refusal)
     }
 
     /// Close the approved decision `decision_id` on the owner's permanent
@@ -1586,13 +1728,13 @@ impl DurableDecisionService {
     /// Only for recovery and retry: while the executor holds the permit, it
     /// settles with [`Self::close_refused`] (or [`Self::release_execution`]).
     /// The caller asserts that no live executor holds a permit object for
-    /// this decision (one executor per decision): a settlement by id clears
+    /// this decision (one executor per decision). Concurrent settlement clears
     /// that holder's permit, and a commit it then makes is orphaned. For a
     /// kind a [`DecisionExecutorLoop`](super::DecisionExecutorLoop)
     /// executes, only that loop calls this.
     ///
     /// Settle first: before anything else for the decision, the executor
-    /// reads its own record of the operation, and calls this only when no
+    /// supplies the operation and digest from its own record only when no
     /// commit landed; a landed commit is recorded with
     /// [`Self::record_executed`].
     ///
@@ -1601,29 +1743,17 @@ impl DurableDecisionService {
     pub fn close_refused_after_restart(
         &self,
         decision_id: &DecisionId,
+        operation_id: &DecisionOperationId,
+        request_digest: &Sha256Digest,
         refusal: &DecisionReference,
     ) -> Result<StoredDecision, DecisionError> {
-        self.close(decision_id, refusal)
-    }
-
-    fn close(
-        &self,
-        decision_id: &DecisionId,
-        refusal: &DecisionReference,
-    ) -> Result<StoredDecision, DecisionError> {
-        self.commit_row(decision_id, |loaded, now_ms| {
-            let (effects, state) =
-                transition(loaded, DurableDecisionInput::CloseRefused { now_ms })?;
-            let refused = effects
-                .iter()
-                .any(|effect| matches!(effect, DurableDecisionEffect::ExecutionRefused { .. }));
-            let next = successor(loaded, state, |row| {
-                if refused {
-                    row.execution_refusal = Some(refusal.clone());
-                }
-            });
-            Ok(Step::of(&effects, next))
-        })
+        self.observe_execution(
+            decision_id,
+            operation_id,
+            request_digest,
+            super::DecisionExecution::Refused(refusal.clone()),
+        )
+        .map(|(row, _)| row)
     }
 
     /// Settle the owed requester notice of an ended decision with its

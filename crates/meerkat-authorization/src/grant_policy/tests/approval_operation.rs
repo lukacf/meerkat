@@ -218,6 +218,7 @@ fn approved_lineage_under(
         approver_id: approver,
         tier: GrantDecisionTier::Human,
         assurance: GrantDecisionAssurance::PersonAuthenticated,
+        consent_digest: Some(Sha256Digest::of(b"offer-1 presentation")),
         request_digest: grant_child_terms_digest(&terms).expect("terms digest"),
         requester: crate::grants::dsl::GrantPrincipal::new(candidate.requester.clone())
             .expect("requester"),
@@ -236,6 +237,7 @@ fn approved_lineage_under(
             who("executor"),
             requested,
             approval,
+            u64::MAX,
         )
         .expect("approval child");
     vec![parent, child]

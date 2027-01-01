@@ -28,16 +28,13 @@
 \* or no work, another or no operation, a reading at 2 or 3, an approver no
 \* longer current). The root may revoke the parent or a child.
 \*
-\* The owner's journal. Every change the owner applies is acknowledged in
-\* its journal first (audit_durable holds the acknowledged state), except an
-\* uncertain spend: its write may or may not have landed, the owner fails
-\* closed (it applies nothing more), and the use does not enter. A restart
-\* rebuilds the owner from its journal; the audit models the rebuild as the
-\* acknowledged state. The owner's rebuild writes that state directly from
-\* the journal's changes, not through this machine; the machine's generated
-\* invariants and the owner's lineage verification, checked after the fold,
-\* are what refuse a state no run of the machine reaches. One restart is
-\* modeled.
+\* The journal snapshot retains acknowledged changes. One spend can lose
+\* its acknowledgement. The generated candidate consumes while the retained
+\* owner records uncertainty without installing the candidate. The journal
+\* keeps either the proposed change or the prior state. The owner can release
+\* custody. One restart is modeled. A successor restores the retained state.
+\* The audit assumes a correct fold of contiguous journal changes and the
+\* production lineage checks. Generated owner invariants apply after restore.
 \*
 \* Two concurrent attempts. An attempt prepares the valid use of a leaf (a
 \* resolution, at the revision it read) and enters (spends) only while that
@@ -69,15 +66,19 @@
 \*     decision's approver is current; for one who is not, nothing is spent.
 \*   AuditSpendAdvancesPublication: a spend advances the owner's revision,
 \*     so every decision prepared before it is stale.
-\* and three state invariants:
+\* and six state invariants:
 \*   AuditNoUseBeyondUses: the uses spent under an approval child, and the
 \*     uses that entered under it, never exceed its uses.
 \*   AuditOneGrantPerDecision: no two grants carry the same decision.
 \*   AuditSpentSurvivesRestart: every use that entered is spent in the
 \*     journal and in the owner, so a restart keeps it spent.
+\*   AuditUncertainOwnerUnchanged: only custody changes after a failed append.
+\*   AuditRetryNeedsRecovery: nothing enters before recovery.
+\*   AuditLandedSpendRetained: even a use with zero entries stays spent
+\*     if the append landed, in the journal and the restored owner.
 \*
 \* Reachability (the runner): every wrapper fires in the bounded space,
-\* checked from TLC's coverage, and fourteen scenarios are checked as
+\* checked from TLC's coverage, and fifteen scenarios are checked as
 \* expected violations of their negations: an approval child issued; a use
 \* entered once; a second use refused; a use with another operation,
 \* another requester or another work refused, and one after the window,
@@ -86,11 +87,11 @@
 \* spent; a device-trusted decision refused under a rule that refuses device
 \* trust, and a plain child refused under a rule, each where the valid child
 \* is open; a spent use still spent after a restart; two attempts prepared
-\* at one revision, one entered and the other stale and refused; and an
-\* uncertain spend that landed, never entered and still spent after the
-\* restart. With --mutants the runner seeds one defect per property into a
-\* copy of the generated model (or of this audit's journal) and requires TLC
-\* to refuse each with that property.
+\* at one revision, one entered and the other stale and refused; an
+\* uncertain spend that landed and is refused on retry after recovery;
+\* and one that did not land and enters only on the acknowledged retry.
+\* With --mutants the runner seeds defects into copies of the generated
+\* model or audit and requires TLC to refuse each with its named property.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* approval_grant_audit.sh:
@@ -124,13 +125,23 @@ VARIABLES
     audit_broken,     \* the step properties some step broke
     audit_seen,       \* the scenario marks the witnesses read
     audit_entries,    \* per child, the uses that entered under it
-    audit_durable,    \* the state the owner's journal acknowledged
-    audit_poisoned,   \* an uncertain journal write: the owner fails closed
+    audit_durable,    \* the state the owner's journal retained
+    audit_unknown,    \* exact request, prior state and store outcome for the one uncertainty
     audit_restarted,  \* the one restart happened
     audit_slots       \* the two concurrent attempts
 
-auditVars == << audit_broken, audit_seen, audit_entries, audit_durable, audit_poisoned,
-                audit_restarted, audit_slots >>
+\* ConsumeUse changes only revision, spent and consumed in the candidate.
+\* The two generated instances share read-only fields during this step.
+VARIABLES cPhase, cSteps, cRevision, cSpent, cConsumed
+Candidate == INSTANCE model WITH phase <- cPhase, model_step_count <- cSteps,
+             revision <- cRevision, spent <- cSpent, consumed <- cConsumed
+candidateVars == <<cPhase, cSteps, cRevision, cSpent, cConsumed>>
+AuditClone ==
+    /\ cPhase' = phase' /\ cSteps' = model_step_count'
+    /\ cRevision' = revision' /\ cSpent' = spent' /\ cConsumed' = consumed'
+
+auditVars == << audit_broken, audit_seen, audit_entries, audit_durable, audit_unknown,
+                audit_restarted, audit_slots, candidateVars >>
 
 \* --- values -------------------------------------------------------------
 
@@ -164,6 +175,7 @@ AuditParent(rule) ==
 AuditValidApproval ==
     [decision_id |-> AuditDecision, approver_id |-> AuditApprover, tier |-> "Human",
      assurance |-> "PersonAuthenticated", request_digest |-> AuditDigest,
+     consent_digest |-> Some(AuditDigest),
      requester |-> AuditRequester, work |-> AuditWork, operation |-> Some(AuditOperation),
      uses |-> 1, review_before_return |-> None]
 
@@ -313,59 +325,61 @@ AuditInit ==
     /\ audit_seen = {}
     /\ audit_entries = [id \in AuditChildIds |-> 0]
     /\ audit_durable = AuditSnapshot([x \in {} |-> None], {}, [x \in {} |-> None], 0, {}, 0)
-    /\ audit_poisoned = FALSE
+    /\ audit_unknown = None
+    /\ Candidate!Init
     /\ audit_restarted = FALSE
     /\ audit_slots = [s \in AuditSlots |-> AuditIdleSlot]
 
 AuditConfigure ==
     /\ Configure(AuditRoot, AuditNamespace, AuditGeneration, AuditIncarnation)
-    /\ UNCHANGED auditVars
+    /\ UNCHANGED <<audit_broken, audit_seen, audit_entries, audit_durable, audit_unknown,
+                   audit_restarted, audit_slots>>
+    /\ AuditClone
 
 AuditIssueRoot(rule) ==
-    /\ ~audit_poisoned
     /\ IssueRoot(AuditRoot, AuditParent(rule))
     /\ AuditJournalChange
-    /\ UNCHANGED << audit_broken, audit_seen, audit_entries, audit_poisoned, audit_restarted,
+    /\ UNCHANGED << audit_broken, audit_seen, audit_entries, audit_unknown, audit_restarted,
                     audit_slots >>
+    /\ AuditClone
 
 AuditIssueChild(in) ==
-    /\ ~audit_poisoned
     /\ AuditIssuable
     /\ IssueChildArm(IssueChild, in)
     /\ audit_broken' = audit_broken \cup AuditIssueBreaks(in)
     /\ AuditJournalChange
-    /\ UNCHANGED << audit_seen, audit_entries, audit_poisoned, audit_restarted, audit_slots >>
+    /\ UNCHANGED << audit_seen, audit_entries, audit_unknown, audit_restarted, audit_slots >>
+    /\ AuditClone
 
 AuditRevoke(id) ==
-    /\ ~audit_poisoned
     /\ id \in DOMAIN records
     /\ RevokeNew(AuditRoot, records[id])
     /\ AuditJournalChange
-    /\ UNCHANGED << audit_broken, audit_seen, audit_entries, audit_poisoned, audit_restarted,
+    /\ UNCHANGED << audit_broken, audit_seen, audit_entries, audit_unknown, audit_restarted,
                     audit_slots >>
+    /\ AuditClone
 
 \* A resolution alone: a prepared decision that never enters.
 AuditResolve(in) ==
-    /\ ~audit_poisoned
     /\ AuditUsable(in)
     /\ ResolveArm(ResolveUse, in)
     /\ audit_broken' = audit_broken \cup AuditUseBreaks(in)
-    /\ UNCHANGED << audit_seen, audit_entries, audit_durable, audit_poisoned, audit_restarted,
+    /\ UNCHANGED << audit_seen, audit_entries, audit_durable, audit_unknown, audit_restarted,
                     audit_slots >>
+    /\ AuditClone
 
 \* A use spent, acknowledged, and entered.
 AuditSpend(in) ==
-    /\ ~audit_poisoned
     /\ AuditUsable(in)
     /\ ConsumeArm(ConsumeUse, in)
     /\ audit_broken' = audit_broken \cup AuditUseBreaks(in) \cup AuditSpendBreaks(in)
     /\ AuditJournalConsumed
     /\ audit_entries' = [audit_entries EXCEPT ![in.leaf] = @ + 1]
-    /\ UNCHANGED << audit_seen, audit_poisoned, audit_restarted, audit_slots >>
+    /\ UNCHANGED << audit_seen, audit_unknown, audit_restarted, audit_slots >>
+    /\ AuditClone
 
 \* A spend for an approver no longer current: nothing spent, nothing entered.
 AuditSpendRefusedApproverRevoked(in) ==
-    /\ ~audit_poisoned
     /\ AuditUsable(in)
     /\ ConsumeArm(ConsumeUseRefusedApproverRevoked, in)
     /\ audit_broken' = audit_broken \cup AuditUseBreaks(in)
@@ -373,56 +387,93 @@ AuditSpendRefusedApproverRevoked(in) ==
                              THEN {} ELSE {"NoSpendAfterApproverRevoked"})
     /\ audit_seen' = audit_seen \cup (IF audit_entries[in.leaf] = 0
                                        THEN {"ApproverRevokedRefused"} ELSE {})
-    /\ UNCHANGED << audit_entries, audit_durable, audit_poisoned, audit_restarted, audit_slots >>
+    /\ UNCHANGED << audit_entries, audit_durable, audit_unknown, audit_restarted, audit_slots >>
+    /\ AuditClone
 
-\* A spend whose journal write is uncertain: it landed or it did not, the
-\* owner fails closed until the restart, and the use does not enter.
+AuditBefore == AuditSnapshot(records, revoked, spent, consumed, carried_decisions, revision)
+AuditCandidateAfter ==
+    AuditSnapshot(records, revoked, cSpent', cConsumed', carried_decisions, cRevision')
+
+\* One locked attempt, as in durable::apply. Only the generated candidate
+\* consumes. The generated owner takes RecordUncertainAppend on its original
+\* state. Whether the journal retained this change is independent of entry.
 AuditSpendUncertain(in) ==
-    /\ ~audit_poisoned
+    /\ audit_unknown = None
     /\ AuditUsable(in)
-    /\ ConsumeArm(ConsumeUse, in)
-    /\ audit_broken' = audit_broken \cup AuditUseBreaks(in) \cup AuditSpendBreaks(in)
-    /\ \/ /\ audit_durable' = AuditSnapshotAfter
-          /\ audit_seen' = audit_seen \cup {"UncertainLanded"}
-       \/ UNCHANGED << audit_durable, audit_seen >>
-    /\ audit_poisoned' = TRUE
-    /\ UNCHANGED << audit_entries, audit_restarted, audit_slots >>
+    /\ ConsumeArm(Candidate!ConsumeUse, in)
+    /\ RecordUncertainAppend
+    /\ audit_broken' = audit_broken \cup AuditUseBreaks(in)
+                       \cup (IF in.approver_current THEN {} ELSE {"NoSpendAfterApproverRevoked"})
+                       \cup (IF cRevision' > revision THEN {} ELSE {"SpendAdvancesPublication"})
+    /\ \E landed \in BOOLEAN :
+           /\ audit_durable' = IF landed THEN AuditCandidateAfter ELSE audit_durable
+           /\ audit_unknown' = Some([request |-> in, before |-> AuditBefore,
+                                    entries |-> audit_entries, landed |-> landed])
+    /\ UNCHANGED << audit_entries, audit_seen, audit_restarted, audit_slots >>
 
-\* The owner restarts from its journal; attempts in flight are lost.
+AuditReleaseUncertain ==
+    /\ ReleaseUncertainCustody
+    /\ UNCHANGED auditVars
+
+AuditRestoreFrom == audit_durable
+
+\* An earlier restart of a healthy owner cannot certify an uncertain write.
+\* Only a successor taking over released custody records that recovery.
 AuditRestart ==
-    /\ phase = "Active"
+    /\ phase \in {"Active", "Released"}
     /\ ~audit_restarted
-    /\ records' = audit_durable.records
-    /\ revoked' = audit_durable.revoked
-    /\ spent' = audit_durable.spent
-    /\ consumed' = audit_durable.consumed
-    /\ carried_decisions' = audit_durable.carried_decisions
-    /\ revision' = audit_durable.revision
-    /\ UNCHANGED << phase, model_step_count, root, namespace, generation, incarnation >>
-    /\ audit_poisoned' = FALSE
+    /\ phase' = "Active"
+    /\ records' = AuditRestoreFrom.records
+    /\ revoked' = AuditRestoreFrom.revoked
+    /\ spent' = AuditRestoreFrom.spent
+    /\ consumed' = AuditRestoreFrom.consumed
+    /\ carried_decisions' = AuditRestoreFrom.carried_decisions
+    /\ revision' = AuditRestoreFrom.revision
+    /\ UNCHANGED << model_step_count, root, namespace, generation, incarnation >>
     /\ audit_restarted' = TRUE
     /\ audit_slots' = [s \in AuditSlots |-> AuditIdleSlot]
     /\ audit_seen' = audit_seen \cup (IF \E id \in AuditChildIds : audit_entries[id] > 0
                                        THEN {"RestartedAfterSpend"} ELSE {})
-    /\ UNCHANGED << audit_broken, audit_entries, audit_durable >>
+                     \cup (IF phase = "Released" /\ audit_unknown # None
+                           THEN {"RestoredUnknown"} ELSE {})
+    /\ UNCHANGED << audit_broken, audit_entries, audit_durable, audit_unknown >>
+    /\ AuditClone
+
+\* Retry the exact request. Its answer comes from the retained owner, never
+\* the model's knowledge of whether the unacknowledged write landed.
+AuditRetry ==
+    /\ audit_unknown # None
+    /\ {"RetryEntered", "RetryDenied"} \cap audit_seen = {}
+    /\ LET in == AuditValueOf(audit_unknown).request IN
+       IF ENABLED ConsumeArm(ConsumeUse, in)
+       THEN /\ ConsumeArm(ConsumeUse, in)
+            /\ AuditJournalConsumed
+            /\ audit_entries' = [audit_entries EXCEPT ![in.leaf] = @ + 1]
+            /\ audit_seen' = audit_seen \cup {"RetryEntered"}
+       ELSE /\ IF phase = "Active"
+               THEN audit_seen' = audit_seen \cup {"RetryDenied"}
+               ELSE /\ "RetryUnavailable" \notin audit_seen
+                    /\ audit_seen' = audit_seen \cup {"RetryUnavailable"}
+            /\ UNCHANGED <<vars, audit_entries, audit_durable>>
+    /\ UNCHANGED <<audit_restarted, audit_slots, audit_unknown, audit_broken>>
+    /\ AuditClone
 
 AuditSlotUse(leaf) == AuditUseOf(leaf, AuditValidUse)
 
 \* An attempt prepares the valid use of an approval leaf at the current
 \* revision.
 AuditPrepare(s, leaf) ==
-    /\ ~audit_poisoned
     /\ audit_slots[s].st \in {"idle", "stale"}
     /\ AuditUsable(AuditSlotUse(leaf))
     /\ records[leaf].approval # None
     /\ ResolveArm(ResolveUse, AuditSlotUse(leaf))
     /\ audit_broken' = audit_broken \cup AuditUseBreaks(AuditSlotUse(leaf))
     /\ audit_slots' = [audit_slots EXCEPT ![s] = [st |-> "prepared", rev |-> revision, leaf |-> leaf]]
-    /\ UNCHANGED << audit_seen, audit_entries, audit_durable, audit_poisoned, audit_restarted >>
+    /\ UNCHANGED << audit_seen, audit_entries, audit_durable, audit_unknown, audit_restarted >>
+    /\ AuditClone
 
 \* A prepared attempt whose revision is current spends and enters.
 AuditEnter(s) ==
-    /\ ~audit_poisoned
     /\ audit_slots[s].st = "prepared"
     /\ audit_slots[s].rev = revision
     /\ AuditUsable(AuditSlotUse(audit_slots[s].leaf))
@@ -432,18 +483,22 @@ AuditEnter(s) ==
     /\ AuditJournalConsumed
     /\ audit_entries' = [audit_entries EXCEPT ![audit_slots[s].leaf] = @ + 1]
     /\ audit_slots' = [audit_slots EXCEPT ![s].st = "entered"]
-    /\ UNCHANGED << audit_seen, audit_poisoned, audit_restarted >>
+    /\ UNCHANGED << audit_seen, audit_unknown, audit_restarted >>
+    /\ AuditClone
 
 \* A prepared attempt whose revision is no longer current is stale.
 AuditEnterStale(s) ==
-    /\ ~audit_poisoned
+    /\ phase = "Active"
     /\ audit_slots[s].st = "prepared"
     /\ audit_slots[s].rev # revision
     /\ audit_slots' = [audit_slots EXCEPT ![s].st = "stale"]
-    /\ UNCHANGED << vars, audit_broken, audit_seen, audit_entries, audit_durable, audit_poisoned,
+    /\ UNCHANGED << vars, audit_broken, audit_seen, audit_entries, audit_durable, audit_unknown,
                     audit_restarted >>
+    /\ AuditClone
 
 AuditNext ==
+    \/ AuditRetry
+    \/ AuditReleaseUncertain
     \/ AuditConfigure
     \/ \E rule \in AuditParentRules : AuditIssueRoot(rule)
     \/ \E in \in AuditIssueInputs : AuditIssueChild(in)
@@ -498,6 +553,25 @@ AuditSpentSurvivesRestart ==
             /\ audit_durable.spent[id] >= audit_entries[id]
             /\ id \in DOMAIN spent
             /\ spent[id] >= audit_entries[id]
+
+AuditUncertainOwnerUnchanged ==
+    (audit_unknown # None /\ "RestoredUnknown" \notin audit_seen) =>
+        /\ phase \in {"Uncertain", "Released"}
+        /\ AuditBefore = AuditValueOf(audit_unknown).before
+        /\ (~AuditValueOf(audit_unknown).landed => audit_durable = AuditBefore)
+
+AuditRetryNeedsRecovery ==
+    (audit_unknown # None /\ "RestoredUnknown" \notin audit_seen) =>
+        /\ ~ENABLED ResolveArm(ResolveUse, AuditValueOf(audit_unknown).request)
+        /\ audit_entries = AuditValueOf(audit_unknown).entries
+        /\ {"RetryEntered", "RetryDenied"} \cap audit_seen = {}
+
+AuditLandedSpendRetained ==
+    (audit_unknown # None /\ AuditValueOf(audit_unknown).landed) =>
+        LET id == AuditValueOf(audit_unknown).request.leaf IN
+        /\ audit_durable.spent[id] = 1
+        /\ audit_entries[id] = 0
+        /\ ("RestoredUnknown" \in audit_seen => spent[id] = 1)
 
 \* --- reachability goals, each checked as an expected violation of its
 \* negation ---------------------------------------------------------------
@@ -575,13 +649,27 @@ AuditWitnessPlainChildRefusedUnderRule ==
     /\ AuditIssuable
     /\ records[AuditParentId].child_approval # None
     /\ AuditOnlyIssueRefused(AuditIssueOf("c1", None, AuditChildRestrictions, AuditDigest))
+AuditRetriedUnknown ==
+    /\ audit_unknown # None
+    /\ {"RetryUnavailable", "RestoredUnknown"} \subseteq audit_seen
+    /\ phase = "Active" /\ revoked = {}
+    /\ LET in == AuditValueOf(audit_unknown).request IN
+       /\ AuditApprovalLeaf(in.leaf)
+       /\ AuditValueOf(audit_unknown).before.spent[in.leaf] = 0
+       /\ audit_durable.spent[in.leaf] = 1 /\ spent[in.leaf] = 1
+       /\ AuditUseRefused(in)
+
 AuditWitnessUncertainSpendNotEntered ==
-    /\ "UncertainLanded" \in audit_seen
-    /\ audit_restarted
-    /\ \E id \in AuditChildIds :
-           /\ id \in DOMAIN spent
-           /\ spent[id] = 1
-           /\ audit_entries[id] = 0
+    /\ AuditRetriedUnknown
+    /\ AuditValueOf(audit_unknown).landed
+    /\ "RetryDenied" \in audit_seen
+    /\ audit_entries[AuditValueOf(audit_unknown).request.leaf] = 0
+
+AuditWitnessUnlandedSpendRetried ==
+    /\ AuditRetriedUnknown
+    /\ ~AuditValueOf(audit_unknown).landed
+    /\ "RetryEntered" \in audit_seen
+    /\ audit_entries[AuditValueOf(audit_unknown).request.leaf] = 1
 
 NotAuditWitnessApprovalChildIssued == ~AuditWitnessApprovalChildIssued
 NotAuditWitnessUsedOnce == ~AuditWitnessUsedOnce
@@ -597,4 +685,5 @@ NotAuditWitnessSpentThenCrashStillSpent == ~AuditWitnessSpentThenCrashStillSpent
 NotAuditWitnessRacingSecondAttemptRefused == ~AuditWitnessRacingSecondAttemptRefused
 NotAuditWitnessPlainChildRefusedUnderRule == ~AuditWitnessPlainChildRefusedUnderRule
 NotAuditWitnessUncertainSpendNotEntered == ~AuditWitnessUncertainSpendNotEntered
+NotAuditWitnessUnlandedSpendRetried == ~AuditWitnessUnlandedSpendRetried
 ====

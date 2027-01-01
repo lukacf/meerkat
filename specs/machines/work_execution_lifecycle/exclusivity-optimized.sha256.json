@@ -4,26 +4,552 @@
   "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
   "ci": {
     "requested_profile": "ci",
-    "admission_profile": null,
-    "disposition": "original",
-    "model_sha256": "45d2e7087f116838c66bc97adc7b208eb9727e726a8c791f1d6e5895f9be78c1",
-    "config_sha256": "19661197e88f1932fb2c8503bce6a3f5448f50c74de0efedd6d490b7b83ebb6d",
-    "incoming_companion_sha256": "47037958f26b352f54faad950d9a4d8e68371983ab7df11c0a952481a6643653",
-    "output_companion_sha256": "47037958f26b352f54faad950d9a4d8e68371983ab7df11c0a952481a6643653",
-    "admitted_transitions": {},
-    "domain_recipes": {},
-    "binding_orders": {}
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "7d48840f7d452b5e04175d32f2917a7c5c5391e0f42bb3f30423a34df163dd13",
+    "config_sha256": "77c5ab7c851e6d545fc9e7354b70df98e4b40c2f8a39e6f6897cb62c19acdc4e",
+    "incoming_companion_sha256": "6d9504d5dd4663a0b3a627f8e13cbc5c187cc30fa83b4e7ca6efde4bc5cce805",
+    "output_companion_sha256": "70f86eb7e4ab596db8bd0783d3176184585f0d507376051ff6fde1d108df90a4",
+    "admitted_transitions": {
+      "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjected": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryFlowCanceled": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryFlowFailed": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailed": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchQuarantined": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchUncertain": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryRunning": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosed": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosureRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyRequestedDeliveryLaunchRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\"}",
+      "cfg:WorkExecutionDeliveryValues": "{\"Absent\", \"Begun\", \"Realizing\", \"Completed\", \"Failed\"}",
+      "cfg:WorkExecutionRunValues": "{\"Absent\", \"Pending\", \"Started\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjected": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryFlowCanceled": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryFlowFailed": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailed": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchQuarantined": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchUncertain": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryRunning": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosed": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosureRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyRequestedDeliveryLaunchRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ]
+    },
+    "dead_bindings": {
+      "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjected": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryFlowCanceled": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryFlowFailed": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailed": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchQuarantined": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchUncertain": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryRunning": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosed": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosureRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyRequestedDeliveryLaunchRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ]
+    }
   },
   "deep": {
     "requested_profile": "deep",
-    "admission_profile": null,
-    "disposition": "original",
-    "model_sha256": "45d2e7087f116838c66bc97adc7b208eb9727e726a8c791f1d6e5895f9be78c1",
-    "config_sha256": "d03d76a5f2a2dac81f82ce28eabc3b579008ce893c9f47d679612b8f01a4ac0a",
-    "incoming_companion_sha256": "47037958f26b352f54faad950d9a4d8e68371983ab7df11c0a952481a6643653",
-    "output_companion_sha256": "47037958f26b352f54faad950d9a4d8e68371983ab7df11c0a952481a6643653",
-    "admitted_transitions": {},
-    "domain_recipes": {},
-    "binding_orders": {}
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "7d48840f7d452b5e04175d32f2917a7c5c5391e0f42bb3f30423a34df163dd13",
+    "config_sha256": "347ebb28012f341613ca6340c1d437bded1dff2ff614241dc191bb6a6c522088",
+    "incoming_companion_sha256": "6d9504d5dd4663a0b3a627f8e13cbc5c187cc30fa83b4e7ca6efde4bc5cce805",
+    "output_companion_sha256": "70f86eb7e4ab596db8bd0783d3176184585f0d507376051ff6fde1d108df90a4",
+    "admitted_transitions": {
+      "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjected": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryFlowCanceled": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryFlowFailed": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailed": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchQuarantined": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryLaunchUncertain": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryRunning": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosed": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosureRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ],
+      "ClassifyRequestedDeliveryLaunchRequested": [
+        "WorkExecutionDeliveryValues",
+        "WorkExecutionRunValues",
+        "StringValues",
+        "BOOLEAN"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:StringValues": "{\"alpha\", \"beta\"}",
+      "cfg:WorkExecutionDeliveryValues": "{\"Absent\", \"Begun\", \"Realizing\", \"Completed\", \"Failed\"}",
+      "cfg:WorkExecutionRunValues": "{\"Absent\", \"Pending\", \"Started\"}",
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
+    },
+    "binding_orders": {
+      "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjected": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryFlowCanceled": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryFlowFailed": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailed": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchQuarantined": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryLaunchUncertain": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryRunning": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosed": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosureRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ],
+      "ClassifyRequestedDeliveryLaunchRequested": [
+        "delivery",
+        "observed_run",
+        "realizing_run_id",
+        "after_repair"
+      ]
+    },
+    "dead_bindings": {
+      "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjected": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryFlowCanceled": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryFlowFailed": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailed": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchQuarantined": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryLaunchUncertain": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryRunning": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosed": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyOutstandingDeliveryWorkClosureRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ],
+      "ClassifyRequestedDeliveryLaunchRequested": [
+        "after_repair",
+        "delivery",
+        "observed_run",
+        "realizing_run_id"
+      ]
+    }
   }
 }

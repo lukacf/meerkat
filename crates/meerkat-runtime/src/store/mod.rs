@@ -3757,6 +3757,39 @@ impl PreparedRecoveryInputSnapshot {
         &self.exact_set_token
     }
 
+    /// First apply only. Receipt inserts do not advance the input revision.
+    /// Check the receipt absence required by every sealed requeue against the
+    /// same locked predecessor that supplies its original run. Both lists
+    /// are in canonical input-id order. A retained row has no update.
+    fn verify_requeue_receipt_absence(
+        &self,
+        updates: &[(StoredInputState, Option<String>)],
+        mut receipt_present: impl FnMut(&RunId) -> Result<bool, RuntimeStoreError>,
+    ) -> Result<(), RuntimeStoreError> {
+        let mut rows = self.rows.iter();
+        let mut checked = HashSet::new();
+        for (target, digest) in updates {
+            if target.seed.phase != crate::input_state::InputLifecycleState::Queued {
+                continue;
+            }
+            let conflict = || RuntimeStoreError::SessionPersistenceAuthorityConflict {
+                runtime_id: self.runtime_id.to_string(),
+                detail: format!(
+                    "recovery requeue lost its exact receipt-free predecessor for input {}",
+                    target.state.input_id
+                ),
+            };
+            let (source, token) = rows
+                .find(|(row, _)| row.state.input_id == target.state.input_id)
+                .ok_or_else(conflict)?;
+            let run = source.seed.last_run_id.as_ref().ok_or_else(conflict)?;
+            if digest.as_ref() != Some(token) || (checked.insert(run) && receipt_present(run)?) {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
     /// Consume the snapshot into canonical rows, store revision, and exact
     /// set/absence token.
     #[must_use]
@@ -9965,6 +9998,17 @@ impl ServiceCallAuditRecord {
     }
 }
 
+/// The identity of one runtime's durable keyed input history. Bind it to
+/// the destination before the first submission. Only a retained identity
+/// matching that binding can support resubmission after restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableInputHistory {
+    /// First observation. The store just persisted this identity.
+    Established(uuid::Uuid),
+    /// The store already held this identity beside the input ledger.
+    Retained(uuid::Uuid),
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait RuntimeStore: Send + Sync {
@@ -9976,6 +10020,19 @@ pub trait RuntimeStore: Send + Sync {
     /// a runtime `Unsupported` surprise.
     #[doc(hidden)]
     fn session_authority_ops(&self) -> &dyn RuntimeSessionAuthorityOps;
+
+    /// Identify the admission history that keeps this runtime's durable
+    /// idempotency keys across restart. The owner must issue a fresh identity
+    /// for independent histories and keep it stable while retaining the keys.
+    /// An in-memory store or a backend without that contract returns None.
+    /// Copying or rolling back a database together with this identity lies
+    /// outside this guarantee.
+    async fn durable_input_history(
+        &self,
+        _runtime_id: &LogicalRuntimeId,
+    ) -> Result<Option<DurableInputHistory>, RuntimeStoreError> {
+        Ok(None)
+    }
 
     /// Actual backend execution owner, never the wrapper's pointer identity.
     fn execution_custody(&self) -> Option<&RuntimeStoreExecutionCustody> {
@@ -11783,7 +11840,11 @@ pub trait RuntimeStore: Send + Sync {
     // name stays closed. A decorator forwards these methods to the store it
     // wraps.
 
-    /// Load one grant's row, if any.
+    /// Load one grant's row, if any. This also settles approved issuance.
+    /// After a [put](Self::put_tool_grant_if_absent) returns or its future
+    /// is dropped, a later load through any handle must reflect the insert
+    /// or establish it can no longer commit. If uncertain, wait or fail
+    /// the read. An absent row authorizes release of the execution permit.
     async fn load_tool_grant(&self, grant_id: &str) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
         let _ = grant_id;
         Err(RuntimeStoreError::Unsupported("load_tool_grant".into()))
@@ -11829,8 +11890,9 @@ pub trait RuntimeStore: Send + Sync {
 
     /// Insert `grant_id`'s row under `subject_key` iff no row has that id,
     /// appending `audit_rows` to the subject's log in the same transaction.
-    /// Returns whether the row was inserted; when it was not, nothing was
-    /// written.
+    /// Returns whether the row was inserted. On error or cancellation
+    /// the outcome may be unknown. A detached writer must remain fenced
+    /// against subsequent [loads](Self::load_tool_grant) until settled.
     async fn put_tool_grant_if_absent(
         &self,
         grant_id: &str,
@@ -14285,6 +14347,8 @@ mod recovery_disposition_pairing_tests {
                                     last_committed_sequence: 0,
                                     prior_commit: prior,
                                     input_evidence: evidence,
+                                    plan_token: "review".into(),
+                                    reviewed_plan_token: Some("review".into()),
                                 }
                             } else {
                                 mm_dsl::MeerkatMachineInput::AuthorizeDurableTailRecovery {

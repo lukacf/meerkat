@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "0da8281d86b27d308b39abfb2459123b935d21126e5d9f0308ae12537f3d7e24",
+    "model_sha256": "9ebefc1c89d35ae572c423e9951688bba57859c42c59142278c123363453f72f",
     "config_sha256": "ae230112f77545bdc4474ce74287fe8da91540e863b216c1176c28a82d6eb396",
-    "incoming_companion_sha256": "e49b234a3e8d7599b364c2c516fb0a565c60b34e38781eb325ad453ec70df9e4",
-    "output_companion_sha256": "f12cb72b1350203216972c8528fe4e9ba80a32ee4c167476c6b705db17ed4e30",
+    "incoming_companion_sha256": "b95f98e2d816af46ceb9fe9a1c57468f28cf9b5f5b1e1c08eac119c06df8a4ef",
+    "output_companion_sha256": "32582919724ee5db3cfaeb2f227dec33ae1bea500a7234b29f56906cff649807",
     "admitted_transitions": {
       "AcquireAnsweredLost": [
         "WriterFenceAcquireOutcomeValues",
@@ -93,6 +93,34 @@
       ],
       "AcquireTimedOut": [
         "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveAcquiring": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveLost": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveProving": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveResuming": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveStopped": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveUnopened": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveWaitingOut": [
         "0..2",
         "BOOLEAN"
       ],
@@ -469,6 +497,34 @@
         "token",
         "lease_moved"
       ],
+      "DispatchBatchNotLiveAcquiring": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveLost": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveProving": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveResuming": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveStopped": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveUnopened": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveWaitingOut": [
+        "pinned",
+        "in_window"
+      ],
       "ListingCheckedLost": [
         "outcome",
         "token"
@@ -784,6 +840,34 @@
         "outcome",
         "token"
       ],
+      "DispatchBatchNotLiveAcquiring": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveLost": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveProving": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveResuming": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveStopped": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveUnopened": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveWaitingOut": [
+        "in_window",
+        "pinned"
+      ],
       "ListingCheckedLost": [
         "outcome",
         "token"
@@ -969,10 +1053,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "0da8281d86b27d308b39abfb2459123b935d21126e5d9f0308ae12537f3d7e24",
+    "model_sha256": "9ebefc1c89d35ae572c423e9951688bba57859c42c59142278c123363453f72f",
     "config_sha256": "fdbd6e178e6c4c0dba8c33d8ced21160f2fcfdca579ce3f3cda9b00cf620cc8d",
-    "incoming_companion_sha256": "e49b234a3e8d7599b364c2c516fb0a565c60b34e38781eb325ad453ec70df9e4",
-    "output_companion_sha256": "f12cb72b1350203216972c8528fe4e9ba80a32ee4c167476c6b705db17ed4e30",
+    "incoming_companion_sha256": "b95f98e2d816af46ceb9fe9a1c57468f28cf9b5f5b1e1c08eac119c06df8a4ef",
+    "output_companion_sha256": "32582919724ee5db3cfaeb2f227dec33ae1bea500a7234b29f56906cff649807",
     "admitted_transitions": {
       "AcquireAnsweredLost": [
         "WriterFenceAcquireOutcomeValues",
@@ -1056,6 +1140,34 @@
       ],
       "AcquireTimedOut": [
         "WriterFenceAcquireOutcomeValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveAcquiring": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveLost": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveProving": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveResuming": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveStopped": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveUnopened": [
+        "0..2",
+        "BOOLEAN"
+      ],
+      "DispatchBatchNotLiveWaitingOut": [
         "0..2",
         "BOOLEAN"
       ],
@@ -1432,6 +1544,34 @@
         "token",
         "lease_moved"
       ],
+      "DispatchBatchNotLiveAcquiring": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveLost": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveProving": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveResuming": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveStopped": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveUnopened": [
+        "pinned",
+        "in_window"
+      ],
+      "DispatchBatchNotLiveWaitingOut": [
+        "pinned",
+        "in_window"
+      ],
       "ListingCheckedLost": [
         "outcome",
         "token"
@@ -1746,6 +1886,34 @@
         "lease_moved",
         "outcome",
         "token"
+      ],
+      "DispatchBatchNotLiveAcquiring": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveLost": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveProving": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveResuming": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveStopped": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveUnopened": [
+        "in_window",
+        "pinned"
+      ],
+      "DispatchBatchNotLiveWaitingOut": [
+        "in_window",
+        "pinned"
       ],
       "ListingCheckedLost": [
         "outcome",

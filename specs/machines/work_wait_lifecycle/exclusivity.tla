@@ -10,10 +10,109 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordWakeOwnerNotFound " \o IF 
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordWakeNeverDeliveredHere " \o IF (((0..2 \cup {604800002})) # {} /\ (WorkWaitWakeRecipientValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveEvidenceCount " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveItemClosed " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyWakeObservation " \o IF ((BOOLEAN) # {} /\ (WorkWaitWakeEvidenceValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyWakeAge " \o IF (((0..2 \cup {604800002})) # {} /\ (0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:DecideWake " \o IF ((BOOLEAN) # {} /\ (WorkWaitWakeAccessValues) # {} /\ (WorkWaitWakeFormValues) # {} /\ (WorkWaitWakeRecipientValues) # {} /\ (WorkWaitWakeStandingValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PermitWaitTimerRetirement " \o IF (TRUE) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE
+
+GuardEnabled_PermitWaitTimerRetirementSatisfied ==
+    /\ phase = "Satisfied"
+    /\ (IF waiter_wake_delivered THEN TRUE ELSE (IF waiter_wake_undeliverable THEN TRUE ELSE waiter_wake_owner_not_found))
+    /\ (IF (owner_wake = None) THEN TRUE ELSE (IF owner_wake_delivered THEN TRUE ELSE (IF owner_wake_undeliverable THEN TRUE ELSE owner_wake_owner_not_found)))
+
+GuardEnabled_PermitWaitTimerRetirementTimedOut ==
+    /\ phase = "TimedOut"
+    /\ (IF waiter_wake_delivered THEN TRUE ELSE (IF waiter_wake_undeliverable THEN TRUE ELSE waiter_wake_owner_not_found))
+    /\ (IF (owner_wake = None) THEN TRUE ELSE (IF owner_wake_delivered THEN TRUE ELSE (IF owner_wake_undeliverable THEN TRUE ELSE owner_wake_owner_not_found)))
+
+GuardEnabled_PermitWaitTimerRetirementItemClosed ==
+    /\ phase = "ItemClosed"
+    /\ (IF waiter_wake_delivered THEN TRUE ELSE (IF waiter_wake_undeliverable THEN TRUE ELSE waiter_wake_owner_not_found))
+    /\ (IF (owner_wake = None) THEN TRUE ELSE (IF owner_wake_delivered THEN TRUE ELSE (IF owner_wake_undeliverable THEN TRUE ELSE owner_wake_owner_not_found)))
+
+GuardEnabled_WakeObservationOwnerMissing(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (fresh /\ (IF (evidence = "RecipientNotFound") THEN TRUE ELSE (evidence = "RecipientMobUnknown")))
+
+GuardEnabled_WakeObservationHolderRefused(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (fresh /\ (IF (evidence = "NoMemberWokenHere") THEN TRUE ELSE (evidence = "HolderNotGivenItem")))
+
+GuardEnabled_WakeObservationCachedForAge(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (~(fresh) /\ (IF (evidence = "RecipientNotFound") THEN TRUE ELSE (IF (evidence = "RecipientMobUnknown") THEN TRUE ELSE (IF (evidence = "NoMemberWokenHere") THEN TRUE ELSE (evidence = "HolderNotGivenItem")))))
+
+GuardEnabled_WakeObservationSessionRefused(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (fresh /\ (evidence = "NeverDeliveredHere"))
+
+GuardEnabled_WakeObservationRetry(evidence) ==
+    /\ phase = "Waiting"
+    /\ (IF (evidence = "NotWakeableNow") THEN TRUE ELSE (evidence = "DeliveryNotRecorded"))
+
+GuardEnabled_WakeObservationKeep(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (IF (~(fresh) /\ (evidence = "NeverDeliveredHere")) THEN TRUE ELSE (IF (evidence = "NotDeliveredByThisHost") THEN TRUE ELSE (IF (evidence = "AwaitsCarrier") THEN TRUE ELSE (IF (evidence = "CarrierPaused") THEN TRUE ELSE (IF (evidence = "ScheduleMandateRefused") THEN TRUE ELSE (IF (evidence = "RecipientMobUnanswered") THEN TRUE ELSE (evidence = "RecipientRefused")))))))
+
+GuardEnabled_WakeAgeReached(deadline_ms, observed_at_utc_ms) ==
+    /\ phase = "Waiting"
+    /\ ((deadline_ms + 604800000) <= observed_at_utc_ms)
+
+GuardEnabled_WakeAgeBefore(deadline_ms, observed_at_utc_ms) ==
+    /\ phase = "Waiting"
+    /\ ((deadline_ms + 604800000) > observed_at_utc_ms)
+
+GuardEnabled_DecideWakeBlocked(mandate) ==
+    /\ phase = "Waiting"
+    /\ ~(mandate)
+
+GuardEnabled_DecideWakeRetain(form, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ (IF ~(fresh) THEN TRUE ELSE (form = "Other")))
+
+GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (recipient = "Owner") /\ (access = "Unavailable"))
+
+GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Unanswered"))
+
+GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Lookup") /\ (IF (form # "Name") THEN TRUE ELSE ~(aged)))
+
+GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Lookup") /\ (form = "Name") /\ aged)
+
+GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Ready") /\ (recipient = "Owner") /\ (access = "Withheld"))
+
+GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Ready") /\ (access = "Given"))
+
+GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Ready") /\ (recipient = "Waiter") /\ (access # "Given"))
+
+GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Absent"))
+
+GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Refused"))
+
+GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Gone"))
 
 GuardEnabled_Open ==
     /\ phase = "Waiting"
@@ -646,6 +745,178 @@ GuardEnabled_EndWaiterWakeAlreadyOwnerNotFoundItemClosed(recipient) ==
     /\ (waiter_wake_delivered = FALSE)
     /\ (waiter_wake_undeliverable = FALSE)
     /\ (waiter_wake_owner_not_found = TRUE)
+
+Checked_PermitWaitTimerRetirementSatisfied ==
+    /\ PermitWaitTimerRetirementSatisfied
+    /\ ambiguous_transition' = FALSE
+
+Checked_PermitWaitTimerRetirementTimedOut ==
+    /\ PermitWaitTimerRetirementTimedOut
+    /\ ambiguous_transition' = FALSE
+
+Checked_PermitWaitTimerRetirementItemClosed ==
+    /\ PermitWaitTimerRetirementItemClosed
+    /\ ambiguous_transition' = FALSE
+
+Checked_WakeObservationOwnerMissing(evidence, fresh) ==
+    /\ GuardEnabled_WakeObservationOwnerMissing(evidence, fresh)
+    /\ IF ((GuardEnabled_WakeObservationHolderRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationCachedForAge(evidence, fresh)) \/ (GuardEnabled_WakeObservationSessionRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationRetry(evidence)) \/ (GuardEnabled_WakeObservationKeep(evidence, fresh)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeObservationOwnerMissing(evidence, fresh)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeObservationHolderRefused(evidence, fresh) ==
+    /\ GuardEnabled_WakeObservationHolderRefused(evidence, fresh)
+    /\ IF ((GuardEnabled_WakeObservationOwnerMissing(evidence, fresh)) \/ (GuardEnabled_WakeObservationCachedForAge(evidence, fresh)) \/ (GuardEnabled_WakeObservationSessionRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationRetry(evidence)) \/ (GuardEnabled_WakeObservationKeep(evidence, fresh)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeObservationHolderRefused(evidence, fresh)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeObservationCachedForAge(evidence, fresh) ==
+    /\ GuardEnabled_WakeObservationCachedForAge(evidence, fresh)
+    /\ IF ((GuardEnabled_WakeObservationOwnerMissing(evidence, fresh)) \/ (GuardEnabled_WakeObservationHolderRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationSessionRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationRetry(evidence)) \/ (GuardEnabled_WakeObservationKeep(evidence, fresh)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeObservationCachedForAge(evidence, fresh)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeObservationSessionRefused(evidence, fresh) ==
+    /\ GuardEnabled_WakeObservationSessionRefused(evidence, fresh)
+    /\ IF ((GuardEnabled_WakeObservationOwnerMissing(evidence, fresh)) \/ (GuardEnabled_WakeObservationHolderRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationCachedForAge(evidence, fresh)) \/ (GuardEnabled_WakeObservationRetry(evidence)) \/ (GuardEnabled_WakeObservationKeep(evidence, fresh)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeObservationSessionRefused(evidence, fresh)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeObservationRetry(evidence, fresh) ==
+    /\ GuardEnabled_WakeObservationRetry(evidence)
+    /\ IF ((GuardEnabled_WakeObservationOwnerMissing(evidence, fresh)) \/ (GuardEnabled_WakeObservationHolderRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationCachedForAge(evidence, fresh)) \/ (GuardEnabled_WakeObservationSessionRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationKeep(evidence, fresh)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeObservationRetry(evidence, fresh)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeObservationKeep(evidence, fresh) ==
+    /\ GuardEnabled_WakeObservationKeep(evidence, fresh)
+    /\ IF ((GuardEnabled_WakeObservationOwnerMissing(evidence, fresh)) \/ (GuardEnabled_WakeObservationHolderRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationCachedForAge(evidence, fresh)) \/ (GuardEnabled_WakeObservationSessionRefused(evidence, fresh)) \/ (GuardEnabled_WakeObservationRetry(evidence)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeObservationKeep(evidence, fresh)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeAgeReached(deadline_ms, observed_at_utc_ms) ==
+    /\ GuardEnabled_WakeAgeReached(deadline_ms, observed_at_utc_ms)
+    /\ IF ((GuardEnabled_WakeAgeBefore(deadline_ms, observed_at_utc_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeAgeReached(deadline_ms, observed_at_utc_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_WakeAgeBefore(deadline_ms, observed_at_utc_ms) ==
+    /\ GuardEnabled_WakeAgeBefore(deadline_ms, observed_at_utc_ms)
+    /\ IF ((GuardEnabled_WakeAgeReached(deadline_ms, observed_at_utc_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ WakeAgeBefore(deadline_ms, observed_at_utc_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeBlocked(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeBlocked(mandate)
+    /\ IF ((GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeBlocked(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeRetain(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeRetain(form, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeRetain(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeRetry(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeRetry(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeDenied(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeDenied(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeDeliver(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeReduced(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeReduced(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ GuardEnabled_DecideWakeReportGone(recipient, form, standing, access, fresh, mandate)
+    /\ IF ((GuardEnabled_DecideWakeBlocked(mandate)) \/ (GuardEnabled_DecideWakeRetain(form, fresh, mandate)) \/ (GuardEnabled_DecideWakeRetry(recipient, form, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged)) \/ (GuardEnabled_DecideWakeDenied(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeDeliver(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReduced(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate)) \/ (GuardEnabled_DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DecideWakeReportGone(recipient, form, standing, access, fresh, mandate, aged)
+            /\ ambiguous_transition' = FALSE
 
 Checked_Open(arg_deadline_utc_ms, arg_evidence_baseline, over_entries) ==
     /\ Open(arg_deadline_utc_ms, arg_evidence_baseline, over_entries)
@@ -1446,6 +1717,29 @@ Checked_EndWaiterWakeAlreadyOwnerNotFoundItemClosed(recipient) ==
 ExclusivityTerminalStutter == TerminalStutter /\ UNCHANGED ambiguous_transition
 
 ExclusivityNext ==
+    \/ Checked_PermitWaitTimerRetirementSatisfied
+    \/ Checked_PermitWaitTimerRetirementTimedOut
+    \/ Checked_PermitWaitTimerRetirementItemClosed
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : Checked_WakeObservationOwnerMissing(evidence, TRUE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : Checked_WakeObservationHolderRefused(evidence, TRUE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : Checked_WakeObservationCachedForAge(evidence, FALSE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : Checked_WakeObservationSessionRefused(evidence, TRUE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : \E fresh \in BOOLEAN : Checked_WakeObservationRetry(evidence, fresh)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : \E fresh \in BOOLEAN : Checked_WakeObservationKeep(evidence, fresh)
+    \/ (phase = "Waiting") /\ \E deadline_ms \in 0..2 : \E observed_at_utc_ms \in (0..2 \cup {604800002}) : Checked_WakeAgeReached(deadline_ms, observed_at_utc_ms)
+    \/ (phase = "Waiting") /\ \E deadline_ms \in 0..2 : \E observed_at_utc_ms \in (0..2 \cup {604800002}) : Checked_WakeAgeBefore(deadline_ms, observed_at_utc_ms)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E fresh \in BOOLEAN : \E aged \in BOOLEAN : Checked_DecideWakeBlocked(recipient, form, standing, access, fresh, FALSE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E fresh \in BOOLEAN : \E aged \in BOOLEAN : Checked_DecideWakeRetain(recipient, form, standing, access, fresh, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeRetry(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeUnanswered(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeLookup(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : Checked_DecideWakeNameCutoff(recipient, form, standing, access, TRUE, TRUE, TRUE)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeDenied(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeDeliver(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeReduced(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeReportAbsent(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeReportRefused(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : Checked_DecideWakeReportGone(recipient, form, standing, access, TRUE, TRUE, aged)
     \/ (phase = "Waiting") /\ \E arg_deadline_utc_ms \in 0..2 : \E arg_evidence_baseline \in OptionU64Values : \E over_entries \in BOOLEAN : Checked_Open(arg_deadline_utc_ms, arg_evidence_baseline, over_entries)
     \/ (phase = "Waiting") /\ \E observed_at_utc_ms \in 0..2 : \E owner_holds_item \in BOOLEAN : Checked_ObserveDeadlineNotDue(observed_at_utc_ms, owner_holds_item)
     \/ (phase = "Waiting") /\ \E observed_at_utc_ms \in 0..2 : Checked_ObserveDeadlineTimedOut(observed_at_utc_ms, TRUE)

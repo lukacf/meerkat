@@ -12,6 +12,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 
 ### Scenarios
 - `writer_fence_open` — host_store_writer_fence_machine.rs::an_open_installs_its_grant_once makes the writer live under the open's token, whatever token the store answered, and refuses a second open in every later phase
+- `writer_fence_dispatch` — host_store_writer_fence_machine.rs::each_batch_attempt_needs_a_live_matching_token_and_clock tests every phase, the time boundary and a pinned token left over from before reacquisition
 - `writer_fence_stop` — host_store_writer_fence_machine.rs::a_live_writer_stops_on_a_failed_renew_or_a_closed_window anchors the window on a renew that started inside it, and stops the writer on a failed or timed-out renew, a renew that started after the window closed, or a window seen closed
 - `writer_fence_renew_answers` — host_store_writer_fence_machine.rs::renew_answers_never_resume_a_stopped_writer ignores a renew that answers once the writer stopped and a fenced-out answer naming the writer's own newer token, loses the realm to any other fenced-out answer, and refuses a renew answer where no renew can be in flight
 - `writer_fence_resume` — host_store_writer_fence_machine.rs::a_stopped_writer_resumes_only_through_a_proved_grant re-acquires from Stopped alone, takes its own recorded lease over, proves the grant with a clean listing, installs its token and resumes on its first renew, and refuses a re-acquire while live, in flight, unopened or lost
@@ -23,6 +24,33 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `writer_fence_loss` — host_store_writer_fence_machine.rs::the_realm_is_lost_once_and_for_good loses the realm to a foreign batch, a fenced-out resume renew, a grant at or below the installed token and a poison, keeps the first cause, and refuses every later input and every answer the writer did not ask for
 
 ### Transitions
+- `DispatchBatchLive`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchStale`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveUnopened`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveStopped`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveAcquiring`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveProving`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveResuming`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveWaitingOut`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `DispatchBatchNotLiveLost`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
 - `Open`
   - anchors: `host_store_writer_fence`
   - scenarios: `writer_fence_open`
@@ -514,6 +542,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ScopeRecoveryRefused`
   - anchors: `host_store_writer_fence`
   - scenarios: `writer_fence_scope_recovery`
+- `BatchDispatchGranted`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
+- `BatchDispatchRefused`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_dispatch`
 
 ### Invariants
 - `unopened_holds_nothing`

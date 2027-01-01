@@ -173,6 +173,22 @@ impl ScheduleStore for ListCountingScheduleStore {
             .await
     }
 
+    async fn commit_wait_timer_retirement(
+        &self,
+        schedule: meerkat_schedule::AuthorizedScheduleWrite,
+        evidence: meerkat_schedule::WaitTimerEvidence,
+    ) -> Result<meerkat_schedule::ScheduleMutationCommit, meerkat_schedule::ScheduleStoreError>
+    {
+        if self.refuses_schedule_mutations.load(Ordering::SeqCst) {
+            return Err(meerkat_schedule::ScheduleStoreError::Io(
+                "the store refuses this schedule mutation".to_string(),
+            ));
+        }
+        self.inner
+            .commit_wait_timer_retirement(schedule, evidence)
+            .await
+    }
+
     async fn commit_schedule_refill(
         &self,
         schedule: meerkat_schedule::AuthorizedScheduleWrite,
@@ -452,5 +468,101 @@ async fn a_host_lists_no_schedules_at_start_and_the_next_lookup_deletes_a_left_c
             meerkat_schedule::SchedulePhase::Active,
             "a carrier whose wait still owes a wake stays"
         );
+    }
+}
+
+/// Recovering a member wake forces a real carrier scan. Only the carrier
+/// whose complete address was looked up and found absent can be released.
+/// A malformed target cannot be retired through the service either.
+#[tokio::test]
+async fn unreadable_carrier_bindings_survive_a_scan_that_releases_a_named_orphan() {
+    use meerkat_schedule::{
+        CreateScheduleRequest, HostRunnableName, HostRunnableParams, HostRunnableTargetBinding,
+        ScheduleDomainError, SchedulePhase, TriggerSpec, WaitTimerEvidence,
+    };
+    let fx = fixture();
+    let adapter = fx.adapter();
+    let host = fx.start(&adapter);
+    let item = fx.open_item("member awaiting a report").await;
+    let owner = WorkOwnerKey::mob_agent("crew", "reader").expect("member");
+    let far = soon(3_600_000);
+    let receipt = open_wait(&fx.tools_of_owner(owner), &item, far).await;
+    host.shutdown().await;
+    fx.close(&item).await;
+
+    let carrier = |payload: Option<Value>| CreateScheduleRequest {
+        name: None,
+        description: None,
+        trigger: TriggerSpec::Once { due_at_utc: far },
+        target: TargetBinding::host_runnable(HostRunnableTargetBinding {
+            runnable: HostRunnableName::parse(WORKGRAPH_WAIT_CARRIER_RUNNABLE).expect("runnable"),
+            params: payload.map(|value| HostRunnableParams::try_from(value).expect("valid JSON")),
+        }),
+        misfire_policy: Default::default(),
+        overlap_policy: Default::default(),
+        missing_target_policy: Default::default(),
+        labels: Default::default(),
+        planning_horizon_days: Some(1),
+        planning_horizon_occurrences: Some(1),
+    };
+    let orphan = json!({"realm_id": REALM, "namespace": NAMESPACE, "wait_id": "wait_missing"});
+    let released = fx
+        .schedules
+        .create(carrier(Some(orphan)))
+        .await
+        .expect("named carrier");
+    let mut retained = Vec::new();
+    for payload in [
+        None,
+        Some(json!("not an address")),
+        Some(json!([REALM, NAMESPACE, "wait_missing"])),
+        Some(json!({"realm_id": REALM, "namespace": NAMESPACE})),
+        Some(json!({"realm_id": "", "namespace": NAMESPACE, "wait_id": "wait_missing"})),
+        Some(json!({"realm_id": REALM, "namespace": " default ", "wait_id": "wait_missing"})),
+        Some(json!({"realm_id": REALM, "namespace": NAMESPACE, "wait_id": "bad id"})),
+        Some(json!({"realm_id": REALM, "namespace": NAMESPACE, "wait_id": "x".repeat(129)})),
+    ] {
+        let schedule = fx
+            .schedules
+            .create(carrier(payload))
+            .await
+            .expect("opaque host payload");
+        let rows = fx.occurrences_not_ended(&schedule).await;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            WaitTimerEvidence::ReleasedCarrier
+                .check_retirement(&schedule, &rows)
+                .is_err()
+        );
+        assert!(matches!(
+            fx.schedules
+                .retire_wait_timer(schedule.clone(), WaitTimerEvidence::ReleasedCarrier)
+                .await,
+            Err(ScheduleDomainError::InvalidSchedule(_))
+        ));
+        retained.push((schedule, rows));
+    }
+    let pass = adapter.deliver_owed_workgraph_wakes().await.expect("scan");
+    assert!(pass.failures.is_empty(), "{pass:?}");
+    assert_eq!(pass.carriers_ended, vec![released.schedule_id.to_string()]);
+    assert_eq!(
+        fx.phase_of(&released.schedule_id.to_string()).await,
+        SchedulePhase::Deleted
+    );
+    let wait = fx.stored(&wait_id_of(&receipt)).await;
+    assert_eq!(pass.carriers_armed.len(), 1);
+    assert_eq!(
+        wait.wake_carrier_schedule_id.as_ref(),
+        pass.carriers_armed.first()
+    );
+    for (schedule, rows) in retained {
+        assert_eq!(
+            fx.schedules
+                .get(&schedule.schedule_id)
+                .await
+                .expect("retained"),
+            schedule
+        );
+        assert_eq!(fx.occurrences_not_ended(&schedule).await, rows);
     }
 }

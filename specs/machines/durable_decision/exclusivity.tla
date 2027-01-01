@@ -7,10 +7,9 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Decide " \o IF ((0..2) # {} /\ (
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Review " \o IF ((0..2) # {} /\ (DecisionDigestValues) # {} /\ (DecisionPartyValues) # {} /\ (DurableDecisionReviewVerdictValues) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Withdraw " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionPartyValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Expire " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PlanExecutor " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:AuthorizeExecution " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (DecisionDigestValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ReleaseExecution " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordExecuted " \o IF ((0..2) # {} /\ (DecisionDigestValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CloseRefused " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveExecution " \o IF ((0..2) # {} /\ (DecisionDigestValues) # {} /\ (DurableDecisionObservationValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleNotice " \o IF ((BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:OweCleanup " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:SettleCleanup " \o IF (TRUE) THEN "eligible" ELSE "empty")
@@ -503,12 +502,65 @@ GuardEnabled_ExpireSettledExecuted ==
 GuardEnabled_ExpireSettledExecutionRefused ==
     /\ phase = "ExecutionRefused"
 
+GuardEnabled_PlanInspectReceipt ==
+    /\ phase = "Approved"
+    /\ permit_issued
+
+GuardEnabled_PlanSeekAuthorization ==
+    /\ phase = "Approved"
+    /\ ~(permit_issued)
+
+GuardEnabled_PlanDeliverNoticeRejected ==
+    /\ phase = "Rejected"
+    /\ (notice = "Owed")
+
+GuardEnabled_PlanDeliverNoticeExpired ==
+    /\ phase = "Expired"
+    /\ (notice = "Owed")
+
+GuardEnabled_PlanDeliverNoticeWithdrawn ==
+    /\ phase = "Withdrawn"
+    /\ (notice = "Owed")
+
+GuardEnabled_PlanDeliverNoticeExecuted ==
+    /\ phase = "Executed"
+    /\ (notice = "Owed")
+
+GuardEnabled_PlanDeliverNoticeExecutionRefused ==
+    /\ phase = "ExecutionRefused"
+    /\ (notice = "Owed")
+
+GuardEnabled_PlanIdleOpen ==
+    /\ phase = "Open"
+    /\ (notice # "Owed")
+
+GuardEnabled_PlanIdleRejected ==
+    /\ phase = "Rejected"
+    /\ (notice # "Owed")
+
+GuardEnabled_PlanIdleExpired ==
+    /\ phase = "Expired"
+    /\ (notice # "Owed")
+
+GuardEnabled_PlanIdleWithdrawn ==
+    /\ phase = "Withdrawn"
+    /\ (notice # "Owed")
+
+GuardEnabled_PlanIdleExecuted ==
+    /\ phase = "Executed"
+    /\ (notice # "Owed")
+
+GuardEnabled_PlanIdleExecutionRefused ==
+    /\ phase = "ExecutionRefused"
+    /\ (notice # "Owed")
+
 GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ phase = "Approved"
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ (now_ms < deadline_at_ms)
     /\ approver_current
+    /\ ~(permit_issued)
 
 GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
@@ -517,11 +569,11 @@ GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, 
     /\ (deadline_at_ms <= now_ms)
     /\ ~(permit_issued)
 
-GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms) ==
+GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ phase = "Approved"
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
-    /\ (deadline_at_ms <= now_ms)
+    /\ (IF (deadline_at_ms <= now_ms) THEN TRUE ELSE approver_current)
     /\ permit_issued
 
 GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest) ==
@@ -546,109 +598,192 @@ GuardEnabled_AuthorizeExecutionRefusedNotApprovedExecuted ==
 GuardEnabled_AuthorizeExecutionRefusedNotApprovedExecutionRefused ==
     /\ phase = "ExecutionRefused"
 
-GuardEnabled_ReleaseExecution(now_ms) ==
+GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Approved"
+    /\ (observation = "Unavailable")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
+    /\ permit_issued
+
+GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest) ==
+    /\ phase = "Approved"
+    /\ (observation = "Unavailable")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
+    /\ ~(permit_issued)
+
+GuardEnabled_ObservationRefusedNotApprovedOpen(observation) ==
+    /\ phase = "Open"
+    /\ (observation = "Unavailable")
+
+GuardEnabled_ObservationRefusedNotApprovedRejected(observation) ==
+    /\ phase = "Rejected"
+    /\ (observation = "Unavailable")
+
+GuardEnabled_ObservationRefusedNotApprovedExpired(observation) ==
+    /\ phase = "Expired"
+    /\ (observation = "Unavailable")
+
+GuardEnabled_ObservationRefusedNotApprovedWithdrawn(observation) ==
+    /\ phase = "Withdrawn"
+    /\ (observation = "Unavailable")
+
+GuardEnabled_ObservationRefusedNotApprovedExecuted(observation) ==
+    /\ phase = "Executed"
+    /\ (observation = "Unavailable")
+
+GuardEnabled_ObservationRefusedNotApprovedExecutionRefused(observation) ==
+    /\ phase = "ExecutionRefused"
+    /\ (observation = "Unavailable")
+
+GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest) ==
+    /\ phase = "Approved"
+    /\ (observation # "Committed")
+    /\ (IF (arg_operation_id # operation_id) THEN TRUE ELSE (arg_request_digest # request_digest))
+
+GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Approved"
+    /\ (observation = "Absent")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ permit_issued
     /\ (now_ms < deadline_at_ms)
 
-GuardEnabled_ReleaseExecutionAtDeadline(now_ms) ==
+GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Absent")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ permit_issued
     /\ (deadline_at_ms <= now_ms)
 
-GuardEnabled_ReleaseExecutionRefusedNotAuthorized ==
+GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Approved"
+    /\ (observation = "Absent")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ ~(permit_issued)
 
-GuardEnabled_ReleaseExecutionRefusedNotApprovedOpen ==
+GuardEnabled_ReleaseExecutionRefusedNotApprovedOpen(observation) ==
     /\ phase = "Open"
+    /\ (observation = "Absent")
 
-GuardEnabled_ReleaseExecutionRefusedNotApprovedRejected ==
+GuardEnabled_ReleaseExecutionRefusedNotApprovedRejected(observation) ==
     /\ phase = "Rejected"
+    /\ (observation = "Absent")
 
-GuardEnabled_ReleaseExecutionRefusedNotApprovedExpired ==
+GuardEnabled_ReleaseExecutionRefusedNotApprovedExpired(observation) ==
     /\ phase = "Expired"
+    /\ (observation = "Absent")
 
-GuardEnabled_ReleaseExecutionRefusedNotApprovedWithdrawn ==
+GuardEnabled_ReleaseExecutionRefusedNotApprovedWithdrawn(observation) ==
     /\ phase = "Withdrawn"
+    /\ (observation = "Absent")
 
-GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted ==
+GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted(observation) ==
     /\ phase = "Executed"
+    /\ (observation = "Absent")
 
-GuardEnabled_ReleaseExecutionRefusedNotApprovedExecutionRefused ==
+GuardEnabled_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation) ==
     /\ phase = "ExecutionRefused"
+    /\ (observation = "Absent")
 
-GuardEnabled_RecordExecuted(arg_operation_id, arg_request_digest) ==
+GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Approved"
+    /\ (observation = "Committed")
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ permit_issued
 
-GuardEnabled_RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest) ==
+GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Approved"
+    /\ (observation = "Committed")
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ ~(permit_issued)
 
-GuardEnabled_RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest) ==
+GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Approved"
+    /\ (observation = "Committed")
     /\ (IF (arg_operation_id # operation_id) THEN TRUE ELSE (arg_request_digest # request_digest))
 
-GuardEnabled_RecordExecutedReplayed(arg_operation_id, arg_request_digest) ==
+GuardEnabled_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Executed"
+    /\ (observation = "Committed")
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
 
-GuardEnabled_RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest) ==
+GuardEnabled_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest) ==
     /\ phase = "Executed"
+    /\ (observation = "Committed")
     /\ (IF (arg_operation_id # operation_id) THEN TRUE ELSE (arg_request_digest # request_digest))
 
-GuardEnabled_RecordExecutedRefusedNotApprovedOpen ==
+GuardEnabled_RecordExecutedRefusedNotApprovedOpen(observation) ==
     /\ phase = "Open"
+    /\ (observation = "Committed")
 
-GuardEnabled_RecordExecutedRefusedNotApprovedRejected ==
+GuardEnabled_RecordExecutedRefusedNotApprovedRejected(observation) ==
     /\ phase = "Rejected"
+    /\ (observation = "Committed")
 
-GuardEnabled_RecordExecutedRefusedNotApprovedExpired ==
+GuardEnabled_RecordExecutedRefusedNotApprovedExpired(observation) ==
     /\ phase = "Expired"
+    /\ (observation = "Committed")
 
-GuardEnabled_RecordExecutedRefusedNotApprovedWithdrawn ==
+GuardEnabled_RecordExecutedRefusedNotApprovedWithdrawn(observation) ==
     /\ phase = "Withdrawn"
+    /\ (observation = "Committed")
 
-GuardEnabled_RecordExecutedRefusedNotApprovedExecutionRefused ==
+GuardEnabled_RecordExecutedRefusedNotApprovedExecutionRefused(observation) ==
     /\ phase = "ExecutionRefused"
+    /\ (observation = "Committed")
 
-GuardEnabled_CloseRefused(now_ms) ==
+GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Refused")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ (now_ms < deadline_at_ms)
 
-GuardEnabled_CloseRefusedWithPermit(now_ms) ==
+GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Refused")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ (deadline_at_ms <= now_ms)
     /\ permit_issued
 
-GuardEnabled_CloseRefusedAtDeadline(now_ms) ==
+GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Refused")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ (deadline_at_ms <= now_ms)
     /\ ~(permit_issued)
 
-GuardEnabled_CloseRefusedNotApprovedOpen ==
+GuardEnabled_CloseRefusedNotApprovedOpen(observation) ==
     /\ phase = "Open"
+    /\ (observation = "Refused")
 
-GuardEnabled_CloseRefusedNotApprovedRejected ==
+GuardEnabled_CloseRefusedNotApprovedRejected(observation) ==
     /\ phase = "Rejected"
+    /\ (observation = "Refused")
 
-GuardEnabled_CloseRefusedNotApprovedExpired ==
+GuardEnabled_CloseRefusedNotApprovedExpired(observation) ==
     /\ phase = "Expired"
+    /\ (observation = "Refused")
 
-GuardEnabled_CloseRefusedNotApprovedWithdrawn ==
+GuardEnabled_CloseRefusedNotApprovedWithdrawn(observation) ==
     /\ phase = "Withdrawn"
+    /\ (observation = "Refused")
 
-GuardEnabled_CloseRefusedNotApprovedExecuted ==
+GuardEnabled_CloseRefusedNotApprovedExecuted(observation) ==
     /\ phase = "Executed"
+    /\ (observation = "Refused")
 
-GuardEnabled_CloseRefusedNotApprovedExecutionRefused ==
+GuardEnabled_CloseRefusedNotApprovedExecutionRefused(observation) ==
     /\ phase = "ExecutionRefused"
+    /\ (observation = "Refused")
 
 GuardEnabled_SettleNoticeDeliveredRejected(delivered) ==
     /\ phase = "Rejected"
@@ -1410,9 +1545,109 @@ Checked_ExpireSettledExecutionRefused(now_ms) ==
     /\ ExpireSettledExecutionRefused(now_ms)
     /\ ambiguous_transition' = FALSE
 
+Checked_PlanInspectReceipt ==
+    /\ GuardEnabled_PlanInspectReceipt
+    /\ IF ((GuardEnabled_PlanSeekAuthorization))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanInspectReceipt
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanSeekAuthorization ==
+    /\ GuardEnabled_PlanSeekAuthorization
+    /\ IF ((GuardEnabled_PlanInspectReceipt))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanSeekAuthorization
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanDeliverNoticeRejected ==
+    /\ GuardEnabled_PlanDeliverNoticeRejected
+    /\ IF ((GuardEnabled_PlanIdleRejected))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanDeliverNoticeRejected
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanDeliverNoticeExpired ==
+    /\ GuardEnabled_PlanDeliverNoticeExpired
+    /\ IF ((GuardEnabled_PlanIdleExpired))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanDeliverNoticeExpired
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanDeliverNoticeWithdrawn ==
+    /\ GuardEnabled_PlanDeliverNoticeWithdrawn
+    /\ IF ((GuardEnabled_PlanIdleWithdrawn))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanDeliverNoticeWithdrawn
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanDeliverNoticeExecuted ==
+    /\ GuardEnabled_PlanDeliverNoticeExecuted
+    /\ IF ((GuardEnabled_PlanIdleExecuted))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanDeliverNoticeExecuted
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanDeliverNoticeExecutionRefused ==
+    /\ GuardEnabled_PlanDeliverNoticeExecutionRefused
+    /\ IF ((GuardEnabled_PlanIdleExecutionRefused))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanDeliverNoticeExecutionRefused
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanIdleOpen ==
+    /\ PlanIdleOpen
+    /\ ambiguous_transition' = FALSE
+
+Checked_PlanIdleRejected ==
+    /\ GuardEnabled_PlanIdleRejected
+    /\ IF ((GuardEnabled_PlanDeliverNoticeRejected))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanIdleRejected
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanIdleExpired ==
+    /\ GuardEnabled_PlanIdleExpired
+    /\ IF ((GuardEnabled_PlanDeliverNoticeExpired))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanIdleExpired
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanIdleWithdrawn ==
+    /\ GuardEnabled_PlanIdleWithdrawn
+    /\ IF ((GuardEnabled_PlanDeliverNoticeWithdrawn))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanIdleWithdrawn
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanIdleExecuted ==
+    /\ GuardEnabled_PlanIdleExecuted
+    /\ IF ((GuardEnabled_PlanDeliverNoticeExecuted))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanIdleExecuted
+            /\ ambiguous_transition' = FALSE
+
+Checked_PlanIdleExecutionRefused ==
+    /\ GuardEnabled_PlanIdleExecutionRefused
+    /\ IF ((GuardEnabled_PlanDeliverNoticeExecutionRefused))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ PlanIdleExecutionRefused
+            /\ ambiguous_transition' = FALSE
+
 Checked_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)
-    /\ IF ((GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
+    /\ IF ((GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)
@@ -1420,14 +1655,14 @@ Checked_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_curren
 
 Checked_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)
-    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
+    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, approver_current, now_ms)
             /\ ambiguous_transition' = FALSE
 
 Checked_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
-    /\ GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms)
+    /\ GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)
     /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
@@ -1436,7 +1671,7 @@ Checked_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_di
 
 Checked_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)
-    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
+    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest, approver_current, now_ms)
@@ -1466,161 +1701,301 @@ Checked_AuthorizeExecutionRefusedNotApprovedExecutionRefused(arg_operation_id, a
     /\ AuthorizeExecutionRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, approver_current, now_ms)
     /\ ambiguous_transition' = FALSE
 
-Checked_ReleaseExecution(now_ms) ==
-    /\ GuardEnabled_ReleaseExecution(now_ms)
-    /\ IF ((GuardEnabled_ReleaseExecutionAtDeadline(now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized))
+Checked_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ReleaseExecution(now_ms)
+       ELSE /\ AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_ReleaseExecutionAtDeadline(now_ms) ==
-    /\ GuardEnabled_ReleaseExecutionAtDeadline(now_ms)
-    /\ IF ((GuardEnabled_ReleaseExecution(now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized))
+Checked_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ReleaseExecutionAtDeadline(now_ms)
+       ELSE /\ ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_ReleaseExecutionRefusedNotAuthorized(now_ms) ==
-    /\ GuardEnabled_ReleaseExecutionRefusedNotAuthorized
-    /\ IF ((GuardEnabled_ReleaseExecution(now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(now_ms)))
+Checked_ObservationRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotApprovedOpen(observation)
+    /\ IF ((GuardEnabled_ReleaseExecutionRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedOpen(observation)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ReleaseExecutionRefusedNotAuthorized(now_ms)
+       ELSE /\ ObservationRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_ReleaseExecutionRefusedNotApprovedOpen(now_ms) ==
-    /\ ReleaseExecutionRefusedNotApprovedOpen(now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReleaseExecutionRefusedNotApprovedRejected(now_ms) ==
-    /\ ReleaseExecutionRefusedNotApprovedRejected(now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReleaseExecutionRefusedNotApprovedExpired(now_ms) ==
-    /\ ReleaseExecutionRefusedNotApprovedExpired(now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReleaseExecutionRefusedNotApprovedWithdrawn(now_ms) ==
-    /\ ReleaseExecutionRefusedNotApprovedWithdrawn(now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReleaseExecutionRefusedNotApprovedExecuted(now_ms) ==
-    /\ ReleaseExecutionRefusedNotApprovedExecuted(now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_ReleaseExecutionRefusedNotApprovedExecutionRefused(now_ms) ==
-    /\ ReleaseExecutionRefusedNotApprovedExecutionRefused(now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_RecordExecuted(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ GuardEnabled_RecordExecuted(arg_operation_id, arg_request_digest)
-    /\ IF ((GuardEnabled_RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest)))
+Checked_ObservationRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotApprovedRejected(observation)
+    /\ IF ((GuardEnabled_ReleaseExecutionRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedRejected(observation)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ RecordExecuted(arg_operation_id, arg_request_digest, now_ms)
+       ELSE /\ ObservationRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ GuardEnabled_RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest)
-    /\ IF ((GuardEnabled_RecordExecuted(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest)))
+Checked_ObservationRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotApprovedExpired(observation)
+    /\ IF ((GuardEnabled_ReleaseExecutionRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedExpired(observation)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest, now_ms)
+       ELSE /\ ObservationRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ GuardEnabled_RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest)
-    /\ IF ((GuardEnabled_RecordExecuted(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest)))
+Checked_ObservationRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotApprovedWithdrawn(observation)
+    /\ IF ((GuardEnabled_ReleaseExecutionRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedWithdrawn(observation)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest, now_ms)
+       ELSE /\ ObservationRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_RecordExecutedReplayed(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ GuardEnabled_RecordExecutedReplayed(arg_operation_id, arg_request_digest)
-    /\ IF ((GuardEnabled_RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest)))
+Checked_ObservationRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotApprovedExecuted(observation)
+    /\ IF ((GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefusedNotApprovedExecuted(observation)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ RecordExecutedReplayed(arg_operation_id, arg_request_digest, now_ms)
+       ELSE /\ ObservationRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ GuardEnabled_RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest)
-    /\ IF ((GuardEnabled_RecordExecutedReplayed(arg_operation_id, arg_request_digest)))
+Checked_ObservationRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ObservationRefusedNotApprovedExecutionRefused(observation)
+    /\ IF ((GuardEnabled_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedExecutionRefused(observation)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest, now_ms)
+       ELSE /\ ObservationRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_RecordExecutedRefusedNotApprovedOpen(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ RecordExecutedRefusedNotApprovedOpen(arg_operation_id, arg_request_digest, now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_RecordExecutedRefusedNotApprovedRejected(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ RecordExecutedRefusedNotApprovedRejected(arg_operation_id, arg_request_digest, now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_RecordExecutedRefusedNotApprovedExpired(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ RecordExecutedRefusedNotApprovedExpired(arg_operation_id, arg_request_digest, now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_RecordExecutedRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ RecordExecutedRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_RecordExecutedRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, now_ms) ==
-    /\ RecordExecutedRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, now_ms)
-    /\ ambiguous_transition' = FALSE
-
-Checked_CloseRefused(now_ms) ==
-    /\ GuardEnabled_CloseRefused(now_ms)
-    /\ IF ((GuardEnabled_CloseRefusedWithPermit(now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(now_ms)))
+Checked_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ CloseRefused(now_ms)
+       ELSE /\ ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedWithPermit(now_ms) ==
-    /\ GuardEnabled_CloseRefusedWithPermit(now_ms)
-    /\ IF ((GuardEnabled_CloseRefused(now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(now_ms)))
+Checked_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ CloseRefusedWithPermit(now_ms)
+       ELSE /\ ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedAtDeadline(now_ms) ==
-    /\ GuardEnabled_CloseRefusedAtDeadline(now_ms)
-    /\ IF ((GuardEnabled_CloseRefused(now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(now_ms)))
+Checked_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ CloseRefusedAtDeadline(now_ms)
+       ELSE /\ ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
             /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedNotApprovedOpen(now_ms) ==
-    /\ CloseRefusedNotApprovedOpen(now_ms)
-    /\ ambiguous_transition' = FALSE
+Checked_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedNotApprovedRejected(now_ms) ==
-    /\ CloseRefusedNotApprovedRejected(now_ms)
-    /\ ambiguous_transition' = FALSE
+Checked_ReleaseExecutionRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotApprovedOpen(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedOpen(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedNotApprovedExpired(now_ms) ==
-    /\ CloseRefusedNotApprovedExpired(now_ms)
-    /\ ambiguous_transition' = FALSE
+Checked_ReleaseExecutionRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotApprovedRejected(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedRejected(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedNotApprovedWithdrawn(now_ms) ==
-    /\ CloseRefusedNotApprovedWithdrawn(now_ms)
-    /\ ambiguous_transition' = FALSE
+Checked_ReleaseExecutionRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotApprovedExpired(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedExpired(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedNotApprovedExecuted(now_ms) ==
-    /\ CloseRefusedNotApprovedExecuted(now_ms)
-    /\ ambiguous_transition' = FALSE
+Checked_ReleaseExecutionRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotApprovedWithdrawn(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedWithdrawn(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
 
-Checked_CloseRefusedNotApprovedExecutionRefused(now_ms) ==
-    /\ CloseRefusedNotApprovedExecutionRefused(now_ms)
-    /\ ambiguous_transition' = FALSE
+Checked_ReleaseExecutionRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefusedNotApprovedExecuted(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedExecutionRefused(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ReleaseExecutionRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefusedNotApprovedExecuted(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefusedNotApprovedExecuted(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedNotApprovedOpen(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedOpen(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedNotApprovedRejected(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedRejected(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedNotApprovedExpired(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedExpired(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedNotApprovedWithdrawn(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedWithdrawn(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecordExecutedRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_RecordExecutedRefusedNotApprovedExecutionRefused(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_CloseRefusedNotApprovedExecutionRefused(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecordExecutedRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+    /\ IF ((GuardEnabled_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecuted(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedNotApprovedOpen(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedOpen(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedOpen(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedNotApprovedRejected(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedRejected(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedRejected(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedNotApprovedExpired(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExpired(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedExpired(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedNotApprovedWithdrawn(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedWithdrawn(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedWithdrawn(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedNotApprovedExecuted(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExecuted(observation)) \/ (GuardEnabled_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest)) \/ (GuardEnabled_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CloseRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ GuardEnabled_CloseRefusedNotApprovedExecutionRefused(observation)
+    /\ IF ((GuardEnabled_ObservationRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation)) \/ (GuardEnabled_RecordExecutedRefusedNotApprovedExecutionRefused(observation)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CloseRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+            /\ ambiguous_transition' = FALSE
 
 Checked_SettleNoticeDeliveredRejected(delivered) ==
     /\ GuardEnabled_SettleNoticeDeliveredRejected(delivered)
@@ -1792,7 +2167,7 @@ Checked_SettleNoticeRefusedNotEndedApproved(delivered) ==
 
 Checked_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)
-    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
+    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)
@@ -1800,7 +2175,7 @@ Checked_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_d
 
 Checked_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ GuardEnabled_AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)
-    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)))
+    /\ IF ((GuardEnabled_AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)) \/ (GuardEnabled_AuthorizeExecutionRefusedBinding(arg_operation_id, arg_request_digest)) \/ (GuardEnabled_AuthorizeExecutionRefusedApproverRevoked(arg_operation_id, arg_request_digest, approver_current, now_ms)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ AuthorizeExecutionRefusedRevokedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)
@@ -2052,6 +2427,19 @@ ExclusivityNext ==
     \/ (phase = "Withdrawn") /\ \E now_ms \in 0..2 : Checked_ExpireSettledWithdrawn(now_ms)
     \/ (phase = "Executed") /\ \E now_ms \in 0..2 : Checked_ExpireSettledExecuted(now_ms)
     \/ (phase = "ExecutionRefused") /\ \E now_ms \in 0..2 : Checked_ExpireSettledExecutionRefused(now_ms)
+    \/ Checked_PlanInspectReceipt
+    \/ Checked_PlanSeekAuthorization
+    \/ Checked_PlanDeliverNoticeRejected
+    \/ Checked_PlanDeliverNoticeExpired
+    \/ Checked_PlanDeliverNoticeWithdrawn
+    \/ Checked_PlanDeliverNoticeExecuted
+    \/ Checked_PlanDeliverNoticeExecutionRefused
+    \/ Checked_PlanIdleOpen
+    \/ Checked_PlanIdleRejected
+    \/ Checked_PlanIdleExpired
+    \/ Checked_PlanIdleWithdrawn
+    \/ Checked_PlanIdleExecuted
+    \/ Checked_PlanIdleExecutionRefused
     \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_AuthorizeExecution(arg_operation_id, arg_request_digest, TRUE, now_ms)
     \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : Checked_AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, approver_current, now_ms)
     \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : Checked_AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)
@@ -2062,34 +2450,43 @@ ExclusivityNext ==
     \/ (phase = "Withdrawn") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : Checked_AuthorizeExecutionRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, approver_current, now_ms)
     \/ (phase = "Executed") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : Checked_AuthorizeExecutionRefusedNotApprovedExecuted(arg_operation_id, arg_request_digest, approver_current, now_ms)
     \/ (phase = "ExecutionRefused") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : Checked_AuthorizeExecutionRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, approver_current, now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : Checked_ReleaseExecution(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionAtDeadline(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotAuthorized(now_ms)
-    \/ (phase = "Open") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedOpen(now_ms)
-    \/ (phase = "Rejected") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedRejected(now_ms)
-    \/ (phase = "Expired") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedExpired(now_ms)
-    \/ (phase = "Withdrawn") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedWithdrawn(now_ms)
-    \/ (phase = "Executed") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedExecuted(now_ms)
-    \/ (phase = "ExecutionRefused") /\ \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedExecutionRefused(now_ms)
-    \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecuted(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Executed") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedReplayed(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Executed") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Open") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedOpen(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Rejected") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedRejected(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Expired") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedExpired(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Withdrawn") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "ExecutionRefused") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : Checked_CloseRefused(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : Checked_CloseRefusedWithPermit(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : Checked_CloseRefusedAtDeadline(now_ms)
-    \/ (phase = "Open") /\ \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedOpen(now_ms)
-    \/ (phase = "Rejected") /\ \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedRejected(now_ms)
-    \/ (phase = "Expired") /\ \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedExpired(now_ms)
-    \/ (phase = "Withdrawn") /\ \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedWithdrawn(now_ms)
-    \/ (phase = "Executed") /\ \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedExecuted(now_ms)
-    \/ (phase = "ExecutionRefused") /\ \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedExecutionRefused(now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ObservationRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_ReleaseExecutionRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_RecordExecutedRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : Checked_CloseRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
     \/ Checked_SettleNoticeDeliveredRejected(TRUE)
     \/ Checked_SettleNoticeDeliveredExpired(TRUE)
     \/ Checked_SettleNoticeDeliveredWithdrawn(TRUE)

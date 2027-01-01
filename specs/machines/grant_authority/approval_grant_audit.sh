@@ -10,7 +10,7 @@
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
-# bound and its eleven invariants, and checks them over the whole bounded
+# bound and its fourteen invariants, and checks them over the whole bounded
 # space (safety) with TLC coverage: every wrapper in covered_actions below
 # must generate a successor state, and the space must keep at least 90% of
 # the distinct states its first green run found, so a guard that silently
@@ -34,10 +34,12 @@
 #   - a spent use still spent after a restart (SpentThenCrashStillSpent);
 #   - two attempts prepared at one revision, one entered, the other stale and
 #     refused (RacingSecondAttemptRefused);
-#   - an uncertain spend that landed, never entered and still spent after
-#     the restart (UncertainSpendNotEntered).
+#   - an uncertain spend, refused while unavailable, and retried after
+#     release and restore on the same leaf. A landed use remains spent
+#     (UncertainSpendNotEntered). An unlanded use enters exactly once
+#     on the acknowledged retry (UnlandedSpendRetried).
 # With --mutants it seeds one defect into a copy of the specs per mutant (the
-# generated model, or the audit's journal for journal_drops_consumption) and
+# generated model or the audit's journal and recovery actions) and
 # requires TLC to refuse each with its property. TLC stops at its first
 # violation and reports only the first violated invariant of a state, so
 # each mutant run lists its expected invariant first:
@@ -63,9 +65,12 @@
 #   - a spend that does not advance the revision (consume_without_revision:
 #     AuditSpendAdvancesPublication);
 #   - a journal that drops the spend (journal_drops_consumption:
-#     AuditSpentSurvivesRestart).
+#     AuditSpentSurvivesRestart);
+#   - lost uncertain consumption in the journal or on restore
+#     (AuditLandedSpendRetained), an installed candidate
+#     (AuditUncertainOwnerUnchanged) and early retry (AuditRetryNeedsRecovery).
 # The rebuild after a restart is assumed, not checked: the audit restores
-# the state the journal acknowledged. The owner's rebuild writes that state
+# the state the journal retained. The owner's rebuild writes that state
 # directly from the journal's changes (it does not replay them through this
 # machine), and what makes the fold safe is what it checks after: the
 # machine's generated invariants and the owner's lineage verification, which
@@ -99,7 +104,7 @@ trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -
 # green run found at the lane's bound; a run at a smaller bound is not held
 # to it.
 default_steps=6
-safety_states=1589
+safety_states=3289
 min_distinct_states=$(( safety_states * 9 / 10 ))
 
 # Every wrapper must fire. TLC names a step after the audit's wrapper.
@@ -112,6 +117,8 @@ covered_actions=(
   AuditSpend
   AuditSpendRefusedApproverRevoked
   AuditSpendUncertain
+  AuditReleaseUncertain
+  AuditRetry
   AuditRestart
   AuditPrepare
   AuditEnter
@@ -143,6 +150,9 @@ audit_invariants=(
   AuditOneGrantPerDecision
   AuditSpendAdvancesPublication
   AuditSpentSurvivesRestart
+  AuditUncertainOwnerUnchanged
+  AuditRetryNeedsRecovery
+  AuditLandedSpendRetained
 )
 
 # usage: write_cfg <file> <first invariant or ""> <extra invariant lines>
@@ -255,7 +265,8 @@ done
 for witness in ApprovalChildIssued UsedOnce SecondUseRefused OtherDigestRefused \
   OtherRequesterRefused OtherWorkRefused WindowElapsedRefused ParentRevokedBeforeUseRefused \
   ApproverRevokedBeforeUseRefused DeviceTrustRefusedUnderRule SpentThenCrashStillSpent \
-  RacingSecondAttemptRefused PlainChildRefusedUnderRule UncertainSpendNotEntered; do
+  RacingSecondAttemptRefused PlainChildRefusedUnderRule UncertainSpendNotEntered \
+  UnlandedSpendRetried; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "" "
   NotAuditWitness${witness}"
@@ -434,5 +445,37 @@ audit_durable' = AuditSnapshotAfter
 audit_durable' = audit_durable
 EOF
   mutate journal_drops_consumption AuditSpentSurvivesRestart "${edits}"
+
+  # Drop a landed append before recovery, or rebuild the successor from
+  # the earlier snapshot. Both defects must fail even with zero entries.
+  cat > "${edits}" <<'EOF'
+AuditSpendUncertain
+IF landed THEN AuditCandidateAfter ELSE audit_durable
+audit_durable
+EOF
+  mutate journal_drops_uncertain_spend AuditLandedSpendRetained "${edits}"
+
+  cat > "${edits}" <<'EOF'
+AuditRestoreFrom
+audit_durable
+IF audit_unknown # None THEN AuditValueOf(audit_unknown).before ELSE audit_durable
+EOF
+  mutate restore_forgets_landed_spend AuditLandedSpendRetained "${edits}"
+
+  # Install the spent candidate on an unacknowledged append.
+  cat > "${edits}" <<'EOF'
+AuditSpendUncertain
+/\ RecordUncertainAppend
+/\ ConsumeArm(ConsumeUse, in)
+EOF
+  mutate install_uncertain_candidate AuditUncertainOwnerUnchanged "${edits}"
+
+  # A use must fail on the original owner before custody is restored.
+  cat > "${edits}" <<'EOF'
+ConsumeUse
+/\ phase = "Active"
+/\ phase # "Unconfigured"
+EOF
+  mutate retry_before_restore AuditRetryNeedsRecovery "${edits}"
 fi
 echo "approval grant audit passed at model_step_count <= ${max_steps}"

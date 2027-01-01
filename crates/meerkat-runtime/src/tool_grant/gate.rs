@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use meerkat_core::service::LiveMobIncarnation;
 use meerkat_core::tool_grant::{
     GatedToolView, SessionToolGrants, ToolGrantAgentRequest, ToolGrantAgentRequestRefusal,
-    ToolGrantCall, ToolGrantId, ToolGrantRefusal, ToolGrantRequestReceipt, ToolGrantSubject,
-    ToolGrantSubjectKey,
+    ToolGrantDispatch, ToolGrantDispatchRefusal, ToolGrantId, ToolGrantRefusal,
+    ToolGrantRequestReceipt, ToolGrantSubject, ToolGrantSubjectKey,
 };
 use meerkat_core::types::{SessionId, ToolNameSet};
 use meerkat_core::{MobMemberBinding, RunId};
@@ -42,6 +42,7 @@ pub struct RuntimeSessionToolGrants {
     service: Arc<ToolGrantService>,
     deadlines: ToolGrantDeadlines,
     session_id: SessionId,
+    run_authority: Option<Arc<crate::handles::HandleDslAuthority>>,
     /// The subject an agent's request names: a member's identity, or the
     /// session.
     subject: ToolGrantSubject,
@@ -52,7 +53,8 @@ pub struct RuntimeSessionToolGrants {
 
 impl RuntimeSessionToolGrants {
     /// The grants of `session_id`, adjudicated by `service`, their deadlines
-    /// driven by `deadlines`.
+    /// driven by `deadlines`. Standalone seams can only serve calls outside
+    /// a run. Run-bound agents use their session runtime bindings.
     #[must_use]
     pub fn new(
         service: Arc<ToolGrantService>,
@@ -65,13 +67,15 @@ impl RuntimeSessionToolGrants {
             service,
             deadlines,
             session_id,
+            run_authority: None,
             subject,
             subjects,
         }
     }
 
     /// The grants of a mob member's build served by `session_id`: the
-    /// identity `member` first, then the session.
+    /// identity `member` first, then the session. For calls outside a run.
+    /// Run-bound builds use [`SessionToolGrants::for_member`].
     #[must_use]
     pub fn for_member_subject(
         service: Arc<ToolGrantService>,
@@ -87,9 +91,18 @@ impl RuntimeSessionToolGrants {
             service,
             deadlines,
             session_id,
+            run_authority: None,
             subject: member.clone(),
             subjects,
         }
+    }
+
+    pub(crate) fn with_run_authority(
+        mut self,
+        authority: Arc<crate::handles::HandleDslAuthority>,
+    ) -> Self {
+        self.run_authority = Some(authority);
+        self
     }
 
     /// The subjects this seam reads, in order.
@@ -118,7 +131,7 @@ impl SessionToolGrants for RuntimeSessionToolGrants {
     ) -> Result<ToolNameSet, ToolGrantRefusal> {
         let adjudication = self
             .service
-            .adjudicate_boundary(&self.subjects, view, run_id)
+            .adjudicate_boundary(&self.subjects, view, run_id, self.run_authority.as_deref())
             .await?;
         for (subject, deadline_ms) in &adjudication.next_deadlines {
             self.deadlines.arm(&self.session_id, subject, *deadline_ms);
@@ -126,8 +139,13 @@ impl SessionToolGrants for RuntimeSessionToolGrants {
         Ok(adjudication.open)
     }
 
-    async fn admit_call(&self, call: ToolGrantCall<'_>) -> Result<(), ToolGrantRefusal> {
-        self.service.admit_call(&self.subjects, call).await
+    async fn admit_dispatch(
+        &self,
+        dispatch: ToolGrantDispatch<'_>,
+    ) -> Result<(), ToolGrantDispatchRefusal> {
+        self.service
+            .admit_dispatch(&self.subjects, dispatch, self.run_authority.as_deref())
+            .await
     }
 
     async fn end_run(&self, run_id: &RunId) -> Result<(), ToolGrantRefusal> {
@@ -224,11 +242,13 @@ impl SessionToolGrants for RuntimeSessionToolGrants {
     ) -> Option<Arc<dyn SessionToolGrants>> {
         let subject =
             ToolGrantSubject::member(member.mob_id.as_str(), incarnation, member.member.as_str());
-        Some(Arc::new(Self::for_member_subject(
+        let mut grants = Self::for_member_subject(
             Arc::clone(&self.service),
             self.deadlines.clone(),
             self.session_id.clone(),
             &subject,
-        )))
+        );
+        grants.run_authority = self.run_authority.clone();
+        Some(Arc::new(grants))
     }
 }

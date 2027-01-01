@@ -2207,3 +2207,406 @@ async fn governed_realm_mob_write_requires_prepared_authorization() {
         .count();
     assert_eq!(journaled, 0, "nothing was journaled");
 }
+
+/// The first lane really commits. Its result has the correct generation and
+/// session, but a later preparation superseded its attempt while it waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_feedback_retries_a_superseded_attempt_without_rewriting_the_target() {
+    use crate::runtime::operator_instruction_delivery::MemberInstructionPreparation;
+
+    let mob = InstructionMob::new("oi-attempt", &[("oi-attempt-w1", "worker")]).await;
+    let (identity, session) = &mob.members[0];
+    let service = &mob.service;
+    let gate = service.hold_instruction_records();
+    mob.handle
+        .set_operator_instruction(write("tone", 1, FORMAL, OperatorInstructionTarget::Mob))
+        .await
+        .expect("the write commits");
+    eventually("first prepared write waiting", || async move {
+        service.instruction_records_in_flight.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let replacement = mob
+        .handle
+        .prepare_member_instruction_delivery(identity)
+        .await
+        .expect("second preparation");
+    assert!(matches!(
+        replacement,
+        MemberInstructionPreparation::Deliver(_, _)
+    ));
+    gate.add_permits(1);
+    eventually(
+        "the stale answer leaves the debt for another delivery",
+        || async move {
+            writes_to(service, session) == 1
+                && service.instruction_records_in_flight.load(Ordering::SeqCst) == 1
+        },
+    )
+    .await;
+    assert_eq!(target_generation(service, session).await, Some(1));
+    assert_eq!(recorded_target_events(&mob.events).await, 0);
+    assert!(matches!(
+        member_status(&mob.handle, identity)
+            .await
+            .expect("member")
+            .delivery
+            .state,
+        MemberInstructionDeliveryState::Owed { generation: 1, .. }
+    ));
+    gate.add_permits(1);
+    current(&mob.handle, identity).await;
+    assert_eq!(
+        service.instruction_records(),
+        vec![(session.clone(), 1, true), (session.clone(), 1, false)],
+        "only the retry confirms the previous commit"
+    );
+    assert_eq!(writes_to(service, session), 1);
+    assert_eq!(recorded_target_events(&mob.events).await, 1);
+}
+
+/// A lookup really missed, but its reply arrives after the session is
+/// available again. A current miss may wait until a wake. Neither that
+/// wait nor a delayed answer can postpone a replacement's first attempt.
+async fn dormant_instruction_miss(replace_generation: bool, after_wait: bool) {
+    let mob = InstructionMob::new("oi-miss", &[("oi-miss-w1", "worker")]).await;
+    let crashed = mob.crash().await;
+    let handle = crashed.resume().await;
+    let (identity, session) = &crashed.members[0];
+    let service = &crashed.service;
+    let document = service
+        .persisted_sessions
+        .write()
+        .await
+        .remove(session)
+        .expect("stored session");
+    let miss = Arc::new(InstructionMissGate::default());
+    *service.instruction_miss_gate.lock().expect("gate") = Some(miss.clone());
+    handle
+        .set_operator_instruction(write("tone", 1, FORMAL, OperatorInstructionTarget::Mob))
+        .await
+        .expect("initial generation");
+    tokio::time::timeout(STEP, miss.observed.notified())
+        .await
+        .expect("generation one missed");
+    service
+        .persisted_sessions
+        .write()
+        .await
+        .insert(session.clone(), document);
+    if after_wait {
+        miss.release.notify_one();
+        let handle = &handle;
+        eventually(
+            "a current absence waits for the member's wake",
+            || async move {
+                matches!(member_status(handle, identity).await.expect("member").delivery.state,
+                MemberInstructionDeliveryState::Owed { generation: 1, last_failure: Some(reason) }
+                    if reason.contains("waits for the member's wake"))
+            },
+        )
+        .await;
+    }
+    let generation = if replace_generation {
+        handle
+            .set_operator_instruction(write("tone", 2, BRIEF, OperatorInstructionTarget::Mob))
+            .await
+            .expect("superseding generation")
+            .generation
+    } else {
+        let prepared = handle
+            .prepare_member_instruction_delivery(identity)
+            .await
+            .expect("replace the attempt");
+        assert!(matches!(
+            prepared,
+            crate::runtime::operator_instruction_delivery::MemberInstructionPreparation::Deliver(
+                _,
+                _
+            )
+        ));
+        1
+    };
+    if !after_wait {
+        miss.release.notify_one();
+    }
+    current(&handle, identity).await;
+    assert_eq!(
+        service.instruction_records(),
+        vec![(session.clone(), generation, true)]
+    );
+    assert_eq!(target_generation(service, session).await, Some(generation));
+    assert_eq!(
+        member_status(&handle, identity)
+            .await
+            .expect("member")
+            .residency,
+        MemberInstructionResidency::Dormant
+    );
+    assert!(crashed.materialized().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_feedback_a_delayed_miss_cannot_park_another_generation() {
+    dormant_instruction_miss(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_feedback_a_delayed_miss_cannot_park_a_same_session_replacement() {
+    dormant_instruction_miss(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_feedback_a_same_session_replacement_ends_an_installed_wait() {
+    dormant_instruction_miss(false, true).await;
+}
+
+enum LateWakeAnswer {
+    Session { missing: bool },
+    Journal { failed: bool },
+}
+
+/// Hold a generation-one member body read or session write. The actor
+/// accepts generation two before the old answer is delivered.
+async fn late_wake_diagnostic(label: &str, answer: LateWakeAnswer) {
+    use crate::runtime::operator_instruction_delivery::{RetryFailure, RetryScope};
+
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let mob =
+        InstructionMob::with_events(label, &[("diagnostic-worker", "worker")], events.clone())
+            .await;
+    let crashed = mob.crash().await;
+    let handle = crashed.resume().await;
+    let (identity, session) = &crashed.members[0];
+    let service = &crashed.service;
+    let document = service
+        .persisted_sessions
+        .write()
+        .await
+        .remove(session)
+        .expect("stored session");
+    handle
+        .set_operator_instruction(write("tone", 1, FORMAL, member_target(identity)))
+        .await
+        .expect("initial generation");
+    let owner = &handle;
+    eventually("the dormant record waits for wake", || async move {
+        matches!(
+            member_status(owner, identity).await.expect("member").delivery.state,
+            MemberInstructionDeliveryState::Owed {generation: 1, last_failure: Some(reason)}
+                if reason.contains("waits for the member's wake")
+        )
+    })
+    .await;
+    service
+        .persisted_sessions
+        .write()
+        .await
+        .insert(session.clone(), document);
+
+    let read = if let LateWakeAnswer::Journal { failed } = answer {
+        let cursor = events
+            .events
+            .read()
+            .await
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.kind,
+                    crate::event::MobEventKind::OperatorInstructionCommitted(_)
+                )
+            })
+            .expect("the first instruction row")
+            .cursor;
+        let read = Arc::new(InstructionReadGate {
+            after_cursor: cursor - 1,
+            fail: failed,
+            reading: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *events.instruction_read_gate.lock().expect("read gate") = Some(read.clone());
+        Some(read)
+    } else {
+        None
+    };
+    let gate = service.hold_instruction_records();
+    let wake = {
+        let handle = handle.clone();
+        let identity = identity.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&identity).await })
+    };
+    let wait_for_write = move || {
+        eventually("the session write", move || async move {
+            service.instruction_records_in_flight.load(Ordering::SeqCst) == 1
+        })
+    };
+    if let Some(read) = &read {
+        tokio::time::timeout(STEP, read.reading.notified())
+            .await
+            .expect("wake read starts");
+    } else {
+        wait_for_write().await;
+    }
+    handle
+        .set_operator_instruction(write("tone", 2, BRIEF, member_target(identity)))
+        .await
+        .expect("new obligation");
+    if read.is_some() {
+        // The independent reconciler starts its new write while the wake
+        // is still reading the member's old body.
+        wait_for_write().await;
+    }
+    // A read of this exact machine snapshot must still show its failure
+    // after a late answer. A later preparation has a distinct status.
+    let snapshot = handle.machine_state_watch_rx.borrow().clone();
+    let newer = RetryScope::before_preparation(&snapshot, identity).expect("new obligation");
+    let detail = "the new instruction could not read its journal rows";
+    let shared = &handle.operator_instruction_delivery;
+    newer.report_failure(
+        shared,
+        &snapshot,
+        identity,
+        RetryFailure::new("journal_rows_unread", detail),
+    );
+    assert_eq!(
+        shared.last_failure(identity, &snapshot).as_deref(),
+        Some(detail)
+    );
+    if let Some(read) = &read {
+        read.release.notify_one();
+    } else if matches!(answer, LateWakeAnswer::Session { missing: true }) {
+        let miss = Arc::new(InstructionMissGate::default());
+        *service.instruction_miss_gate.lock().expect("miss gate") = Some(miss.clone());
+        let document = service
+            .persisted_sessions
+            .write()
+            .await
+            .remove(session)
+            .expect("stored session");
+        gate.add_permits(1);
+        tokio::time::timeout(STEP, miss.observed.notified())
+            .await
+            .expect("the old write missed");
+        service
+            .persisted_sessions
+            .write()
+            .await
+            .insert(session.clone(), document);
+        miss.release.notify_one();
+    } else {
+        gate.add_permits(1);
+    }
+    tokio::time::timeout(STEP, wake)
+        .await
+        .expect("wake answers")
+        .expect("wake task")
+        .expect("member wakes");
+    assert_eq!(
+        shared.last_failure(identity, &snapshot).as_deref(),
+        Some(detail),
+        "an old failure cannot overwrite, or an old success clear, the new failure"
+    );
+    if read.is_some() {
+        assert_eq!(
+            member_status(&handle, identity)
+                .await
+                .expect("member")
+                .delivery
+                .state,
+            MemberInstructionDeliveryState::Owed {
+                generation: 2,
+                last_failure: Some(detail.into())
+            }
+        );
+    }
+    if matches!(answer, LateWakeAnswer::Session { missing: false }) {
+        assert_eq!(target_generation(service, session).await, Some(1));
+    }
+    gate.add_permits(1);
+    current(&handle, identity).await;
+    assert_eq!(target_generation(service, session).await, Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_wake_diagnostic_late_failure_cannot_replace_a_newer_failure() {
+    late_wake_diagnostic(
+        "oi-wake-late-failure",
+        LateWakeAnswer::Session { missing: true },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_wake_diagnostic_late_success_cannot_clear_a_newer_failure() {
+    late_wake_diagnostic(
+        "oi-wake-late-success",
+        LateWakeAnswer::Session { missing: false },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_wake_diagnostic_late_journal_failure_preserves_new_obligation() {
+    late_wake_diagnostic(
+        "oi-wake-read-error",
+        LateWakeAnswer::Journal { failed: true },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_wake_diagnostic_stale_body_cannot_blame_new_preparation() {
+    late_wake_diagnostic(
+        "oi-wake-read-late",
+        LateWakeAnswer::Journal { failed: false },
+    )
+    .await;
+}
+
+/// Hold the background lane in its first session write while the actor
+/// advances the debt and then prepares that same debt again. This gives
+/// the settlement cases stable state without a clock or a synthetic seat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_feedback_preparation_backoff_requires_the_current_obligation_and_attempt() {
+    use crate::runtime::operator_instruction_delivery::{
+        MemberInstructionPreparation, RetryScope, tests::check_preparation_settlement,
+    };
+
+    let mob = InstructionMob::new("oi-prepare-backoff", &[("backoff-member", "worker")]).await;
+    let (identity, session) = &mob.members[0];
+    let service = &mob.service;
+    let gate = service.hold_instruction_records();
+    let handle = &mob.handle;
+    let scope = || {
+        RetryScope::before_preparation(&handle.machine_state_watch_rx.borrow(), identity)
+            .expect("machine published an obligation")
+    };
+    handle
+        .set_operator_instruction(write("tone", 1, FORMAL, OperatorInstructionTarget::Mob))
+        .await
+        .expect("initial obligation");
+    eventually("the first prepared delivery is held", || async move {
+        service.instruction_records_in_flight.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let first = scope();
+    handle
+        .set_operator_instruction(write("tone", 2, BRIEF, OperatorInstructionTarget::Mob))
+        .await
+        .expect("new obligation");
+    check_preparation_settlement(handle, identity, first);
+
+    let second = scope();
+    let replacement = handle
+        .prepare_member_instruction_delivery(identity)
+        .await
+        .expect("reprepare");
+    assert!(matches!(
+        replacement,
+        MemberInstructionPreparation::Deliver(_, _)
+    ));
+    check_preparation_settlement(handle, identity, second);
+    gate.add_permits(2);
+    current(handle, identity).await;
+    assert_eq!(target_generation(service, session).await, Some(2));
+}

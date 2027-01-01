@@ -1358,5 +1358,24 @@ async fn a_fork_whose_child_cannot_take_its_snapshot_fails_and_seats_nobody() {
             .is_none(),
         "the child that could not take its snapshot is not seated"
     );
+
+    // Even a successful reply must name the prepared generation. Exercise
+    // the same fork path with a stale receipt in place of a refusal.
+    let stale = AgentIdentity::from("fork-stale");
+    fixture.records.report_generation(&stale, Some(2));
+    let answer = fork("fork-stale").await;
+    assert!(matches!(
+        answer,
+        Err(MobError::ForkMemberProvisionFailed { member_id, reason, .. })
+            if member_id == stale && reason.contains("reported operator instruction generation 2")
+    ));
+    assert!(
+        fixture
+            .handle
+            .get_member(&stale)
+            .await
+            .expect("roster read")
+            .is_none()
+    );
     fixture.finish().await;
 }

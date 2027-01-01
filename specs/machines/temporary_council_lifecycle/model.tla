@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for TemporaryCouncilLifecycleMachine.
 
-CONSTANTS BooleanValues, NatValues, StringValues, TemporaryCouncilAdvanceRejectionValues, TemporaryCouncilClaimDenialValues, TemporaryCouncilCleanupRejectionValues, TemporaryCouncilExitClassValues, TemporaryCouncilOpenRejectionValues, TemporaryCouncilSealRejectionValues
+CONSTANTS BooleanValues, NatValues, SetOfStringValues, StringValues, TemporaryCouncilAdvanceRejectionValues, TemporaryCouncilClaimDenialValues, TemporaryCouncilCleanupRejectionValues, TemporaryCouncilExitClassValues, TemporaryCouncilOpenRejectionValues, TemporaryCouncilSealRejectionValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -24,6 +24,8 @@ SeqRemoveAll(seq, values) == IF Len(values) = 0 THEN seq ELSE SeqRemoveAll(SeqRe
 VARIABLES phase, model_step_count, revision, request_fingerprint, exit_class, cleanup_attempts, claim_id, claim_epoch
 
 vars == << phase, model_step_count, revision, request_fingerprint, exit_class, cleanup_attempts, claim_id, claim_epoch >>
+
+cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) == (destroyed /\ (creation_pending = FALSE) /\ (has_debt = FALSE) /\ (budget_exhausted = FALSE) /\ (duplicate_slots = FALSE) /\ (acquired = references) /\ (seated = released) /\ (hosted = host_releases) /\ (\A slot \in hosted : (slot \in seated)) /\ (\A slot \in seated : (slot \in acquired)) /\ (\A slot \in revoked : ((slot \in acquired) /\ ((slot \in seated) = FALSE))) /\ (\A slot \in acquired : (IF (slot \in seated) THEN TRUE ELSE (slot \in revoked))) /\ (entry_count = (Cardinality(released) + Cardinality(revoked))))
 
 Init ==
     /\ phase = "Empty"
@@ -717,9 +719,10 @@ SealInterruptedNotOpened(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledConcluded(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupSettledConcluded(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Concluded"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
+    /\ cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
     /\ phase' = "Settled"
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
@@ -727,9 +730,10 @@ RecordCleanupSettledConcluded(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_b8bd5ac6cb26c0bd
 
 
-RecordCleanupSettledAfterDebt(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupSettledAfterDebt(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "CleanupDebt"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
+    /\ cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
     /\ phase' = "Settled"
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
@@ -737,22 +741,23 @@ RecordCleanupSettledAfterDebt(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_b8bd5ac6cb26c0bd
 
 
-RecordCleanupSettledReplay(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupSettledReplay(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Settled"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
+    /\ cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
     /\ phase' = "Settled"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledNotSealedEmpty(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupNotSealedEmpty(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Empty"
     /\ phase' = "Empty"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledNotSealedPreparing(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupNotSealedPreparing(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Preparing"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
     /\ phase' = "Preparing"
@@ -760,7 +765,7 @@ RecordCleanupSettledNotSealedPreparing(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledNotSealedRunning(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupNotSealedRunning(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Running"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
     /\ phase' = "Running"
@@ -768,7 +773,7 @@ RecordCleanupSettledNotSealedRunning(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledNotSealedMerging(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupNotSealedMerging(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Merging"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
     /\ phase' = "Merging"
@@ -776,9 +781,10 @@ RecordCleanupSettledNotSealedMerging(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtConcluded(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupDebtConcluded(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Concluded"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
+    /\ (cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) = FALSE)
     /\ phase' = "CleanupDebt"
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
@@ -786,9 +792,10 @@ RecordCleanupDebtConcluded(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_b8bd5ac6cb26c0bd
 
 
-RecordCleanupDebtRetry(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupDebtRetry(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "CleanupDebt"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
+    /\ (cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) = FALSE)
     /\ phase' = "CleanupDebt"
     /\ model_step_count' = model_step_count + 1
     /\ revision' = (revision) + 1
@@ -796,41 +803,11 @@ RecordCleanupDebtRetry(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_b8bd5ac6cb26c0bd
 
 
-RecordCleanupDebtAlreadySettled(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupDebtAlreadySettled(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Settled"
     /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
+    /\ (cleanup_complete(acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) = FALSE)
     /\ phase' = "Settled"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_4b4a995e293490fd
-
-
-RecordCleanupDebtNotSealedEmpty(arg_claim_id, arg_claim_epoch) ==
-    /\ phase = "Empty"
-    /\ phase' = "Empty"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_4b4a995e293490fd
-
-
-RecordCleanupDebtNotSealedPreparing(arg_claim_id, arg_claim_epoch) ==
-    /\ phase = "Preparing"
-    /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
-    /\ phase' = "Preparing"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_4b4a995e293490fd
-
-
-RecordCleanupDebtNotSealedRunning(arg_claim_id, arg_claim_epoch) ==
-    /\ phase = "Running"
-    /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
-    /\ phase' = "Running"
-    /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_4b4a995e293490fd
-
-
-RecordCleanupDebtNotSealedMerging(arg_claim_id, arg_claim_epoch) ==
-    /\ phase = "Merging"
-    /\ ((arg_claim_id = claim_id) /\ (arg_claim_epoch = claim_epoch))
-    /\ phase' = "Merging"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
@@ -1027,7 +1004,7 @@ SealInterruptedResultFencedSettled(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledFencedPreparing(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupFencedPreparing(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Preparing"
     /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Preparing"
@@ -1035,7 +1012,7 @@ RecordCleanupSettledFencedPreparing(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledFencedRunning(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupFencedRunning(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Running"
     /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Running"
@@ -1043,7 +1020,7 @@ RecordCleanupSettledFencedRunning(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledFencedMerging(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupFencedMerging(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Merging"
     /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Merging"
@@ -1051,7 +1028,7 @@ RecordCleanupSettledFencedMerging(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledFencedConcluded(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupFencedConcluded(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Concluded"
     /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Concluded"
@@ -1059,7 +1036,7 @@ RecordCleanupSettledFencedConcluded(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledFencedCleanupDebt(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupFencedCleanupDebt(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "CleanupDebt"
     /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "CleanupDebt"
@@ -1067,7 +1044,7 @@ RecordCleanupSettledFencedCleanupDebt(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupSettledFencedSettled(arg_claim_id, arg_claim_epoch) ==
+RecordCleanupFencedSettled(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending) ==
     /\ phase = "Settled"
     /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Settled"
@@ -1075,49 +1052,68 @@ RecordCleanupSettledFencedSettled(arg_claim_id, arg_claim_epoch) ==
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtFencedPreparing(arg_claim_id, arg_claim_epoch) ==
+CleanupTargetUnprovedEmpty(created_incarnation, observed_incarnation) ==
+    /\ phase = "Empty"
+    /\ phase' = "Empty"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4b4a995e293490fd
+
+
+CleanupTargetUnprovedPreparing(created_incarnation, observed_incarnation) ==
     /\ phase = "Preparing"
-    /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Preparing"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtFencedRunning(arg_claim_id, arg_claim_epoch) ==
+CleanupTargetUnprovedRunning(created_incarnation, observed_incarnation) ==
     /\ phase = "Running"
-    /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtFencedMerging(arg_claim_id, arg_claim_epoch) ==
+CleanupTargetUnprovedMerging(created_incarnation, observed_incarnation) ==
     /\ phase = "Merging"
-    /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Merging"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtFencedConcluded(arg_claim_id, arg_claim_epoch) ==
+CleanupTargetMatchConcluded(created_incarnation, observed_incarnation) ==
     /\ phase = "Concluded"
-    /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
+    /\ ((created_incarnation # "") /\ (created_incarnation = observed_incarnation))
     /\ phase' = "Concluded"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtFencedCleanupDebt(arg_claim_id, arg_claim_epoch) ==
+CleanupTargetUnprovedConcluded(created_incarnation, observed_incarnation) ==
+    /\ phase = "Concluded"
+    /\ (IF (created_incarnation = "") THEN TRUE ELSE (created_incarnation # observed_incarnation))
+    /\ phase' = "Concluded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4b4a995e293490fd
+
+
+CleanupTargetMatchCleanupDebt(created_incarnation, observed_incarnation) ==
     /\ phase = "CleanupDebt"
-    /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
+    /\ ((created_incarnation # "") /\ (created_incarnation = observed_incarnation))
     /\ phase' = "CleanupDebt"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
 
 
-RecordCleanupDebtFencedSettled(arg_claim_id, arg_claim_epoch) ==
+CleanupTargetUnprovedCleanupDebt(created_incarnation, observed_incarnation) ==
+    /\ phase = "CleanupDebt"
+    /\ (IF (created_incarnation = "") THEN TRUE ELSE (created_incarnation # observed_incarnation))
+    /\ phase' = "CleanupDebt"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4b4a995e293490fd
+
+
+CleanupTargetUnprovedSettled(created_incarnation, observed_incarnation) ==
     /\ phase = "Settled"
-    /\ (IF (arg_claim_id # claim_id) THEN TRUE ELSE (arg_claim_epoch # claim_epoch))
     /\ phase' = "Settled"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4b4a995e293490fd
@@ -1248,20 +1244,16 @@ Next ==
     \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : SealInterruptedConflictCleanupDebt(arg_claim_id, arg_claim_epoch)
     \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : SealInterruptedConflictSettled(arg_claim_id, arg_claim_epoch)
     \/ (phase = "Empty") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : SealInterruptedNotOpened(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledConcluded(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledAfterDebt(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledReplay(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Empty") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledNotSealedEmpty(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledNotSealedPreparing(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledNotSealedRunning(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledNotSealedMerging(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtConcluded(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtRetry(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtAlreadySettled(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Empty") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtNotSealedEmpty(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtNotSealedPreparing(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtNotSealedRunning(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtNotSealedMerging(arg_claim_id, arg_claim_epoch)
+    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupSettledConcluded(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupSettledAfterDebt(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupSettledReplay(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Empty") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupNotSealedEmpty(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupNotSealedPreparing(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupNotSealedRunning(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupNotSealedMerging(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupDebtConcluded(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupDebtRetry(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupDebtAlreadySettled(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
     \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : StartDiscussionFencedPreparing(arg_claim_id, arg_claim_epoch)
     \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : StartDiscussionFencedRunning(arg_claim_id, arg_claim_epoch)
     \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : StartDiscussionFencedMerging(arg_claim_id, arg_claim_epoch)
@@ -1286,18 +1278,21 @@ Next ==
     \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : SealInterruptedResultFencedConcluded(arg_claim_id, arg_claim_epoch)
     \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : SealInterruptedResultFencedCleanupDebt(arg_claim_id, arg_claim_epoch)
     \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : SealInterruptedResultFencedSettled(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledFencedPreparing(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledFencedRunning(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledFencedMerging(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledFencedConcluded(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledFencedCleanupDebt(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupSettledFencedSettled(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtFencedPreparing(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtFencedRunning(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtFencedMerging(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtFencedConcluded(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtFencedCleanupDebt(arg_claim_id, arg_claim_epoch)
-    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : RecordCleanupDebtFencedSettled(arg_claim_id, arg_claim_epoch)
+    \/ (phase = "Preparing") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupFencedPreparing(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Running") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupFencedRunning(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Merging") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupFencedMerging(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Concluded") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupFencedConcluded(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "CleanupDebt") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupFencedCleanupDebt(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Settled") /\ \E arg_claim_id \in StringValues : \E arg_claim_epoch \in 0..2 : \E acquired \in SetOfStringValues : \E seated \in SetOfStringValues : \E references \in SetOfStringValues : \E hosted \in SetOfStringValues : \E host_releases \in SetOfStringValues : \E released \in SetOfStringValues : \E revoked \in SetOfStringValues : \E entry_count \in 0..2 : \E duplicate_slots \in BOOLEAN : \E destroyed \in BOOLEAN : \E has_debt \in BOOLEAN : \E budget_exhausted \in BOOLEAN : \E creation_pending \in BOOLEAN : RecordCleanupFencedSettled(arg_claim_id, arg_claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
+    \/ (phase = "Empty") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedEmpty(created_incarnation, observed_incarnation)
+    \/ (phase = "Preparing") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedPreparing(created_incarnation, observed_incarnation)
+    \/ (phase = "Running") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedRunning(created_incarnation, observed_incarnation)
+    \/ (phase = "Merging") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedMerging(created_incarnation, observed_incarnation)
+    \/ (phase = "Concluded") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetMatchConcluded(created_incarnation, observed_incarnation)
+    \/ (phase = "Concluded") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedConcluded(created_incarnation, observed_incarnation)
+    \/ (phase = "CleanupDebt") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetMatchCleanupDebt(created_incarnation, observed_incarnation)
+    \/ (phase = "CleanupDebt") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedCleanupDebt(created_incarnation, observed_incarnation)
+    \/ (phase = "Settled") /\ \E created_incarnation \in StringValues : \E observed_incarnation \in StringValues : CleanupTargetUnprovedSettled(created_incarnation, observed_incarnation)
     \/ ClassifyRecoveryEmpty
     \/ ClassifyRecoveryPreparing
     \/ ClassifyRecoveryRunning

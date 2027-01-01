@@ -43,6 +43,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `SetExpiry`(expires_at_utc_ms: Option<u64>)
 - `ChooseOverdue`(latest_only: Bool)
 - `RecordExpiryTold`(at_utc_ms: u64)
+- `PermitWaitTimerRetirement`(settled: Bool, has_pending: Bool, has_claimed: Bool, has_dispatching: Bool, has_awaiting_completion: Bool, has_ended: Bool)
 
 ## Signals
 
@@ -123,6 +124,22 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `Resume`(at_utc_ms)
 - Emits: `EmitScheduleNotice`
 - To: `Active`
+
+### `PermitWaitTimerRetirementActive`
+- From: `Active`
+- On: `PermitWaitTimerRetirement`(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended)
+- Guards:
+  - `not_running`
+  - `released_or_spent_orphan`
+- To: `Active`
+
+### `PermitWaitTimerRetirementPaused`
+- From: `Paused`
+- On: `PermitWaitTimerRetirement`(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended)
+- Guards:
+  - `not_running`
+  - `released_or_spent_orphan`
+- To: `Paused`
 
 ### `DeleteActive`
 - From: `Active`
@@ -339,7 +356,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ## Coverage
 ### Code Anchors
-- `schedule_lifecycle` (machine `ScheduleLifecycleMachine`): `crates/meerkat-schedule/src/lifecycle.rs` — Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules
+- `schedule_lifecycle` (machine `ScheduleLifecycleMachine`): `crates/meerkat-schedule/src/lifecycle.rs` — Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules. It authorizes retirement of an active or paused wait timer at the observed revision.
 
 ### Scenarios
 - `schedule_pause_resume_delete` — schedule transitions through create, pause, resume, and delete while advancing revision

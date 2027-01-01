@@ -84,10 +84,10 @@ impl CoreChangeExecutor {
     /// request means the change committed, and it is answered as
     /// committed, with what the receipt says is still to end (`retiring`,
     /// `archiving`); the instruction step is told of a removal that
-    /// committed this way. A receipt of another request under the
-    /// operation id is `operation_reused`, as Core answers this request at
-    /// its commit: this request committed nothing, and the step is told
-    /// nothing. Without a receipt a member step in flight is the retryable
+    /// committed this way. A receipt of another request or, for a decided
+    /// change, another consent under the operation id is `operation_reused`,
+    /// as at Core's commit. The step is told nothing. Without a receipt a
+    /// member step in flight is the retryable
     /// `admission_unsettled`, Core's reservation of its approval branches
     /// is `reserved_key` at the labels of the request that carry Core's
     /// key (`agents[i].labels`, `set.labels`) and `invalid_name` at the
@@ -130,7 +130,12 @@ impl CoreChangeExecutor {
             .request
             .request_digest()
             .map_err(ExecutorError::Request)?;
-        if receipt.request_digest != digest.as_str() {
+        if receipt.request_digest != digest.as_str()
+            || matches!(commit.consent, super::ChangeConsent::Decided(permit)
+                if permit.operation_id().as_str() != commit.operation_id.as_str()
+                    || permit.request_digest().as_str() != digest.as_str()
+                    || !receipt.matches_decided_consent(permit.consent()))
+        {
             return Ok(ChangeCommitted::refused(IdentityRefusal::new(
                 IdentityRefusalKind::OperationReused,
             )));

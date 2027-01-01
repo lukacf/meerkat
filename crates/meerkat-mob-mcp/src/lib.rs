@@ -320,12 +320,8 @@ const MAX_LOAD_PASSES_PER_LOOKUP: u8 = 8;
 const IDLE_UNLOAD_QUIET_PERIOD: Duration = Duration::from_mins(10);
 
 /// How long the idle unload waits for a mob's actor to answer whether it is
-/// idle. A mob whose record admitted the unload is not handed out until the
-/// answer, so the question cannot wait for ever: an actor that gives no
-/// answer within the bound is read as busy, and its mob is served again. An
-/// idle actor answers at once; one that cannot answer within this time is
-/// in the middle of a step, which is what busy means. Fixed: no surface
-/// sets it.
+/// idle. If the answer is lost, leave the admitted unload outstanding.
+/// The next lookup or pass reconciles against the same actor.
 #[cfg(not(target_arch = "wasm32"))]
 const IDLE_UNLOAD_QUESTION_BOUND: Duration = Duration::from_secs(30);
 
@@ -1508,15 +1504,11 @@ pub enum MobMcpRedefineError {
          stopped"
     )]
     NotStopped { mob_id: MobId, state: MobState },
-    /// The mob is stopped and its actor did not close for the unload: it
-    /// holds work that has not ended or a foreground owner's lease, or it
-    /// did not answer in time. The mob stays loaded as it was. `busy` is
-    /// what the actor said it holds ([`meerkat_mob::MobBusy`], counts per
-    /// cause); `None` when the actor gave no such answer (it did not answer
-    /// in time, for one).
+    /// The stopped mob's unload could not be confirmed. Only a positive
+    /// actor report supplies the counts in `busy`. A lost reply leaves
+    /// the actor's admission uncertain.
     #[error(
-        "mob {mob_id} is stopped and did not close: it still holds work or an owner's lease, \
-         so its definition was not replaced"
+        "could not confirm the unload of stopped mob {mob_id}, so its definition was not replaced"
     )]
     Busy {
         mob_id: MobId,
@@ -1839,6 +1831,7 @@ fn dormant_store_reask_wait(unit: Duration, asked: u8) -> Duration {
 /// What one open of a dormant store read of its mob
 /// ([`MobMcpState::note_what_an_open_read`]).
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
 struct OpenRead {
     /// Who created the mob: `None` when the store holds no creation record
     /// this build can read.
@@ -7359,19 +7352,10 @@ impl MobMcpState {
     ///   the shutdown, or has not ended, within its bound leaves the record
     ///   Unloading with no attempt running: the next lookup or pass takes
     ///   the unload up again.
-    /// - Busy: everything else. The actor answered that it is busy, or that
-    ///   its admission closed for another reason (a stand-down, a shutdown
-    ///   or a destroy somebody else ran), or it refused the question, or it
-    ///   gave no answer within the bound. The actor did not close for this
-    ///   unload, so the record returns to Managed and the same mob is served
-    ///   again. A missing answer is read as busy because that is the reading
-    ///   that starts nothing: no actor is shut down on a guess and no second
-    ///   actor is loaded over the store. The actor skips a question whose
-    ///   caller is gone when it reaches it, so the abandoned question closes
-    ///   nothing later. Only an actor that was already deciding it when the
-    ///   bound passed can still close idle: its mob then refuses new work
-    ///   with the typed idle close until the next unload pass, which finds
-    ///   the admission closed idle and unloads the mob.
+    /// - A definitive busy answer or refusal returns the record to Managed.
+    /// - On timeout the actor could still close idle. Drop only the attempt
+    ///   token. The store stays Unloading until the next lookup or pass
+    ///   observes the actor's admission or asks it again.
     ///
     /// The actor counts the mob's open work guards as busy for this
     /// question: work that left its caller and that no table of the actor
@@ -7451,7 +7435,12 @@ impl MobMcpState {
                 if let Some(state) = seams {
                     state.park_at("unload question").await;
                 }
-                bound.close_if_idle().await
+                let reply = bound.close_if_idle().await;
+                #[cfg(test)]
+                if let Some(state) = seams {
+                    state.park_at("unload reply").await;
+                }
+                reply
             };
             match tokio::time::timeout(question_bound, question).await {
                 Ok(Ok(
@@ -7461,9 +7450,13 @@ impl MobMcpState {
                     closed_for_this_attempt = true;
                     None
                 }
-                Ok(Err(
-                    MobError::ActorCommandChannelClosed | MobError::ActorReplyChannelClosed,
-                )) => {
+                Ok(Err(MobError::ActorReplyChannelClosed)) => {
+                    // The question was sent. Its missing reply proves neither
+                    // that the actor is busy nor that it ended.
+                    drop(attempt);
+                    return Err(UnloadKept::Unanswered);
+                }
+                Ok(Err(MobError::ActorCommandChannelClosed)) => {
                     if resumed && bound.status_observation_snapshot() != MobState::Destroyed {
                         None
                     } else {
@@ -7483,9 +7476,10 @@ impl MobMcpState {
                 Err(_elapsed) => {
                     tracing::warn!(
                         mob_id = %mob_id,
-                        "a mob's actor did not answer the idle question in time: the mob stays managed"
+                        "the idle question timed out, leaving this unload pending"
                     );
-                    Some(UnloadKept::Unanswered)
+                    drop(attempt);
+                    return Err(UnloadKept::Unanswered);
                 }
             }
         };
@@ -7493,6 +7487,7 @@ impl MobMcpState {
             hosted.write().await.resolve_unload(
                 mob_id,
                 &actor,
+                &attempt,
                 hosted_set::UnloadOutcome::Busy,
                 None,
             );
@@ -7589,6 +7584,7 @@ impl MobMcpState {
         let unloaded = hosted.write().await.resolve_unload(
             mob_id,
             &actor,
+            &attempt,
             hosted_set::UnloadOutcome::Closed,
             stopped,
         );
@@ -7765,29 +7761,34 @@ impl MobMcpState {
         }
         // The stores to ask, each with the read that last left its
         // judgement not known (none before its first ask).
-        let mut to_ask: Vec<(MobId, PathBuf, Option<DormantStoreRead>)> = dormant
+        let mut to_ask: Vec<_> = dormant
             .into_iter()
-            .map(|(mob_id, path)| (mob_id, path, None))
+            .map(|(mob_id, path)| (mob_id, path, None::<(u64, DormantStoreRead)>))
             .collect();
         let mut asks = 0_u8;
         while !to_ask.is_empty() {
             asks += 1;
             let mut not_known = Vec::new();
-            for (mob_id, path, _) in to_ask {
+            for (mob_id, path, previous) in to_ask {
                 // The list is a snapshot. A store that was loaded since, and
                 // perhaps destroyed, is not read: the read opens its file,
                 // and that open creates a file that is missing.
-                if !self.hosted.read().await.is_dormant_at(&path) {
+                let Some(begin) = self.hosted.read().await.dormant_begin_at(&path) else {
+                    continue;
+                };
+                // An earlier failed ask cannot count toward loading a
+                // replacement, even if the path is dormant again.
+                if previous.is_some_and(|(prior, _)| prior != begin) {
                     continue;
                 }
                 let duty = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.ask_dormant_store(&path)
+                    self.ask_dormant_store(&path, begin)
                 })
                 .await;
                 match duty {
                     DormantStoreDuty::Clear => {}
                     DormantStoreDuty::Owes => {
-                        self.sweep_load(&mut sweep, mob_id, &path, DormantSweepLoad::Owes)
+                        self.sweep_load(&mut sweep, mob_id, &path, begin, DormantSweepLoad::Owes)
                             .await;
                     }
                     DormantStoreDuty::NotKnown { read, error } => {
@@ -7800,7 +7801,7 @@ impl MobMcpState {
                              answered that it could not serve a read now; it is asked again and \
                              is not loaded for it"
                         );
-                        not_known.push((mob_id, path, Some(read)));
+                        not_known.push((mob_id, path, Some((begin, read))));
                     }
                 }
                 // One store at a time, and every other task gets a turn
@@ -7815,10 +7816,10 @@ impl MobMcpState {
             if asks >= DORMANT_STORE_ASKS {
                 // Asked as often as the sweep asks: each is loaded once.
                 for (mob_id, path, read) in std::mem::take(&mut to_ask) {
-                    let Some(read) = read else {
+                    let Some((begin, read)) = read else {
                         continue;
                     };
-                    if !self.hosted.read().await.is_dormant_at(&path) {
+                    if self.hosted.read().await.dormant_begin_at(&path) != Some(begin) {
                         continue;
                     }
                     tracing::warn!(
@@ -7832,6 +7833,7 @@ impl MobMcpState {
                         &mut sweep,
                         mob_id,
                         &path,
+                        begin,
                         DormantSweepLoad::StayedNotKnown { read, asks },
                     )
                     .await;
@@ -7867,10 +7869,16 @@ impl MobMcpState {
         sweep: &mut DormantSweep,
         mob_id: MobId,
         path: &Path,
+        begin: u64,
         cause: DormantSweepLoad,
     ) {
-        let restored =
-            meerkat_runtime::stack_relief::box_in_own_frame(|| self.load_listed_store(path)).await;
+        let restored = meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            self.load_listed_store_for(path, Some(begin))
+        })
+        .await;
+        if matches!(restored, PassLoad::NotAdmitted) {
+            return;
+        }
         if matches!(restored, PassLoad::Ended(Ok(StoreRestored::Settled))) {
             sweep.torn_down.push(mob_id.clone());
         }
@@ -8545,6 +8553,7 @@ impl MobMcpState {
                 // A failed resume is quarantined under the id the store
                 // names, read only then.
                 let kept = storage.clone();
+                let begin = self.hosted.read().await.live_begin_at(path);
                 let resumed = meerkat_runtime::stack_relief::box_in_own_frame(|| {
                     self.resume_persisted_mob(storage, path)
                 })
@@ -8556,10 +8565,12 @@ impl MobMcpState {
                         // the mob is listed with them once it is unloaded
                         // again.
                         let (creation, incarnation) = Self::read_creation(&kept).await;
-                        self.hosted
-                            .write()
-                            .await
-                            .note_creation_at(path, creation, incarnation);
+                        // Registration makes the actor visible before this
+                        // read. A later begin owns its own creation facts.
+                        let mut hosted = self.hosted.write().await;
+                        if begin.is_some() && hosted.live_begin_at(path) == begin {
+                            hosted.note_creation_at(path, creation, incarnation);
+                        }
                         Ok(StoreRestored::Managed)
                     }
                     Err(error) => {
@@ -8737,11 +8748,24 @@ impl MobMcpState {
     /// that is standing down admits no load: the store stays dormant.
     #[cfg(not(target_arch = "wasm32"))]
     async fn load_listed_store(&self, path: &Path) -> PassLoad {
+        self.load_listed_store_for(path, None).await
+    }
+
+    /// Only the sweep carries evidence from a previous ask. Consume it
+    /// under the same lock as the generated pass admission.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn load_listed_store_for(&self, path: &Path, observed_begin: Option<u64>) -> PassLoad {
         let admitted = match self.admit("mob load") {
             Ok(admitted) => admitted,
             Err(error) => return PassLoad::Ended(Err(error)),
         };
-        let admission = self.hosted.write().await.admit_load_at(path);
+        let admission = {
+            let mut hosted = self.hosted.write().await;
+            if observed_begin.is_some() && hosted.dormant_begin_at(path) != observed_begin {
+                return PassLoad::NotAdmitted;
+            }
+            hosted.admit_load_at(path)
+        };
         let hosted_set::LoadAdmission::Admitted { path, attempt } = admission else {
             return PassLoad::NotAdmitted;
         };
@@ -8867,8 +8891,8 @@ impl MobMcpState {
     /// stopped mob answers work ([`Self::work_refused_by_a_stopped_mob`]):
     /// nothing is loaded. A record that does not know whether its mob is
     /// stopped says so: the store is read once, the record keeps the
-    /// answer, and the record is asked again. A store whose stop cannot be
-    /// read is loaded as a lookup loads it: the load judges the store.
+    /// answer, and the record is asked again. If the stop remains unknown, return a storage
+    /// error. Only a caller requesting a lookup may use lookup admission.
     #[cfg(not(target_arch = "wasm32"))]
     async fn load_dormant_mob_owned(
         &self,
@@ -8879,8 +8903,7 @@ impl MobMcpState {
         // Subscribed before the admission is read: a load that ends between
         // the two still wakes this caller.
         let mut changes = self.hosted.changes();
-        let mut trigger = trigger;
-        let mut stop_reads = 0_u8;
+        let mut attempted_read = false;
         loop {
             let admission = self.hosted.write().await.admit_load(mob_id, trigger);
             match admission {
@@ -8908,14 +8931,15 @@ impl MobMcpState {
                     return Err(Self::work_refused_by_a_stopped_mob());
                 }
                 hosted_set::LoadAdmission::StopUnread => {
-                    // One read of the store tells the record; a record that
-                    // still does not know after it (the store's log could
-                    // not be read, or the record moved meanwhile) is asked
-                    // as a lookup asks.
-                    stop_reads += 1;
-                    if stop_reads > 1 || !self.read_stop_of_unloaded(mob_id).await {
-                        trigger = mob_store_dsl::MobStoreLoadTrigger::Lookup;
+                    // The record has refused this demand. Re-submit the same
+                    // demand only after a read supplies new evidence. A moved
+                    // record may still refuse it, so bound the physical read.
+                    if attempted_read || !self.read_stop_of_unloaded(mob_id).await {
+                        return Err(MobError::StorageError(Box::new(std::io::Error::other(
+                            format!("cannot establish the stop state of dormant mob {mob_id}"),
+                        ))));
                     }
+                    attempted_read = true;
                     continue;
                 }
             }
@@ -8942,27 +8966,26 @@ impl MobMcpState {
     /// state may open, or its log could not be read.
     #[cfg(not(target_arch = "wasm32"))]
     async fn read_stop_of_unloaded(&self, mob_id: &MobId) -> bool {
-        let path = self
-            .hosted
-            .read()
-            .await
-            .dormant_stores()
-            .into_iter()
-            .find(|(dormant, _)| dormant == mob_id)
-            .map(|(_, path)| path);
-        let Some(path) = path else {
-            return false;
+        let (path, begin) = {
+            let hosted = self.hosted.read().await;
+            let Some(path) = hosted.dormant_store_of(mob_id) else {
+                return false;
+            };
+            let Some(begin) = hosted.dormant_begin_at(&path) else {
+                return false;
+            };
+            (path, begin)
         };
         let Ok(storage) = self.open_mob_store(&path) else {
             return false;
         };
         let storage = self.bind_realm_profile_store(storage);
         // A store filed under another id than its mob's says nothing of the
-        // mob it is filed under: the load that follows refuses it.
+        // mob it is filed under. Do not treat it as evidence for this demand.
         if !self.dormant_store_is_its_mobs(&path, &storage).await {
             return false;
         }
-        self.note_what_an_open_read(&path, &storage)
+        self.note_what_an_open_read(&path, begin, &storage)
             .await
             .stopped
             .is_some()
@@ -9639,13 +9662,17 @@ impl MobMcpState {
                             %session_id,
                             %mob_id,
                             %error,
-                            "the unload a session's wake waited for did not settle; its record is read again"
+                            "the unload did not settle during this wake"
                         );
+                        return Err(retryable());
                     }
                 }
                 HostedMob::Unloaded => {
                     match self.load_dormant_mob(&mob_id, lookup_for.trigger()).await {
                         Ok(()) => {}
+                        // A demand whose stop probe failed is still dormant.
+                        // A fresh wake can supply evidence after recovery.
+                        Err(MobError::StorageError(_)) => return Err(retryable()),
                         Err(MobError::InvalidTransition {
                             from: MobState::Stopped,
                             to: MobState::Running,
@@ -9695,10 +9722,10 @@ impl MobMcpState {
     /// is the ask's only: no other caller of the store waits differently
     /// for it, and the load of a store keeps the connection's wait.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn ask_dormant_store(&self, path: &Path) -> DormantStoreDuty {
+    async fn ask_dormant_store(&self, path: &Path, begin: u64) -> DormantStoreDuty {
         meerkat_mob::store::with_busy_wait(
             DORMANT_STORE_ASK_BUSY_WAIT,
-            self.dormant_store_duty(path),
+            self.dormant_store_duty(path, begin),
         )
         .await
     }
@@ -9719,7 +9746,7 @@ impl MobMcpState {
     /// mob nobody asked for. Any other failed read is work a load owes:
     /// the load quarantines a store that cannot be read.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn dormant_store_duty(&self, path: &Path) -> DormantStoreDuty {
+    async fn dormant_store_duty(&self, path: &Path, begin: u64) -> DormantStoreDuty {
         #[cfg(test)]
         {
             use meerkat_mob::store::MobStoreError;
@@ -9777,7 +9804,7 @@ impl MobMcpState {
         // is stopped, read in this one open and kept beside the store's
         // record: a listing of the dormant mobs names them from now on and
         // opens nothing for them.
-        self.note_what_an_open_read(path, &storage).await;
+        self.note_what_an_open_read(path, begin, &storage).await;
         match storage.destroy_recovery_pending().await {
             Ok(false) => {}
             Ok(true) => return DormantStoreDuty::Owes,
@@ -9801,9 +9828,15 @@ impl MobMcpState {
     /// phase its event log records). What cannot be read is left as the
     /// record had it. The record takes the stop only while it is dormant
     /// and does not know it: what the mob itself said at an unload is newer
-    /// than any read of its store. What this open read.
+    /// than any read of its store. A read overtaken by a load or replacement
+    /// supplies no evidence for that later record, even at the same path.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn note_what_an_open_read(&self, path: &Path, storage: &MobStorage) -> OpenRead {
+    async fn note_what_an_open_read(
+        &self,
+        path: &Path,
+        begin: u64,
+        storage: &MobStorage,
+    ) -> OpenRead {
         let (creation, incarnation) = Self::read_creation(storage).await;
         let stopped = storage
             .recorded_phase()
@@ -9812,7 +9845,12 @@ impl MobMcpState {
             .flatten()
             .map(|phase| phase == MobState::Stopped);
         if creation.is_some() || incarnation.is_some() || stopped.is_some() {
+            #[cfg(test)]
+            self.park_at("dormant evidence").await;
             let mut hosted = self.hosted.write().await;
+            if hosted.dormant_begin_at(path) != Some(begin) {
+                return OpenRead::default();
+            }
             hosted.note_creation_at(path, creation.clone(), incarnation);
             if let Some(stopped) = stopped {
                 hosted.note_stop_at(path, stopped);
@@ -11481,7 +11519,8 @@ impl MobMcpState {
             // loaded since, and perhaps destroyed, is not opened: the open
             // creates a file that is missing. What its record keeps now
             // is the answer.
-            if !self.hosted.read().await.is_dormant_at(&path) {
+            let begin = self.hosted.read().await.dormant_begin_at(&path);
+            let Some(begin) = begin else {
                 return Ok(
                     match self.hosted.read().await.creation_of_unserved(mob_id) {
                         hosted_set::UnservedCreation::Read(creation) => Some(creation),
@@ -11489,7 +11528,7 @@ impl MobMcpState {
                         | hosted_set::UnservedCreation::NotRead => None,
                     },
                 );
-            }
+            };
             let Ok(storage) = self.open_mob_store(&path) else {
                 return Ok(None);
             };
@@ -11502,7 +11541,10 @@ impl MobMcpState {
             }
             // One open reads who created the mob, the mob's incarnation and
             // whether it is stopped, and the record keeps all three.
-            Ok(self.note_what_an_open_read(&path, &storage).await.creation)
+            Ok(self
+                .note_what_an_open_read(&path, begin, &storage)
+                .await
+                .creation)
         }
     }
 
@@ -14179,14 +14221,14 @@ impl MobMcpState {
     /// definition in the store, and runs that load. From the admitted
     /// unload to the end of the load no lookup is handed the mob.
     ///
-    /// Refused, with the mob and its store as they were:
+    /// Refused without replacing the definition:
     ///
     /// - the host's default mob ([`MobMcpRedefineError::DefaultMob`]): its
     ///   definition is its launch's;
     /// - a mob that is not stopped ([`MobMcpRedefineError::NotStopped`]),
     ///   also one that was resumed between this call's read and its unload:
     ///   it is loaded again as it was;
-    /// - a stopped mob whose actor does not close
+    /// - a stopped mob whose unload could not be confirmed
     ///   ([`MobMcpRedefineError::Busy`]);
     /// - a mob whose store this state cannot load again
     ///   ([`MobMcpRedefineError::NotReloadable`]);
@@ -14565,6 +14607,11 @@ impl MobMcpState {
                 )));
             }
             RetiredDestroyLookup::Caller(retired) => {
+                // The lookup can race a replacement and its destroy. The
+                // caller's admission follows the incarnation into cleanup.
+                if admitted_incarnation.is_some_and(|admitted| retired.incarnation != admitted) {
+                    return Err(Self::destroy_not_admitted());
+                }
                 return self.continue_retired_destroy(mob_id, &retired).await;
             }
         }
@@ -22520,6 +22567,9 @@ mod tests {
     // What a create that answers an error leaves behind.
     #[cfg(not(target_arch = "wasm32"))]
     mod create_refusal_rows;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod scheduled_flow_recovery;
 
     /// What a conditioned release does with each answer of its read of the
     /// seat and of the roster (`MobMcpState::conditioned_release_scope`).
@@ -54418,11 +54468,17 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM mob_events", [], |row| row.get(0))
                 .expect("the holder's read takes the database's lock");
 
+            let begin = lazy
+                .hosted
+                .read()
+                .await
+                .dormant_begin_at(&path)
+                .expect("dormant store");
             let connections_own = meerkat_sqlite::SHARED_BUSY_TIMEOUT;
             let mut all = Duration::ZERO;
             for ask in 1..=DORMANT_STORE_ASKS {
                 let asked = std::time::Instant::now();
-                let duty = lazy.ask_dormant_store(&path).await;
+                let duty = lazy.ask_dormant_store(&path, begin).await;
                 let took = asked.elapsed();
                 all += took;
                 eprintln!(
@@ -54467,7 +54523,7 @@ mod tests {
             );
 
             drop(holder);
-            let duty = lazy.ask_dormant_store(&path).await;
+            let duty = lazy.ask_dormant_store(&path, begin).await;
             assert!(
                 matches!(duty, DormantStoreDuty::Clear),
                 "once the holder lets go the ask reads the store: {duty:?}"
@@ -57983,9 +58039,9 @@ mod tests {
         /// The read of whether a mob that is not loaded is stopped takes a
         /// store only under the id its file's name encodes: a file named
         /// for one mob whose records hold another, stopped, mob does not
-        /// make the one a stopped mob. The record keeps nothing, the work
-        /// goes on to the load, and the load refuses the store as the
-        /// restore does. A stopped mob under its own name, and one whose
+        /// make the one a stopped mob. The demand leaves the store dormant.
+        /// An explicit lookup still quarantines it on load, as the restore
+        /// does. A stopped mob under its own name, and one whose
         /// file's name encodes no id, refuse work as stopped, as before.
         #[tokio::test]
         async fn the_stop_read_takes_no_store_filed_under_another_mobs_id() {
@@ -58013,6 +58069,10 @@ mod tests {
                 !is_the_stopped_mobs_refusal(&answer),
                 "the stop of the mob a file holds is not the stop of the mob it is named for"
             );
+            assert!(matches!(&answer, Err(MobError::StorageError(_))));
+            let listed = inventory(&lazy).await;
+            assert!(listed.dormant.contains(&copy) && listed.quarantined.is_empty());
+            let answer = lazy.mob_status(&copy).await;
             assert!(
                 matches!(
                     &answer,
@@ -59383,6 +59443,26 @@ mod tests {
             let lazy = lazy_state(&svc, root.path());
             lazy.answer_wakes_of_unserved_member_sessions();
 
+            assert_eq!(inventory(&lazy).await.dormant, vec![mob_id.clone()]);
+            let opens = lazy.store_opens_for_test();
+            let pending = SessionOwnerWakeRegistry::global().wake(&session).await;
+            assert!(
+                matches!(
+                    pending,
+                    Some(Err(meerkat_core::service::SessionError::Busy { .. }))
+                ),
+                "{pending:?}"
+            );
+            assert_eq!(lazy.store_opens_for_test(), opens + 1);
+            let listed = inventory(&lazy).await;
+            assert_eq!(listed.dormant, vec![mob_id.clone()]);
+            assert!(listed.quarantined.is_empty());
+
+            // Only an explicit lookup can load and quarantine this store.
+            assert!(matches!(
+                lazy.mob_status(&mob_id).await,
+                Err(MobError::MobQuarantined { .. })
+            ));
             let refused = SessionOwnerWakeRegistry::global().wake(&session).await;
             let Some(Err(meerkat_core::service::SessionError::Agent(error))) = &refused else {
                 panic!("the quarantined mob's member cannot be woken: {refused:?}");
@@ -62026,41 +62106,84 @@ mod tests {
             assert!(reconciled.run.is_some(), "and its run is intact");
         }
 
-        /// The idle question is bounded. An actor that does not answer it in
-        /// time is read as busy: its mob stays managed and is served, and
-        /// the pass and every lookup that waited for the answer go on.
         #[tokio::test]
-        async fn an_actor_that_does_not_answer_the_idle_question_in_time_keeps_its_mob_served() {
+        async fn a_wake_of_a_member_session_resumes_an_unanswered_idle_question_only_once() {
             let svc = Arc::new(MockSessionSvc::new());
             let root = tempfile::tempdir().expect("tempdir");
-            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["unload-silent"]).await;
+            let staffed =
+                staffed_mobs_of_an_earlier_process(&svc, root.path(), &["unload-wake"]).await;
+            let svc = Arc::new(svc.cold_restart().await);
+            let (mob, _, session) = staffed[0].clone();
             let lazy = lazy_state(&svc, root.path());
-            lazy.mob_status(&mobs[0]).await.expect("load the mob");
-
+            lazy.mob_status(&mob).await.expect("load the mob");
             *lazy
                 .unload_question_bound
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(Duration::from_millis(100));
-            // The question gets no answer while this hold is kept.
-            let question_hold = hold_at(&lazy, "unload question");
-            let unloaded = tokio::time::timeout(Duration::from_secs(10), lazy.unload_idle_mobs())
-                .await
-                .expect("the pass ends at the question's bound");
-            assert!(
-                question_hold
-                    .reached
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                "the question was put"
-            );
-            assert!(
-                unloaded.is_empty(),
-                "no answer in time is read as busy: {unloaded:?}"
-            );
-            assert_eq!(managed_ids(&inventory(&lazy).await), mobs);
-            lazy.mob_status(&mobs[0])
-                .await
-                .expect("the mob is served again");
+                Some(Duration::from_millis(200));
+            let first = hold_at(&lazy, "unload question");
+            assert!(lazy.unload_idle_mobs().await.is_empty());
+            assert!(first.reached.load(std::sync::atomic::Ordering::SeqCst));
+            let again = hold_at(&lazy, "unload question");
+            let extra = hold_at(&lazy, "unload reply");
+            assert!(matches!(
+                lazy.wake_unserved_member_session(&session).await,
+                Err(meerkat_core::service::SessionError::Busy { .. })
+            ));
+            assert!(again.reached.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!extra.reached.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(lazy.hosted.read().await.unload_left_unanswered(&mob));
+        }
+
+        #[tokio::test]
+        async fn an_unanswered_idle_question_keeps_the_unload_pending() {
+            for (point, id) in [
+                ("unload question", "unload-silent"),
+                ("unload reply", "unload-reply-lost"),
+            ] {
+                let svc = Arc::new(MockSessionSvc::new());
+                let root = tempfile::tempdir().expect("tempdir");
+                let mobs = mobs_of_an_earlier_process(&svc, root.path(), &[id]).await;
+                let lazy = lazy_state(&svc, root.path());
+                lazy.mob_status(&mobs[0]).await.expect("load the mob");
+                *lazy
+                    .unload_question_bound
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(Duration::from_secs(1));
+                // Lose the question before send, then lose the answer after
+                // the real actor has already closed admission.
+                let hold = hold_at(&lazy, point);
+                let unloaded =
+                    tokio::time::timeout(Duration::from_secs(10), lazy.unload_idle_mobs())
+                        .await
+                        .expect("the pass ends at the question bound");
+                assert!(
+                    hold.reached.load(std::sync::atomic::Ordering::SeqCst),
+                    "{point}"
+                );
+                assert!(unloaded.is_empty());
+                {
+                    let hosted = lazy.hosted.read().await;
+                    assert!(hosted.unload_left_unanswered(&mobs[0]), "{point}");
+                    assert!(!hosted.is_managed(&mobs[0]), "{point}");
+                }
+                *lazy
+                    .unload_question_bound
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                let next = hold_at(&lazy, "unload question");
+                next.release.notify_one();
+                assert_eq!(lazy.unload_idle_mobs().await, mobs, "{point}");
+                assert_eq!(
+                    next.reached.load(std::sync::atomic::Ordering::SeqCst),
+                    point == "unload question"
+                );
+                assert_eq!(inventory(&lazy).await.dormant, mobs);
+                lazy.mob_status(&mobs[0])
+                    .await
+                    .expect("load after actor exit");
+            }
         }
 
         /// An unload whose caller was dropped after the mob's actor closed
@@ -63531,6 +63654,187 @@ mod tests {
                 mobs,
                 "the second load claimed the second mob's re-link"
             );
+        }
+
+        /// Keep a physical read in flight while the same file serves an
+        /// actor, stops, and goes dormant with its close reply lost. The
+        /// older read must not make this stopped mob loadable for work.
+        #[tokio::test]
+        async fn a_dormant_read_cannot_outlive_the_begin_that_supplied_it() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["stale-stop"]).await;
+            let mob = &mobs[0];
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            let path = store_path(root.path(), mob);
+            let begin = lazy
+                .hosted
+                .read()
+                .await
+                .dormant_begin_at(&path)
+                .expect("listed store");
+            let evidence = hold_at(&lazy, "dormant evidence");
+            let demand = {
+                let lazy = Arc::clone(&lazy);
+                let id = mob.clone();
+                tokio::spawn(async move { lazy.handle_for_work(&id).await })
+            };
+            reached(&evidence).await;
+
+            lazy.mob_stop(mob).await.expect("load and stop the mob");
+            let closed = park_next_unload(&lazy);
+            let unloading = unload_pass(&lazy);
+            reached(&closed).await;
+            unloading.abort();
+            let _ = unloading.await;
+            assert_eq!(lazy.unload_idle_mobs().await, mobs);
+            assert!(
+                lazy.hosted
+                    .read()
+                    .await
+                    .dormant_begin_at(&path)
+                    .is_some_and(|current| current > begin)
+            );
+
+            evidence.release.notify_one();
+            assert!(matches!(
+                finished(demand, "the old demand").await,
+                Err(MobError::StorageError(_))
+            ));
+            assert!(matches!(
+                lazy.load_listed_store_for(&path, Some(begin)).await,
+                PassLoad::NotAdmitted
+            ));
+            let opens = lazy.store_opens_for_test();
+            assert!(matches!(
+                lazy.handle_for_work(mob).await,
+                Err(MobError::InvalidTransition {
+                    from: MobState::Stopped,
+                    to: MobState::Running,
+                })
+            ));
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens + 1,
+                "one fresh physical read"
+            );
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+        }
+
+        #[tokio::test]
+        async fn unload_answers_belong_to_the_exact_actor_and_attempt() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["stale-unload"]).await;
+            let mob = &mobs[0];
+            let lazy = lazy_state(&svc, root.path());
+            let original = lazy.handle_for(mob).await.expect("first actor");
+            let actor = original.actor_task_watch();
+            let lease = original.acquire_owner().expect("keep the actor busy");
+            let (handle, first) = lazy
+                .hosted
+                .write()
+                .await
+                .request_unload(mob, Duration::ZERO)
+                .expect("first unload");
+            assert!(matches!(
+                lazy.finish_unload(mob, handle, Arc::clone(&first), false)
+                    .await,
+                Err(UnloadKept::Busy(_))
+            ));
+            drop(lease);
+
+            // A replay of the Busy answer must not settle another unload
+            // even when its actor is unchanged.
+            let (handle, second) = {
+                let mut hosted = lazy.hosted.write().await;
+                let admitted = hosted
+                    .request_unload(mob, Duration::ZERO)
+                    .expect("second unload");
+                hosted.resolve_unload(mob, &actor, &first, hosted_set::UnloadOutcome::Busy, None);
+                assert!(hosted.unload_in_flight(mob));
+                assert!(!hosted.is_managed(mob));
+                admitted
+            };
+            lazy.finish_unload(mob, handle, second, false)
+                .await
+                .expect("first actor ends");
+            assert!(actor.has_ended());
+            let fresh = lazy.handle_for(mob).await.expect("replacement actor");
+            assert!(!actor.observes(&fresh));
+            let (handle, third) = {
+                let mut hosted = lazy.hosted.write().await;
+                let admitted = hosted
+                    .request_unload(mob, Duration::ZERO)
+                    .expect("replacement unload");
+                // Even supplying the current attempt cannot make the old
+                // actor's exit the exit of its replacement.
+                assert!(!hosted.resolve_unload(
+                    mob,
+                    &actor,
+                    &admitted.1,
+                    hosted_set::UnloadOutcome::Closed,
+                    Some(true)
+                ));
+                assert!(hosted.unload_in_flight(mob));
+                assert!(hosted.unload_admitted_for(mob, &fresh.actor_task_watch()));
+                admitted
+            };
+            lazy.finish_unload(mob, handle, third, false)
+                .await
+                .expect("replacement ends");
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+        }
+
+        #[tokio::test]
+        async fn an_unreadable_stop_cannot_turn_a_demand_into_a_lookup() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process_some_stopped(
+                &svc,
+                root.path(),
+                &["stop-unread"],
+                &["stop-unread"],
+            )
+            .await;
+            let mob = &mobs[0];
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            let (_, path) = lazy
+                .hosted
+                .read()
+                .await
+                .dormant_stores()
+                .into_iter()
+                .find(|(id, _)| id == mob)
+                .expect("dormant store");
+
+            // Make the next physical open fail without changing the record.
+            let offline = path.with_extension("offline");
+            std::fs::rename(&path, &offline).expect("take store offline");
+            std::fs::create_dir(&path).expect("block SQLite open");
+            assert!(matches!(
+                lazy.handle_for_work(mob).await,
+                Err(MobError::StorageError(_))
+            ));
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            assert!(re_link_claims(&lazy).is_empty());
+
+            std::fs::remove_dir(&path).expect("unblock SQLite open");
+            std::fs::rename(offline, &path).expect("restore original store");
+            assert!(matches!(
+                lazy.handle_for_work(mob).await,
+                Err(MobError::InvalidTransition {
+                    from: MobState::Stopped,
+                    to: MobState::Running,
+                })
+            ));
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            lazy.mob_status(mob)
+                .await
+                .expect("a real lookup may load the stopped mob");
+            assert_eq!(re_link_claims(&lazy), mobs);
         }
 
         /// The stop of a mob that is not loaded is its record's: the set's

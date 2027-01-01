@@ -144,11 +144,11 @@ impl MobActor {
             .clone()
             .ok_or_else(|| refused(IdentityChangeRefusal::StorageUnsupported))?;
         let mut authority = self.dsl_authority.prepare_authority();
-        match self
+        let at_ms = match self
             .decide_change_admission(
                 &mut authority,
                 &commit.operation,
-                commit.facts,
+                &commit.facts,
                 commit.grant.as_ref(),
                 commit.decided,
                 None,
@@ -156,8 +156,8 @@ impl MobActor {
             .await?
         {
             ChangeAdmission::Replayed(receipt) => return Ok(ChangeCommitted::Replayed(receipt)),
-            ChangeAdmission::Admitted => {}
-        }
+            ChangeAdmission::Admitted { at_ms } => at_ms,
+        };
         let mob_id = self.definition.id.clone();
         let mut effects = Vec::new();
         let mut entries = Vec::new();
@@ -372,7 +372,7 @@ impl MobActor {
             commit.operation.request_digest.clone(),
             IdentityChangeKind::Import,
             entries,
-            now_ms(),
+            at_ms,
         )
         .and_then(|receipt| {
             receipt.with_attribution(commit.requester.clone(), commit.consent.clone())

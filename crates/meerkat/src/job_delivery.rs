@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use meerkat_jobs::{
     DetachedJobError, DetachedJobService, DetachedJobStore, InteractionLineageId, JobDeliveryKind,
-    JobId, JobNotification, JobOutboxEntry, JobOutboxPayload, JobSubscription, JobTerminalResult,
+    JobDeliveryTargets, JobId, JobNotification, JobOutboxEntry, JobOutboxPayload, JobSubscription,
+    JobTerminalResult,
 };
+use meerkat_runtime::delivery_inbox::RuntimeDeliveryRouteVerdict;
 use meerkat_runtime::{
     LogicalRuntimeId, RuntimeDeliveryError, RuntimeDeliveryId, RuntimeDeliveryInbox,
     RuntimeDeliveryKind, RuntimeDeliveryRecipient, RuntimeDeliveryRecipientGroupOutcome,
@@ -21,7 +23,7 @@ pub struct JobTerminalDeliveryPayload {
     pub delivery_sequence: u64,
     pub origin_session_id: meerkat_core::SessionId,
     pub interaction_lineage_id: InteractionLineageId,
-    pub targets: Vec<JobSubscription>,
+    pub targets: JobDeliveryTargets,
     pub terminal_result: JobTerminalResult,
 }
 
@@ -31,7 +33,7 @@ pub struct JobNotificationDeliveryPayload {
     pub delivery_sequence: u64,
     pub origin_session_id: meerkat_core::SessionId,
     pub interaction_lineage_id: InteractionLineageId,
-    pub targets: Vec<JobSubscription>,
+    pub targets: JobDeliveryTargets,
     pub notification: JobNotification,
 }
 
@@ -142,6 +144,14 @@ pub enum BlockedDeliveryReason {
     /// Its application failed; it is retried on the next wake for its
     /// runtime.
     ApplyFailed,
+    /// A released member-origin binding has no evidence of the session
+    /// that may already have received the effect.
+    MemberSessionUnknown,
+    /// The member now serves a different session than the one bound
+    /// before the first possible effect.
+    MemberRepointed,
+    /// The member has no current serving session.
+    MemberNotServed,
     /// No handler for its delivery kind is armed on this owner. Visible, and
     /// never treated as corruption.
     UnsupportedKind,
@@ -149,10 +159,8 @@ pub enum BlockedDeliveryReason {
     /// example an original whose admission its source owner has not settled
     /// yet); it is retried on the next wake for its runtime.
     NotReady(meerkat_core::authorization::ControllerReadinessFailure),
-    /// Its continuation's delivery address retired after the pass resolved
-    /// it: the drain released its reservation and admitted nothing. Not a
-    /// failure: the delivery reads stranded, and nothing drains the address
-    /// again.
+    /// The delivery address retired after the pass resolved it. Any
+    /// continuation reservation was released. Nothing drains the address again.
     AddressRetired,
 }
 
@@ -194,6 +202,11 @@ fn blocked_delivery(
     error: &JobOutboxProjectionError,
 ) -> BlockedRuntimeJobDelivery {
     let reason = match error {
+        JobOutboxProjectionError::MemberSessionUnknown { .. } => {
+            BlockedDeliveryReason::MemberSessionUnknown
+        }
+        JobOutboxProjectionError::MemberRepointed { .. } => BlockedDeliveryReason::MemberRepointed,
+        JobOutboxProjectionError::MemberNotServed => BlockedDeliveryReason::MemberNotServed,
         JobOutboxProjectionError::UnsupportedKind(_) => BlockedDeliveryReason::UnsupportedKind,
         JobOutboxProjectionError::NotReady { reason, .. } => {
             BlockedDeliveryReason::NotReady(*reason)
@@ -217,8 +230,9 @@ pub struct AwaitingRuntimeJobDelivery {
     /// The sessions of the recipients this pass skipped: the delivery owner
     /// re-routes them on its store-watch ticks.
     pub skipped_recipients: Vec<meerkat_core::SessionId>,
-    /// Whether this pass issued any delivery-authority input for the row. A
-    /// pass whose recipients were all served elsewhere issues none.
+    /// Whether this pass attempted enrollment or settlement. A pass
+    /// whose recipients were all served elsewhere may still have read
+    /// the address verdict on a private snapshot.
     pub touched_authority: bool,
 }
 
@@ -329,8 +343,8 @@ pub struct JobRuntimeDeliveryApplier {
     /// Whether this process applies cold deliveries (recipients no process
     /// hosts): it is the store's cold-delivery owner, or the only process.
     applies_cold_deliveries: bool,
-    /// The session serving the drained runtime's member address now, when
-    /// the owner resolved one ([`Self::with_address_session`]).
+    /// The serving session supplied by a standalone drain without an
+    /// address observer ([`Self::with_address_session`]).
     address_session: Option<meerkat_core::SessionId>,
     #[cfg(not(target_arch = "wasm32"))]
     continuations: Option<(
@@ -338,8 +352,8 @@ pub struct JobRuntimeDeliveryApplier {
         meerkat_core::SessionId,
         Option<Arc<dyn crate::RetainedJobSource>>,
     )>,
-    /// Observes a continuation row's delivery address after its reservation
-    /// and before its admission ([`Self::with_address_observer`]).
+    /// Resolves member job targets and observes continuation reservations
+    /// before admission ([`Self::with_address_observer`]).
     #[cfg(not(target_arch = "wasm32"))]
     address_observer: Option<Arc<dyn crate::RuntimeDeliveryHost>>,
 }
@@ -391,24 +405,41 @@ impl JobRuntimeDeliveryApplier {
         }
     }
 
-    /// The session serving the drained runtime's member delivery address
-    /// now (#1790): a member-addressed job row's applications that the
-    /// job's origin session subscribed are applied in this session, the
-    /// member's current one after a repoint. Rows of other runtimes, and
-    /// other subscribers' applications, are unchanged.
+    /// Supply the member's current serving session for a standalone drain.
+    /// A live host observer must agree. An unbound origin follows a
+    /// repoint. Once enrolled, its session is fixed for every retry.
     #[must_use]
     pub fn with_address_session(mut self, session: meerkat_core::SessionId) -> Self {
         self.address_session = Some(session);
         self
     }
 
-    /// The session a row of `runtime_id` applies its origin session's
-    /// subscriptions in: the resolved serving session, when `runtime_id` is
-    /// a member delivery address.
-    fn member_session(&self, runtime_id: &LogicalRuntimeId) -> Option<&meerkat_core::SessionId> {
+    /// A page may span a repoint. The host owns live resolution. Standalone
+    /// drains must supply the resolved session explicitly.
+    async fn member_session(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+        delivery_id: &RuntimeDeliveryId,
+    ) -> Result<meerkat_core::SessionId, JobOutboxProjectionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(host) = &self.address_observer {
+            return match host.observe_member_session(runtime_id).await {
+                crate::AddressResolution::Session(session) => Ok(session),
+                crate::AddressResolution::NotServed => {
+                    Err(JobOutboxProjectionError::MemberNotServed)
+                }
+                crate::AddressResolution::Retired => {
+                    Err(JobOutboxProjectionError::AddressRetired {
+                        delivery_id: delivery_id.to_string(),
+                    })
+                }
+            };
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (runtime_id, delivery_id);
         self.address_session
-            .as_ref()
-            .filter(|_| matches!(runtime_id.member_address(), Ok(Some(_))))
+            .clone()
+            .ok_or(JobOutboxProjectionError::MemberNotServed)
     }
 
     /// Also admit continuation rows, into `session` through `sink`.
@@ -424,7 +455,8 @@ impl JobRuntimeDeliveryApplier {
         self
     }
 
-    /// Observe a continuation row's delivery address through `host` after
+    /// Resolve a member job's serving session through `host` for each row
+    /// and before its sink effect. Observe a continuation's address after
     /// the row's reservation and before its admission: an address that
     /// retired since the owner resolved it gets its reservation released and
     /// nothing admitted. The delivery owner sets its own host, whose
@@ -450,6 +482,11 @@ impl JobRuntimeDeliveryApplier {
     /// atomic: an unknown effect still requires sink idempotency or external
     /// reconciliation before retry. The generated owner derives the completed
     /// group and advances the cursor only after all recipients have settled.
+    ///
+    /// Drain old member deliveries before upgrading where possible. A
+    /// released unresolved member binding lacks session evidence. It stays
+    /// pending until the original owner reconciles the effect and settles
+    /// the exact binding. Neither a roster lookup nor a retry proves entry.
     ///
     /// A continuation row ([`Self::with_continuations`]) has one owner and
     /// settles whole: applied, or settled as refused for a terminal policy
@@ -665,15 +702,14 @@ impl JobRuntimeDeliveryApplier {
                             record.submission.delivery_id()
                         ))
                     })?;
-                let origin_session_id = payload.origin_session_id.clone();
+                let origin_session_id = payload.origin_session_id;
                 let applications = subscription_applications(
                     payload.job_id,
                     payload.delivery_sequence,
-                    payload.origin_session_id,
                     payload.interaction_lineage_id,
-                    payload.targets,
+                    payload.targets.into_manifest(&origin_session_id)?,
                     JobDeliveryContent::Notification(payload.notification),
-                )?;
+                );
                 (applications, origin_session_id)
             }
             RuntimeDeliveryKind::JobTerminal => {
@@ -684,15 +720,14 @@ impl JobRuntimeDeliveryApplier {
                             record.submission.delivery_id()
                         ))
                     })?;
-                let origin_session_id = payload.origin_session_id.clone();
+                let origin_session_id = payload.origin_session_id;
                 let applications = subscription_applications(
                     payload.job_id,
                     payload.delivery_sequence,
-                    payload.origin_session_id,
                     payload.interaction_lineage_id,
-                    payload.targets,
+                    payload.targets.into_manifest(&origin_session_id)?,
                     JobDeliveryContent::Terminal(payload.terminal_result),
-                )?;
+                );
                 (applications, origin_session_id)
             }
             _ => {
@@ -701,29 +736,51 @@ impl JobRuntimeDeliveryApplier {
                 ));
             }
         };
-        // Bind the complete immutable manifest before any sink effect. Exact
-        // subscription bytes include the target, delivery kind and mode; an
-        // ID by itself cannot silently bind a different subscription on retry.
-        let recipients = applications
-            .iter()
-            .map(|application| {
-                let subscription = match application {
-                    JobDeliveryApplication::Record { subscription, .. }
-                    | JobDeliveryApplication::Notification { subscription, .. }
-                    | JobDeliveryApplication::Event { subscription, .. } => subscription,
-                };
-                Ok(RuntimeDeliveryRecipient::new(
-                    subscription.subscription_id().as_str(),
-                    serde_json::to_string(subscription)
-                        .map_err(|error| JobOutboxProjectionError::Encode(error.to_string()))?,
-                )?)
-            })
-            .collect::<Result<Vec<_>, JobOutboxProjectionError>>()?;
-        // #1790: a member's job rows are addressed to the member. What the
-        // job's origin session subscribed is applied in the session serving
-        // the member now; the bound manifest keeps the recorded
-        // subscriptions.
-        let applications = match self.member_session(runtime_id) {
+        // The member address owns the origin's route only. A plain session
+        // subscriber keeps the released exact binding, even if it happens
+        // to be the member's current serving session.
+        let member = matches!(runtime_id.member_address(), Ok(Some(_)))
+            && applications
+                .iter()
+                .any(|a| application_recipient(a) == &origin_session_id);
+        let (serving, prior) = if member {
+            let session = self
+                .member_session(runtime_id, record.submission.delivery_id())
+                .await?;
+            let bindings = self
+                .runtime_inbox
+                .member_recipient_bindings(
+                    runtime_id,
+                    record,
+                    self.address_session.as_ref(),
+                    &session,
+                )
+                .await?
+                .ok_or(JobOutboxProjectionError::MemberNotServed)?;
+            (Some(session), bindings)
+        } else {
+            (None, Default::default())
+        };
+        let mut recipients = Vec::with_capacity(applications.len());
+        let mut member_subscriptions = Vec::with_capacity(applications.len());
+        for application in &applications {
+            let subscription = application_subscription(application);
+            let id = subscription.subscription_id().as_str();
+            let member_session = serving
+                .as_ref()
+                .filter(|_| subscription.session_id() == &origin_session_id);
+            let binding = match member_session {
+                Some(current) => MemberRecipientBinding::prepare(
+                    subscription,
+                    current,
+                    prior.get(id).map(String::as_str),
+                )?,
+                None => encode_binding(subscription)?,
+            };
+            recipients.push(RuntimeDeliveryRecipient::new(id, binding)?);
+            member_subscriptions.push(member_session.map(|_| subscription.clone()));
+        }
+        let applications = match &serving {
             Some(serving) => applications
                 .into_iter()
                 .map(|application| {
@@ -734,7 +791,7 @@ impl JobRuntimeDeliveryApplier {
         };
         // #1813: route every recipient by ITS session's hosting, and take
         // the claim of every cold recipient this process applies, before any
-        // delivery-authority input. A row with nothing this process may apply
+        // binding or settlement. A row with nothing this process may apply
         // (every recipient served by another owner, or cold while another
         // process is the cold-delivery owner or holds the session) is skipped
         // without binding or settling.
@@ -775,7 +832,9 @@ impl JobRuntimeDeliveryApplier {
             };
             routes.push(applicable);
         }
-        if routes.iter().all(Option::is_none) {
+        // An empty manifest has no hosts to await. Bind and finish it so
+        // the generated owner can advance the ordered cursor.
+        if !routes.is_empty() && routes.iter().all(Option::is_none) {
             return Ok(RecordProgress::AwaitingOtherHosts {
                 skipped_recipients: applications
                     .iter()
@@ -784,13 +843,17 @@ impl JobRuntimeDeliveryApplier {
                 touched_authority: false,
             });
         }
-        let mut states = self
+        let (mut states, mut route_check) = self
             .runtime_inbox
-            .bind_recipients(runtime_id, record, &recipients)
+            .bind_recipients_for_routing(runtime_id, record, &recipients)
             .await?;
         let mut skipped_recipients = Vec::new();
-        for ((application, state), applicable) in
-            applications.into_iter().zip(&mut states).zip(&routes)
+        let mut held = None;
+        for (((application, state), applicable), member_subscription) in applications
+            .into_iter()
+            .zip(&mut states)
+            .zip(&routes)
+            .zip(member_subscriptions)
         {
             if state.outcome.is_some() {
                 continue;
@@ -799,6 +862,59 @@ impl JobRuntimeDeliveryApplier {
                 skipped_recipients.push(application_recipient(&application).clone());
                 continue;
             };
+            // Supply the actual routed application and an independent
+            // last roster observation. Only the generated verdict can
+            // admit entry. A held origin does not hold its direct peer.
+            let recipient = &state.recipient;
+            let (verdict, current) = if let Some(subscription) = member_subscription {
+                let current = self
+                    .member_session(runtime_id, record.submission.delivery_id())
+                    .await?;
+                let verdict = route_check.check(
+                    recipient,
+                    Some(encode_binding(&subscription)?),
+                    MemberRecipientBinding::encode(
+                        &subscription,
+                        application_recipient(&application),
+                    )?,
+                    MemberRecipientBinding::encode(&subscription, &current)?,
+                )?;
+                (verdict, Some(current))
+            } else {
+                let direct = encode_binding(application_subscription(&application))?;
+                (
+                    route_check.check(
+                        recipient,
+                        None,
+                        direct,
+                        recipient.target_binding().to_owned(),
+                    )?,
+                    None,
+                )
+            };
+            match verdict {
+                RuntimeDeliveryRouteVerdict::Admitted => {}
+                RuntimeDeliveryRouteVerdict::SessionUnknown => {
+                    held = Some(JobOutboxProjectionError::MemberSessionUnknown {
+                        recipient: recipient.id().to_owned(),
+                    });
+                    continue;
+                }
+                RuntimeDeliveryRouteVerdict::Repointed => {
+                    let current = current.ok_or_else(|| {
+                        JobOutboxProjectionError::Corrupt(
+                            "direct recipient route disagrees with its binding".into(),
+                        )
+                    })?;
+                    held = Some(JobOutboxProjectionError::MemberRepointed {
+                        recipient: recipient.id().to_owned(),
+                        bound: MemberRecipientBinding::decode(recipient.target_binding())?
+                            .member_session_v1,
+                        current,
+                    });
+                    continue;
+                }
+            }
             let outcome = match applicable.sink.apply(application).await {
                 Ok(()) => RuntimeDeliveryRecipientOutcome::Applied,
                 Err(JobDeliveryApplyError::Authorization(
@@ -825,6 +941,9 @@ impl JobRuntimeDeliveryApplier {
                 .settle_recipient(runtime_id, record, &state.recipient, outcome)
                 .await?;
         }
+        if let Some(error) = held {
+            return Err(error);
+        }
         if !skipped_recipients.is_empty() {
             return Ok(RecordProgress::AwaitingOtherHosts {
                 skipped_recipients,
@@ -836,6 +955,56 @@ impl JobRuntimeDeliveryApplier {
             .finish_recipients(runtime_id, record)
             .await?;
         Ok(RecordProgress::Completed(outcome, states))
+    }
+}
+
+fn encode_binding(value: &impl Serialize) -> Result<String, JobOutboxProjectionError> {
+    serde_json::to_string(value)
+        .map_err(|error| JobOutboxProjectionError::Encode(error.to_string()))
+}
+
+/// The member incarnation is the runtime id. Within that inbox bind the
+/// immutable subscription AND the session where the effect can enter.
+/// A released applier presenting only the subscription fails the machine's
+/// exact repeat check before its sink can run.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemberRecipientBinding {
+    member_session_v1: meerkat_core::SessionId,
+    subscription: JobSubscription,
+}
+
+impl MemberRecipientBinding {
+    fn decode(bytes: &str) -> Result<Self, JobOutboxProjectionError> {
+        serde_json::from_str(bytes).map_err(|error| {
+            JobOutboxProjectionError::Corrupt(format!("invalid member recipient binding: {error}"))
+        })
+    }
+
+    fn encode(
+        subscription: &JobSubscription,
+        session: &meerkat_core::SessionId,
+    ) -> Result<String, JobOutboxProjectionError> {
+        encode_binding(&Self {
+            member_session_v1: session.clone(),
+            subscription: subscription.clone(),
+        })
+    }
+
+    fn prepare(
+        subscription: &JobSubscription,
+        serving: &meerkat_core::SessionId,
+        prior: Option<&str>,
+    ) -> Result<String, JobOutboxProjectionError> {
+        match prior {
+            None => Self::encode(subscription, serving),
+            // Preserve a released binding exactly. Its form alone says
+            // nothing about a settlement or the effective session.
+            Some(bytes) if bytes == encode_binding(subscription)? => Ok(bytes.to_owned()),
+            // Reconstruct from this submission. The generated bind checks
+            // the entire immutable subscription on retry.
+            Some(bytes) => Self::encode(subscription, &Self::decode(bytes)?.member_session_v1),
+        }
     }
 }
 
@@ -912,10 +1081,14 @@ fn job_delivery_runtime_id(spec: &meerkat_jobs::JobSpec) -> LogicalRuntimeId {
 
 /// The session one application is delivered to.
 fn application_recipient(application: &JobDeliveryApplication) -> &meerkat_core::SessionId {
+    application_subscription(application).session_id()
+}
+
+fn application_subscription(application: &JobDeliveryApplication) -> &JobSubscription {
     match application {
         JobDeliveryApplication::Record { subscription, .. }
         | JobDeliveryApplication::Notification { subscription, .. }
-        | JobDeliveryApplication::Event { subscription, .. } => subscription.session_id(),
+        | JobDeliveryApplication::Event { subscription, .. } => subscription,
     }
 }
 
@@ -1025,19 +1198,10 @@ pub fn job_delivery_event_input(
 fn subscription_applications(
     job_id: JobId,
     delivery_sequence: u64,
-    origin_session_id: meerkat_core::SessionId,
     interaction_lineage_id: InteractionLineageId,
-    mut targets: Vec<JobSubscription>,
+    targets: Vec<JobSubscription>,
     content: JobDeliveryContent,
-) -> Result<Vec<JobDeliveryApplication>, JobOutboxProjectionError> {
-    if targets.is_empty() {
-        targets.push(JobSubscription::new(
-            meerkat_jobs::JobSubscriptionId::new("origin")
-                .map_err(JobOutboxProjectionError::Job)?,
-            origin_session_id,
-            JobDeliveryKind::Notification,
-        ));
-    }
+) -> Vec<JobDeliveryApplication> {
     let mut applications = Vec::with_capacity(targets.len());
     for subscription in targets {
         let delivery = subscription.delivery().clone();
@@ -1065,7 +1229,7 @@ fn subscription_applications(
         };
         applications.push(application);
     }
-    Ok(applications)
+    applications
 }
 
 /// Job id and origin session named by a job-sourced runtime delivery row.
@@ -1170,6 +1334,20 @@ pub enum JobOutboxProjectionError {
     Encode(String),
     #[error("failed to apply job delivery: {0}")]
     Apply(#[source] JobDeliveryApplyError),
+    #[error(
+        "member recipient {recipient} was bound before session tracking. Reconcile the original effect before settlement"
+    )]
+    MemberSessionUnknown { recipient: String },
+    #[error(
+        "member recipient {recipient} is bound to {bound}, now served by {current}. Reconcile the original effect before settlement"
+    )]
+    MemberRepointed {
+        recipient: String,
+        bound: meerkat_core::SessionId,
+        current: meerkat_core::SessionId,
+    },
+    #[error("member recipient has no serving session")]
+    MemberNotServed,
     #[error("no handler for the kind of delivery {0} is armed")]
     UnsupportedKind(String),
     /// A terminal policy outcome for one continuation delivery, as opposed to
@@ -1190,10 +1368,8 @@ pub enum JobOutboxProjectionError {
         delivery_id: String,
         reason: meerkat_core::authorization::ControllerReadinessFailure,
     },
-    /// A continuation delivery whose address retired after the pass resolved
-    /// it: the drain released its reservation and admitted nothing, so the
-    /// delivery reads stranded. The drain reports it as
-    /// [`BlockedDeliveryReason::AddressRetired`], never as a failure.
+    /// The address retired after the pass resolved it. The drain reports
+    /// [`BlockedDeliveryReason::AddressRetired`], never a terminal outcome.
     #[error("delivery {delivery_id} was not admitted: its delivery address retired")]
     AddressRetired { delivery_id: String },
 }
@@ -1407,10 +1583,7 @@ impl JobOutboxProjector {
         let prepared = PreparedJobDelivery {
             runtime_id: job_delivery_runtime_id(&job.spec),
             submission,
-            // Interim routing choice until the generated driver declares it
-            // (#1762): reads only immutable admission data (the job spec).
-            producer_applied: matches!(entry.payload, JobOutboxPayload::Terminal(_))
-                && job.spec.terminal_application == meerkat_jobs::JobTerminalApplication::Producer,
+            producer_applied: entry.payload.producer_applied(&job.spec),
         };
         if persisted.applied {
             // The job acknowledgement alone is insufficient: the canonical

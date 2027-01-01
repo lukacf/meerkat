@@ -112,11 +112,11 @@ impl RacingJobStore {
                 });
             }
             StaleMutation::Targets => {
-                entry.targets.push(JobSubscription::new(
+                entry.targets = JobDeliveryTargets::Subscriptions(vec![JobSubscription::new(
                     JobSubscriptionId::new("changed-target").expect("subscription"),
                     SessionId::new(),
                     JobDeliveryKind::Notification,
-                ));
+                )]);
             }
         }
     }

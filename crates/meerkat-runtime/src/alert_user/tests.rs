@@ -898,6 +898,47 @@ async fn a_notice_owed_at_a_restart_is_delivered_by_the_next_process() {
 }
 
 #[tokio::test]
+async fn an_outstanding_permit_preserves_the_acknowledgement_past_the_deadline() {
+    let (clock, service) = fixture();
+    let alert = held(&service);
+    clock.set(ACKNOWLEDGED_AT);
+    let row = acknowledged(&service, &alert);
+    {
+        let _permit = service
+            .authorize_execution(
+                &row.decision_id,
+                &row.descriptor.operation_id,
+                &row.descriptor.request_digest,
+                &AlertUserApproverCurrent.approver_answer(&row),
+            )
+            .expect("a permit");
+    }
+
+    clock.set(DEADLINE + 1);
+    let notices = Arc::new(RecordingNotices::default());
+    let mut executor = executor_loop(&service, &notices);
+    assert_eq!(
+        settle(&mut executor, &row.decision_id).await,
+        vec![
+            DecisionPassOutcome::SettledExecuted,
+            DecisionPassOutcome::NoticeSettled,
+        ]
+    );
+    assert_eq!(
+        notices.delivered(),
+        vec![AlertUserNotice {
+            result: AlertUserResult::acknowledged(
+                row.decision_id.as_str(),
+                DEADLINE,
+                ACKNOWLEDGED_AT,
+            ),
+            decision_id: row.decision_id,
+            asker: RAISER.to_owned(),
+        }]
+    );
+}
+
+#[tokio::test]
 async fn a_permit_left_outstanding_settles_executed_only_for_an_acknowledgement() {
     let (_clock, service) = fixture();
     let notices = Arc::new(RecordingNotices::default());

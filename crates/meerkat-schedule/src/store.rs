@@ -1,9 +1,9 @@
 use crate::error::ScheduleStoreError;
 use crate::lifecycle::{
     AdmissionEvidence, AuthorizedOccurrenceWrite, AuthorizedScheduleWrite, OccurrenceDueAction,
-    OccurrenceLifecycleError, OccurrenceLifecycleInput, OccurrenceLifecycleMutator,
-    OccurrenceSupersessionAck, OccurrenceTransitionCommit, ScheduleLifecycleInput,
-    ScheduleTransitionCommit,
+    OccurrenceLifecycleEffect, OccurrenceLifecycleError, OccurrenceLifecycleInput,
+    OccurrenceLifecycleMutator, OccurrenceSupersessionAck, OccurrenceTransitionCommit,
+    ScheduleLifecycleInput, ScheduleTransitionCommit,
 };
 use crate::types::{
     DeliveryReceipt, Occurrence, OccurrenceId, OccurrencePhase, RuntimeDeliveryOutcome, Schedule,
@@ -20,6 +20,65 @@ use uuid::Uuid;
 use crate::tokio::sync::RwLock;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::RwLock;
+
+/// An arrival for which the supersession sweep already owns the receipt.
+/// Interpret only the authority's decision on the row held for the write.
+pub(crate) enum SupersessionArrival {
+    LateCompletion,
+    IdempotentNoop,
+}
+
+impl Occurrence {
+    pub(crate) fn supersession_arrival(
+        &self,
+        effects: &[OccurrenceLifecycleEffect],
+    ) -> Option<SupersessionArrival> {
+        if self.phase != OccurrencePhase::Superseded {
+            return None;
+        }
+        match effects {
+            [OccurrenceLifecycleEffect::LateCompletionResolutionRecorded { .. }] => {
+                Some(SupersessionArrival::LateCompletion)
+            }
+            [] => Some(SupersessionArrival::IdempotentNoop),
+            _ => None,
+        }
+    }
+
+    /// For schedule stores, after screening the claim in the write transaction.
+    /// Persist the authorized occurrence and any new receipt together. A late
+    /// resolution changes the occurrence but retains the sweep's receipt.
+    #[doc(hidden)]
+    pub fn apply_for_receipt_write(
+        self,
+        transition: OccurrenceLifecycleInput,
+        runtime_outcome: Option<RuntimeDeliveryOutcome>,
+    ) -> Result<(AuthorizedOccurrenceWrite, Option<DeliveryReceipt>), OccurrenceLifecycleError>
+    {
+        let mut mutator = self.apply(transition)?;
+        if mutator
+            .occurrence()
+            .supersession_arrival(mutator.effects())
+            .is_some()
+        {
+            return Ok((mutator.into_authorized_write(), None));
+        }
+
+        let successor = mutator.occurrence().clone();
+        let receipt = successor.delivery_receipt_from_authority(runtime_outcome)?;
+        let recorded = successor.apply(OccurrenceLifecycleInput::RecordReceipt {
+            runtime_outcome: receipt.runtime_outcome.clone(),
+            receipt,
+        })?;
+        mutator.absorb_followup(recorded)?;
+        let canonical = mutator
+            .occurrence()
+            .last_receipt
+            .clone()
+            .ok_or(OccurrenceLifecycleError::MissingReceiptAuthority)?;
+        Ok((mutator.into_authorized_write(), Some(canonical)))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimDueRequest {
@@ -900,6 +959,19 @@ pub trait ScheduleStore: Send + Sync {
         occurrences: Vec<AuthorizedOccurrenceWrite>,
     ) -> Result<ScheduleMutationCommit, ScheduleStoreError>;
 
+    /// Check the exact schedule precondition and call
+    /// [`crate::WaitTimerEvidence::check_retirement`] over the prior schedule
+    /// and all its occurrences inside the mutation transaction, before any
+    /// write. Refuse a lost precondition as Concurrency. Backends without
+    /// this guarantee must leave the timer in place.
+    async fn commit_wait_timer_retirement(
+        &self,
+        _schedule: AuthorizedScheduleWrite,
+        _evidence: crate::WaitTimerEvidence,
+    ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
+        Err(unsupported(self.kind()))
+    }
+
     /// Atomically commit a machine-authorized planning mutation and its exact
     /// next mechanical refill deadline. Backends must also make active
     /// create/resume/revision changes due for planning and re-enqueue an
@@ -978,6 +1050,10 @@ pub trait ScheduleStore: Send + Sync {
         transition: OccurrenceLifecycleInput,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError>;
 
+    /// Apply against the claim-screened durable row and append its generated
+    /// receipt atomically. Use [`Occurrence::apply_for_receipt_write`] so a
+    /// late completion or an effectless transition on a superseded row
+    /// keeps the sweep's receipt.
     async fn transition_occurrence_with_receipt_if_current(
         &self,
         occurrence_id: &OccurrenceId,
@@ -1445,6 +1521,7 @@ impl MemoryScheduleStore {
     async fn commit_schedule_mutation_with_refill(
         &self,
         schedule: AuthorizedScheduleWrite,
+        retirement: Option<crate::WaitTimerEvidence>,
         occurrences: Vec<AuthorizedOccurrenceWrite>,
         refill_deadline_projection: MemoryRefillDeadlineProjection,
     ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
@@ -1454,6 +1531,20 @@ impl MemoryScheduleStore {
             .precondition()
             .check_current(state.schedules.get(schedule.schedule_id()))
             .map_err(ScheduleStoreError::Concurrency)?;
+        if let Some(evidence) = retirement {
+            let prior = previous_schedule
+                .as_ref()
+                .ok_or_else(|| ScheduleStoreError::Concurrency("wait timer missing".into()))?;
+            evidence
+                .check_retirement(
+                    prior,
+                    state
+                        .occurrences
+                        .values()
+                        .filter(|occurrence| &occurrence.schedule_id == schedule.schedule_id()),
+                )
+                .map_err(ScheduleStoreError::Concurrency)?;
+        }
         let mut new_in_batch = BTreeSet::new();
         for occurrence in &occurrences {
             if occurrence.has_generated_outputs() {
@@ -1933,7 +2024,22 @@ impl ScheduleStore for MemoryScheduleStore {
     ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
         self.commit_schedule_mutation_with_refill(
             schedule,
+            None,
             occurrences,
+            MemoryRefillDeadlineProjection::Derive,
+        )
+        .await
+    }
+
+    async fn commit_wait_timer_retirement(
+        &self,
+        schedule: AuthorizedScheduleWrite,
+        evidence: crate::WaitTimerEvidence,
+    ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
+        self.commit_schedule_mutation_with_refill(
+            schedule,
+            Some(evidence),
+            Vec::new(),
             MemoryRefillDeadlineProjection::Derive,
         )
         .await
@@ -1947,6 +2053,7 @@ impl ScheduleStore for MemoryScheduleStore {
     ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
         self.commit_schedule_mutation_with_refill(
             schedule,
+            None,
             occurrences,
             MemoryRefillDeadlineProjection::Exact(next_refill_at_utc),
         )
@@ -2446,35 +2553,18 @@ impl ScheduleStore for MemoryScheduleStore {
         {
             return Ok(None);
         }
-        let mut mutator = current
+        let (write, receipt) = current
             .clone()
-            .apply(transition)
+            .apply_for_receipt_write(transition, runtime_outcome)
             .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?;
-        let terminalized = mutator.occurrence().clone();
-        let receipt = terminalized
-            .delivery_receipt_from_authority(runtime_outcome)
-            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?;
-        let receipt_mutator = terminalized
-            .apply(OccurrenceLifecycleInput::RecordReceipt {
-                runtime_outcome: receipt.runtime_outcome.clone(),
-                receipt,
-            })
-            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?;
-        mutator
-            .absorb_followup(receipt_mutator)
-            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?;
-        let write = mutator.into_authorized_write();
         let updated = write.occurrence().clone();
-        let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
-            ScheduleStoreError::Concurrency(
-                "generated occurrence authority did not produce a receipt".to_string(),
-            )
-        })?;
-        state
-            .receipts
-            .entry(updated.occurrence_id.clone())
-            .or_default()
-            .push(canonical_receipt);
+        if let Some(receipt) = receipt {
+            state
+                .receipts
+                .entry(updated.occurrence_id.clone())
+                .or_default()
+                .push(receipt);
+        }
         memory_note_pending_departure(&mut state, &current, Some(&updated), Utc::now());
         state
             .occurrences

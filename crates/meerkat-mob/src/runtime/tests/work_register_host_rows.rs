@@ -1973,6 +1973,71 @@ async fn work_register_member_terms_survive_commit_and_once_is_spendable() {
     );
 }
 
+/// A restricted row whose deadline has passed is still an overlapping
+/// declaration. Neither grant may win by name. Once their seat ends,
+/// neither ambiguity nor expiry hides the recorded end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_register_conflict_outranks_expiry_but_not_a_replaced_seat() {
+    use meerkat::{
+        WorkDecisionAuthority, WorkDecisionDuration, WorkDecisionSubject, WorkDecisionSubjectId,
+        WorkDecisionTerms,
+    };
+
+    let mob = RegisterMob::new("register-conflict").await;
+    let (liaison, chair) = (member("liaison"), member("chair"));
+    mob.spawn(&[&liaison, &chair]).await;
+    let plan = Plan::opened(&mob, &liaison).await;
+    let party = mob.party(&chair).await;
+    let facts = mob.handle.work_register_host_facts();
+    let cut = scope(&["release.cut"]);
+    let expired = mob
+        .grant_declaration("middle", &chair, &plan.work, &["release.cut"])
+        .with_terms(WorkDecisionTerms {
+            authority: WorkDecisionAuthority::AgentConvention,
+            subject: WorkDecisionSubject::Mob(WorkDecisionSubjectId::new(mob.mob()).expect("mob")),
+            duration: WorkDecisionDuration::Once,
+            expires_at: None,
+            review_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        })
+        .expect("historical terms");
+    let restricted = mob.host.declare(&expired).expect("restricted");
+    for name in ["aaa", "zzz"] {
+        let broad = mob
+            .declare_row(name, &chair, &plan.work, &["release.cut", "release.other"])
+            .expect("broad");
+        for row in [&restricted, &broad] {
+            assert_eq!(mob.standing(row), MobWorkDeclaredRowStanding::NotKnown);
+        }
+        assert_eq!(
+            facts.decision_grant(&party, &plan.work, &cut).await,
+            WorkDecisionGrantAnswer::NotKnown
+        );
+        assert!(mob.withdraw_grant(name));
+        assert_eq!(
+            mob.standing(&restricted),
+            MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::Expired)
+        );
+    }
+    let broad = mob
+        .declare_row("legacy", &chair, &plan.work, &["release.cut"])
+        .expect("broad");
+    mob.respawn(&chair).await;
+    let replacement = mob.party(&chair).await;
+    assert_ne!(party, replacement);
+    for row in [&restricted, &broad] {
+        assert_eq!(
+            mob.standing(row),
+            MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::SeatEnded)
+        );
+    }
+    for holder in [&party, &replacement] {
+        assert_eq!(
+            facts.decision_grant(holder, &plan.work, &cut).await,
+            WorkDecisionGrantAnswer::NotGranted
+        );
+    }
+}
+
 /// A ruling stands on the grant as the host declares it at the commit: a
 /// declaration withdrawn before the question, withdrawn between the
 /// question and the commit, or made again under another name in between,
@@ -3957,6 +4022,92 @@ async fn work_register_take_over_uses_its_succession_through_the_hosts_door_firs
             .collect::<Vec<_>>(),
         vec![(first, Some(row.generation))],
         "the tenure records the generation the take-over was made on"
+    );
+}
+
+/// Reissuing the same succession to the very same seat changes its
+/// generation. Neither a written use nor a recovered use of the previous
+/// generation can justify tenure after the replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_register_reissued_succession_cannot_confirm_the_previous_use() {
+    let (mob, meanwhile) = watched_mob("register-reissued").await;
+    let (liaison, deputy) = (member("liaison"), member("deputy"));
+    mob.spawn(&[&liaison, &deputy]).await;
+    let mut plan = Plan::opened(&mob, &liaison).await;
+    let first = mob.party(&liaison).await;
+    let later = mob.party(&deputy).await;
+    let register = mob.register_of(&deputy);
+    let slot = mob.succession_slot(&plan.work, &first, &deputy);
+    let declaration = WorkDeclaration::succession(
+        plan.work.clone(),
+        first.clone(),
+        mob.key_of(&deputy),
+        WorkDeclaredSuccessionBasis::WorkMoved,
+    )
+    .expect("a succession of the deputy");
+    let original = mob.host.declare(&declaration).expect("first generation");
+    let work = plan.work.clone();
+    let take = |version| WorkRegisterInput::take_over(work.clone(), version);
+    for lost in [false, true] {
+        if lost {
+            mob.host.next_use_ends(WriteEnd {
+                outcome: WorkDeclaredWriteOutcome::OutcomeNotKnown,
+                landed: true,
+            });
+            assert_eq!(
+                plan.refused(
+                    "the second use landed without a known outcome",
+                    &mob,
+                    &liaison,
+                    &register,
+                    take(plan.version),
+                )
+                .await,
+                WorkRegisterRefusal::AuthorityNotKnown
+            );
+        }
+        let current = mob.host.row_in(&slot).expect("the current generation");
+        let host = Arc::clone(&mob.host);
+        let same = declaration.clone();
+        meanwhile.before_hold(move || {
+            let next = host.declare(&same).expect("declare after a written use");
+            assert!(next.generation > current.generation);
+        });
+        assert_eq!(
+            plan.refused(
+                "a later generation cannot confirm the earlier use",
+                &mob,
+                &liaison,
+                &register,
+                take(plan.version),
+            )
+            .await,
+            WorkRegisterRefusal::AuthorityNotLive
+        );
+        assert_eq!(
+            meanwhile.last_hold(),
+            Some((1, WorkOrderHoldAnswer::NotCurrent))
+        );
+    }
+
+    let fresh = mob.host.row_in(&slot).expect("the replacement");
+    assert!(fresh.generation > original.generation);
+    plan.by("use the replacement", &mob, &register, |_, version| {
+        take(version)
+    })
+    .await;
+    assert_eq!(mob.host.uses_served(), 3);
+    let record = register
+        .readback(&plan.id)
+        .await
+        .expect("tenure")
+        .responsibility;
+    assert_eq!(record.responsible, later);
+    assert_eq!(record.predecessors.len(), 1);
+    assert_eq!(record.predecessors[0].party, first);
+    assert_eq!(
+        record.predecessors[0].succession_generation,
+        Some(fresh.generation)
     );
 }
 

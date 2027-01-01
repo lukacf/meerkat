@@ -144,6 +144,17 @@ impl MobCommand {
             | Self::MemberLiveStatus { .. }
             | Self::MemberLiveControl { .. } => Some(ControlScope::Live),
 
+            // Settlement reads a receipt in actor order with the writes
+            // below. It needs the same List scope as the snapshot read.
+            Self::IdentityChange(command)
+                if matches!(
+                    command.as_ref(),
+                    super::identity_change::IdentityChangeCommand::ObserveReceipt { .. }
+                ) =>
+            {
+                Some(ControlScope::List)
+            }
+
             // ── Retire: member retirement + the mob-lifecycle five
             //    (ADJ-P5-12: the frozen catalog has no mob-lifecycle scope;
             //    lifecycle mutations classify as the destructive class).

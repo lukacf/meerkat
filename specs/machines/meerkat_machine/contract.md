@@ -952,7 +952,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `SettleResumableRun`(run_id: RunId, reason: InputAbandonReason)
 - `SuspendRunForStop`(run_id: RunId, durable_session: Bool, cause: RunSuspensionCause)
 - `ReplayAppliedRunContributor`(input_id: String, run_id: RunId, lane: InputLane)
-- `AuthorizeOperatorDurableTailRepair`(session_id: SessionId, candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, last_committed_sequence: u64, prior_commit: DurableRecoveryPriorCommit, input_evidence: DurableRecoveryInputEvidence)
+- `AuthorizeOperatorDurableTailRepair`(session_id: SessionId, candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, last_committed_sequence: u64, prior_commit: DurableRecoveryPriorCommit, input_evidence: DurableRecoveryInputEvidence, plan_token: String, reviewed_plan_token: Option<String>)
 - `ResolveEmptyResumeRetirement`(queued_input_present: Bool)
 - `ClaimCompositionResidency`(session_id: SessionId, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Option<Generation>)
 - `HoldInputController`(input_id: String)
@@ -1011,6 +1011,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ObserveBoundaryCancellation`(run_id: RunId)
 - `PlanBoundaryCompletion`(run_id: RunId)
 - `ClassifyBuildReleaseIngress`(input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind, has_correlation: Bool, continuation_kind: AdmissionContinuationKind)
+- `RouteOperatorTailRepair`(candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, row_digests: Map<String, String>, row_phases: Map<String, RecoveredInputObservedPhase>, row_runs: Map<String, RunId>, content_ids: Set<String>, cursor_present: Bool, cursor_ids: Set<String>, ended_present: Bool, ended_ids: Set<String>, receipt_ids: Set<String>, actions: Map<String, OperatorTailRowAction>, revision: Option<u64>, set_token: Option<String>, probes: Map<RunId, Bool>)
+- `ClassifyOperatorTailRow`(candidate_id: String, candidate_run_id: RunId, input_id: String, row_digest: String, phase: RecoveredInputObservedPhase, row_run: Option<RunId>, stranded: Bool, cursor_present: Bool, cursor_bound: Bool, ended_present: Bool, ended_bound: Bool, receipt_bound: Bool, redeliverable: Bool, inspected_run: Option<RunId>, receipts_empty: Bool)
+- `AuthorizeArchiveTailRecovery`(session_id: SessionId, candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, last_committed_sequence: u64, prior_commit: DurableRecoveryPriorCommit, input_evidence: DurableRecoveryInputEvidence, lease_session: Option<SessionId>, absence_revalidated: Bool, observed_state: Option<RuntimeLifecycleObservedState>)
+- `AuthorizeStrandedTailRepair`(session_id: SessionId, candidate_id: String, candidate_run_id: RunId, class: DurableTailRecoveryClass, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, last_committed_sequence: u64, prior_commit: DurableRecoveryPriorCommit, row_digests: Map<String, String>, row_phases: Map<String, RecoveredInputObservedPhase>, row_runs: Map<String, RunId>, content_ids: Set<String>, cursor_present: Bool, cursor_ids: Set<String>, ended_present: Bool, ended_ids: Set<String>, receipt_ids: Set<String>, actions: Map<String, OperatorTailRowAction>, revision: Option<u64>, set_token: Option<String>, probes: Map<RunId, Bool>, plan_token: String, reviewed_plan_token: Option<String>)
+- `CheckToolGrantRun`(run_id: RunId, dispatch: Bool)
 
 ## Signals
 - `Initialize`
@@ -1308,8 +1313,19 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `TurnBoundaryCompletionPlanned`(run_id: RunId, run_hooks: Bool)
 - `TurnExtractionEntered`(run_id: RunId)
 - `BuildReleaseIngressClassified`(existing_only: Bool)
+- `OperatorTailPreview`(candidate_id: String, plan_token: String)
+- `OperatorTailRouted`(row_digests: Map<String, String>, actions: Map<String, OperatorTailRowAction>, revision: Option<u64>, set_token: Option<String>, input_evidence: DurableRecoveryInputEvidence, candidate_id: String, route: OperatorTailRoute)
+- `SessionArchiveTailCommitAuthorized`(candidate_id: String, disposition: DurableTailRecoveryDisposition, boundary_sequence: u64, reassert_state: RuntimeLifecycleObservedState)
+- `OperatorTailRowClassified`(candidate_id: String, input_id: String, row_digest: String, action: OperatorTailRowAction)
 
 ## Helpers
+- `tail_row_action`(stranded: Bool, candidate_run_id: RunId, phase: RecoveredInputObservedPhase, row_run: Option<RunId>, cursor_present: Bool, cursor_bound: Bool, ended_present: Bool, ended_bound: Bool, receipt_bound: Bool, redeliverable: Bool, receipt_empty: Option<Bool>) -> `OperatorTailRowAction`
+- `exact_tail_actions`(stranded: Bool, candidate_run_id: RunId, row_digests: Map<String, String>, row_phases: Map<String, RecoveredInputObservedPhase>, row_runs: Map<String, RunId>, content_ids: Set<String>, cursor_present: Bool, cursor_ids: Set<String>, ended_present: Bool, ended_ids: Set<String>, receipt_ids: Set<String>, actions: Map<String, OperatorTailRowAction>, probes: Map<RunId, Bool>) -> `Bool`
+- `stranded_tail_exact`(class: DurableTailRecoveryClass, candidate_run_id: RunId, row_digests: Map<String, String>, row_phases: Map<String, RecoveredInputObservedPhase>, row_runs: Map<String, RunId>, content_ids: Set<String>, cursor_present: Bool, cursor_ids: Set<String>, ended_present: Bool, ended_ids: Set<String>, receipt_ids: Set<String>, actions: Map<String, OperatorTailRowAction>, revision: Option<u64>, set_token: Option<String>, probes: Map<RunId, Bool>) -> `Bool`
+- `tail_input_evidence`(revision: Option<u64>, set_token: Option<String>, actions: Map<String, OperatorTailRowAction>) -> `DurableRecoveryInputEvidence`
+- `archive_tail_admissible`(registered: Option<SessionId>, session_id: SessionId, lease_session: Option<SessionId>, absence_revalidated: Bool, current_run: Option<RunId>, terminal_run: Option<RunId>, candidate_run_id: RunId, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_state: Option<RuntimeLifecycleObservedState>, observed_current_run: DurableRecoveryObservedRun, prior_commit: DurableRecoveryPriorCommit) -> `Bool`
+- `archive_tail_held`(class: DurableTailRecoveryClass, input_evidence: DurableRecoveryInputEvidence) -> `Bool`
+- `tail_review_admissible`(registered: Option<SessionId>, session_id: SessionId, current_run: Option<RunId>, terminal_run: Option<RunId>, candidate_run_id: RunId, observed_lifecycle: DurableRecoveryObservedLifecycle, observed_current_run: DurableRecoveryObservedRun, prior_commit: DurableRecoveryPriorCommit, plan_token: String, reviewed_plan_token: Option<String>) -> `Bool`
 - `turn_cancellable`(phase: TurnPhase) -> `Bool`
 - `agent_completion_told_reach`(applied: u64, carried: u64) -> `u64`
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
@@ -1993,65 +2009,162 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Destroyed`
 
+### `RouteOperatorTailRepairIdle`
+- From: `Idle`
+- On: `RouteOperatorTailRepair`(candidate_id, candidate_run_id, class, row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids, ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes)
+- Guards:
+  - `exact_ordinary_actions`
+- Emits: `OperatorTailRouted`
+- To: `Idle`
+
+### `ClassifyOperatorTailRowIdle`
+- From: `Idle`
+- On: `ClassifyOperatorTailRow`(candidate_id, candidate_run_id, input_id, row_digest, phase, row_run, stranded, cursor_present, cursor_bound, ended_present, ended_bound, receipt_bound, redeliverable, inspected_run, receipts_empty)
+- Emits: `OperatorTailRowClassified`
+- To: `Idle`
+
+### `AuthorizeArchiveTailRecoveryRefuseIdle`
+- From: `Idle`
+- On: `AuthorizeArchiveTailRecovery`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, lease_session, absence_revalidated, observed_state)
+- Guards:
+  - `inadmissible`
+- Emits: `DurableTailRecoveryAuthorized`
+- To: `Idle`
+
+### `AuthorizeArchiveTailRecoveryHoldIdle`
+- From: `Idle`
+- On: `AuthorizeArchiveTailRecovery`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, lease_session, absence_revalidated, observed_state)
+- Guards:
+  - `admissible`
+  - `input_evidence`
+- Emits: `DurableTailRecoveryAuthorized`
+- To: `Idle`
+
+### `AuthorizeArchiveTailRecoveryCommitIdle`
+- From: `Idle`
+- On: `AuthorizeArchiveTailRecovery`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, lease_session, absence_revalidated, observed_state)
+- Guards:
+  - `admissible`
+  - `input_evidence`
+- Emits: `SessionArchiveTailCommitAuthorized`
+- To: `Idle`
+
+### `AuthorizeStrandedTailRepairHoldIdle`
+- From: `Idle`
+- On: `AuthorizeStrandedTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids, ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes, plan_token, reviewed_plan_token)
+- Guards:
+  - `exact_manifest`
+- Emits: `DurableTailRecoveryAuthorized`
+- To: `Idle`
+
+### `AuthorizeStrandedTailRepairRefuseIdle`
+- From: `Idle`
+- On: `AuthorizeStrandedTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids, ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes, plan_token, reviewed_plan_token)
+- Guards:
+  - `exact_manifest`
+  - `admissible_review`
+- Emits: `DurableTailRecoveryAuthorized`
+- To: `Idle`
+
+### `AuthorizeStrandedTailRepairPreviewIdle`
+- From: `Idle`
+- On: `AuthorizeStrandedTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids, ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes, plan_token, reviewed_plan_token)
+- Guards:
+  - `exact_manifest`
+  - `admissible_review`
+  - `review`
+- Emits: `OperatorTailPreview`
+- To: `Idle`
+
+### `AuthorizeStrandedTailRepairIdle`
+- From: `Idle`
+- On: `AuthorizeStrandedTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids, ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes, plan_token, reviewed_plan_token)
+- Guards:
+  - `exact_manifest`
+  - `admissible_review`
+  - `review`
+- Emits: `DurableTailRecoveryCommitAuthorized`
+- To: `Idle`
+
 ### `AuthorizeOperatorDurableTailRepairIdle`
 - From: `Idle`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Guards:
-  - `operator_repair_admissible`
+  - `admissible_review`
+  - `review`
 - Emits: `DurableTailRecoveryCommitAuthorized`
 - To: `Idle`
 
 ### `AuthorizeOperatorDurableTailRepairRetired`
 - From: `Retired`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Guards:
-  - `operator_repair_admissible`
+  - `admissible_review`
+  - `review`
 - Emits: `DurableTailRecoveryCommitAuthorized`
+- To: `Retired`
+
+### `AuthorizeOperatorDurableTailRepairPreviewIdle`
+- From: `Idle`
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
+- Guards:
+  - `admissible_review`
+  - `review`
+- Emits: `OperatorTailPreview`
+- To: `Idle`
+
+### `AuthorizeOperatorDurableTailRepairPreviewRetired`
+- From: `Retired`
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
+- Guards:
+  - `admissible_review`
+  - `review`
+- Emits: `OperatorTailPreview`
 - To: `Retired`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseIdle`
 - From: `Idle`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Guards:
-  - `operator_repair_not_admissible`
+  - `admissible_review`
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Idle`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseRetired`
 - From: `Retired`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Guards:
-  - `operator_repair_not_admissible`
+  - `admissible_review`
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Retired`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseNonQuiescentInitializing`
 - From: `Initializing`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Initializing`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseNonQuiescentAttached`
 - From: `Attached`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Attached`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseNonQuiescentRunning`
 - From: `Running`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Running`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseNonQuiescentStopped`
 - From: `Stopped`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Stopped`
 
 ### `AuthorizeOperatorDurableTailRepairRefuseNonQuiescentDestroyed`
 - From: `Destroyed`
-- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence)
+- On: `AuthorizeOperatorDurableTailRepair`(session_id, candidate_id, candidate_run_id, class, observed_lifecycle, observed_current_run, last_committed_sequence, prior_commit, input_evidence, plan_token, reviewed_plan_token)
 - Emits: `DurableTailRecoveryAuthorized`
 - To: `Destroyed`
 
@@ -34601,6 +34714,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `TurnBoundaryApplied`, `TurnRunCancelled`
 - To: `Running`
 
+### `CheckToolGrantRun`
+- From: `Running`
+- On: `CheckToolGrantRun`(run_id, dispatch)
+- Guards:
+  - `run_matches_current`
+  - `turn_owns_grant_use`
+- To: `Running`
+
 ## Coverage
 ### Code Anchors
 - `meerkat_machine_peer_send_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/handles/peer_interaction.rs` — the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record
@@ -34610,7 +34731,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_operation_left_at_owner_reload_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)
 - `meerkat_turn_compaction_grant` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/compaction_check.rs` — Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.
+- `meerkat_archive_tail_recovery` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/recovery.rs` — Archive recovery supplies its lease or revalidated absence and the persisted lifecycle. Only SessionArchiveTailCommitAuthorized specifies a repair and its reasserted phase.
+- `meerkat_stranded_tail_repair` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/recovery.rs` — resolve-held-tail classifies each nonterminal row with ClassifyOperatorTailRow and applies AuthorizeStrandedTailRepair on the same registered authority before the fenced boundary.
 - `meerkat_build_release_ingress` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs` — SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.
+- `meerkat_tool_grant_run` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/tool_grant/service.rs` — The session grant gate asks CheckToolGrantRun after reading grants. Only the current turn can open names at a model boundary or present its run for a gated dispatch.
 - `meerkat_turn_boundary_cancellation` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/state.rs` — observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel

@@ -17,7 +17,7 @@ use crate::runtime::declared_apply::{
 };
 use crate::runtime::identity_change::{
     DeclaredChangeAnswer, DeclaredChangeKind, DeclaredChangeWrite, IdentityChangeRefusal,
-    IdentityGrantRequest, declared_entry_receipt_outcome, grant_covers_the_commit, now_ms, refused,
+    IdentityGrantRequest, declared_entry_receipt_outcome, grant_covers_the_commit, refused,
     store_owned_update_commit, store_owned_update_row,
 };
 
@@ -295,13 +295,12 @@ impl MobActor {
             }
             _ => (None, None, None),
         };
-        let mut replayed = None;
-        if let Some(change) = change.as_deref() {
+        let admission = if let Some(change) = change.as_deref() {
             match self
                 .decide_change_admission(
                     &mut authority,
                     &change.operation,
-                    change.facts,
+                    &change.facts,
                     change.grant.as_ref(),
                     change.decided,
                     stale,
@@ -316,10 +315,11 @@ impl MobActor {
                         change: Some(DeclaredChangeAnswer::Replayed(receipt)),
                     });
                 }
-                ChangeAdmission::Replayed(receipt) => replayed = Some(receipt),
-                ChangeAdmission::Admitted => {}
+                admission => Some(admission),
             }
-        }
+        } else {
+            None
+        };
         let mut update_row = update_row.transpose()?;
         if let Some(change) = change.as_deref()
             && change.is_store_owned_update()
@@ -578,7 +578,7 @@ impl MobActor {
             effects,
             phase_changed: false,
         };
-        let Some(change) = change else {
+        let (Some(change), Some(admission)) = (change, admission) else {
             self.commit_prepared_dsl_input(prepared)?;
             return Ok(DeclarationStep {
                 verdicts,
@@ -608,17 +608,19 @@ impl MobActor {
                 },
             });
         }
-        if let Some(receipt) = replayed {
-            self.commit_prepared_dsl_input(prepared)?;
-            return Ok(DeclarationStep {
-                verdicts,
-                change: Some(DeclaredChangeAnswer::Replayed(receipt)),
-            });
-        }
+        let at_ms = match admission {
+            ChangeAdmission::Admitted { at_ms } => at_ms,
+            ChangeAdmission::Replayed(receipt) => {
+                self.commit_prepared_dsl_input(prepared)?;
+                return Ok(DeclarationStep {
+                    verdicts,
+                    change: Some(DeclaredChangeAnswer::Replayed(receipt)),
+                });
+            }
+        };
         // The change's receipt: each identity the step answered, with its
         // outcome (a store-owned update's with its spec digest and revision
         // after the change).
-        let at_ms = now_ms();
         let mut entries = Vec::new();
         let (kind, row) = match update_row {
             Some((identity, _, mut row)) => {

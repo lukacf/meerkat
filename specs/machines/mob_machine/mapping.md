@@ -8,6 +8,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `MobMachine`
 
 ### Code Anchors
+- `mob_scheduled_flow_recovery` (machine `MobMachine`): `crates/meerkat-mob/src/run.rs` — Resolve a scheduled Flow against its exact run and the replay policy, deferring when the observation is uncertain
+- `mob_instruction_attempt_feedback` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/operator_instructions.rs` — Bind the delivery attempt to the current member and consume the generated verdict on its feedback before applying a receipt or block
 - `mob_handle_surface` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/handle.rs` — identity-first public MobMachine handle surface for ensure member, reconcile, and member command routing
 - `mob_actor_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding
 - `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner, implicit delegation requires owner and owner archive cleanup cleared requires owed cleanup invariants, and for the host's clear owner archive cleanup
@@ -94,6 +96,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `ClassifyFlowFrameTerminalStatusUnavailableCompleted`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveExistingScheduledFlowRunning`
+  - anchors: `mob_scheduled_flow_recovery`
+  - scenarios: (unclaimed)
+- `RedriveReplayableScheduledFlowRunning`
+  - anchors: `mob_scheduled_flow_recovery`
+  - scenarios: (unclaimed)
+- `DeferUncertainScheduledFlowRunning`
+  - anchors: `mob_scheduled_flow_recovery`
   - scenarios: (unclaimed)
 - `ClassifyFlowRunPublicResultSuccessRunning`
   - anchors: (unclaimed)
@@ -5633,6 +5644,36 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PrepareMemberInstructionDeliveryMobNotRunningDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `BindMemberInstructionAttemptRunning`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `BindMemberInstructionAttemptStopped`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackCurrentRunning`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackCurrentStopped`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackCurrentCompleted`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackCurrentDestroyed`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackStaleRunning`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackStaleStopped`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackStaleCompleted`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
+- `AuthorizeMemberInstructionFeedbackStaleDestroyed`
+  - anchors: `mob_instruction_attempt_feedback`
+  - scenarios: (unclaimed)
 - `RecordMemberInstructionTargetNotOwedRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -6460,6 +6501,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `FlowFrameTerminalStatusUnavailable`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ObserveScheduledFlow`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RedriveScheduledFlow`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferScheduledFlow`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `FlowRunPublicResultClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -6911,6 +6961,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `MemberInstructionDeliveryDeferred`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberInstructionFeedbackAuthorized`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `MemberInstructionTargetRecorded`

@@ -471,19 +471,22 @@ input rows that only pre-release builds of 0.9.5, or a store fault, leave (see
    run cursor and whether its inputs are still bound), the messages it
    keeps, the calls it would answer, the inputs it would end, whether the
    persisted lifecycle is quiescent, and the verdict.
-3. Apply it.
+3. Review the proposed changes. Pass the token printed by the preview
+   (`repair.plan_token` in JSON) to `--apply`. The runtime refuses a different
+   plan. If the session changed, review a new preview before applying.
 
 ```bash
 # Dry run (the default): reports what the repair would do; writes nothing.
 rkat session resolve-held-tail <session-id>
 
-# Apply: commit the held tail as interrupted.
-rkat session resolve-held-tail <session-id> --apply
+# Commit only the reviewed repair.
+rkat session resolve-held-tail <session-id> --apply <plan-token>
 
 # A runtime database named directly (a sqlite realm's sessions.sqlite3, a
 # jsonl realm's runtime.sqlite3, or a host's own runtime file) needs the
 # full session UUID.
-rkat session resolve-held-tail <session-uuid> --runtime-store <state_dir>/runtime.sqlite --apply
+rkat session resolve-held-tail <session-uuid> --runtime-store <state_dir>/runtime.sqlite
+rkat session resolve-held-tail <session-uuid> --runtime-store <state_dir>/runtime.sqlite --apply <plan-token>
 ```
 
 Without `--runtime-store`, the command opens the runtime store of the realm
@@ -559,7 +562,8 @@ not); `SESSION_WHOLEBLOB_AUDITED_ENDPOINT_DIVERGENCE` is repaired with
 `rkat session repair-wholeblob` (above). Hosts that embed the runtime,
 including any host that keeps a realm in its own database, call
 `meerkat_runtime::recovery::resolve_held_durable_tail` with the store, the
-session id and whether to apply. It answers `HeldTailResolution` and works
+session ID and `None` for preview or `Some(&plan.plan_token)` for the reviewed
+repair. It answers `HeldTailResolution` and works
 on any runtime store, a host store included.
 
 ### An interrupted tail held beside a stranded input

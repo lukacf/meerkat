@@ -1233,16 +1233,11 @@ async fn a_consent_notice_keeps_its_queue_handling_and_job_notices_steer() {
     }
 }
 
-/// A consent notice an earlier version admitted before it kept its declared
-/// queue handling, as a detached job's steering completion record under its
-/// admission key (a host producer's delivery id, never its continuation
-/// key), with its admission index entry still reserved at the upgrade, is
-/// this delivery's admission: the owner applies it and admits nothing over
-/// it, where it would otherwise fail as a conflict and be retried forever.
-/// The same steering form of another consent result under that admission
-/// key stays a conflict.
+/// Both an old steering admission and a current handling mismatch can
+/// leave exactly this row. A key and identical notice cannot distinguish
+/// those histories. The existing reservation must survive reconciliation.
 #[tokio::test]
-async fn a_consent_notice_admitted_in_its_steering_form_is_this_delivery() {
+async fn an_unattested_steering_notice_cannot_settle_a_queued_delivery() {
     let key = "consent:approval-1/approved";
     let notice = meerkat_core::types::SystemNoticeMessage::new(
         meerkat_core::types::SystemNoticeKind::Generic,
@@ -1282,18 +1277,37 @@ async fn a_consent_notice_admitted_in_its_steering_form_is_this_delivery() {
         .arm(Host::new(Some(sink.clone())))
         .expect("arm");
     let mut passes = handle.subscribe_passes();
-    let status = wait_for_status(&fixture, &owner, key, &mut passes, |status| {
-        matches!(status, ContinuationStatus::Applied { .. })
+    let pass = wait_for_pass(&mut passes, "handling conflict is visible", |pass| {
+        !pass.blocked_runtimes.is_empty()
     })
     .await;
-    assert!(sink.admissions().is_empty(), "nothing is admitted over it");
+    assert!(
+        pass.failures
+            .iter()
+            .any(|failure| failure.contains("is not this delivery"))
+    );
+    assert!(sink.admissions().is_empty());
+    assert!(matches!(
+        fixture
+            .continuations
+            .continuation_status(&owner, &ContinuationKey::new(key).expect("key"))
+            .await
+            .expect("status"),
+        ContinuationStatus::Pending { admitted: None, .. }
+    ));
     assert_eq!(
-        status,
-        ContinuationStatus::Applied {
-            receipt,
-            session,
-            input: earlier.id().clone()
-        }
+        fixture
+            .inbox
+            .continuation_admission(
+                &LogicalRuntimeId::new(receipt.address.clone()),
+                &RuntimeDeliveryId::new(receipt.delivery_id.clone()).expect("id")
+            )
+            .await
+            .expect("admission index"),
+        Some(ContinuationAdmission::Reserved {
+            session_id: session,
+            input_id: earlier.id().clone(),
+        }),
     );
 
     // Another result's steering form under the same admission key is not
@@ -1531,7 +1545,7 @@ async fn a_refused_continuation_never_holds_the_delivery_behind_it() {
             delivery_sequence: 1,
             origin_session_id: session.clone(),
             interaction_lineage_id: meerkat::InteractionLineageId::new(),
-            targets: Vec::new(),
+            targets: meerkat::JobDeliveryTargets::Subscriptions(Vec::new()),
             notification: meerkat::JobNotification::new("n-1", "n-1", "progress", "halfway")
                 .expect("notification"),
         })
@@ -1767,7 +1781,7 @@ async fn an_unconfirmed_retained_completion_is_refused(change: impl FnOnce(&mut 
                     delivery_sequence: 1,
                     origin_session_id: session.clone(),
                     interaction_lineage_id: meerkat::InteractionLineageId::new(),
-                    targets: Vec::new(),
+                    targets: meerkat::JobDeliveryTargets::Subscriptions(Vec::new()),
                     notification: meerkat::JobNotification::new(
                         "n-1", "n-1", "progress", "halfway",
                     )
@@ -5221,7 +5235,7 @@ async fn a_permitted_delivery_behind(
                     delivery_sequence: 1,
                     origin_session_id: session.clone(),
                     interaction_lineage_id: meerkat::InteractionLineageId::new(),
-                    targets: Vec::new(),
+                    targets: meerkat::JobDeliveryTargets::Subscriptions(Vec::new()),
                     notification: meerkat::JobNotification::new(
                         "n-1", "n-1", "progress", "halfway",
                     )

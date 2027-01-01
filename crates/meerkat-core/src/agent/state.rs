@@ -24631,11 +24631,13 @@ mod tests {
                 Ok(())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                _call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
         }
 
@@ -27252,11 +27254,13 @@ mod tests {
                 Ok(())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                _call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
         }
 
@@ -27326,11 +27330,13 @@ mod tests {
                 Ok(crate::types::ToolNameSet::new())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                _call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
 
             async fn end_run(
@@ -27418,11 +27424,13 @@ mod tests {
                 Ok(crate::types::ToolNameSet::new())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                _call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
 
             async fn end_run(
@@ -27532,15 +27540,18 @@ mod tests {
                 Ok(())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                let call = dispatch.first();
                 self.adjudicated
                     .lock()
                     .unwrap()
                     .push((call.call_id.to_string(), call.name.to_string()));
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
         }
 
@@ -27783,15 +27794,18 @@ mod tests {
                 Ok(())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                let call = dispatch.first();
                 self.adjudicated
                     .lock()
                     .unwrap()
                     .push((call.call_id.to_string(), call.name.to_string()));
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
         }
 
@@ -28148,14 +28162,20 @@ mod tests {
                 Ok(())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-                if self.granted && call.server == Some("tickets") {
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                if self.granted
+                    && dispatch
+                        .targets()
+                        .all(|call| call.server == Some("tickets"))
+                {
                     Ok(())
                 } else {
-                    Err(crate::tool_grant::ToolGrantRefusal::Required)
+                    Err(dispatch
+                        .first()
+                        .refused(crate::tool_grant::ToolGrantRefusal::Required))
                 }
             }
         }
@@ -32941,11 +32961,13 @@ mod tests {
                 Ok(())
             }
 
-            async fn admit_call(
+            async fn admit_dispatch(
                 &self,
-                _call: crate::tool_grant::ToolGrantCall<'_>,
-            ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+                dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+            ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Required))
             }
         }
 

@@ -218,6 +218,115 @@ impl ScheduleLifecycleMutator {
     }
 }
 
+/// Wire address shared by the deadline timer and wake carrier. A
+/// successful decode names a wait to look up. It grants no release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkWaitScheduleParams {
+    pub realm_id: String,
+    pub namespace: String,
+    pub wait_id: String,
+}
+
+impl WorkWaitScheduleParams {
+    /// Both the host and the retirement transaction require a canonical
+    /// address. In particular a sequence must not decode as a struct, and
+    /// a namespace must not be silently trimmed into a different target.
+    pub fn from_binding(binding: &crate::HostRunnableTargetBinding) -> Option<Self> {
+        let raw = binding.params.as_ref()?.get();
+        if !raw.trim_start().starts_with('{') {
+            return None;
+        }
+        let named: Self = serde_json::from_str(raw).ok()?;
+        for token in [&named.realm_id, &named.namespace, &named.wait_id] {
+            if token.is_empty()
+                || token.trim() != token.as_str()
+                || token.chars().any(char::is_control)
+            {
+                return None;
+            }
+        }
+        // The WorkGraph wait-id wire limit is 128 bytes. WorkGraph also
+        // checks its domain types before the host can present evidence.
+        if named.wait_id.len() > 128 || named.wait_id.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(named)
+    }
+}
+
+/// What the wait owner proved for this timer's exact target. Missing or
+/// unreadable evidence permits no retirement. A missing row can precede Open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitTimerEvidence {
+    Settled,
+    NoStoredWait,
+    /// The wake carrier is no longer needed or is redundant. This
+    /// evidence can never authorize deletion of the deadline timer.
+    ReleasedCarrier,
+}
+
+impl WaitTimerEvidence {
+    pub(crate) fn matches_target(self, schedule: &Schedule) -> bool {
+        let runnable = match self {
+            Self::Settled | Self::NoStoredWait => crate::WORKGRAPH_WAIT_RUNNABLE,
+            Self::ReleasedCarrier => crate::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+        };
+        matches!(&schedule.target, TargetBinding::HostRunnable(binding)
+            if binding.runnable.as_str() == runnable
+                && WorkWaitScheduleParams::from_binding(binding).is_some())
+    }
+
+    /// The trusted store calls this after checking the inspected schedule's
+    /// precondition and before any writes, in the same transaction. Supply
+    /// every occurrence of that schedule, including terminal records.
+    pub fn check_retirement<'a>(
+        self,
+        schedule: &Schedule,
+        occurrences: impl IntoIterator<Item = &'a Occurrence>,
+    ) -> Result<(), String> {
+        if !self.matches_target(schedule) {
+            return Err(
+                "retirement requires a readable binding on the expected wait runnable".into(),
+            );
+        }
+        let mut has_pending = false;
+        let mut has_claimed = false;
+        let mut has_dispatching = false;
+        let mut has_awaiting_completion = false;
+        let mut has_ended = false;
+        for occurrence in occurrences {
+            if occurrence.schedule_id != schedule.schedule_id {
+                return Err("another schedule's occurrence in a timer census".into());
+            }
+            occurrence.validate_machine_projection()?;
+            match occurrence.phase {
+                OccurrencePhase::Pending => has_pending = true,
+                OccurrencePhase::Claimed => has_claimed = true,
+                OccurrencePhase::Dispatching => has_dispatching = true,
+                OccurrencePhase::AwaitingCompletion => has_awaiting_completion = true,
+                _ if occurrence.is_terminal() => {
+                    has_ended |= occurrence.schedule_revision == schedule.revision;
+                }
+                _ => return Err("unrecognized live timer occurrence".into()),
+            }
+        }
+        run_schedule_dsl(
+            schedule,
+            sched_dsl::ScheduleLifecycleInput::PermitWaitTimerRetirement {
+                settled: matches!(self, Self::Settled | Self::ReleasedCarrier),
+                has_pending,
+                has_claimed,
+                has_dispatching,
+                has_awaiting_completion,
+                has_ended,
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthorizedScheduleWrite {
     schedule: Schedule,
@@ -710,6 +819,15 @@ pub enum OccurrenceLifecycleEffect {
     /// The current claim-token holder extended its own lease while its
     /// delivery is still in flight. Acknowledgement only; no receipt.
     LeaseRenewed,
+    /// Session selected for resident delivery. Observation cannot submit an input.
+    ResidentSessionResolved {
+        session_id: SessionId,
+        observe_only: bool,
+    },
+    /// Whether a deferred delivery may repeat under this same claim and mode.
+    DeferredRedriveClassified {
+        allowed: bool,
+    },
     /// 0.7.2 D2a: a delivery resolution arrived after this occurrence was
     /// superseded and was recorded as a typed late-arrival fact. The driver
     /// mirrors this to know the arrival landed as a late record (no fresh
@@ -1230,6 +1348,10 @@ pub enum OccurrenceLifecycleError {
     MissingTerminalityClassification,
     #[error("OccurrenceLifecycleMachine emitted multiple terminality verdicts")]
     AmbiguousTerminalityClassification,
+    #[error("OccurrenceLifecycleMachine did not emit exactly one deferred redrive verdict")]
+    InvalidDeferredRedriveClassification,
+    #[error("OccurrenceLifecycleMachine resolved a resident delivery without a session")]
+    MissingResidentSession,
     #[error(
         "OccurrenceLifecycleMachine did not emit a claimed-dispatch disposition for the observed schedule facts"
     )]
@@ -1294,7 +1416,7 @@ impl Occurrence {
             missing_target_policy: schedule.missing_target_policy.clone(),
             due_at_utc,
         };
-        let dsl_input = convert_occurrence_input(&input)?;
+        let dsl_input = convert_occurrence_input(&input, &target_snapshot)?;
         let mut dsl_auth = occ_dsl::OccurrenceLifecycleMachineAuthority::new();
         occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut dsl_auth, dsl_input)
             .map_err(|e| map_occurrence_error(&mut dsl_auth, e))?;
@@ -1358,7 +1480,7 @@ impl Occurrence {
         input: OccurrenceLifecycleInput,
     ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
         // Convert the domain input to the DSL input.
-        let dsl_input = convert_occurrence_input(&input)?;
+        let dsl_input = convert_occurrence_input(&input, &self.target_snapshot)?;
         self.apply_authority_input(dsl_input, Some(&input))
     }
 
@@ -1396,7 +1518,7 @@ impl Occurrence {
         };
         // The claim first, then its count: the occurrence authority admits
         // the count only on the first claim, so the two cannot come apart.
-        let mut dsl_inputs = vec![convert_occurrence_input(&input)?];
+        let mut dsl_inputs = vec![convert_occurrence_input(&input, &self.target_snapshot)?];
         if let Some(replaced_due_times) = replaced_due_times {
             dsl_inputs.push(occ_dsl::OccurrenceLifecycleInput::RecordReplacedDueTimes {
                 replaced_due_times,
@@ -1580,6 +1702,55 @@ impl Occurrence {
             write_precondition,
             supersession_acks,
         })
+    }
+
+    /// A resident delivery was entrusted to the session host before admission.
+    #[must_use]
+    pub fn has_resident_session(&self) -> bool {
+        self.machine_state.resident_session_id.is_some()
+    }
+
+    /// Select the resident session under the active dispatch claim. The
+    /// caller must persist this write and use only its committed effect.
+    pub fn resolve_resident_session(
+        self,
+        claim_token: Uuid,
+        session_id: Option<&SessionId>,
+        existing_only: bool,
+        now_utc: DateTime<Utc>,
+    ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
+        self.apply_authority_input(
+            occ_dsl::OccurrenceLifecycleInput::ResolveResidentSession {
+                claim_token: occ_dsl::ClaimToken(claim_token.to_string()),
+                session_id: session_id.map(|id| occ_dsl::SessionId(id.to_string())),
+                existing_only,
+                now_utc_ms: occurrence_datetime_to_millis(now_utc, "now_utc")?,
+            },
+            None,
+        )
+    }
+
+    /// Ask whether a deferred delivery may repeat in its original mode.
+    /// A preflight answer can avoid renewing a claim unnecessarily. Only
+    /// the answer on the renewal's successor and clock authorizes delivery.
+    pub(crate) fn allows_deferred_redrive(
+        &self,
+        claim_token: Uuid,
+        redelivery: Option<crate::driver::ExistingDelivery>,
+        now_utc: DateTime<Utc>,
+    ) -> Result<bool, OccurrenceLifecycleError> {
+        let verdict = self.clone().apply_authority_input(
+            occ_dsl::OccurrenceLifecycleInput::ClassifyDeferredRedrive {
+                claim_token: occ_dsl::ClaimToken(claim_token.to_string()),
+                redelivery: to_dsl_claim_redelivery(redelivery),
+                now_utc_ms: occurrence_datetime_to_millis(now_utc, "now_utc")?,
+            },
+            None,
+        )?;
+        match verdict.effects.as_slice() {
+            [OccurrenceLifecycleEffect::DeferredRedriveClassified { allowed }] => Ok(*allowed),
+            _ => Err(OccurrenceLifecycleError::InvalidDeferredRedriveClassification),
+        }
     }
 
     /// Classify this occurrence's due action at `now_utc`, given what its
@@ -1808,6 +1979,7 @@ fn superseding_occurrence_from_dsl(
 /// Convert domain input to DSL input.
 fn convert_occurrence_input(
     input: &OccurrenceLifecycleInput,
+    target: &TargetBinding,
 ) -> Result<occ_dsl::OccurrenceLifecycleInput, OccurrenceLifecycleError> {
     Ok(match input {
         OccurrenceLifecycleInput::PlanOccurrence {
@@ -1962,6 +2134,10 @@ fn convert_occurrence_input(
             detail,
             at_utc,
         } => occ_dsl::OccurrenceLifecycleInput::ResolveTargetProbe {
+            // Project the durable identity class, never the live resident
+            // lookup or the presence of a session pin on a legacy row.
+            resident_identity: matches!(target, TargetBinding::Identity(binding)
+                if binding.identity().starts_with(crate::types::MOB_MEMBER_IDENTITY_TARGET_PREFIX)),
             outcome: to_dsl_occurrence_target_probe_outcome(*outcome),
             redelivery: to_dsl_claim_redelivery(*redelivery),
             detail: detail.clone(),
@@ -2590,6 +2766,17 @@ fn map_occurrence_effect(
         }
         occ_dsl::OccurrenceLifecycleEffect::LeaseExpired => OccurrenceLifecycleEffect::LeaseExpired,
         occ_dsl::OccurrenceLifecycleEffect::LeaseRenewed => OccurrenceLifecycleEffect::LeaseRenewed,
+        occ_dsl::OccurrenceLifecycleEffect::ResidentSessionResolved {
+            session_id,
+            observe_only,
+        } => OccurrenceLifecycleEffect::ResidentSessionResolved {
+            session_id: optional_session_id_from_dsl(session_id)?
+                .ok_or(OccurrenceLifecycleError::MissingResidentSession)?,
+            observe_only: *observe_only,
+        },
+        occ_dsl::OccurrenceLifecycleEffect::DeferredRedriveClassified { allowed } => {
+            OccurrenceLifecycleEffect::DeferredRedriveClassified { allowed: *allowed }
+        }
         occ_dsl::OccurrenceLifecycleEffect::LateCompletionResolutionRecorded { resolution } => {
             OccurrenceLifecycleEffect::LateCompletionResolutionRecorded {
                 resolution: late_completion_resolution_class_from_dsl(*resolution),
@@ -4684,6 +4871,84 @@ mod tests {
             .into_occurrence()
     }
 
+    #[test]
+    fn deferred_redrive_requires_a_live_dispatch_claim_and_an_open_window() {
+        use crate::ExistingDelivery::{Admitted, UnprovenLate};
+
+        let pending = sample_occurrence();
+        let due = pending.due_at_utc;
+        let deadline = pending
+            .misfire_policy
+            .misfire_deadline_utc(due)
+            .expect("deadline");
+        let token = Uuid::now_v7();
+        let claimed = pending
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "owner".into(),
+                at_utc: due,
+                lease_expires_at_utc: deadline,
+                claim_token: token,
+                admission_evidence: AdmissionEvidence::None,
+            })
+            .expect("claim until the deadline")
+            .into_occurrence();
+        assert!(matches!(
+            claimed.allows_deferred_redrive(token, None, due),
+            Err(OccurrenceLifecycleError::NotDispatching)
+        ));
+        let dispatching = claimed
+            .apply(OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: Some("deferred".into()),
+                at_utc: due,
+            })
+            .expect("start dispatch")
+            .into_occurrence();
+        assert!(
+            !dispatching
+                .allows_deferred_redrive(token, None, deadline)
+                .expect("an unrenewed lease expires at this instant")
+        );
+        let renewed = dispatching
+            .apply(OccurrenceLifecycleInput::RenewLease {
+                claim_token: token,
+                lease_expires_at_utc: deadline + Duration::seconds(60),
+                at_utc: due,
+            })
+            .expect("renew")
+            .into_occurrence();
+        let past = deadline + Duration::milliseconds(1);
+        for mode in [None, Some(Admitted)] {
+            assert!(
+                renewed
+                    .allows_deferred_redrive(token, mode, deadline)
+                    .expect("at deadline")
+            );
+            assert!(
+                !renewed
+                    .allows_deferred_redrive(token, mode, past)
+                    .expect("past deadline")
+            );
+        }
+        assert!(
+            !renewed
+                .allows_deferred_redrive(token, Some(UnprovenLate), due)
+                .expect("a late lookup never repeats")
+        );
+        assert!(
+            !renewed
+                .allows_deferred_redrive(Uuid::now_v7(), None, due)
+                .expect("another token")
+        );
+        let awaiting = renewed
+            .apply(OccurrenceLifecycleInput::AwaitCompletion { at_utc: deadline })
+            .expect("await")
+            .into_occurrence();
+        assert!(matches!(
+            awaiting.allows_deferred_redrive(token, None, deadline),
+            Err(OccurrenceLifecycleError::NotDispatching)
+        ));
+    }
+
     /// Lease renewal is machine authority (2026-07 P0): only the current
     /// claim-token holder may extend its own in-flight lease, the extension
     /// is monotonic, and everything else is a typed NotLeaseHolding refusal.
@@ -4926,7 +5191,8 @@ mod tests {
         let mut authority =
             occ_dsl::OccurrenceLifecycleMachineAuthority::recover_from_state(dsl_state)
                 .expect("test occurrence state should recover");
-        let dsl_input = convert_occurrence_input(&input).expect("test input should convert");
+        let dsl_input = convert_occurrence_input(&input, &occurrence.target_snapshot)
+            .expect("test input should convert");
         let error = occ_dsl::OccurrenceLifecycleMachineMutator::apply(&mut authority, dsl_input)
             .expect_err("test input should be rejected by generated authority");
         classify_occurrence_transition_failure(&mut authority, &error)
@@ -6965,9 +7231,7 @@ mod tests {
         ))
     }
 
-    /// A planned occurrence of a schedule with `target`, claimed and
-    /// dispatching.
-    fn dispatching_occurrence(target: TargetBinding) -> Occurrence {
+    fn pending_with_target(target: TargetBinding) -> Occurrence {
         let schedule = Schedule::new(CreateScheduleRequest {
             name: Some("dispatching".into()),
             description: None,
@@ -6985,6 +7249,12 @@ mod tests {
         .expect("schedule");
         Occurrence::planned_from_schedule(&schedule, crate::OccurrenceOrdinal(0), Utc::now())
             .expect("plan")
+    }
+
+    /// A planned occurrence of a schedule with `target`, claimed and
+    /// dispatching.
+    fn dispatching_occurrence(target: TargetBinding) -> Occurrence {
+        pending_with_target(target)
             .apply(OccurrenceLifecycleInput::Claim {
                 owner_id: "owner".into(),
                 at_utc: Utc::now(),
@@ -7002,6 +7272,108 @@ mod tests {
             .into_occurrence()
     }
 
+    #[test]
+    fn resident_session_binding_survives_recovery_and_rejects_uncertain_legacy_dispatch() {
+        let target = TargetBinding::identity(crate::IdentityTargetBinding::resumable(
+            "domain:resident",
+            ScheduledSessionAction::Prompt {
+                prompt: ContentInput::from("check in"),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        ));
+        let dispatch = dispatching_occurrence(target);
+        let token = dispatch.claim_token().expect("dispatch token");
+        let now = dispatch.dispatched_at_utc.expect("dispatch time");
+        let expiry = dispatch.lease_expires_at_utc.expect("lease");
+        let a = SessionId::new();
+        let b = SessionId::new();
+        for (claim, existing, at) in [
+            (Uuid::now_v7(), false, now),
+            (token, true, now),
+            (token, false, expiry),
+        ] {
+            assert!(
+                dispatch
+                    .clone()
+                    .resolve_resident_session(claim, Some(&a), existing, at)
+                    .is_err()
+            );
+        }
+        let bound = dispatch
+            .clone()
+            .resolve_resident_session(token, Some(&a), false, now)
+            .expect("ordinary first delivery")
+            .into_occurrence();
+        let stored = serde_json::to_value(&bound).expect("serialize binding");
+        let restored: Occurrence = serde_json::from_value(stored).expect("restore binding");
+        for (projection, observe_only) in [(Some(&a), false), (Some(&b), true), (None, true)] {
+            let resolved = restored
+                .clone()
+                .resolve_resident_session(token, projection, false, now)
+                .expect("recover original session");
+            assert_eq!(
+                resolved.effects(),
+                &[OccurrenceLifecycleEffect::ResidentSessionResolved {
+                    session_id: a.clone(),
+                    observe_only,
+                }]
+            );
+        }
+
+        let mut legacy = serde_json::to_value(dispatch).expect("serialize dispatch");
+        legacy["machine_state"]
+            .as_object_mut()
+            .expect("stored state")
+            .remove("resident_binding_open");
+        let legacy: Occurrence = serde_json::from_value(legacy).expect("legacy remains readable");
+        assert!(
+            legacy
+                .clone()
+                .resolve_resident_session(token, Some(&b), false, now)
+                .is_err()
+        );
+        let pending = legacy
+            .apply(OccurrenceLifecycleInput::LeaseExpired { at_utc: now })
+            .expect("expire legacy dispatch")
+            .into_occurrence();
+        for (evidence, at) in [
+            (AdmissionEvidence::Started, now),
+            (AdmissionEvidence::Started, expiry + Duration::minutes(1)),
+            (AdmissionEvidence::Accepted, now),
+        ] {
+            let claim = Uuid::now_v7();
+            let retry = pending
+                .clone()
+                .claim_standing_for(
+                    "replacement".into(),
+                    at,
+                    at + Duration::seconds(30),
+                    claim,
+                    evidence,
+                    None,
+                )
+                .expect("reclaim legacy dispatch")
+                .into_occurrence()
+                .apply(OccurrenceLifecycleInput::DispatchStarted {
+                    correlation_id: Some("corr-1".into()),
+                    at_utc: at,
+                })
+                .expect("legacy retry")
+                .into_occurrence();
+            for existing in [false, true] {
+                assert!(
+                    retry
+                        .clone()
+                        .resolve_resident_session(claim, Some(&b), existing, at)
+                        .is_err()
+                );
+            }
+        }
+    }
+
     /// `target` with its materialize-on-demand binding set to `session_id`,
     /// whatever it was bound to before.
     fn bound_to(target: &TargetBinding, session_id: &meerkat_core::SessionId) -> TargetBinding {
@@ -7014,6 +7386,51 @@ mod tests {
             *bound_session_id = Some(session_id.clone());
         }
         target
+    }
+
+    #[test]
+    fn a_materialized_session_survives_pending_and_claimed_target_sync() {
+        let target = materializing_target();
+        let session = meerkat_core::SessionId::new();
+        let bound = bound_to(&target, &session);
+        let pending = pending_with_target(target.clone());
+        let claimed = pending
+            .clone()
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "owner".into(),
+                at_utc: Utc::now(),
+                lease_expires_at_utc: Utc::now() + Duration::seconds(30),
+                claim_token: Uuid::now_v7(),
+                admission_evidence: AdmissionEvidence::None,
+            })
+            .expect("claim")
+            .into_occurrence();
+        for row in [pending, claimed] {
+            let sync =
+                |target_snapshot| OccurrenceLifecycleInput::SyncTargetSnapshot { target_snapshot };
+            let recorded = row
+                .apply(sync(bound.clone()))
+                .expect("first binding")
+                .into_occurrence();
+            assert_eq!(
+                recorded
+                    .clone()
+                    .apply(sync(bound.clone()))
+                    .expect("exact replay")
+                    .into_occurrence(),
+                recorded
+            );
+            assert!(
+                recorded.clone().apply(sync(target.clone())).is_err(),
+                "cannot clear"
+            );
+            assert!(
+                recorded
+                    .apply(sync(bound_to(&target, &meerkat_core::SessionId::new())))
+                    .is_err(),
+                "cannot retarget"
+            );
+        }
     }
 
     /// Generated occurrence authority lets a dispatching occurrence record the
@@ -7400,6 +7817,27 @@ mod tests {
                 )
                 .is_err()
             );
+
+            let swept = live
+                .clone()
+                .apply(OccurrenceLifecycleInput::Supersede {
+                    superseded_by_revision: ScheduleRevision(2),
+                    at_utc: past,
+                })
+                .expect("sweep overtakes target reply")
+                .into_occurrence();
+            let late = swept
+                .clone()
+                .apply(OccurrenceLifecycleInput::ResolveUnprovenLateNotAdmitted {
+                    admission_evidence: AdmissionEvidence::Started,
+                    detail: None,
+                    at_utc: past,
+                })
+                .expect("no admission after sweep must retain supersession");
+            assert!(late.effects.is_empty());
+            assert_eq!(late.into_occurrence(), swept);
+            assert!(resolve(&swept, past, AdmissionEvidence::Accepted).is_err());
+            assert!(resolve(&swept, due, AdmissionEvidence::Started).is_err());
         }
     }
 

@@ -199,6 +199,66 @@ impl std::fmt::Display for DurableDecisionNotice {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum DurableDecisionObservation {
+    #[default]
+    #[serde(rename = "Unavailable")]
+    Unavailable,
+    #[serde(rename = "Committed")]
+    Committed,
+    #[serde(rename = "Absent")]
+    Absent,
+    #[serde(rename = "Refused")]
+    Refused,
+}
+impl DurableDecisionObservation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "Unavailable",
+            Self::Committed => "Committed",
+            Self::Absent => "Absent",
+            Self::Refused => "Refused",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for DurableDecisionObservation {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unavailable" => Ok(Self::Unavailable),
+            "Committed" => Ok(Self::Committed),
+            "Absent" => Ok(Self::Absent),
+            "Refused" => Ok(Self::Refused),
+            other => Err(format!(
+                "invalid DurableDecisionObservation value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for DurableDecisionObservation {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for DurableDecisionObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum DurableDecisionRefusal {
     #[default]
     #[serde(rename = "InvalidWindow")]
@@ -524,6 +584,8 @@ pub mod inputs {
         pub now_ms: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PlanExecutor {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct AuthorizeExecution {
         pub operation_id: String,
         pub request_digest: DecisionDigest,
@@ -531,17 +593,10 @@ pub mod inputs {
         pub now_ms: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct ReleaseExecution {
-        pub now_ms: u64,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct RecordExecuted {
+    pub struct ObserveExecution {
+        pub observation: DurableDecisionObservation,
         pub operation_id: String,
         pub request_digest: DecisionDigest,
-        pub now_ms: u64,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct CloseRefused {
         pub now_ms: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -566,10 +621,9 @@ pub enum Input {
     Review(inputs::Review),
     Withdraw(inputs::Withdraw),
     Expire(inputs::Expire),
+    PlanExecutor(inputs::PlanExecutor),
     AuthorizeExecution(inputs::AuthorizeExecution),
-    ReleaseExecution(inputs::ReleaseExecution),
-    RecordExecuted(inputs::RecordExecuted),
-    CloseRefused(inputs::CloseRefused),
+    ObserveExecution(inputs::ObserveExecution),
     SettleNotice(inputs::SettleNotice),
     OweCleanup(inputs::OweCleanup),
     SettleCleanup(inputs::SettleCleanup),
@@ -584,10 +638,9 @@ impl Input {
             Self::Review(_) => InputKind::Review,
             Self::Withdraw(_) => InputKind::Withdraw,
             Self::Expire(_) => InputKind::Expire,
+            Self::PlanExecutor(_) => InputKind::PlanExecutor,
             Self::AuthorizeExecution(_) => InputKind::AuthorizeExecution,
-            Self::ReleaseExecution(_) => InputKind::ReleaseExecution,
-            Self::RecordExecuted(_) => InputKind::RecordExecuted,
-            Self::CloseRefused(_) => InputKind::CloseRefused,
+            Self::ObserveExecution(_) => InputKind::ObserveExecution,
             Self::SettleNotice(_) => InputKind::SettleNotice,
             Self::OweCleanup(_) => InputKind::OweCleanup,
             Self::SettleCleanup(_) => InputKind::SettleCleanup,
@@ -603,10 +656,9 @@ pub enum InputKind {
     Review,
     Withdraw,
     Expire,
+    PlanExecutor,
     AuthorizeExecution,
-    ReleaseExecution,
-    RecordExecuted,
-    CloseRefused,
+    ObserveExecution,
     SettleNotice,
     OweCleanup,
     SettleCleanup,
@@ -665,6 +717,26 @@ pub mod effects {
         pub deadline_at_ms: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct InspectReceipt {
+        pub decision_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SeekAuthorization {
+        pub decision_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliverNotice {
+        pub decision_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ExecutorIdle {
+        pub decision_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReceiptPending {
+        pub decision_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ExecutionReleased {
         pub decision_id: String,
     }
@@ -720,6 +792,11 @@ pub enum Effect {
     Expired(effects::Expired),
     Withdrawn(effects::Withdrawn),
     ExecutionAuthorized(effects::ExecutionAuthorized),
+    InspectReceipt(effects::InspectReceipt),
+    SeekAuthorization(effects::SeekAuthorization),
+    DeliverNotice(effects::DeliverNotice),
+    ExecutorIdle(effects::ExecutorIdle),
+    ReceiptPending(effects::ReceiptPending),
     ExecutionReleased(effects::ExecutionReleased),
     Executed(effects::Executed),
     ExecutionReplayed(effects::ExecutionReplayed),
@@ -741,6 +818,11 @@ pub enum EffectKind {
     Expired,
     Withdrawn,
     ExecutionAuthorized,
+    InspectReceipt,
+    SeekAuthorization,
+    DeliverNotice,
+    ExecutorIdle,
+    ReceiptPending,
     ExecutionReleased,
     Executed,
     ExecutionReplayed,
@@ -838,6 +920,19 @@ pub enum TransitionId {
     ExpireSettledWithdrawn,
     ExpireSettledExecuted,
     ExpireSettledExecutionRefused,
+    PlanInspectReceipt,
+    PlanSeekAuthorization,
+    PlanDeliverNoticeRejected,
+    PlanDeliverNoticeExpired,
+    PlanDeliverNoticeWithdrawn,
+    PlanDeliverNoticeExecuted,
+    PlanDeliverNoticeExecutionRefused,
+    PlanIdleOpen,
+    PlanIdleRejected,
+    PlanIdleExpired,
+    PlanIdleWithdrawn,
+    PlanIdleExecuted,
+    PlanIdleExecutionRefused,
     AuthorizeExecution,
     AuthorizeExecutionAtDeadline,
     AuthorizeExecutionRefusedSettlementOwed,
@@ -848,6 +943,15 @@ pub enum TransitionId {
     AuthorizeExecutionRefusedNotApprovedWithdrawn,
     AuthorizeExecutionRefusedNotApprovedExecuted,
     AuthorizeExecutionRefusedNotApprovedExecutionRefused,
+    AwaitExecutionReceipt,
+    ObservationRefusedNotAuthorized,
+    ObservationRefusedNotApprovedOpen,
+    ObservationRefusedNotApprovedRejected,
+    ObservationRefusedNotApprovedExpired,
+    ObservationRefusedNotApprovedWithdrawn,
+    ObservationRefusedNotApprovedExecuted,
+    ObservationRefusedNotApprovedExecutionRefused,
+    ExecutionObservationMismatch,
     ReleaseExecution,
     ReleaseExecutionAtDeadline,
     ReleaseExecutionRefusedNotAuthorized,

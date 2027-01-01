@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for DurableDecisionMachine.
 
-CONSTANTS BooleanValues, DecisionDigestValues, DecisionPartyValues, DurableDecisionCleanupValues, DurableDecisionNoticeValues, DurableDecisionRefusalValues, DurableDecisionReviewVerdictValues, DurableDecisionStageValues, NatValues, StringValues, InputSamples_Decide_carried_audience, InputSamples_Decide_carried_digest, InputSamples_Decide_carried_complete, InputSamples_Decide_carried_link_served_digest
+CONSTANTS BooleanValues, DecisionDigestValues, DecisionPartyValues, DurableDecisionCleanupValues, DurableDecisionNoticeValues, DurableDecisionObservationValues, DurableDecisionRefusalValues, DurableDecisionReviewVerdictValues, DurableDecisionStageValues, NatValues, StringValues, InputSamples_Decide_carried_audience, InputSamples_Decide_carried_digest, InputSamples_Decide_carried_complete, InputSamples_Decide_carried_link_served_digest
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -964,12 +964,117 @@ ExpireSettledExecutionRefused(now_ms) ==
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
+PlanInspectReceipt ==
+    /\ phase = "Approved"
+    /\ permit_issued
+    /\ phase' = "Approved"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanSeekAuthorization ==
+    /\ phase = "Approved"
+    /\ ~(permit_issued)
+    /\ phase' = "Approved"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanDeliverNoticeRejected ==
+    /\ phase = "Rejected"
+    /\ (notice = "Owed")
+    /\ phase' = "Rejected"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanDeliverNoticeExpired ==
+    /\ phase = "Expired"
+    /\ (notice = "Owed")
+    /\ phase' = "Expired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanDeliverNoticeWithdrawn ==
+    /\ phase = "Withdrawn"
+    /\ (notice = "Owed")
+    /\ phase' = "Withdrawn"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanDeliverNoticeExecuted ==
+    /\ phase = "Executed"
+    /\ (notice = "Owed")
+    /\ phase' = "Executed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanDeliverNoticeExecutionRefused ==
+    /\ phase = "ExecutionRefused"
+    /\ (notice = "Owed")
+    /\ phase' = "ExecutionRefused"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanIdleOpen ==
+    /\ phase = "Open"
+    /\ (notice # "Owed")
+    /\ phase' = "Open"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanIdleRejected ==
+    /\ phase = "Rejected"
+    /\ (notice # "Owed")
+    /\ phase' = "Rejected"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanIdleExpired ==
+    /\ phase = "Expired"
+    /\ (notice # "Owed")
+    /\ phase' = "Expired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanIdleWithdrawn ==
+    /\ phase = "Withdrawn"
+    /\ (notice # "Owed")
+    /\ phase' = "Withdrawn"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanIdleExecuted ==
+    /\ phase = "Executed"
+    /\ (notice # "Owed")
+    /\ phase' = "Executed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+PlanIdleExecutionRefused ==
+    /\ phase = "ExecutionRefused"
+    /\ (notice # "Owed")
+    /\ phase' = "ExecutionRefused"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
 AuthorizeExecution(arg_operation_id, arg_request_digest, approver_current, now_ms) ==
     /\ phase = "Approved"
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ (now_ms < deadline_at_ms)
     /\ approver_current
+    /\ ~(permit_issued)
     /\ phase' = "Approved"
     /\ model_step_count' = model_step_count + 1
     /\ permit_issued' = TRUE
@@ -993,7 +1098,7 @@ AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, ap
     /\ phase = "Approved"
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
-    /\ (deadline_at_ms <= now_ms)
+    /\ (IF (deadline_at_ms <= now_ms) THEN TRUE ELSE approver_current)
     /\ permit_issued
     /\ phase' = "Approved"
     /\ model_step_count' = model_step_count + 1
@@ -1050,8 +1155,90 @@ AuthorizeExecutionRefusedNotApprovedExecutionRefused(arg_operation_id, arg_reque
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecution(now_ms) ==
+AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Unavailable")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
+    /\ permit_issued
+    /\ phase' = "Approved"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Approved"
+    /\ (observation = "Unavailable")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
+    /\ ~(permit_issued)
+    /\ phase' = "Approved"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Open"
+    /\ (observation = "Unavailable")
+    /\ phase' = "Open"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Rejected"
+    /\ (observation = "Unavailable")
+    /\ phase' = "Rejected"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Expired"
+    /\ (observation = "Unavailable")
+    /\ phase' = "Expired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Withdrawn"
+    /\ (observation = "Unavailable")
+    /\ phase' = "Withdrawn"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Executed"
+    /\ (observation = "Unavailable")
+    /\ phase' = "Executed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ObservationRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "ExecutionRefused"
+    /\ (observation = "Unavailable")
+    /\ phase' = "ExecutionRefused"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Approved"
+    /\ (observation # "Committed")
+    /\ (IF (arg_operation_id # operation_id) THEN TRUE ELSE (arg_request_digest # request_digest))
+    /\ phase' = "Approved"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_df362eaf0f1a4237
+
+
+ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms) ==
+    /\ phase = "Approved"
+    /\ (observation = "Absent")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ permit_issued
     /\ (now_ms < deadline_at_ms)
     /\ phase' = "Approved"
@@ -1060,8 +1247,11 @@ ReleaseExecution(now_ms) ==
     /\ UnchangedFrame_4c322f039d2e7df2
 
 
-ReleaseExecutionAtDeadline(now_ms) ==
+ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Absent")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ permit_issued
     /\ (deadline_at_ms <= now_ms)
     /\ phase' = "Expired"
@@ -1072,58 +1262,68 @@ ReleaseExecutionAtDeadline(now_ms) ==
     /\ UnchangedFrame_195f3a37fb6ce96d
 
 
-ReleaseExecutionRefusedNotAuthorized(now_ms) ==
+ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Absent")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ ~(permit_issued)
     /\ phase' = "Approved"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecutionRefusedNotApprovedOpen(now_ms) ==
+ReleaseExecutionRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Open"
+    /\ (observation = "Absent")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecutionRefusedNotApprovedRejected(now_ms) ==
+ReleaseExecutionRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Rejected"
+    /\ (observation = "Absent")
     /\ phase' = "Rejected"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecutionRefusedNotApprovedExpired(now_ms) ==
+ReleaseExecutionRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Expired"
+    /\ (observation = "Absent")
     /\ phase' = "Expired"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecutionRefusedNotApprovedWithdrawn(now_ms) ==
+ReleaseExecutionRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Withdrawn"
+    /\ (observation = "Absent")
     /\ phase' = "Withdrawn"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecutionRefusedNotApprovedExecuted(now_ms) ==
+ReleaseExecutionRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Executed"
+    /\ (observation = "Absent")
     /\ phase' = "Executed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-ReleaseExecutionRefusedNotApprovedExecutionRefused(now_ms) ==
+ReleaseExecutionRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "ExecutionRefused"
+    /\ (observation = "Absent")
     /\ phase' = "ExecutionRefused"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecuted(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Committed")
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ permit_issued
@@ -1136,8 +1336,9 @@ RecordExecuted(arg_operation_id, arg_request_digest, now_ms) ==
     /\ UnchangedFrame_3ecaadefe98f99d9
 
 
-RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Committed")
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ ~(permit_issued)
@@ -1146,16 +1347,18 @@ RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest, now_ms)
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Committed")
     /\ (IF (arg_operation_id # operation_id) THEN TRUE ELSE (arg_request_digest # request_digest))
     /\ phase' = "Approved"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedReplayed(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Executed"
+    /\ (observation = "Committed")
     /\ (arg_operation_id = operation_id)
     /\ (arg_request_digest = request_digest)
     /\ phase' = "Executed"
@@ -1163,51 +1366,60 @@ RecordExecutedReplayed(arg_operation_id, arg_request_digest, now_ms) ==
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Executed"
+    /\ (observation = "Committed")
     /\ (IF (arg_operation_id # operation_id) THEN TRUE ELSE (arg_request_digest # request_digest))
     /\ phase' = "Executed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedRefusedNotApprovedOpen(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Open"
+    /\ (observation = "Committed")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedRefusedNotApprovedRejected(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Rejected"
+    /\ (observation = "Committed")
     /\ phase' = "Rejected"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedRefusedNotApprovedExpired(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Expired"
+    /\ (observation = "Committed")
     /\ phase' = "Expired"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Withdrawn"
+    /\ (observation = "Committed")
     /\ phase' = "Withdrawn"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-RecordExecutedRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, now_ms) ==
+RecordExecutedRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "ExecutionRefused"
+    /\ (observation = "Committed")
     /\ phase' = "ExecutionRefused"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-CloseRefused(now_ms) ==
+CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Refused")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ (now_ms < deadline_at_ms)
     /\ phase' = "ExecutionRefused"
     /\ model_step_count' = model_step_count + 1
@@ -1217,8 +1429,11 @@ CloseRefused(now_ms) ==
     /\ UnchangedFrame_195f3a37fb6ce96d
 
 
-CloseRefusedWithPermit(now_ms) ==
+CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Refused")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ (deadline_at_ms <= now_ms)
     /\ permit_issued
     /\ phase' = "ExecutionRefused"
@@ -1229,8 +1444,11 @@ CloseRefusedWithPermit(now_ms) ==
     /\ UnchangedFrame_195f3a37fb6ce96d
 
 
-CloseRefusedAtDeadline(now_ms) ==
+CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Approved"
+    /\ (observation = "Refused")
+    /\ (arg_operation_id = operation_id)
+    /\ (arg_request_digest = request_digest)
     /\ (deadline_at_ms <= now_ms)
     /\ ~(permit_issued)
     /\ phase' = "Expired"
@@ -1240,43 +1458,49 @@ CloseRefusedAtDeadline(now_ms) ==
     /\ UnchangedFrame_fd5fb5d8c7f308a6
 
 
-CloseRefusedNotApprovedOpen(now_ms) ==
+CloseRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Open"
+    /\ (observation = "Refused")
     /\ phase' = "Open"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-CloseRefusedNotApprovedRejected(now_ms) ==
+CloseRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Rejected"
+    /\ (observation = "Refused")
     /\ phase' = "Rejected"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-CloseRefusedNotApprovedExpired(now_ms) ==
+CloseRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Expired"
+    /\ (observation = "Refused")
     /\ phase' = "Expired"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-CloseRefusedNotApprovedWithdrawn(now_ms) ==
+CloseRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Withdrawn"
+    /\ (observation = "Refused")
     /\ phase' = "Withdrawn"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-CloseRefusedNotApprovedExecuted(now_ms) ==
+CloseRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "Executed"
+    /\ (observation = "Refused")
     /\ phase' = "Executed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
 
 
-CloseRefusedNotApprovedExecutionRefused(now_ms) ==
+CloseRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms) ==
     /\ phase = "ExecutionRefused"
+    /\ (observation = "Refused")
     /\ phase' = "ExecutionRefused"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_df362eaf0f1a4237
@@ -1803,6 +2027,19 @@ Next ==
     \/ (phase = "Withdrawn") /\ \E now_ms \in 0..2 : ExpireSettledWithdrawn(now_ms)
     \/ (phase = "Executed") /\ \E now_ms \in 0..2 : ExpireSettledExecuted(now_ms)
     \/ (phase = "ExecutionRefused") /\ \E now_ms \in 0..2 : ExpireSettledExecutionRefused(now_ms)
+    \/ PlanInspectReceipt
+    \/ PlanSeekAuthorization
+    \/ PlanDeliverNoticeRejected
+    \/ PlanDeliverNoticeExpired
+    \/ PlanDeliverNoticeWithdrawn
+    \/ PlanDeliverNoticeExecuted
+    \/ PlanDeliverNoticeExecutionRefused
+    \/ PlanIdleOpen
+    \/ PlanIdleRejected
+    \/ PlanIdleExpired
+    \/ PlanIdleWithdrawn
+    \/ PlanIdleExecuted
+    \/ PlanIdleExecutionRefused
     \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : AuthorizeExecution(arg_operation_id, arg_request_digest, TRUE, now_ms)
     \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : AuthorizeExecutionAtDeadline(arg_operation_id, arg_request_digest, approver_current, now_ms)
     \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : AuthorizeExecutionRefusedSettlementOwed(arg_operation_id, arg_request_digest, approver_current, now_ms)
@@ -1813,34 +2050,43 @@ Next ==
     \/ (phase = "Withdrawn") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : AuthorizeExecutionRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, approver_current, now_ms)
     \/ (phase = "Executed") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : AuthorizeExecutionRefusedNotApprovedExecuted(arg_operation_id, arg_request_digest, approver_current, now_ms)
     \/ (phase = "ExecutionRefused") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E approver_current \in BOOLEAN : \E now_ms \in 0..2 : AuthorizeExecutionRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, approver_current, now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : ReleaseExecution(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : ReleaseExecutionAtDeadline(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotAuthorized(now_ms)
-    \/ (phase = "Open") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedOpen(now_ms)
-    \/ (phase = "Rejected") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedRejected(now_ms)
-    \/ (phase = "Expired") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedExpired(now_ms)
-    \/ (phase = "Withdrawn") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedWithdrawn(now_ms)
-    \/ (phase = "Executed") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedExecuted(now_ms)
-    \/ (phase = "ExecutionRefused") /\ \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedExecutionRefused(now_ms)
-    \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecuted(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotAuthorized(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Approved") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedBinding(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Executed") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedReplayed(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Executed") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedReplayRefusedBinding(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Open") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedOpen(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Rejected") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedRejected(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Expired") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedExpired(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Withdrawn") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedWithdrawn(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "ExecutionRefused") /\ \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedExecutionRefused(arg_operation_id, arg_request_digest, now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : CloseRefused(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : CloseRefusedWithPermit(now_ms)
-    \/ (phase = "Approved") /\ \E now_ms \in 0..2 : CloseRefusedAtDeadline(now_ms)
-    \/ (phase = "Open") /\ \E now_ms \in 0..2 : CloseRefusedNotApprovedOpen(now_ms)
-    \/ (phase = "Rejected") /\ \E now_ms \in 0..2 : CloseRefusedNotApprovedRejected(now_ms)
-    \/ (phase = "Expired") /\ \E now_ms \in 0..2 : CloseRefusedNotApprovedExpired(now_ms)
-    \/ (phase = "Withdrawn") /\ \E now_ms \in 0..2 : CloseRefusedNotApprovedWithdrawn(now_ms)
-    \/ (phase = "Executed") /\ \E now_ms \in 0..2 : CloseRefusedNotApprovedExecuted(now_ms)
-    \/ (phase = "ExecutionRefused") /\ \E now_ms \in 0..2 : CloseRefusedNotApprovedExecutionRefused(now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : AwaitExecutionReceipt(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ObservationRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ExecutionObservationMismatch(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecution(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : ReleaseExecutionRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotAuthorized(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedReplayed(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedReplayRefusedBinding(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : RecordExecutedRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefused(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedWithPermit(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Approved") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedAtDeadline(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Open") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedNotApprovedOpen(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Rejected") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedNotApprovedRejected(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Expired") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedNotApprovedExpired(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Withdrawn") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedNotApprovedWithdrawn(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "Executed") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedNotApprovedExecuted(observation, arg_operation_id, arg_request_digest, now_ms)
+    \/ (phase = "ExecutionRefused") /\ \E observation \in DurableDecisionObservationValues : \E arg_operation_id \in StringValues : \E arg_request_digest \in DecisionDigestValues : \E now_ms \in 0..2 : CloseRefusedNotApprovedExecutionRefused(observation, arg_operation_id, arg_request_digest, now_ms)
     \/ SettleNoticeDeliveredRejected(TRUE)
     \/ SettleNoticeDeliveredExpired(TRUE)
     \/ SettleNoticeDeliveredWithdrawn(TRUE)

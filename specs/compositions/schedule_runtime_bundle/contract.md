@@ -30,11 +30,10 @@ _Generated from the Rust composition catalog. Do not edit by hand._
 
 ## Coverage
 ### Code Anchors
-- `schedule_driver` (route `revision_supersede_enters_occurrence_authority`): `crates/meerkat-schedule/src/driver.rs` — mechanical scheduler driver precursor for runtime-target claim, revision supersede, handoff, lease expiry, delivery failure, and completion feedback
-- `runtime_delivery_precursor` (route `revision_supersede_enters_occurrence_authority`): `crates/meerkat-rpc/src/session_runtime.rs` — runtime-owned prompt/event delivery precursor that scheduling must hand off into for dispatch, completion, failure, and lease recovery
+- `schedule_revision_commit` (route `revision_supersede_enters_occurrence_authority`): `crates/meerkat-schedule/src/store.rs` — PendingSupersession carries the revision and store time from the schedule to the occurrence
+- `schedule_supersession_feedback` (route `occurrence_supersede_ack_returns_to_schedule`): `crates/meerkat-schedule/src/store.rs` — apply_supersession_feedback returns the occurrence acknowledgement to the schedule
 - `schedule_runtime_bundle_schema` (route `revision_supersede_enters_occurrence_authority`): `crates/meerkat-machine-schema/src/catalog/compositions.rs` — formal schedule runtime bundle composition
 
 ### Scenarios
-- `runtime-delivery-feedback` — DispatchToRuntime is realized by runtime-owned delivery and closed by typed completion feedback
-- `runtime-lease-expiry` — runtime owner fairness still allows lease expiry to return a stuck occurrence to claimable
-- `runtime-revision-supersede` — schedule revision supersede enters occurrence authority before runtime handoff so stale pending work is cancelled explicitly
+- `runtime-supersession-ack` — the occurrence returns its identity and superseding revision to the schedule
+- `runtime-revision-supersede` — the schedule sends a revision change to the occurrence for a runtime target

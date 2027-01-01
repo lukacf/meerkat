@@ -221,6 +221,23 @@ pub mod inputs {
     #[allow(unused_imports)]
     use super::*;
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CheckDeliveryAddress {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+        pub address_session: Option<String>,
+        pub current_session: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CheckDeliveryRecipientRoute {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+        pub recipient_id: String,
+        pub target_binding: String,
+        pub legacy_binding: Option<String>,
+        pub routed_binding: String,
+        pub current_binding: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct BindDeliveryRecipients {
         pub delivery_id: String,
         pub delivery_sequence: u64,
@@ -270,6 +287,8 @@ pub mod inputs {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Input {
+    CheckDeliveryAddress(inputs::CheckDeliveryAddress),
+    CheckDeliveryRecipientRoute(inputs::CheckDeliveryRecipientRoute),
     BindDeliveryRecipients(inputs::BindDeliveryRecipients),
     SettleDeliveryRecipient(inputs::SettleDeliveryRecipient),
     FinishDeliveryRecipients(inputs::FinishDeliveryRecipients),
@@ -283,6 +302,8 @@ pub enum Input {
 impl Input {
     pub fn kind(&self) -> InputKind {
         match self {
+            Self::CheckDeliveryAddress(_) => InputKind::CheckDeliveryAddress,
+            Self::CheckDeliveryRecipientRoute(_) => InputKind::CheckDeliveryRecipientRoute,
             Self::BindDeliveryRecipients(_) => InputKind::BindDeliveryRecipients,
             Self::SettleDeliveryRecipient(_) => InputKind::SettleDeliveryRecipient,
             Self::FinishDeliveryRecipients(_) => InputKind::FinishDeliveryRecipients,
@@ -297,6 +318,8 @@ impl Input {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InputKind {
+    CheckDeliveryAddress,
+    CheckDeliveryRecipientRoute,
     BindDeliveryRecipients,
     SettleDeliveryRecipient,
     FinishDeliveryRecipients,
@@ -311,6 +334,37 @@ pub enum InputKind {
 pub mod effects {
     #[allow(unused_imports)]
     use super::*;
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliveryAddressReady {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliveryAddressHeld {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliveryRecipientRouteAdmitted {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+        pub recipient_id: String,
+        pub target_binding: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliveryRecipientSessionUnknown {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+        pub recipient_id: String,
+        pub target_binding: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliveryRecipientRepointed {
+        pub delivery_id: String,
+        pub delivery_sequence: u64,
+        pub recipient_id: String,
+        pub target_binding: String,
+    }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct DeliveryRecipientsBound {
         pub delivery_id: String,
@@ -407,6 +461,11 @@ pub mod effects {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Effect {
+    DeliveryAddressReady(effects::DeliveryAddressReady),
+    DeliveryAddressHeld(effects::DeliveryAddressHeld),
+    DeliveryRecipientRouteAdmitted(effects::DeliveryRecipientRouteAdmitted),
+    DeliveryRecipientSessionUnknown(effects::DeliveryRecipientSessionUnknown),
+    DeliveryRecipientRepointed(effects::DeliveryRecipientRepointed),
     DeliveryRecipientsBound(effects::DeliveryRecipientsBound),
     DeliveryRecipientSettled(effects::DeliveryRecipientSettled),
     DeliveryRecipientsSettled(effects::DeliveryRecipientsSettled),
@@ -427,6 +486,11 @@ pub enum Effect {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
+    DeliveryAddressReady,
+    DeliveryAddressHeld,
+    DeliveryRecipientRouteAdmitted,
+    DeliveryRecipientSessionUnknown,
+    DeliveryRecipientRepointed,
     DeliveryRecipientsBound,
     DeliveryRecipientSettled,
     DeliveryRecipientsSettled,
@@ -467,6 +531,11 @@ pub enum TransitionId {
     ClassifyAcknowledgedAhead,
     ClassifyPending,
     ClassifyMixed,
+    PrepareDeliveryAddress,
+    HoldDeliveryAddress,
+    AdmitDeliveryRecipientRoute,
+    HoldLegacyDeliveryRecipient,
+    HoldRepointedDeliveryRecipient,
     BindNewDeliveryRecipients,
     ObserveBoundDeliveryRecipients,
     SettlePendingDeliveryRecipient,

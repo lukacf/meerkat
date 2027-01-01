@@ -3253,9 +3253,9 @@ enum SessionCommands {
     ResolveHeldTail {
         /// Session ID
         id: String,
-        /// Commit the repair (default: report only)
-        #[arg(long)]
-        apply: bool,
+        /// Commit only the plan shown in the preview (default: report only)
+        #[arg(long, value_name = "PLAN_TOKEN")]
+        apply: Option<String>,
         /// Open this runtime database directly instead of the realm's runtime
         /// store from the CLI scope (a SQLite realm's session database, a
         /// JSONL realm's `runtime.sqlite3`). Hosts that open one runtime
@@ -5036,7 +5036,10 @@ async fn cli_main() -> anyhow::Result<ExitCode> {
                 apply,
                 runtime_store,
                 json,
-            } => resolve_held_tail_session(&id, apply, runtime_store, json, &cli_scope).await,
+            } => {
+                resolve_held_tail_session(&id, apply.as_deref(), runtime_store, json, &cli_scope)
+                    .await
+            }
             SessionCommands::ExportAtif { id, output } => {
                 let destination = export_session_atif(&id, output, &cli_scope).await?;
                 println!("Wrote ATIF trajectory to {}", destination.display());
@@ -20263,7 +20266,7 @@ impl CliScheduleSessionHost {
             .service
             .load_committed_session_tolerating_tail(session_id)
             .await
-            .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?
+            .map_err(meerkat::surface::schedule_session_read_error)?
             .and_then(|session| {
                 session
                     .session_metadata()
@@ -22876,7 +22879,7 @@ async fn repair_wholeblob_session(
 /// opens the store, asks once, and reports. A refusal is never retried.
 async fn resolve_held_tail_session(
     id: &str,
-    apply: bool,
+    apply: Option<&str>,
     runtime_store: Option<PathBuf>,
     json: bool,
     scope: &RuntimeScope,
@@ -22931,7 +22934,7 @@ async fn resolve_held_tail_session(
                 "{}",
                 serde_json::to_string_pretty(&held_tail_resolution_json(
                     &session_id,
-                    apply,
+                    apply.is_some(),
                     &resolution
                 ))?
             );
@@ -23052,6 +23055,7 @@ fn held_tail_repair_json(repair: &meerkat_runtime::recovery::HeldTailRepair) -> 
     let facts = &repair.facts;
     let mut repair_json = serde_json::json!({
         "candidate_id": repair.candidate_id,
+        "plan_token": repair.plan_token,
         "run_id": repair.run_id.to_string(),
         "facts": {
             "run_rows": facts.run_rows,
@@ -23208,7 +23212,8 @@ fn print_held_tail_repair(repair: &meerkat_runtime::recovery::HeldTailRepair) {
     match repair.verdict {
         HeldTailRepairVerdict::WouldRepair => println!(
             "verdict: the runtime machine authorizes the repair; nothing was written. Run again \
-             with --apply to commit it."
+             with --apply {} to commit this plan.",
+            repair.plan_token
         ),
         HeldTailRepairVerdict::Refused => {
             println!("verdict: refused; nothing was written");

@@ -7342,6 +7342,126 @@ impl std::fmt::Display for OperatorNoticePhase {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum OperatorTailRoute {
+    #[default]
+    #[serde(rename = "OrdinaryProbe")]
+    OrdinaryProbe,
+    #[serde(rename = "Ambiguous")]
+    Ambiguous,
+    #[serde(rename = "InspectStranded")]
+    InspectStranded,
+}
+impl OperatorTailRoute {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OrdinaryProbe => "OrdinaryProbe",
+            Self::Ambiguous => "Ambiguous",
+            Self::InspectStranded => "InspectStranded",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for OperatorTailRoute {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "OrdinaryProbe" => Ok(Self::OrdinaryProbe),
+            "Ambiguous" => Ok(Self::Ambiguous),
+            "InspectStranded" => Ok(Self::InspectStranded),
+            other => Err(format!("invalid OperatorTailRoute value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for OperatorTailRoute {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for OperatorTailRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum OperatorTailRowAction {
+    #[default]
+    #[serde(rename = "Hold")]
+    Hold,
+    #[serde(rename = "Consume")]
+    Consume,
+    #[serde(rename = "Retain")]
+    Retain,
+    #[serde(rename = "InspectReceipts")]
+    InspectReceipts,
+    #[serde(rename = "Requeue")]
+    Requeue,
+    #[serde(rename = "Unbound")]
+    Unbound,
+}
+impl OperatorTailRowAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hold => "Hold",
+            Self::Consume => "Consume",
+            Self::Retain => "Retain",
+            Self::InspectReceipts => "InspectReceipts",
+            Self::Requeue => "Requeue",
+            Self::Unbound => "Unbound",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for OperatorTailRowAction {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Hold" => Ok(Self::Hold),
+            "Consume" => Ok(Self::Consume),
+            "Retain" => Ok(Self::Retain),
+            "InspectReceipts" => Ok(Self::InspectReceipts),
+            "Requeue" => Ok(Self::Requeue),
+            "Unbound" => Ok(Self::Unbound),
+            other => Err(format!("invalid OperatorTailRowAction value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for OperatorTailRowAction {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for OperatorTailRowAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum OutboundPeerRequestState {
     #[default]
     #[serde(rename = "Sent")]
@@ -20063,6 +20183,8 @@ pub mod inputs {
         pub last_committed_sequence: u64,
         pub prior_commit: DurableRecoveryPriorCommit,
         pub input_evidence: DurableRecoveryInputEvidence,
+        pub plan_token: String,
+        pub reviewed_plan_token: Option<String>,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveEmptyResumeRetirement {
@@ -20359,6 +20481,89 @@ pub mod inputs {
         pub input_origin: AdmissionInputOriginKind,
         pub has_correlation: bool,
         pub continuation_kind: AdmissionContinuationKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RouteOperatorTailRepair {
+        pub candidate_id: String,
+        pub candidate_run_id: RunId,
+        pub class: DurableTailRecoveryClass,
+        pub row_digests: std::collections::BTreeMap<String, String>,
+        pub row_phases: std::collections::BTreeMap<String, RecoveredInputObservedPhase>,
+        pub row_runs: std::collections::BTreeMap<String, RunId>,
+        pub content_ids: std::collections::BTreeSet<String>,
+        pub cursor_present: bool,
+        pub cursor_ids: std::collections::BTreeSet<String>,
+        pub ended_present: bool,
+        pub ended_ids: std::collections::BTreeSet<String>,
+        pub receipt_ids: std::collections::BTreeSet<String>,
+        pub actions: std::collections::BTreeMap<String, OperatorTailRowAction>,
+        pub revision: Option<u64>,
+        pub set_token: Option<String>,
+        pub probes: std::collections::BTreeMap<RunId, bool>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperatorTailRow {
+        pub candidate_id: String,
+        pub candidate_run_id: RunId,
+        pub input_id: String,
+        pub row_digest: String,
+        pub phase: RecoveredInputObservedPhase,
+        pub row_run: Option<RunId>,
+        pub stranded: bool,
+        pub cursor_present: bool,
+        pub cursor_bound: bool,
+        pub ended_present: bool,
+        pub ended_bound: bool,
+        pub receipt_bound: bool,
+        pub redeliverable: bool,
+        pub inspected_run: Option<RunId>,
+        pub receipts_empty: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AuthorizeArchiveTailRecovery {
+        pub session_id: SessionId,
+        pub candidate_id: String,
+        pub candidate_run_id: RunId,
+        pub class: DurableTailRecoveryClass,
+        pub observed_lifecycle: DurableRecoveryObservedLifecycle,
+        pub observed_current_run: DurableRecoveryObservedRun,
+        pub last_committed_sequence: u64,
+        pub prior_commit: DurableRecoveryPriorCommit,
+        pub input_evidence: DurableRecoveryInputEvidence,
+        pub lease_session: Option<SessionId>,
+        pub absence_revalidated: bool,
+        pub observed_state: Option<RuntimeLifecycleObservedState>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AuthorizeStrandedTailRepair {
+        pub session_id: SessionId,
+        pub candidate_id: String,
+        pub candidate_run_id: RunId,
+        pub class: DurableTailRecoveryClass,
+        pub observed_lifecycle: DurableRecoveryObservedLifecycle,
+        pub observed_current_run: DurableRecoveryObservedRun,
+        pub last_committed_sequence: u64,
+        pub prior_commit: DurableRecoveryPriorCommit,
+        pub row_digests: std::collections::BTreeMap<String, String>,
+        pub row_phases: std::collections::BTreeMap<String, RecoveredInputObservedPhase>,
+        pub row_runs: std::collections::BTreeMap<String, RunId>,
+        pub content_ids: std::collections::BTreeSet<String>,
+        pub cursor_present: bool,
+        pub cursor_ids: std::collections::BTreeSet<String>,
+        pub ended_present: bool,
+        pub ended_ids: std::collections::BTreeSet<String>,
+        pub receipt_ids: std::collections::BTreeSet<String>,
+        pub actions: std::collections::BTreeMap<String, OperatorTailRowAction>,
+        pub revision: Option<u64>,
+        pub set_token: Option<String>,
+        pub probes: std::collections::BTreeMap<RunId, bool>,
+        pub plan_token: String,
+        pub reviewed_plan_token: Option<String>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CheckToolGrantRun {
+        pub run_id: RunId,
+        pub dispatch: bool,
     }
 }
 
@@ -20847,6 +21052,11 @@ pub enum Input {
     ObserveBoundaryCancellation(inputs::ObserveBoundaryCancellation),
     PlanBoundaryCompletion(inputs::PlanBoundaryCompletion),
     ClassifyBuildReleaseIngress(inputs::ClassifyBuildReleaseIngress),
+    RouteOperatorTailRepair(inputs::RouteOperatorTailRepair),
+    ClassifyOperatorTailRow(inputs::ClassifyOperatorTailRow),
+    AuthorizeArchiveTailRecovery(inputs::AuthorizeArchiveTailRecovery),
+    AuthorizeStrandedTailRepair(inputs::AuthorizeStrandedTailRepair),
+    CheckToolGrantRun(inputs::CheckToolGrantRun),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21516,6 +21726,11 @@ impl Input {
             Self::ObserveBoundaryCancellation(_) => InputKind::ObserveBoundaryCancellation,
             Self::PlanBoundaryCompletion(_) => InputKind::PlanBoundaryCompletion,
             Self::ClassifyBuildReleaseIngress(_) => InputKind::ClassifyBuildReleaseIngress,
+            Self::RouteOperatorTailRepair(_) => InputKind::RouteOperatorTailRepair,
+            Self::ClassifyOperatorTailRow(_) => InputKind::ClassifyOperatorTailRow,
+            Self::AuthorizeArchiveTailRecovery(_) => InputKind::AuthorizeArchiveTailRecovery,
+            Self::AuthorizeStrandedTailRepair(_) => InputKind::AuthorizeStrandedTailRepair,
+            Self::CheckToolGrantRun(_) => InputKind::CheckToolGrantRun,
         }
     }
 }
@@ -21990,6 +22205,11 @@ pub enum InputKind {
     ObserveBoundaryCancellation,
     PlanBoundaryCompletion,
     ClassifyBuildReleaseIngress,
+    RouteOperatorTailRepair,
+    ClassifyOperatorTailRow,
+    AuthorizeArchiveTailRecovery,
+    AuthorizeStrandedTailRepair,
+    CheckToolGrantRun,
 }
 
 pub mod signals {
@@ -23884,6 +24104,35 @@ pub mod effects {
     pub struct BuildReleaseIngressClassified {
         pub existing_only: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperatorTailPreview {
+        pub candidate_id: String,
+        pub plan_token: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperatorTailRouted {
+        pub row_digests: std::collections::BTreeMap<String, String>,
+        pub actions: std::collections::BTreeMap<String, OperatorTailRowAction>,
+        pub revision: Option<u64>,
+        pub set_token: Option<String>,
+        pub input_evidence: DurableRecoveryInputEvidence,
+        pub candidate_id: String,
+        pub route: OperatorTailRoute,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SessionArchiveTailCommitAuthorized {
+        pub candidate_id: String,
+        pub disposition: DurableTailRecoveryDisposition,
+        pub boundary_sequence: u64,
+        pub reassert_state: RuntimeLifecycleObservedState,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperatorTailRowClassified {
+        pub candidate_id: String,
+        pub input_id: String,
+        pub row_digest: String,
+        pub action: OperatorTailRowAction,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24183,6 +24432,10 @@ pub enum Effect {
     TurnBoundaryCompletionPlanned(effects::TurnBoundaryCompletionPlanned),
     TurnExtractionEntered(effects::TurnExtractionEntered),
     BuildReleaseIngressClassified(effects::BuildReleaseIngressClassified),
+    OperatorTailPreview(effects::OperatorTailPreview),
+    OperatorTailRouted(effects::OperatorTailRouted),
+    SessionArchiveTailCommitAuthorized(effects::SessionArchiveTailCommitAuthorized),
+    OperatorTailRowClassified(effects::OperatorTailRowClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24469,6 +24722,10 @@ pub enum EffectKind {
     TurnBoundaryCompletionPlanned,
     TurnExtractionEntered,
     BuildReleaseIngressClassified,
+    OperatorTailPreview,
+    OperatorTailRouted,
+    SessionArchiveTailCommitAuthorized,
+    OperatorTailRowClassified,
 }
 
 pub mod command_capabilities {
@@ -28232,6 +28489,18 @@ pub enum TransitionId {
     PlanBoundaryCompletion,
     EnterExtractionCancelled,
     ClassifyBuildReleaseIngressIdle,
+    RouteOperatorTailRepairIdle,
+    ClassifyOperatorTailRowIdle,
+    AuthorizeStrandedTailRepairPreviewIdle,
+    AuthorizeOperatorDurableTailRepairPreviewIdle,
+    AuthorizeOperatorDurableTailRepairPreviewRetired,
+    AuthorizeStrandedTailRepairHoldIdle,
+    AuthorizeStrandedTailRepairRefuseIdle,
+    AuthorizeStrandedTailRepairIdle,
+    AuthorizeArchiveTailRecoveryRefuseIdle,
+    AuthorizeArchiveTailRecoveryHoldIdle,
+    AuthorizeArchiveTailRecoveryCommitIdle,
+    CheckToolGrantRun,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

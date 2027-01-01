@@ -5372,13 +5372,14 @@ impl<'a> MachineSessionArchiveProtocol<'a> {
         }
     }
 
-    async fn prepare_archive_lease(
+    async fn prepare_archive_scope(
         &self,
         id: &SessionId,
         deadline: meerkat_core::time_compat::Instant,
-    ) -> Result<Option<meerkat_runtime::MachineSessionArchiveLease>, SessionError> {
+    ) -> Result<meerkat_runtime::meerkat_machine::MachineSessionArchiveScope<'a>, SessionError>
+    {
         self.runtime_adapter
-            .prepare_session_archive_lease_before(id, deadline)
+            .prepare_session_archive_scope_before(id, deadline)
             .await
             .map_err(|error| archive_runtime_control_error(id, error))
     }
@@ -8089,7 +8090,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         conflict: SessionError,
         machine_archive: &MachineSessionArchiveProtocol<'_>,
-        archive_lease: Option<&meerkat_runtime::MachineSessionArchiveLease>,
+        scope: &meerkat_runtime::meerkat_machine::MachineSessionArchiveScope<'_>,
         deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), SessionError> {
         if self.runtime_store.session_persistence_profile()
@@ -8114,9 +8115,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             }
         }
         let mut outcome = self
-            .store_owned_durable_tail_recovery_outcome_for_archive(id)
+            .store_owned_durable_tail_recovery_outcome_for_archive(id, scope)
             .await?;
-        if let Some(lease) = archive_lease
+        if let Some(lease) = scope.lease()
             && matches!(
                 outcome.0,
                 meerkat_runtime::recovery::DurableTailRecoveryOutcome::Held
@@ -8126,7 +8127,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .await?
         {
             outcome = self
-                .store_owned_durable_tail_recovery_outcome_for_archive(id)
+                .store_owned_durable_tail_recovery_outcome_for_archive(id, scope)
                 .await?;
         }
         match outcome {
@@ -8401,6 +8402,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     async fn store_owned_durable_tail_recovery_outcome_for_archive(
         &self,
         id: &SessionId,
+        scope: &meerkat_runtime::meerkat_machine::MachineSessionArchiveScope<'_>,
     ) -> Result<
         (
             meerkat_runtime::recovery::DurableTailRecoveryOutcome,
@@ -8408,12 +8410,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         ),
         SessionError,
     > {
-        meerkat_runtime::recovery::recover_durable_tail_for_session_archive(
-            self.runtime_store.as_ref(),
-            id,
-        )
-        .await
-        .map_err(|error| Self::store_owned_durable_tail_recovery_error(id, error))
+        meerkat_runtime::recovery::recover_durable_tail_for_session_archive(scope, id)
+            .await
+            .map_err(|error| Self::store_owned_durable_tail_recovery_error(id, error))
     }
 
     fn store_owned_durable_tail_recovery_error(
@@ -20514,17 +20513,17 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // runtime authority appeared, drop the recovery gate and retry from the
         // top; never acquire runtime mutation while holding recovery.
         let (
-            mut archive_lease,
+            mut archive_scope,
             recovery_gate,
             recovery_guard,
             stored_only_publication_handle,
             use_stored_body,
         ) = loop {
-            let mut candidate_lease = machine_archive.prepare_archive_lease(id, deadline).await?;
+            let mut candidate_scope = machine_archive.prepare_archive_scope(id, deadline).await?;
             let pending_dispatch = machine_archive
-                .archive_lease_has_pending_terminal_dispatch(candidate_lease.as_ref());
+                .archive_lease_has_pending_terminal_dispatch(candidate_scope.lease());
             if pending_dispatch {
-                let lease = candidate_lease.take().ok_or_else(|| {
+                let lease = candidate_scope.take_lease().ok_or_else(|| {
                     SessionError::Agent(AgentError::InternalError(format!(
                         "pending archive publication for session {id} lost its exact runtime lease"
                     )))
@@ -20549,7 +20548,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     // lease first, wait under the caller's original absolute
                     // deadline, then rebuild all observations in canonical
                     // B -> M -> R order.
-                    drop(candidate_lease);
+                    drop(candidate_scope);
                     let guard = acquire_archive_recovery_gate_before(
                         id,
                         Arc::clone(&recovery_gate),
@@ -20560,7 +20559,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     continue;
                 }
             };
-            if candidate_lease.is_none()
+            if candidate_scope.lease().is_none()
                 && machine_archive
                     .runtime_archive_authority_present(id, &self.runtime_store)
                     .await?
@@ -20592,7 +20591,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         id,
                         conflict,
                         &machine_archive,
-                        candidate_lease.as_ref(),
+                        &candidate_scope,
                         deadline,
                     )
                     .await?;
@@ -20625,10 +20624,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 };
 
             if machine_archive
-                .archive_lease_has_pending_terminals(candidate_lease.as_ref())
+                .archive_lease_has_pending_terminals(candidate_scope.lease())
                 .await?
             {
-                let lease = candidate_lease.take().ok_or_else(|| {
+                let lease = candidate_scope.take_lease().ok_or_else(|| {
                     SessionError::Agent(AgentError::InternalError(format!(
                         "pending archive terminal for session {id} lost its exact runtime lease"
                     )))
@@ -20653,7 +20652,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 continue;
             }
             break (
-                candidate_lease,
+                candidate_scope,
                 recovery_gate,
                 recovery_guard,
                 stored_only_publication_handle,
@@ -20665,14 +20664,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // read below: the save of that base commits through it, also after
         // this archive let the gate go and took it again.
         let archive_save_view = self.save_view(id);
-        let archive_lease_owns_recovered_registration = archive_lease
-            .as_ref()
+        let archive_lease_owns_recovered_registration = archive_scope
+            .lease()
             .is_some_and(|lease| lease.owns_recovered_registration());
-        let archive_lease_originated_from_quiescent = archive_lease
-            .as_ref()
+        let archive_lease_originated_from_quiescent = archive_scope
+            .lease()
             .is_some_and(|lease| lease.originated_from_quiescent_archive());
-        let archive_lease_has_attached_publisher = archive_lease
-            .as_ref()
+        let archive_lease_has_attached_publisher = archive_scope
+            .lease()
             .is_some_and(|lease| lease.has_attached_publication_handle());
         // Once preparation has mechanically reconstructed a runtime, every
         // downstream error must still converge a quiescent terminal back out
@@ -20706,7 +20705,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                                 id,
                                 conflict,
                                 &machine_archive,
-                                archive_lease.as_ref(),
+                                &archive_scope,
                                 deadline,
                             )
                             .await?;
@@ -20726,7 +20725,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             let owed_handoffs = self
                 .committed_model_routing_handoffs_owed_at_archive(id, archived_snapshot.as_ref())
                 .await?;
-            if owed_handoffs.is_some() && archive_lease.is_none() {
+            if owed_handoffs.is_some() && archive_scope.lease().is_none() {
                 // Without a runtime lease there is no generated authority to
                 // decide terminality and no durable archive terminal to anchor
                 // it to. Refuse rather than invent a terminal; the request stays
@@ -20761,7 +20760,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             // Destroyed are both quiescent terminals; a recovered boundary
             // snapshot or any non-terminal durable lifecycle produces a lease and
             // therefore remains a retirement obligation.
-            let runtime_observation = match archive_lease.as_ref() {
+            let runtime_observation = match archive_scope.lease() {
                 Some(lease) => match lease.runtime_state().await {
                     RuntimeState::Retired | RuntimeState::Destroyed => {
                         SessionArchiveRuntimeObservation::QuiescentTerminal
@@ -20819,7 +20818,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 if (archive_lease_has_attached_publisher
                     || post_commit_hook.is_some()
                     || !owed_handoff_facts.is_empty())
-                    && archive_lease.is_some()
+                    && archive_scope.lease().is_some()
                 {
                     // Retirement may invoke an arbitrary actor publication
                     // callback through the process-owned runtime dispatch.
@@ -20830,7 +20829,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     let archived_handoffs = machine_archive
                         .retire_session(
                             id,
-                            archive_lease.take(),
+                            archive_scope.take_lease(),
                             stored_only_publication_handle.clone(),
                             post_commit_hook.clone(),
                             &owed_handoff_facts,
@@ -20893,7 +20892,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             // remains.
             let drive_runtime_retire = retire_runtime
                 || ((post_commit_hook.is_some() || !owed_handoff_facts.is_empty())
-                    && archive_lease.is_some());
+                    && archive_scope.lease().is_some());
             if drive_runtime_retire {
                 // The runtime process task must run without either M or R.
                 // M moves into retire_session and is released before its
@@ -20903,7 +20902,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 let retire_result = machine_archive
                     .retire_session(
                         id,
-                        archive_lease.take(),
+                        archive_scope.take_lease(),
                         stored_only_publication_handle.clone(),
                         post_commit_hook.clone(),
                         &owed_handoff_facts,
@@ -20994,7 +20993,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         };
 
         let cleanup_quiescent_registration = if archive_lease_owns_recovered_registration {
-            match archive_lease.as_ref() {
+            match archive_scope.lease() {
                 Some(lease) => matches!(
                     lease.runtime_state().await,
                     RuntimeState::Retired | RuntimeState::Destroyed
@@ -21005,7 +21004,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             false
         };
         let cleanup_result = if cleanup_quiescent_registration {
-            match archive_lease.take() {
+            match archive_scope.take_lease() {
                 Some(lease) => machine_archive.release_quiescent_archive_lease(lease).await,
                 None => Err(SessionError::Agent(AgentError::InternalError(format!(
                     "quiescent archive cleanup for session {id} lost its retained mutation lease"

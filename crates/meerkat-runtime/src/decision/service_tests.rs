@@ -30,7 +30,7 @@ use meerkat_store::SqliteDecisionStore;
 
 use super::dsl::{
     DecisionDigest, DurableDecisionEffect, DurableDecisionInput, DurableDecisionMachineAuthority,
-    DurableDecisionMachineMutator, DurableDecisionMachineState, DurableDecisionPhase,
+    DurableDecisionMachineMutator, DurableDecisionMachineState,
 };
 use super::service::{DECISION_OPENINGS_CAPACITY, issued_permit, machine_state};
 use super::wire::{presentation_from_wire, wire_decision};
@@ -1200,7 +1200,12 @@ fn an_approved_decision_executes_once_across_a_restart() {
     assert_eq!(
         refusal(
             &second
-                .close_refused_after_restart(&decision_id, &reference("too_late"))
+                .close_refused_after_restart(
+                    &decision_id,
+                    &operation_id(),
+                    &request_digest(),
+                    &reference("too_late")
+                )
                 .expect_err("an executed decision is never closed refused")
         ),
         DecisionRefusal::NotApproved
@@ -1223,7 +1228,7 @@ fn a_retryable_refusal_keeps_the_approval() {
     assert_eq!(
         refusal(
             &service
-                .release_after_restart(&decision_id)
+                .release_after_restart(&decision_id, &operation_id(), &request_digest())
                 .expect_err("no permit is outstanding")
         ),
         DecisionRefusal::NotAuthorized
@@ -1357,9 +1362,10 @@ fn a_candidate_reads_without_writing_and_refuses_every_write() {
     let released_permit = admitted
         .authorize_execution(&approved_id, &operation_id(), &request_digest(), &current())
         .expect("permit");
+    let closed_id = approved_subject(&admitted, &rendering, "subject:close");
     let closed_permit = admitted
-        .authorize_execution(&approved_id, &operation_id(), &request_digest(), &current())
-        .expect("the same permit again");
+        .authorize_execution(&closed_id, &operation_id(), &request_digest(), &current())
+        .expect("permit for a different decision");
 
     store.clear();
     let digest = rendering.subject_digest();
@@ -1417,7 +1423,7 @@ fn a_candidate_reads_without_writing_and_refuses_every_write() {
     );
     assert_eq!(
         candidate
-            .release_after_restart(&approved_id)
+            .release_after_restart(&approved_id, &operation_id(), &request_digest())
             .expect_err("release after a restart"),
         DecisionError::CandidateLaunch
     );
@@ -1435,7 +1441,12 @@ fn a_candidate_reads_without_writing_and_refuses_every_write() {
     );
     assert_eq!(
         candidate
-            .close_refused_after_restart(&approved_id, &reference("refused"))
+            .close_refused_after_restart(
+                &approved_id,
+                &operation_id(),
+                &request_digest(),
+                &reference("refused")
+            )
             .expect_err("close after a restart"),
         DecisionError::CandidateLaunch
     );
@@ -1812,15 +1823,48 @@ fn the_permit_carries_decided_consent_and_the_held_binding() {
         other => panic!("a permit carries decided consent, not {other:?}"),
     }
 
-    let again = service
+    let retry = service
         .authorize_execution(&decision_id, &operation_id(), &request_digest(), &current())
-        .expect("authorizing again before the deadline");
-    assert_eq!(again, permit);
+        .expect_err("no second permit even before the deadline");
+    assert_eq!(refusal(&retry), DecisionRefusal::SettlementOwed);
     assert_eq!(
         service.get(&decision_id).expect("read"),
         row,
         "nothing changed"
     );
+}
+
+#[test]
+fn restart_settlement_must_supply_the_observed_request_even_for_negative_answers() {
+    let (_store, _clock, service) = fixture();
+    let id = approved(&service, &rendering());
+    let _permit = service
+        .authorize_execution(&id, &operation_id(), &request_digest(), &current())
+        .expect("permit");
+    let row = service.get(&id).expect("outstanding");
+    for (operation, digest) in [
+        (operation_id(), Sha256Digest::of(b"different")),
+        (
+            DecisionOperationId::new("different").expect("operation"),
+            request_digest(),
+        ),
+    ] {
+        for result in [
+            service.release_after_restart(&id, &operation, &digest),
+            service.close_refused_after_restart(
+                &id,
+                &operation,
+                &digest,
+                &reference("wrong_request"),
+            ),
+        ] {
+            assert_eq!(
+                refusal(&result.expect_err("wrong binding")),
+                DecisionRefusal::BindingMismatch
+            );
+            assert_eq!(service.get(&id).expect("unchanged"), row);
+        }
+    }
 }
 
 #[test]
@@ -1851,10 +1895,22 @@ fn a_permit_comes_only_from_the_machine_authorization() {
         Err(DecisionError::Machine(_))
     ));
 
-    // The machine's authorization mints it, with the binding and the
-    // deadline the authorization names and the consent the row decided.
+    // An effect cannot stand in for the persisted permit, or vice versa.
+    assert!(issued_permit(&row, &[authorized(&decision_id)]).is_err());
+    let original = service
+        .authorize_execution(&decision_id, &operation_id(), &request_digest(), &current())
+        .expect("authorize");
+    let row = service.get(&decision_id).expect("outstanding");
+    assert!(issued_permit(&row, &[authorized(&other)]).is_err());
+    assert!(issued_permit(&row, &[authorized(&decision_id), authorized(&decision_id)]).is_err());
+    let mut changed = authorized(&decision_id);
+    if let DurableDecisionEffect::ExecutionAuthorized { deadline_at_ms, .. } = &mut changed {
+        *deadline_at_ms += 1;
+    }
+    assert!(issued_permit(&row, &[changed]).is_err());
     let permit = issued_permit(&row, &[authorized(&decision_id)])
         .expect("the machine's authorization mints the permit");
+    assert_eq!(permit, original);
     assert_eq!(permit.decision_id(), &decision_id);
     assert!(permit.binds(&operation_id(), &request_digest()));
     assert_eq!(permit.deadline_at_ms(), DEADLINE);
@@ -1862,6 +1918,40 @@ fn a_permit_comes_only_from_the_machine_authorization() {
         permit.consent(),
         ConsentProvenance::Decided { decision_id: consent, .. } if *consent == decision_id
     ));
+}
+
+#[test]
+fn the_generated_plan_selects_one_bound_step_without_writing() {
+    use super::service::{ExecutorStep, executor_step};
+    let (store, clock, service) = fixture();
+    let id = approved(&service, &rendering());
+    let plan = |row: &StoredDecision| {
+        store.clear();
+        let step = executor_step(row).expect("one bound step or idle");
+        assert!(store.calls().is_empty());
+        step
+    };
+    let ready = service.get(&id).expect("approved");
+    assert!(matches!(plan(&ready), ExecutorStep::SeekAuthorization));
+    let permit = service
+        .authorize_execution(&id, &operation_id(), &request_digest(), &current())
+        .expect("permit");
+    clock.set(DEADLINE + 1);
+    let uncertain = service.get(&id).expect("past deadline");
+    assert!(matches!(plan(&uncertain), ExecutorStep::InspectReceipt));
+    let landed = service
+        .record_executed(&id, permit.operation_id(), permit.request_digest())
+        .expect("the owner confirmed its commit");
+    assert!(matches!(plan(&landed), ExecutorStep::DeliverNotice));
+    let settled = service
+        .settle_notice(
+            &id,
+            &ApprovalConsentDeliveryState::Failed {
+                reason: "requester unreachable".into(),
+            },
+        )
+        .expect("settle the notice");
+    assert!(matches!(plan(&settled), ExecutorStep::Idle));
 }
 
 #[test]
@@ -1961,12 +2051,17 @@ fn recovery_settles_an_outstanding_permit_without_its_object() {
     // Settled first: its own record shows no commit under either permit, so
     // it releases one and refuses the other, by id.
     let expired = second
-        .release_after_restart(&released)
+        .release_after_restart(&released, &operation_id(), &request_digest())
         .expect("release the outstanding permit");
     assert_eq!(expired.state.phase, DecisionPhase::Expired);
     assert!(!expired.state.permit_issued);
     let closed = second
-        .close_refused_after_restart(&refused, &reference("quota_exceeded"))
+        .close_refused_after_restart(
+            &refused,
+            &operation_id(),
+            &request_digest(),
+            &reference("quota_exceeded"),
+        )
         .expect("refuse the outstanding permit");
     assert_eq!(closed.state.phase, DecisionPhase::ExecutionRefused);
     assert!(!closed.state.permit_issued);
@@ -2522,12 +2617,10 @@ fn machine_expires(row: &StoredDecision, now_ms: u64) -> bool {
         .any(|effect| matches!(effect, DurableDecisionEffect::Expired { .. }))
 }
 
-/// Whether the machine owes its owner work: an approved decision (to
-/// execute, settle or expire), or a notice its receipt would settle.
+/// Both store indexes must select exactly the work planned by the machine.
 fn machine_owes_work(row: &StoredDecision) -> bool {
-    let (_, settled) = machine_after(row, DurableDecisionInput::SettleNotice { delivered: true });
-    settled.lifecycle_phase == DurableDecisionPhase::Approved
-        || settled.notice != machine_state(&row.state).notice
+    use super::service::{ExecutorStep, executor_step};
+    !matches!(executor_step(row).expect("valid plan"), ExecutorStep::Idle)
 }
 
 #[test]

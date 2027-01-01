@@ -721,6 +721,11 @@ pub mod inputs {
     pub struct RecoverScope {
         pub scope: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DispatchBatch {
+        pub pinned: u64,
+        pub in_window: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -737,6 +742,7 @@ pub enum Input {
     ScopeQuarantined(inputs::ScopeQuarantined),
     ScopePoisoned(inputs::ScopePoisoned),
     RecoverScope(inputs::RecoverScope),
+    DispatchBatch(inputs::DispatchBatch),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -753,6 +759,7 @@ impl Input {
             Self::ScopeQuarantined(_) => InputKind::ScopeQuarantined,
             Self::ScopePoisoned(_) => InputKind::ScopePoisoned,
             Self::RecoverScope(_) => InputKind::RecoverScope,
+            Self::DispatchBatch(_) => InputKind::DispatchBatch,
         }
     }
 }
@@ -770,6 +777,7 @@ pub enum InputKind {
     ScopeQuarantined,
     ScopePoisoned,
     RecoverScope,
+    DispatchBatch,
 }
 
 pub mod effects {
@@ -837,6 +845,14 @@ pub mod effects {
         pub scope: String,
         pub reason: ScopeRecoveryRefusal,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BatchDispatchGranted {
+        pub pinned: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BatchDispatchRefused {
+        pub pinned: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -856,6 +872,8 @@ pub enum Effect {
     ScopePoisonRecorded(effects::ScopePoisonRecorded),
     ScopeRecovered(effects::ScopeRecovered),
     ScopeRecoveryRefused(effects::ScopeRecoveryRefused),
+    BatchDispatchGranted(effects::BatchDispatchGranted),
+    BatchDispatchRefused(effects::BatchDispatchRefused),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -874,11 +892,22 @@ pub enum EffectKind {
     ScopePoisonRecorded,
     ScopeRecovered,
     ScopeRecoveryRefused,
+    BatchDispatchGranted,
+    BatchDispatchRefused,
 }
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransitionId {
+    DispatchBatchLive,
+    DispatchBatchStale,
+    DispatchBatchNotLiveUnopened,
+    DispatchBatchNotLiveStopped,
+    DispatchBatchNotLiveAcquiring,
+    DispatchBatchNotLiveProving,
+    DispatchBatchNotLiveResuming,
+    DispatchBatchNotLiveWaitingOut,
+    DispatchBatchNotLiveLost,
     Open,
     OpenAgainLive,
     OpenAgainStopped,

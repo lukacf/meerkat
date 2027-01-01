@@ -10,15 +10,18 @@ use std::time::Duration;
 use super::{council_support, support};
 
 use council_support::{
-    AmbiguousThenPanicCouncilStore, CouncilFixture, ScriptedCouncilClient, ScriptedTurn, TurnGate,
-    identity, participant_profile, role_in_request, user_text,
+    AmbiguousThenPanicCouncilStore, CouncilCommitFault, CouncilFixture, OneShotFailingCouncilStore,
+    ScriptedCouncilClient, ScriptedTurn, TurnGate, identity, participant_profile, role_in_request,
+    user_text,
 };
 use meerkat_mob::definition::SkillSource;
 use meerkat_mob::forked_participant::ForkedParticipantOwnerRoute;
 use meerkat_mob::machines::forked_participant_lifecycle::{
     ForkedParticipantCleanupState, ForkedParticipantLifecycleState,
 };
-use meerkat_mob::store::{ForkedParticipantStore, SqliteMobStores};
+use meerkat_mob::store::{
+    ForkedParticipantStore, SqliteMobStores, SqliteTemporaryCouncilStore, TemporaryCouncilStore,
+};
 use meerkat_mob::{MobBackendKind, MobDefinition, MobRuntimeMode, ProfileBinding, ProfileName};
 use meerkat_mob_mcp::temporary_council::{
     MergeBackPolicy, TemporaryCouncilBounds, TemporaryCouncilParticipantSpec,
@@ -110,9 +113,40 @@ where
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_local_and_host_temporary_council_completes_and_releases_everything() {
+    run_mixed_council(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_seat_replays_retirement_after_a_lost_release_write() {
+    run_mixed_council(Some(CouncilCommitFault::BeforeHostRelease)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_seat_recovers_a_lost_release_acknowledgement() {
+    run_mixed_council(Some(CouncilCommitFault::LostHostReleaseAck)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_seat_survives_destruction_before_the_cleanup_write() {
+    run_mixed_council(Some(CouncilCommitFault::BeforeCleanup)).await;
+}
+
+async fn run_mixed_council(fault: Option<CouncilCommitFault>) {
     let _guard = REAL_COMMS_TEST_LOCK.lock().await;
     let local_gate = TurnGate::new();
-    let fixture = CouncilFixture::new_with(local_script(local_gate.clone()), |state, _root| {
+    let mut injection = None;
+    let fixture = CouncilFixture::new_with(local_script(local_gate.clone()), |state, root| {
+        let state = if let Some(fault) = fault {
+            let path = meerkat_mob_mcp::MobMcpState::persistent_forked_participant_store_path(root);
+            let store = Arc::new(OneShotFailingCouncilStore::with_fault(
+                Arc::new(SqliteTemporaryCouncilStore::open(&path).expect("open council store")),
+                fault,
+            ));
+            injection = Some((path, store.clone()));
+            state.with_temporary_council_store(store)
+        } else {
+            state
+        };
         let acceptor = meerkat_mob::ControllingAcceptorConfig::for_session_service(
             "127.0.0.1:0".parse().expect("loopback controller acceptor"),
             None,
@@ -213,7 +247,8 @@ async fn mixed_local_and_host_temporary_council_completes_and_releases_everythin
         TemporaryCouncilBounds::relative(Duration::from_secs(120), 1, 1024),
         MergeBackPolicy::NoMerge,
     );
-    let temporary_mob_id = request.council_id.temporary_mob_id();
+    let council_id = request.council_id.clone();
+    let temporary_mob_id = council_id.temporary_mob_id();
 
     let coordinator = fixture.state.temporary_council();
     let running = tokio::spawn(async move { coordinator.run(request).await });
@@ -289,11 +324,85 @@ async fn mixed_local_and_host_temporary_council_completes_and_releases_everythin
         &remote.owner_route,
         ForkedParticipantOwnerRoute::Host { .. }
     ));
-    assert!(
-        outcome.cleanup.settled(),
-        "all participant cleanup must converge: {:?}",
-        outcome.cleanup
-    );
+    if let Some((path, injected)) = injection {
+        assert!(injected.fired(), "the hosted write was reached: {fault:?}");
+        assert!(!outcome.cleanup.settled());
+        // Read through a fresh SQLite connection. An in-memory scope or
+        // uncommitted receipt in the original task cannot satisfy this check.
+        let reopened = SqliteTemporaryCouncilStore::open(&path).expect("reopen council store");
+        let cut = reopened.load(&council_id).await.unwrap().unwrap();
+        assert_eq!(cut.result.as_ref(), Some(&outcome.result));
+        assert!(cut.is_unfinished());
+        let slot = cut.participant(1).unwrap();
+        let scope = slot.host_retirement_scope.as_ref().expect("durable scope");
+        assert_eq!(scope.agent_identity(), &slot.target_identity);
+        assert_eq!(Some(scope.session_id()), slot.seated_session_id.as_ref());
+        if matches!(fault, Some(CouncilCommitFault::BeforeHostRelease)) {
+            assert!(slot.host_release.is_none());
+        } else {
+            assert_eq!(slot.host_release.as_ref(), Some(&slot.attachment_id));
+        }
+        if matches!(fault, Some(CouncilCommitFault::BeforeCleanup)) {
+            assert!(fixture.state.handle_for(&temporary_mob_id).await.is_err());
+        } else {
+            let original = fixture
+                .state
+                .handle_for(&temporary_mob_id)
+                .await
+                .expect("a release without a confirmed write keeps its actor");
+            assert_eq!(
+                scope.mob_incarnation(),
+                meerkat_mob::ScopeIncarnation::Bound(original.incarnation())
+            );
+            // The local seat retired before the host receipt write. Recovery
+            // must consult its fork owner even though its binding is gone.
+            let local_identity = &cut.participant(0).unwrap().target_identity;
+            let local_scope = original.capture_member_delivery_scope(local_identity).await;
+            assert!(
+                matches!(
+                    &local_scope,
+                    Err(meerkat_mob::MobError::DeliveryScopeUnavailable { agent_identity, .. })
+                        if agent_identity == local_identity
+                ),
+                "expected the retired local seat to lack its binding, got {local_scope:?}"
+            );
+            assert!(
+                original
+                    .list_members()
+                    .await
+                    .iter()
+                    .all(|m| m.agent_identity != slot.target_identity)
+            );
+        }
+        let reports = fixture
+            .state
+            .temporary_council()
+            .recover_unfinished()
+            .await
+            .expect("replay the original retirement or the stored receipt");
+        let recovered = reopened.load(&council_id).await.unwrap().unwrap();
+        assert_eq!(recovered.result, cut.result);
+        assert!(
+            !recovered.is_unfinished(),
+            "recovery reports {reports:?}, stored cleanup {:?}",
+            recovered.cleanup
+        );
+        let receipt = recovered.cleanup.as_ref().unwrap();
+        assert!(receipt.settled(), "{receipt:?}");
+        assert_eq!(receipt.released_participants, vec![0, 1]);
+        let host_slot = recovered.participant(1).unwrap();
+        assert_eq!(
+            host_slot.host_release.as_ref(),
+            Some(&host_slot.attachment_id)
+        );
+        assert_eq!(host_calls.load(Ordering::SeqCst), 1, "no exchange replay");
+    } else {
+        assert!(
+            outcome.cleanup.settled(),
+            "all participant cleanup must converge: {:?}",
+            outcome.cleanup
+        );
+    }
     assert!(
         fixture.state.handle_for(&temporary_mob_id).await.is_err(),
         "the temporary mob was removed"

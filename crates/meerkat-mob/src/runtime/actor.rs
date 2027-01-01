@@ -3648,6 +3648,27 @@ impl std::fmt::Debug for MachineStateView {
 }
 
 impl MachineStateView {
+    /// Realize only the session named by MobMachine's RequestRuntimeIngress.
+    /// The member_ref was verified against that effect before the wake.
+    fn verify_attention_session(
+        &self,
+        identity: &AgentIdentity,
+        member_ref: &MemberRef,
+    ) -> Result<(), MobError> {
+        let expected = member_ref.bridge_session_id().ok_or_else(|| {
+            MobError::Internal("attention ingress lost its session binding".into())
+        })?;
+        let actual_session = self.bound_session(identity);
+        if actual_session.as_ref() != Some(expected) {
+            return Err(MobError::StaleDeliveryScope {
+                agent_identity: identity.clone(),
+                expected_session: expected.clone(),
+                actual_session,
+            });
+        }
+        Ok(())
+    }
+
     /// The session MobMachine binds `agent_identity` to now.
     fn bound_session(&self, agent_identity: &AgentIdentity) -> Option<SessionId> {
         self.0
@@ -3738,6 +3759,7 @@ enum PendingTurnDispatch {
     /// as a continuation. No turn request is built from it.
     AttentionContinuation {
         member_ref: MemberRef,
+        machine_state: MachineStateView,
         delivery: Box<super::state::AttentionContinuationDelivery>,
         completion_tx: super::handle::ExactTurnCompletionSender,
     },
@@ -3764,13 +3786,89 @@ impl PendingTurnDispatch {
         match self {
             Self::Admission { member_ref, .. }
             | Self::Governed { member_ref, .. }
-            | Self::AttentionContinuation { member_ref, .. }
             | Self::Completion { member_ref, .. } => {
                 *member_ref = MobActor::member_ref_on_session(member_ref, session);
             }
+            // A wake cannot retarget an already recorded WorkGraph start.
+            // Keep the verified effect destination for the admission check.
+            Self::AttentionContinuation { .. } => {}
             Self::Autonomous(material) => material.follow_session(session),
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime-adapter", not(target_arch = "wasm32")))]
+#[test]
+fn attention_wake_keeps_the_ingress_session_and_refuses_a_new_binding() {
+    use meerkat_core::lifecycle::run_primitive::{
+        ConversationAppend, ConversationAppendRole, CoreRenderable,
+    };
+
+    let identity = AgentIdentity::from("attention-wake");
+    let original = SessionId::new();
+    let replacement = SessionId::new();
+    let (published, observed) = tokio::sync::watch::channel(mob_dsl::MobMachineState::default());
+    let bind = |session: &SessionId| {
+        published.send_modify(|state| {
+            state.member_session_bindings.insert(
+                mob_dsl::AgentIdentity::from_domain(&identity),
+                mob_dsl::SessionId::from_domain(session),
+            );
+        });
+    };
+    bind(&original);
+    let input = meerkat_runtime::ContinuationInput::workgraph_attention(
+        meerkat_runtime::IdempotencyKey::new("attempt"),
+        meerkat_runtime::SupersessionKey::new("binding"),
+        Default::default(),
+        ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::SystemNotice,
+            content: CoreRenderable::Text {
+                text: "work".into(),
+            },
+            identity: None,
+        },
+    );
+    let mut dispatch = PendingTurnDispatch::AttentionContinuation {
+        member_ref: MemberRef::from_bridge_session_id(original.clone()),
+        machine_state: MachineStateView(observed),
+        delivery: Box::new(super::state::AttentionContinuationDelivery {
+            input,
+            admission_tx: oneshot::channel().0,
+        }),
+        completion_tx: oneshot::channel().0,
+    };
+    bind(&replacement);
+    dispatch.follow_session(&replacement);
+    let PendingTurnDispatch::AttentionContinuation {
+        member_ref,
+        machine_state,
+        ..
+    } = dispatch
+    else {
+        unreachable!()
+    };
+    assert_eq!(member_ref.bridge_session_id(), Some(&original));
+    assert!(matches!(
+        machine_state.verify_attention_session(&identity, &member_ref),
+        Err(MobError::StaleDeliveryScope { expected_session, actual_session: Some(actual), .. })
+            if expected_session == original && actual == replacement
+    ));
+    published.send_modify(|state| state.member_session_bindings.clear());
+    assert!(matches!(
+        machine_state.verify_attention_session(&identity, &member_ref),
+        Err(MobError::StaleDeliveryScope {
+            actual_session: None,
+            ..
+        })
+    ));
+    bind(&original);
+    assert!(
+        machine_state
+            .verify_attention_session(&identity, &member_ref)
+            .is_ok()
+    );
 }
 
 impl AutonomousDispatchMaterial {
@@ -21999,9 +22097,16 @@ impl MobActor {
             }
             PendingTurnDispatch::AttentionContinuation {
                 member_ref,
+                machine_state,
                 delivery,
                 completion_tx,
             } => {
+                if let Err(error) =
+                    machine_state.verify_attention_session(&agent_identity, &member_ref)
+                {
+                    let _ = reply_tx.send(Err(error));
+                    return;
+                }
                 // The canonical admission reaches the one who handed the
                 // continuation over before the lane answers. A refusal is
                 // the lane's answer and nothing was handed over.
@@ -33401,6 +33506,7 @@ impl MobActor {
                                         readiness,
                                         dispatch: PendingTurnDispatch::AttentionContinuation {
                                             member_ref,
+                                            machine_state: MachineStateView(self.machine_state_watch_tx.subscribe()),
                                             delivery,
                                             completion_tx,
                                         },
@@ -47809,8 +47915,9 @@ impl MobActor {
             ForkedParticipantOwnerRoute::Local { realm_id } => {
                 let service = self.local_forked_participant_service(&source_identity, realm_id)?;
                 service
-                    .revoke(capability.capability_id(), true)
+                    .revoke_exact(capability, true)
                     .await
+                    .map(|(outcome, _)| outcome)
                     .map_err(Self::forked_participant_refused)
             }
             ForkedParticipantOwnerRoute::Host { host_id, .. } => {

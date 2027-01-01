@@ -539,6 +539,7 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::CancelFlow { .. }
             | mob_dsl::MobMachineInput::FlowStatus
             | mob_dsl::MobMachineInput::ClassifyFlowRunTerminality { .. }
+            | mob_dsl::MobMachineInput::ClassifyScheduledFlowRecovery { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowRunPublicResult { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowStepTerminality { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowFrameTerminalStatus { .. }
@@ -1869,6 +1870,7 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::CancelFlow { .. }
             | mob_dsl::MobMachineInput::FlowStatus
             | mob_dsl::MobMachineInput::ClassifyFlowRunTerminality { .. }
+            | mob_dsl::MobMachineInput::ClassifyScheduledFlowRecovery { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowRunPublicResult { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowStepTerminality { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowFrameTerminalStatus { .. }
@@ -4602,6 +4604,49 @@ impl From<mob_dsl::FlowRunPublicResultClassKind> for MobFlowRunPublicResultClass
             mob_dsl::FlowRunPublicResultClassKind::Success => Self::Success,
             mob_dsl::FlowRunPublicResultClassKind::Failure => Self::Error,
         }
+    }
+}
+
+/// What the Mob owner permits for a scheduled Flow with durable Begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledFlowRecovery {
+    Observe,
+    Redrive,
+    Defer,
+}
+
+/// Resolve an existing scheduled Flow against its exact run. An unavailable
+/// observation cannot prove that provisioning never happened.
+pub fn mob_machine_scheduled_flow_recovery(
+    run_id: &RunId,
+    observed: Result<Option<&MobRunStatus>, &MobError>,
+    replay_safe: bool,
+) -> Result<ScheduledFlowRecovery, MobError> {
+    let key = mob_dsl::RunId::from(run_id.to_string());
+    let status = observed
+        .ok()
+        .map(|status| status.map_or(mob_dsl::FlowRunStatus::Absent, mob_run_status_to_machine));
+    let effects = classify_mob_machine_stateless(
+        mob_dsl::MobMachineInput::ClassifyScheduledFlowRecovery {
+            run_id: key.clone(),
+            status,
+            replay_safe,
+        },
+        "ClassifyScheduledFlowRecovery",
+    )?;
+    match effects.as_slice() {
+        [mob_dsl::MobMachineEffect::ObserveScheduledFlow { run_id }] if run_id == &key => {
+            Ok(ScheduledFlowRecovery::Observe)
+        }
+        [mob_dsl::MobMachineEffect::RedriveScheduledFlow { run_id }] if run_id == &key => {
+            Ok(ScheduledFlowRecovery::Redrive)
+        }
+        [mob_dsl::MobMachineEffect::DeferScheduledFlow { run_id }] if run_id == &key => {
+            Ok(ScheduledFlowRecovery::Defer)
+        }
+        _ => Err(MobError::Internal(format!(
+            "MobMachine returned inconsistent scheduled Flow recovery evidence for {run_id}"
+        ))),
     }
 }
 
@@ -7369,6 +7414,40 @@ mod tests {
         assert!(mob_machine_run_status_is_terminal(&run_id, &MobRunStatus::Canceled).unwrap());
         assert!(!mob_machine_run_status_is_terminal(&run_id, &MobRunStatus::Pending).unwrap());
         assert!(!mob_machine_run_status_is_terminal(&run_id, &MobRunStatus::Running).unwrap());
+    }
+
+    #[test]
+    fn scheduled_flow_recovery_distinguishes_absence_from_unavailable_and_exact_runs() {
+        let run_id = RunId::new();
+        let unavailable = MobError::Internal("store unavailable".into());
+        for replay_safe in [false, true] {
+            assert_eq!(
+                mob_machine_scheduled_flow_recovery(&run_id, Err(&unavailable), replay_safe)
+                    .unwrap(),
+                ScheduledFlowRecovery::Defer
+            );
+            assert_eq!(
+                mob_machine_scheduled_flow_recovery(&run_id, Ok(None), replay_safe).unwrap(),
+                if replay_safe {
+                    ScheduledFlowRecovery::Redrive
+                } else {
+                    ScheduledFlowRecovery::Defer
+                }
+            );
+            for status in [
+                MobRunStatus::Pending,
+                MobRunStatus::Running,
+                MobRunStatus::Completed,
+                MobRunStatus::Failed,
+                MobRunStatus::Canceled,
+            ] {
+                assert_eq!(
+                    mob_machine_scheduled_flow_recovery(&run_id, Ok(Some(&status)), replay_safe)
+                        .unwrap(),
+                    ScheduledFlowRecovery::Observe
+                );
+            }
+        }
     }
 
     #[test]

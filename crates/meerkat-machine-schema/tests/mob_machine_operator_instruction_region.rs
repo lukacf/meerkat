@@ -38,7 +38,7 @@ const OTHER_SLOT: &str = "[\"app.example\",\"style\"]";
 const BODY_LIMIT: u64 = 256 * 1024;
 const ACTIVE_BUDGET: u64 = 1024 * 1024;
 
-const ARMS: [&str; 31] = [
+const ARMS: [&str; 34] = [
     "SetOperatorInstructionBodyTooLarge",
     "SetOperatorInstructionSlotLimitExceeded",
     "SetOperatorInstructionNewOverBudget",
@@ -65,6 +65,9 @@ const ARMS: [&str; 31] = [
     "PrepareMemberInstructionDeliveryDeliver",
     "PrepareMemberInstructionDeliverySpawning",
     "PrepareMemberInstructionDeliveryMobNotRunning",
+    "BindMemberInstructionAttempt",
+    "AuthorizeMemberInstructionFeedbackCurrent",
+    "AuthorizeMemberInstructionFeedbackStale",
     "RecordMemberInstructionTargetCurrent",
     "RecordMemberInstructionTargetSuperseded",
     "RefuseMemberInstructionTargetBlocked",
@@ -3118,4 +3121,216 @@ fn the_operator_instruction_region_declares_every_arm_and_invariant() {
             "MobMachine must declare invariant {invariant}"
         );
     }
+}
+
+fn bind_instruction_attempt(authority: &mut Authority, nonce: &str) {
+    let prepared = signal(authority, prepare("member"));
+    assert!(matches!(
+        prepared.effects(),
+        [Effect::MemberInstructionDeliveryPrepared { .. }]
+    ));
+    signal(
+        authority,
+        Signal::BindMemberInstructionAttempt {
+            agent_identity: identity("member"),
+            attempt: nonce.to_owned(),
+        },
+    );
+}
+
+fn instruction_feedback(nonce: &str, generation: u64, seat: u64, binding: Option<u64>) -> Signal {
+    Signal::AuthorizeMemberInstructionFeedback {
+        agent_identity: identity("member"),
+        attempt: nonce.to_owned(),
+        mob_id: MobId("mob".into()),
+        authority_mob_id: MobId("mob".into()),
+        session_id: session_of("member"),
+        generation,
+        agent_runtime_id: if seat == 1 {
+            runtime_of("member")
+        } else {
+            runtime_at("member", seat)
+        },
+        member_generation: Generation(seat),
+        fence_token: FenceToken(seat),
+        host_id: binding.map(|_| HostId("host".into())),
+        binding_generation: binding,
+    }
+}
+
+fn assert_stale_feedback(authority: &mut Authority, feedback: Signal) {
+    let before = authority.state().clone();
+    let transition = signal(authority, feedback);
+    assert!(transition.effects().is_empty());
+    assert_eq!(
+        authority.state(),
+        &before,
+        "stale feedback cannot consume a pending attempt or its debt"
+    );
+}
+
+#[test]
+fn instruction_feedback_requires_the_exact_preparation_and_member_incarnation() {
+    let mut authority = Authority::new();
+    seat(&mut authority, "member", "alpha");
+    signal(&mut authority, set(SLOT, 1, DIGEST_A, 10, Target::Mob));
+    // Two minted generations can cover this debt. Only one was prepared.
+    signal(
+        &mut authority,
+        set(OTHER_SLOT, 1, DIGEST_B, 10, Target::Profile("beta")),
+    );
+    assert_eq!(owed(&authority, "member"), Some(1));
+    assert_stale_feedback(&mut authority, instruction_feedback("first", 2, 1, None));
+    bind_instruction_attempt(&mut authority, "first");
+    bind_instruction_attempt(&mut authority, "second");
+    for stale in [
+        instruction_feedback("first", 2, 1, None),
+        instruction_feedback("second", 1, 1, None),
+        instruction_feedback("second", 3, 1, None),
+        instruction_feedback("second", 2, 1, Some(1)),
+    ] {
+        assert_stale_feedback(&mut authority, stale);
+    }
+    for field in ["mob", "runtime", "session", "generation", "fence"] {
+        let mut stale = instruction_feedback("second", 2, 1, None);
+        let Signal::AuthorizeMemberInstructionFeedback {
+            mob_id,
+            agent_runtime_id,
+            session_id,
+            member_generation,
+            fence_token,
+            ..
+        } = &mut stale
+        else {
+            unreachable!()
+        };
+        match field {
+            "mob" => *mob_id = MobId("another".into()),
+            "runtime" => *agent_runtime_id = runtime_of("another"),
+            "session" => *session_id = session_of("another"),
+            "generation" => *member_generation = Generation(2),
+            "fence" => *fence_token = FenceToken(2),
+            _ => unreachable!(),
+        }
+        assert_stale_feedback(&mut authority, stale);
+    }
+    unseat(&mut authority, "member");
+    seat_again(&mut authority, "member", "alpha", 2);
+    assert_stale_feedback(&mut authority, instruction_feedback("second", 2, 1, None));
+    assert_stale_feedback(&mut authority, instruction_feedback("second", 2, 2, None));
+    bind_instruction_attempt(&mut authority, "third");
+    let transition = signal(&mut authority, instruction_feedback("third", 2, 2, None));
+    assert_eq!(
+        transition.effects(),
+        &[Effect::MemberInstructionFeedbackAuthorized {
+            agent_identity: identity("member"),
+            session_id: session_of("member"),
+            generation: 2,
+        }]
+    );
+    assert_stale_feedback(&mut authority, instruction_feedback("third", 2, 2, None));
+    signal(&mut authority, record("member", 2));
+    assert_eq!(recorded(&authority, "member"), Some(2));
+    assert_eq!(owed(&authority, "member"), None);
+}
+
+#[test]
+fn instruction_feedback_from_an_old_carrier_cannot_settle_after_binding_promotion() {
+    use meerkat_machine_schema::catalog::dsl::mob_machine::PlacedSpawnId;
+
+    let mut authority = Authority::new();
+    let host = HostId("host".into());
+    let supervisor = SessionId("supervisor".into());
+    let spawn_id = PlacedSpawnId("spawn".into());
+    signal(
+        &mut authority,
+        Signal::RecoverOwnerBridgeSession {
+            bridge_session_id: supervisor.clone(),
+            destroy_on_owner_archive: false,
+            implicit_delegation_mob: false,
+        },
+    );
+    let bind = |binding_generation| Signal::RecoverHostBinding {
+        host_id: host.clone(),
+        pubkey: PeerSigningKey([8; 32]),
+        endpoint: PeerAddress("tcp://host.test:4100".into()),
+        epoch: 1,
+        binding_generation,
+        protocol_min: 7,
+        protocol_max: 7,
+        engine_version: "test".into(),
+        durable_sessions: true,
+        autonomous_members: false,
+        hard_cancel_member: false,
+        tracked_input_cancel: false,
+        memory_store: false,
+        mcp: false,
+        resolvable_providers: Default::default(),
+        approval_forwarding: false,
+        member_work_orders: false,
+        live_endpoint: None,
+    };
+    signal(&mut authority, bind(1));
+    signal(
+        &mut authority,
+        Signal::RecoverCommittedPlacedSpawn {
+            spawn_id: spawn_id.clone(),
+            agent_identity: identity("member"),
+            agent_runtime_id: runtime_of("member"),
+            generation: Generation(1),
+            fence_token: FenceToken(1),
+            host_id: host.clone(),
+            host_binding_generation: 1,
+            member_session_id: session_of("member"),
+            member_peer_endpoint: MemberPeerEndpoint::new(
+                PeerName("member".into()),
+                PeerId("peer-member".into()),
+                PeerAddress("tcp://member.test:4200".into()),
+                PeerSigningKey([3; 32]),
+            ),
+            profile_name: "worker".into(),
+            runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+            external_addressable: false,
+            provision_operation_id: "operation".into(),
+            operation_owner_session_id: supervisor,
+            member_work_orders: false,
+        },
+    );
+    signal(&mut authority, set(SLOT, 1, DIGEST_A, 10, Target::Mob));
+    bind_instruction_attempt(&mut authority, "old");
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::RevokeHost {
+            host_id: host.clone(),
+            binding_generation: 1,
+        },
+    )
+    .expect("revoke old binding");
+    assert_stale_feedback(&mut authority, instruction_feedback("old", 1, 1, Some(1)));
+    signal(&mut authority, bind(2));
+    assert_stale_feedback(&mut authority, instruction_feedback("old", 1, 1, Some(1)));
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::PromoteCommittedPlacedSpawnCarrierBinding {
+            spawn_id,
+            agent_identity: identity("member"),
+            generation: Generation(1),
+            fence_token: FenceToken(1),
+            host_id: host,
+            expected_host_binding_generation: 1,
+            host_binding_generation: 2,
+        },
+    )
+    .expect("promote exact carrier");
+    assert_stale_feedback(&mut authority, instruction_feedback("old", 1, 1, Some(2)));
+    assert_stale_feedback(&mut authority, instruction_feedback("old", 1, 1, Some(1)));
+    assert_eq!(owed(&authority, "member"), Some(1));
+    bind_instruction_attempt(&mut authority, "fresh");
+    let current = signal(&mut authority, instruction_feedback("fresh", 1, 1, Some(2)));
+    assert!(matches!(
+        current.effects(),
+        [Effect::MemberInstructionFeedbackAuthorized { generation: 1, .. }]
+    ));
+    signal(&mut authority, record("member", 1));
+    assert_eq!(recorded(&authority, "member"), Some(1));
 }

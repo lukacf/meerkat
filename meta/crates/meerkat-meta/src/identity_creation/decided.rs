@@ -46,10 +46,10 @@
 //!   recorded requester. An agent that changed since the request was made
 //!   is Core's to refuse: the request names the spec digest its requester
 //!   read, and Core's commit answers `stale_spec`, which closes the
-//!   decision too. Whether a commit landed is read from Core's receipt
-//!   of the operation ([`committed_outcome`]), so a process that ends
-//!   between the commit and the settlement settles it executed at its next
-//!   start, and commits nothing twice.
+//!   decision too. If the commit returns no outcome or the process stops
+//!   before settlement, the permit stays outstanding. Core's loop settles
+//!   it from the operation receipt for this request ([`committed_as`])
+//!   once the record is available, even past the decision deadline.
 //! - **Tell.** A decision that ended (carried out, rejected, expired,
 //!   withdrawn, refused when carried out) owes its requester one notice with
 //!   the outcome ([`IdentityDecisionNotices`]), when the requester can be
@@ -1555,19 +1555,11 @@ impl DecisionExecutor for IdentityDecisionExecutor {
                 // The seam holds nothing: no commit was made.
                 IdentityOutcome::PendingDecision { .. } => DecisionExecution::Released,
             },
-            // The commit ended with no outcome: Core's receipt says
-            // whether it landed. With no receipt the permit is released,
-            // and the next pass asks the same operation again, which Core
-            // commits at most once. A known limit: Core's loop has no
-            // answer that leaves a permit outstanding, so a commit that
-            // landed while its receipt could not be read, at the decision's
-            // deadline, ends the decision expired though the change stands.
+            // Keep the permit outstanding. The loop settles it through
+            // `committed` just as it does after a process interruption.
             Err(error) => {
                 tracing::warn!(%error, "a held change of agents ended with no outcome");
-                match committed_as(&mob, &operation_id, &body.request).await {
-                    Ok(true) => DecisionExecution::Committed,
-                    Ok(false) | Err(_) => DecisionExecution::Released,
-                }
+                DecisionExecution::Indeterminate
             }
         }
     }
@@ -1586,15 +1578,19 @@ impl DecisionExecutor for IdentityDecisionExecutor {
             ));
         };
         let (holder, mob) = *here;
-        // A change held for an earlier mob of the id was never committed
-        // in this one, whatever this mob's receipts say of the operation.
+        // The replacement mob's receipts cannot establish whether the
+        // original mob committed under this outstanding permit.
         if !holder.filed_for(&mob, decision) {
-            return Ok(false);
+            return Err(DecisionExecutorRecordUnavailable(
+                "the mob of the held change was replaced".to_owned(),
+            ));
         }
-        // Only a receipt of the held request is this decision's commit:
-        // another request the requester asked under the same request id
-        // may have committed, and that is not the change a person approved.
-        committed_as(&mob, &operation_id, &body.request)
+        // Even the same request could have committed under a policy or
+        // another approval. Settle only the permit whose consent it sealed.
+        let consent = decision.decided_consent().ok_or_else(|| {
+            DecisionExecutorRecordUnavailable("the held change has no decided consent".to_owned())
+        })?;
+        committed_as(&mob, &operation_id, &body.request, &consent)
             .await
             .map_err(|error| DecisionExecutorRecordUnavailable(error.to_string()))
     }

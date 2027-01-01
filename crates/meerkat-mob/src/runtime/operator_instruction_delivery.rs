@@ -372,14 +372,17 @@ pub(crate) struct RetryFailure {
     /// record. For a member that is not loaded and still bound to it, only
     /// the member's wake changes that answer ([`wait_for_wake`]).
     absent_session: Option<SessionId>,
+    /// Preserve the machine facts captured before the failed work started.
+    scope: Option<RetryScope>,
 }
 
 impl RetryFailure {
-    fn new(class: impl Into<String>, text: impl Into<String>) -> Self {
+    pub(super) fn new(class: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             class: class.into(),
             text: text.into(),
             absent_session: None,
+            scope: None,
         }
     }
 }
@@ -528,11 +531,21 @@ impl OperatorInstructionDeliveryShared {
         }
     }
 
-    fn last_failure(&self, agent_identity: &AgentIdentity) -> Option<String> {
+    pub(super) fn last_failure(
+        &self,
+        agent_identity: &AgentIdentity,
+        state: &mob_dsl::MobMachineState,
+    ) -> Option<String> {
         self.last_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(agent_identity)
+            .filter(|(failure, _)| {
+                failure
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.current(state, agent_identity))
+            })
             .map(|(failure, standing)| match standing {
                 FailureStanding::Retried => failure.text.clone(),
                 FailureStanding::WaitsForWake => format!(
@@ -1108,14 +1121,34 @@ pub(crate) struct ForkMemberInstructionBirth {
     pub(crate) delivery: Option<MemberInstructionDelivery>,
 }
 
+/// The route sealed with the snapshot. Only the actor issues a nonce.
+/// Keep this separate from the public delivery capability and wire format.
+#[derive(Debug)]
+pub(crate) struct MemberInstructionAttempt {
+    pub(crate) nonce: String,
+    pub(crate) owed_generation: u64,
+    pub(crate) mob_id: mob_dsl::MobId,
+    pub(crate) agent_runtime_id: mob_dsl::AgentRuntimeId,
+    pub(crate) member_generation: mob_dsl::Generation,
+    pub(crate) fence_token: mob_dsl::FenceToken,
+    pub(crate) host_id: Option<mob_dsl::HostId>,
+    pub(crate) binding_generation: Option<u64>,
+}
+
+pub(crate) type MemberInstructionFeedback = (
+    Box<MemberInstructionAttempt>,
+    MemberInstructionDeliveryOutcome,
+);
+
 /// MobMachine's answer to one delivery request.
 #[derive(Debug)]
 pub(crate) enum MemberInstructionPreparation {
     /// Record this snapshot in the member's session.
-    Deliver(MemberInstructionDelivery),
+    Deliver(MemberInstructionDelivery, Box<MemberInstructionAttempt>),
     /// Record this snapshot in a placed member's session, on its member
     /// host over the supervisor bridge.
     DeliverPlaced {
+        attempt: Box<MemberInstructionAttempt>,
         delivery: MemberInstructionDelivery,
         route: PlacedMemberInstructionRoute,
     },
@@ -1167,8 +1200,8 @@ pub(crate) enum WakeInstructionRecord {
     /// The session already holds a later generation under this mob's id.
     SessionAhead { session_generation: u64 },
     /// The write failed or did not answer within the bound: the member stays
-    /// owed. This module kept the failure and logged it by its rule.
-    Failed,
+    /// owed. The actor checks the wake and the preparation before reporting it.
+    Failed(Box<RetryFailure>),
 }
 
 /// The typed class of a refusal: its closed code as hosts read it.
@@ -1189,21 +1222,6 @@ fn record_failure_class(error: &SessionInstructionError) -> String {
         }
         SessionInstructionError::Session(error) => error.code().to_string(),
     }
-}
-
-/// A failure of a member's wake that leaves the member owed and that the
-/// mob's actor saw (the member's delivery still in flight past the wake's
-/// bound, its journal rows unread, its snapshot not prepared, its record
-/// not settled). The actor reports it here: this module keeps the member's
-/// last failure and logs it by its one rule, so a wake that fails the same
-/// way again does not warn again.
-pub(crate) fn report_wake_failure(
-    shared: &OperatorInstructionDeliveryShared,
-    agent_identity: &AgentIdentity,
-    class: &'static str,
-    text: &'static str,
-) {
-    shared.record_failure(agent_identity, RetryFailure::new(class, text));
 }
 
 /// A member's delivery lock and the release epoch read under it. A wake
@@ -1243,11 +1261,9 @@ pub(crate) async fn member_release_epoch(
 /// The write runs on a task of its own and is waited for at most `bound`:
 /// a session that is waiting for its turn boundary or its store does not
 /// hold the wake, and the write, still under the member's lock, ends on its
-/// own. The last failure the status read shows is kept here, by the module
-/// that made the write: set for a failure that leaves the member owed,
-/// cleared when the session answered.
+/// own. Return the answer without touching status. The actor first checks
+/// the wake fence, then matches the diagnostic to the machine's preparation.
 pub(crate) async fn record_owed_snapshot_at_wake(
-    shared: Arc<OperatorInstructionDeliveryShared>,
     session_service: Arc<dyn super::session_service::MobSessionService>,
     agent_identity: AgentIdentity,
     delivery: MemberInstructionDelivery,
@@ -1271,27 +1287,19 @@ pub(crate) async fn record_owed_snapshot_at_wake(
         Ok(Ok(Some(answer))) => answer,
         Ok(Ok(None)) => return WakeInstructionRecord::NotWritten,
         Ok(Err(_)) => {
-            shared.record_failure(
-                &agent_identity,
-                RetryFailure::new(
-                    "record_task_ended",
-                    "the record's task ended without an answer",
-                ),
-            );
-            return WakeInstructionRecord::Failed;
+            return WakeInstructionRecord::Failed(Box::new(RetryFailure::new(
+                "record_task_ended",
+                "the record's task ended without an answer",
+            )));
         }
         Err(_) => {
-            shared.record_failure(
-                &agent_identity,
-                RetryFailure::new(
-                    "timed_out",
-                    format!(
-                        "the member's session did not answer the record within {} s",
-                        bound.as_secs()
-                    ),
+            return WakeInstructionRecord::Failed(Box::new(RetryFailure::new(
+                "timed_out",
+                format!(
+                    "the member's session did not answer the record within {} s",
+                    bound.as_secs()
                 ),
-            );
-            return WakeInstructionRecord::Failed;
+            )));
         }
     };
     match answer {
@@ -1302,20 +1310,32 @@ pub(crate) async fn record_owed_snapshot_at_wake(
         }
         answer => {
             match classify_delivery_result(&agent_identity, &session_id, generation, answer) {
-                DeliveryResult::Settled(outcome) => {
-                    shared.clear_failure(
-                        &agent_identity,
-                        matches!(outcome, MemberInstructionDeliveryOutcome::Recorded { .. }),
-                    );
-                    WakeInstructionRecord::Settled(outcome)
-                }
-                DeliveryResult::Retry(failure) => {
-                    shared.record_failure(&agent_identity, failure);
-                    WakeInstructionRecord::Failed
-                }
+                DeliveryResult::Settled(outcome) => WakeInstructionRecord::Settled(outcome),
+                DeliveryResult::Retry(failure) => WakeInstructionRecord::Failed(Box::new(failure)),
             }
         }
     }
+}
+
+/// A record receipt states what the session actually holds. A delayed or
+/// inconsistent answer cannot stand for the generation this attempt sent.
+fn recorded_generation(
+    generation: u64,
+    receipt: meerkat_core::InstructionRecordReceipt,
+) -> Result<u64, RetryFailure> {
+    let observed = receipt.target_generation;
+    let class = match observed.cmp(&generation) {
+        std::cmp::Ordering::Equal => return Ok(observed),
+        std::cmp::Ordering::Less => "session_generation_below_delivery",
+        std::cmp::Ordering::Greater => "session_generation_above_mob",
+    };
+    Err(RetryFailure::new(
+        class,
+        format!(
+            "the member session reported operator instruction generation {observed} \
+             for delivery generation {generation}"
+        ),
+    ))
 }
 
 fn classify_delivery_result(
@@ -1339,6 +1359,7 @@ fn classify_delivery_result(
             // The session is not there for the record: it was never loaded
             // in this process, or its owner holds it archived until the
             // member's wake.
+            scope: None,
             absent_session: matches!(
                 error,
                 SessionInstructionError::Session(
@@ -1349,28 +1370,14 @@ fn classify_delivery_result(
         })
     };
     match result {
-        // The session holds a later generation under this mob's id than the
-        // mob ever minted: an earlier incarnation of the mob id recorded it
-        // (the mob was destroyed and a new one took its id before the old
-        // target was released). The snapshot it holds is not this mob's, so
-        // the delivery is not current; it is retried, and the status read
-        // shows why.
-        Ok(receipt) if receipt.target_generation > generation => {
-            DeliveryResult::Retry(RetryFailure::new(
-                "session_generation_above_mob",
-                format!(
-                    "the member session holds operator instruction generation {} under this \
-                     mob's id, above this mob's generation {generation}: an earlier mob with \
-                     this id recorded it",
-                    receipt.target_generation
-                ),
-            ))
-        }
-        Ok(_) => DeliveryResult::Settled(MemberInstructionDeliveryOutcome::Recorded {
-            agent_identity: agent_identity.clone(),
-            session_id: session_id.clone(),
-            generation,
-        }),
+        Ok(receipt) => match recorded_generation(generation, receipt) {
+            Ok(recorded) => DeliveryResult::Settled(MemberInstructionDeliveryOutcome::Recorded {
+                agent_identity: agent_identity.clone(),
+                session_id: session_id.clone(),
+                generation: recorded,
+            }),
+            Err(failure) => DeliveryResult::Retry(failure),
+        },
         // Only a service that keeps no durable session document answers
         // this (the in-memory service, and the default of a wrapper that
         // does not forward the record): a permanent condition, so the
@@ -1473,9 +1480,116 @@ enum DeliveryLane {
     Placed,
 }
 
+/// Scheduling can defer exactly the obligation that went to the session.
+/// MobMachine replaces the nonce on preparation and drops it on a seat or
+/// carrier change, including a replacement that reuses the same session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RetryScope {
+    Prepared { nonce: String, owed_generation: u64 },
+    Preparing(Box<PreparationScope>),
+}
+
+/// There is no new attempt to match yet. Associate a lock wait or body
+/// read with the exact obligation and seat the actor observed, including
+/// any existing preparation. Never mint a nonce for diagnostic purposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PreparationScope {
+    owed_generation: u64,
+    runtime: mob_dsl::AgentRuntimeId,
+    generation: mob_dsl::Generation,
+    fence: mob_dsl::FenceToken,
+    session: mob_dsl::SessionId,
+    binding: Option<u64>,
+    prior_attempt: Option<String>,
+}
+
+impl PreparationScope {
+    fn capture(state: &mob_dsl::MobMachineState, id: &mob_dsl::AgentIdentity) -> Option<Self> {
+        let material = state.member_runtime_material_for_identity(id)?;
+        Some(Self {
+            owed_generation: *state.member_instruction_owed.get(id)?,
+            runtime: state.identity_to_runtime.get(id)?.clone(),
+            generation: material.generation,
+            fence: material.fence_token,
+            session: state.member_session_bindings.get(id)?.clone(),
+            binding: state
+                .current_placed_spawn_host_binding_generations
+                .get(id)
+                .copied(),
+            prior_attempt: state.member_instruction_attempts.get(id).cloned(),
+        })
+    }
+}
+
+impl From<&MemberInstructionAttempt> for RetryScope {
+    fn from(attempt: &MemberInstructionAttempt) -> Self {
+        Self::Prepared {
+            nonce: attempt.nonce.clone(),
+            owed_generation: attempt.owed_generation,
+        }
+    }
+}
+
+impl RetryScope {
+    pub(super) fn before_preparation(
+        state: &mob_dsl::MobMachineState,
+        identity: &AgentIdentity,
+    ) -> Option<Self> {
+        let id = mob_dsl::AgentIdentity::from_domain(identity);
+        PreparationScope::capture(state, &id).map(|scope| Self::Preparing(Box::new(scope)))
+    }
+
+    /// A wake that still owns its wake turn can already have lost this
+    /// instruction attempt. Only the machine's current preparation can
+    /// update diagnostics. Credit and refusal still go through MobMachine.
+    pub(super) fn report_failure(
+        &self,
+        shared: &OperatorInstructionDeliveryShared,
+        state: &mob_dsl::MobMachineState,
+        identity: &AgentIdentity,
+        mut failure: RetryFailure,
+    ) {
+        if self.current(state, identity) {
+            failure.scope = Some(self.clone());
+            shared.record_failure(identity, failure);
+        }
+    }
+
+    pub(super) fn clear_failure(
+        &self,
+        shared: &OperatorInstructionDeliveryShared,
+        state: &mob_dsl::MobMachineState,
+        identity: &AgentIdentity,
+        recorded: bool,
+    ) {
+        if self.current(state, identity) {
+            shared.clear_failure(identity, recorded);
+        }
+    }
+
+    fn current(&self, state: &mob_dsl::MobMachineState, identity: &AgentIdentity) -> bool {
+        let id = mob_dsl::AgentIdentity::from_domain(identity);
+        match self {
+            Self::Prepared {
+                nonce,
+                owed_generation,
+            } => {
+                state.member_instruction_attempts.get(&id) == Some(nonce)
+                    && state.member_instruction_owed.get(&id) == Some(owed_generation)
+            }
+            Self::Preparing(scope) => {
+                PreparationScope::capture(state, &id).as_ref() == Some(scope.as_ref())
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RetryState {
     owed_generation: u64,
+    /// A failure or deferral belongs to its original preparation.
+    /// A new attempt drops the expired timer's scope.
+    scope: Option<RetryScope>,
     delay: Duration,
     next_attempt: Instant,
     /// A scan saw the member not Live since this retry was armed. When the
@@ -1595,9 +1709,18 @@ pub(crate) struct OperatorInstructionDeliveryReconciler {
     shared: Arc<OperatorInstructionDeliveryShared>,
 }
 
-/// One delivery attempt's end: the member, and what its session answered
-/// (`None` when MobMachine had nothing to deliver).
-type DeliveryAttempt = (AgentIdentity, Option<DeliveryResult>);
+/// Bind every retry to the machine observation that produced it, including
+/// a deferral before a delivery attempt exists.
+enum DeliveryAnswer {
+    NotPrepared {
+        scope: Option<RetryScope>,
+        failure: Option<RetryFailure>,
+    },
+    Released,
+    Prepared(Box<MemberInstructionAttempt>, DeliveryResult),
+}
+
+type DeliveryAttempt = (AgentIdentity, DeliveryAnswer);
 
 /// A delivery attempt's end with the work guard the delivery has held since
 /// it entered its lane (see `work_guard`): the guard goes on into the
@@ -1612,7 +1735,7 @@ type DeliveryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Guarded
 
 /// One delivery wave's feedback to the actor: the members it carries and
 /// whether it reached MobMachine.
-type FeedbackResult = (Vec<AgentIdentity>, Result<(), MobError>);
+type FeedbackResult = (Vec<(AgentIdentity, RetryScope)>, Result<(), MobError>);
 
 #[cfg(not(target_arch = "wasm32"))]
 type FeedbackFuture = std::pin::Pin<Box<dyn std::future::Future<Output = FeedbackResult> + Send>>;
@@ -1688,7 +1811,7 @@ impl OperatorInstructionDeliveryReconciler {
                     deadline.pull_earlier(Instant::now(), SCAN_DEBOUNCE);
                 }
                 DeliveryWake::Fed((members, result)) => {
-                    for member in &members {
+                    for (member, _) in &members {
                         lanes.feeding.remove(member);
                     }
                     if let Err(error) = result {
@@ -1699,9 +1822,12 @@ impl OperatorInstructionDeliveryReconciler {
                             error = %error,
                             "operator instruction delivery feedback did not reach the mob"
                         );
-                        let owed = self.owed_generations();
-                        for member in &members {
-                            back_off(&mut lanes.retry, &owed, member);
+                        let state = self.handle.machine_state_watch_rx.borrow();
+                        let owed = Self::owed_generations(&state);
+                        for (member, scope) in members {
+                            if scope.current(&state, &member) {
+                                back_off(&mut lanes.retry, &owed, &member, Some(scope));
+                            }
                         }
                     }
                     deadline.pull_earlier(Instant::now(), SCAN_DEBOUNCE);
@@ -1715,8 +1841,7 @@ impl OperatorInstructionDeliveryReconciler {
     }
 
     /// The generation each owed member is owed, from the published state.
-    fn owed_generations(&self) -> BTreeMap<AgentIdentity, u64> {
-        let state = self.handle.machine_state_watch_rx.borrow();
+    fn owed_generations(state: &mob_dsl::MobMachineState) -> BTreeMap<AgentIdentity, u64> {
         state
             .member_instruction_owed
             .iter()
@@ -1746,6 +1871,15 @@ impl OperatorInstructionDeliveryReconciler {
                 .collect::<BTreeMap<_, _>>();
             // A retry is for one obligation, until the member wakes.
             lanes.retry.retain(|identity, retry| {
+                if retry
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.current(&state, identity))
+                {
+                    // A replacement may already have reported its own failure.
+                    // The status read filters the old scope independently.
+                    return false;
+                }
                 retry_stands(
                     retry,
                     owed.get(identity).copied(),
@@ -1776,6 +1910,11 @@ impl OperatorInstructionDeliveryReconciler {
             if pool.len() >= bound {
                 continue;
             }
+            // A new attempt acquires its own nonce. Keep the delay for
+            // exponential back-off, but the old timer has now fired.
+            if let Some(retry) = lanes.retry.get_mut(&identity) {
+                retry.scope = None;
+            }
             lanes.in_flight.insert(identity.clone());
             // A delivery in flight holds a work guard, taken here where it
             // enters its lane and carried to the end of its feedback.
@@ -1787,39 +1926,49 @@ impl OperatorInstructionDeliveryReconciler {
         next_scan_in(&lanes.retry, now)
     }
 
-    /// Whether `identity` is not Live and bound to `session`, in the
-    /// published state.
-    fn sleeps_on(&self, identity: &AgentIdentity, session: &mob_dsl::SessionId) -> bool {
-        let state = self.handle.machine_state_watch_rx.borrow();
-        !member_is_live(&state, identity) && bound_session(&state, identity) == Some(session)
-    }
-
-    /// One member's delivery: MobMachine prepares it, then the member's
-    /// session records the sealed snapshot (a placed member's on its member
-    /// host). `None` when the machine had nothing to deliver.
+    /// The machine prepares a snapshot before delivery to the session.
     async fn deliver_one(
         handle: MobHandle,
         shared: Arc<OperatorInstructionDeliveryShared>,
         agent_identity: AgentIdentity,
     ) -> DeliveryAttempt {
+        let preparing = RetryScope::before_preparation(
+            &handle.machine_state_watch_rx.borrow(),
+            &agent_identity,
+        );
         let lock = shared.member_lock(&agent_identity);
         let epoch = *lock.lock().await;
-        let (delivery, route) = match handle
+        let (delivery, route, attempt) = match handle
             .prepare_member_instruction_delivery(&agent_identity)
             .await
         {
-            Ok(MemberInstructionPreparation::Deliver(delivery)) => (delivery, None),
-            Ok(MemberInstructionPreparation::DeliverPlaced { delivery, route }) => {
-                (delivery, Some(route))
+            Ok(MemberInstructionPreparation::Deliver(delivery, attempt)) => {
+                (delivery, None, attempt)
             }
-            Ok(MemberInstructionPreparation::NotNow) => return (agent_identity, None),
+            Ok(MemberInstructionPreparation::DeliverPlaced {
+                delivery,
+                route,
+                attempt,
+            }) => (delivery, Some(route), attempt),
+            Ok(MemberInstructionPreparation::NotNow) => {
+                return (
+                    agent_identity,
+                    DeliveryAnswer::NotPrepared {
+                        scope: preparing,
+                        failure: None,
+                    },
+                );
+            }
             Err(error) => {
                 return (
                     agent_identity,
-                    Some(DeliveryResult::Retry(RetryFailure::new(
-                        "snapshot_not_prepared",
-                        error.to_string(),
-                    ))),
+                    DeliveryAnswer::NotPrepared {
+                        scope: preparing,
+                        failure: Some(RetryFailure::new(
+                            "snapshot_not_prepared",
+                            error.to_string(),
+                        )),
+                    },
                 );
             }
         };
@@ -1831,7 +1980,7 @@ impl OperatorInstructionDeliveryReconciler {
         // it.
         let held = lock.lock().await;
         if *held != epoch {
-            return (agent_identity, None);
+            return (agent_identity, DeliveryAnswer::Released);
         }
         let result = match route {
             None => classify_delivery_result(
@@ -1855,7 +2004,7 @@ impl OperatorInstructionDeliveryReconciler {
             ),
         };
         drop(held);
-        (agent_identity, Some(result))
+        (agent_identity, DeliveryAnswer::Prepared(attempt, result))
     }
 
     /// Collect one settled delivery and every other one already settled,
@@ -1873,7 +2022,9 @@ impl OperatorInstructionDeliveryReconciler {
         while let Some(Some(next)) = lanes.placed.next().now_or_never() {
             settled.push(next);
         }
-        let owed = self.owed_generations();
+        // Use one published state for membership, obligation and sleep.
+        let state = self.handle.machine_state_watch_rx.borrow();
+        let owed = Self::owed_generations(&state);
         let mut outcomes = Vec::new();
         let mut members = Vec::new();
         // The guards of the deliveries whose outcome goes to MobMachine:
@@ -1881,27 +2032,57 @@ impl OperatorInstructionDeliveryReconciler {
         let mut feeding_guards = Vec::new();
         for ((identity, result), work_guard) in settled {
             lanes.in_flight.remove(&identity);
-            match result {
-                // MobMachine had nothing to deliver now.
-                None => {
-                    back_off(&mut lanes.retry, &owed, &identity);
+            let (attempt, result) = match result {
+                DeliveryAnswer::Released => {
+                    lanes.retry.remove(&identity);
                     work_guard.settle();
+                    continue;
                 }
-                Some(DeliveryResult::Settled(outcome)) => {
+                DeliveryAnswer::NotPrepared { scope, failure } => {
+                    // Even a deferral without an error can race replacement.
+                    // Never impose the old obligation's timer on its successor.
+                    if let Some(scope) = scope
+                        && scope.current(&state, &identity)
+                    {
+                        if let Some(mut failure) = failure {
+                            failure.scope = Some(scope.clone());
+                            self.shared.record_failure(&identity, failure);
+                        }
+                        back_off(&mut lanes.retry, &owed, &identity, Some(scope));
+                    } else {
+                        lanes.retry.remove(&identity);
+                    }
+                    work_guard.settle();
+                    continue;
+                }
+                DeliveryAnswer::Prepared(attempt, result) => (attempt, result),
+            };
+            match result {
+                DeliveryResult::Settled(outcome) => {
                     feeding_guards.push(work_guard);
                     lanes.retry.remove(&identity);
-                    self.shared.clear_failure(
+                    let scope = RetryScope::from(attempt.as_ref());
+                    scope.clear_failure(
+                        &self.shared,
+                        &state,
                         &identity,
                         matches!(outcome, MemberInstructionDeliveryOutcome::Recorded { .. }),
                     );
                     lanes.feeding.insert(identity.clone());
-                    members.push(identity);
-                    outcomes.push(outcome);
+                    members.push((identity, scope));
+                    // Only MobMachine can admit a record or refusal.
+                    outcomes.push((attempt, outcome));
                 }
-                // The failure is kept for the status read and logged by the
-                // shared bookkeeping's rule: a warning at the member's first
-                // failure and when its class changes, never one per retry.
-                Some(DeliveryResult::Retry(failure)) => {
+                DeliveryResult::Retry(mut failure) => {
+                    let scope = RetryScope::Prepared {
+                        nonce: attempt.nonce,
+                        owed_generation: attempt.owed_generation,
+                    };
+                    if !scope.current(&state, &identity) {
+                        lanes.retry.remove(&identity);
+                        work_guard.settle();
+                        continue;
+                    }
                     tracing::debug!(
                         agent_identity = %identity,
                         failure = %failure.text,
@@ -1916,15 +2097,19 @@ impl OperatorInstructionDeliveryReconciler {
                         .absent_session
                         .as_ref()
                         .map(mob_dsl::SessionId::from_domain)
-                        .filter(|session| self.sleeps_on(&identity, session));
+                        .filter(|session| {
+                            !member_is_live(&state, &identity)
+                                && bound_session(&state, &identity) == Some(session)
+                        });
+                    failure.scope = Some(scope.clone());
                     match waits_on {
                         Some(session) => {
                             self.shared.record_wait_for_wake(&identity, failure);
-                            wait_for_wake(&mut lanes.retry, &owed, &identity, session);
+                            wait_for_wake(&mut lanes.retry, &owed, &identity, session, scope);
                         }
                         None => {
                             self.shared.record_failure(&identity, failure);
-                            back_off(&mut lanes.retry, &owed, &identity);
+                            back_off(&mut lanes.retry, &owed, &identity, Some(scope));
                         }
                     }
                     work_guard.settle();
@@ -1970,6 +2155,7 @@ fn back_off(
     retry: &mut BTreeMap<AgentIdentity, RetryState>,
     owed: &BTreeMap<AgentIdentity, u64>,
     identity: &AgentIdentity,
+    scope: Option<RetryScope>,
 ) {
     let Some(owed_generation) = owed.get(identity).copied() else {
         retry.remove(identity);
@@ -1978,6 +2164,7 @@ fn back_off(
     let now = Instant::now();
     let state = retry.entry(identity.clone()).or_insert(RetryState {
         owed_generation,
+        scope: None,
         delay: FIRST_RETRY_DELAY,
         next_attempt: now,
         seen_not_live: false,
@@ -1988,6 +2175,7 @@ fn back_off(
         state.delay = FIRST_RETRY_DELAY;
     }
     // An attempt that is backed off is on a clock again.
+    state.scope = scope;
     state.waits_on_session = None;
     state.next_attempt = now + state.delay;
     state.delay = (state.delay * 2).min(MAX_RETRY_DELAY);
@@ -2009,6 +2197,7 @@ fn wait_for_wake(
     owed: &BTreeMap<AgentIdentity, u64>,
     identity: &AgentIdentity,
     session: mob_dsl::SessionId,
+    scope: RetryScope,
 ) {
     let Some(owed_generation) = owed.get(identity).copied() else {
         retry.remove(identity);
@@ -2018,6 +2207,7 @@ fn wait_for_wake(
         identity.clone(),
         RetryState {
             owed_generation,
+            scope: Some(scope),
             delay: FIRST_RETRY_DELAY,
             next_attempt: Instant::now(),
             // The member is not Live now: its wake starts the retry over.
@@ -2268,7 +2458,9 @@ impl MobHandle {
             } else if let Some(generation) = state.member_instruction_owed.get(&dsl_identity) {
                 MemberInstructionDeliveryState::Owed {
                     generation: *generation,
-                    last_failure: self.operator_instruction_delivery.last_failure(identity),
+                    last_failure: self
+                        .operator_instruction_delivery
+                        .last_failure(identity, state),
                 }
             } else {
                 MemberInstructionDeliveryState::Current
@@ -2426,7 +2618,8 @@ impl MobHandle {
             })
             .await??;
         if let Some(delivery) = birth.delivery {
-            Arc::clone(&self.session_service)
+            let generation = delivery.generation();
+            let receipt = Arc::clone(&self.session_service)
                 .record_member_instruction_target(delivery)
                 .await
                 .map_err(|error| {
@@ -2435,6 +2628,13 @@ impl MobHandle {
                          instruction snapshot: {error}"
                     ))
                 })?;
+            recorded_generation(generation, receipt).map_err(|failure| {
+                MobError::Internal(format!(
+                    "the session of fork child {child} did not confirm its operator \
+                     instruction snapshot: {}",
+                    failure.text
+                ))
+            })?;
         }
         Ok(birth.root)
     }
@@ -2443,7 +2643,7 @@ impl MobHandle {
     /// MobMachine.
     pub(crate) async fn settle_member_instruction_deliveries(
         &self,
-        outcomes: Vec<MemberInstructionDeliveryOutcome>,
+        outcomes: Vec<MemberInstructionFeedback>,
     ) -> Result<(), MobError> {
         self.send_actor_command(|reply_tx| MobCommand::SettleMemberInstructionDeliveries {
             outcomes,
@@ -2715,12 +2915,93 @@ pub(crate) fn operator_instruction_generation_highwater(events: &[MobEvent]) -> 
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use meerkat_core::{
         InstructionKey, InstructionNamespace, InstructionRecordDisposition,
         InstructionRecordReceipt, InstructionTargetRecordSlot, Session,
     };
+
+    /// Settle the actual worker lane against the actor's published state.
+    /// The caller supplies an earlier scope, either from another obligation
+    /// or another preparation of the same obligation.
+    #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+    pub(in crate::runtime) fn check_preparation_settlement(
+        handle: &MobHandle,
+        identity: &AgentIdentity,
+        earlier: RetryScope,
+    ) {
+        use crate::runtime::work_guard::WorkGuardCounter;
+
+        let snapshot = handle.machine_state_watch_rx.borrow().clone();
+        let current = RetryScope::before_preparation(&snapshot, identity).expect("owed");
+        assert_ne!(earlier, current);
+        let generation = snapshot
+            .member_instruction_owed
+            .get(&mob_dsl::AgentIdentity::from_domain(identity))
+            .copied()
+            .expect("replacement obligation");
+        for (scope, accepted) in [
+            (Some(earlier), false),
+            (None, false),
+            (Some(current.clone()), true),
+        ] {
+            for failed in [false, true] {
+                let shared = OperatorInstructionDeliveryShared::new(handle.mob_id().clone(), 1);
+                let worker = OperatorInstructionDeliveryReconciler {
+                    handle: handle.clone(),
+                    shared,
+                };
+                let mut lanes = DeliveryLanes::default();
+                assert!(lanes.in_flight.insert(identity.clone()));
+                if !accepted {
+                    // A stale diagnostic must not replace an existing one,
+                    // even if the status read would hide the stale one.
+                    current.report_failure(
+                        &worker.shared,
+                        &snapshot,
+                        identity,
+                        RetryFailure::new("new", "current failure"),
+                    );
+                }
+                let answer = DeliveryAnswer::NotPrepared {
+                    scope: scope.clone(),
+                    failure: failed
+                        .then(|| RetryFailure::new("snapshot_not_prepared", "read failed")),
+                };
+                let guards = WorkGuardCounter::new();
+                let start = Instant::now();
+                worker.settle(
+                    (
+                        (identity.clone(), answer),
+                        guards.take("member_instruction_delivery"),
+                    ),
+                    &mut lanes,
+                );
+                assert!(lanes.in_flight.is_empty() && lanes.feeding.is_empty());
+                assert_eq!(guards.reading().open, 0);
+                assert_eq!(guards.reading().lost, 0);
+                let diagnostic = worker.shared.last_failure(identity, &snapshot);
+                if accepted {
+                    let retry = lanes
+                        .retry
+                        .get(identity)
+                        .expect("current preparation backs off");
+                    assert_eq!(retry.scope.as_ref(), Some(&current));
+                    assert_eq!(retry.owed_generation, generation);
+                    assert!(retry.waits_on_session.is_none());
+                    assert!(retry.next_attempt >= start + FIRST_RETRY_DELAY);
+                    assert_eq!(diagnostic.as_deref(), failed.then_some("read failed"));
+                } else {
+                    assert!(
+                        lanes.retry.is_empty(),
+                        "stale preparation armed a timer: {scope:?}, failed={failed}"
+                    );
+                    assert_eq!(diagnostic.as_deref(), Some("current failure"));
+                }
+            }
+        }
+    }
 
     fn tone() -> InstructionSlot {
         InstructionSlot {
@@ -3136,6 +3417,7 @@ mod tests {
     #[test]
     fn a_members_retry_starts_over_when_it_wakes() {
         let armed = || RetryState {
+            scope: None,
             owed_generation: 4,
             delay: FIRST_RETRY_DELAY,
             next_attempt: Instant::now(),
@@ -3156,6 +3438,13 @@ mod tests {
         assert!(!retry_stands(&mut armed(), None, false, None));
     }
 
+    fn retry_scope() -> RetryScope {
+        RetryScope::Prepared {
+            nonce: "attempt".into(),
+            owed_generation: 4,
+        }
+    }
+
     /// A record that waits for its member's wake is due on no clock. It
     /// stands while the member is not Live, bound to the session that
     /// answered and owed the same generation; the member's wake, another
@@ -3169,7 +3458,7 @@ mod tests {
         let owed = BTreeMap::from([(member.clone(), 4_u64)]);
         let waiting = || {
             let mut retry = BTreeMap::new();
-            wait_for_wake(&mut retry, &owed, &member, session.clone());
+            wait_for_wake(&mut retry, &owed, &member, session.clone(), retry_scope());
             retry.remove(&member).expect("the member's record waits")
         };
         // The member sleeps on the session that answered: the wait stands,
@@ -3194,12 +3483,18 @@ mod tests {
         assert!(!retry_stands(&mut waiting(), None, false, Some(&session)));
         // A member that is no longer owed keeps no wait.
         let mut retry = BTreeMap::new();
-        wait_for_wake(&mut retry, &BTreeMap::new(), &member, session.clone());
+        wait_for_wake(
+            &mut retry,
+            &BTreeMap::new(),
+            &member,
+            session.clone(),
+            retry_scope(),
+        );
         assert!(retry.is_empty());
         // An attempt that is backed off is on its clock again.
         let mut retry = BTreeMap::new();
-        wait_for_wake(&mut retry, &owed, &member, session);
-        back_off(&mut retry, &owed, &member);
+        wait_for_wake(&mut retry, &owed, &member, session, retry_scope());
+        back_off(&mut retry, &owed, &member, None);
         assert!(
             retry
                 .get(&member)
@@ -3228,7 +3523,7 @@ mod tests {
 
         // A record that waits, and nothing else: still the safety interval.
         let mut retry = BTreeMap::new();
-        wait_for_wake(&mut retry, &owed, &waiting, session);
+        wait_for_wake(&mut retry, &owed, &waiting, session, retry_scope());
         assert_eq!(
             next_scan_in(&retry, Instant::now()),
             safety,
@@ -3236,7 +3531,7 @@ mod tests {
         );
 
         // A retry on its back-off beside it sets the next scan.
-        back_off(&mut retry, &owed, &retried);
+        back_off(&mut retry, &owed, &retried, None);
         let due = next_scan_in(&retry, Instant::now());
         assert!(
             (SCAN_DEBOUNCE..=FIRST_RETRY_DELAY).contains(&due),
@@ -3244,11 +3539,16 @@ mod tests {
         );
     }
 
+    struct LevelCaptureGuard {
+        _default: tracing::subscriber::DefaultGuard,
+        _anchor: tracing::Dispatch,
+    }
+
     /// The level of every event emitted on this thread while the guard
     /// lives.
     fn capture_levels() -> (
         Arc<std::sync::Mutex<Vec<tracing::Level>>>,
-        tracing::subscriber::DefaultGuard,
+        LevelCaptureGuard,
     ) {
         use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -3267,11 +3567,47 @@ mod tests {
             }
         }
 
+        // With a single registered dispatch, tracing-core 0.1.36 can cache
+        // the first caller's thread-local interest for every thread. Keep
+        // two registered for the capture, as in the owned retirement tests.
+        let anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
         let levels = Arc::new(std::sync::Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(
             tracing_subscriber::registry().with(Levels(Arc::clone(&levels))),
         );
-        (levels, guard)
+        (
+            levels,
+            LevelCaptureGuard {
+                _default: guard,
+                _anchor: anchor,
+            },
+        )
+    }
+
+    #[test]
+    fn instruction_log_capture_survives_an_unsubscribed_warning_on_another_thread() {
+        fn warn_once() {
+            let shared = OperatorInstructionDeliveryShared::new(MobId::from("capture"), 1);
+            shared
+                .record_failure(
+                    &AgentIdentity::from("member"),
+                    RetryFailure::new("durability_unavailable", "failed write"),
+                )
+                .expect("first failure warns");
+        }
+
+        let (levels, _guard) = capture_levels();
+        std::thread::spawn(|| {
+            warn_once();
+            tracing::callsite::rebuild_interest_cache();
+        })
+        .join()
+        .expect("the other warning completed");
+        warn_once();
+        assert_eq!(
+            *levels.lock().expect("captured levels lock"),
+            vec![tracing::Level::WARN]
+        );
     }
 
     /// A record that waits for its member's wake is no failure. It is kept
@@ -3287,6 +3623,7 @@ mod tests {
             class: "SESSION_NOT_FOUND".to_string(),
             text: "session not found: a-session".to_string(),
             absent_session: Some(SessionId::new()),
+            scope: None,
         };
         let line = |standing| {
             Some(MemberFailureWarning {
@@ -3306,7 +3643,7 @@ mod tests {
         assert_eq!(shared.record_wait_for_wake(&member, absent()), None);
         assert_eq!(logged(), vec![tracing::Level::INFO]);
         let shown = shared
-            .last_failure(&member)
+            .last_failure(&member, &mob_dsl::MobMachineState::default())
             .expect("the wait is kept for the status read");
         assert!(
             shown.contains("waits for the member's wake")
@@ -3320,7 +3657,9 @@ mod tests {
             line(FailureStanding::Retried)
         );
         assert_eq!(
-            shared.last_failure(&member).as_deref(),
+            shared
+                .last_failure(&member, &mob_dsl::MobMachineState::default())
+                .as_deref(),
             Some("session not found: a-session")
         );
         assert_eq!(logged(), vec![tracing::Level::INFO, tracing::Level::WARN]);
@@ -3331,7 +3670,10 @@ mod tests {
             line(FailureStanding::WaitsForWake)
         );
         shared.clear_failure(&member, true);
-        assert_eq!(shared.last_failure(&member), None);
+        assert_eq!(
+            shared.last_failure(&member, &mob_dsl::MobMachineState::default()),
+            None
+        );
         assert_eq!(
             logged(),
             vec![
@@ -3378,7 +3720,12 @@ mod tests {
             shared.record_failure(&member, RetryFailure::new(store.clone(), "second")),
             None
         );
-        assert_eq!(shared.last_failure(&member).as_deref(), Some("second"));
+        assert_eq!(
+            shared
+                .last_failure(&member, &mob_dsl::MobMachineState::default())
+                .as_deref(),
+            Some("second")
+        );
         // Another member's first failure warns on its own.
         assert_eq!(
             shared.record_failure(&other, RetryFailure::new(store.clone(), "first")),
@@ -3395,44 +3742,70 @@ mod tests {
         );
         // A record that landed ends the failure: the next one warns again.
         shared.clear_failure(&member, true);
-        assert_eq!(shared.last_failure(&member), None);
+        assert_eq!(
+            shared.last_failure(&member, &mob_dsl::MobMachineState::default()),
+            None
+        );
         assert_eq!(
             shared.record_failure(&member, RetryFailure::new("timed_out", "fifth")),
             warning(&member, "timed_out")
         );
-        assert_eq!(shared.last_failure(&other).as_deref(), Some("first"));
+        assert_eq!(
+            shared
+                .last_failure(&other, &mob_dsl::MobMachineState::default())
+                .as_deref(),
+            Some("first")
+        );
     }
 
-    /// A receipt whose target generation is above the delivery's is never
-    /// current: an earlier mob with this id recorded it, so the delivery is
-    /// retried with the reason. A receipt at the delivery's own generation
-    /// records it.
     #[test]
-    fn a_receipt_above_the_delivered_generation_is_retried_not_current() {
+    fn only_an_exact_generation_receipt_settles_a_local_or_placed_instruction() {
         let identity = AgentIdentity::from("member");
         let session_id = SessionId::new();
-        let receipt = |target_generation| {
-            Ok(InstructionRecordReceipt {
-                disposition: InstructionRecordDisposition::AlreadyRecorded,
-                target_generation,
-            })
-        };
-        match classify_delivery_result(&identity, &session_id, 2, receipt(5)) {
-            DeliveryResult::Retry(failure) => {
-                assert_eq!(failure.class, "session_generation_above_mob");
-                assert!(failure.text.contains("generation 5"), "{}", failure.text);
-            }
-            DeliveryResult::Settled(_) => {
-                panic!("a later generation under this mob's id is not current")
+        for disposition in [
+            InstructionRecordDisposition::Recorded,
+            InstructionRecordDisposition::AlreadyRecorded,
+        ] {
+            for (target_generation, mismatch) in [
+                (1, Some("session_generation_below_delivery")),
+                (2, None),
+                (3, Some("session_generation_above_mob")),
+            ] {
+                let receipt = InstructionRecordReceipt {
+                    disposition,
+                    target_generation,
+                };
+                for result in [
+                    classify_delivery_result(&identity, &session_id, 2, Ok(receipt)),
+                    classify_placed_delivery_result(&identity, &session_id, 2, Ok(receipt)),
+                ] {
+                    match (result, mismatch) {
+                        (DeliveryResult::Retry(failure), Some(class)) => {
+                            assert_eq!(failure.class, class);
+                            assert_eq!(failure.absent_session, None);
+                            assert!(
+                                failure
+                                    .text
+                                    .contains(&format!("generation {target_generation}"))
+                            );
+                        }
+                        (
+                            DeliveryResult::Settled(MemberInstructionDeliveryOutcome::Recorded {
+                                agent_identity,
+                                session_id: recorded_session,
+                                generation,
+                            }),
+                            None,
+                        ) => {
+                            assert_eq!(agent_identity, identity);
+                            assert_eq!(recorded_session, session_id);
+                            assert_eq!(generation, receipt.target_generation);
+                        }
+                        _ => panic!("unexpected delivery outcome for {receipt:?}"),
+                    }
+                }
             }
         }
-        assert!(matches!(
-            classify_delivery_result(&identity, &session_id, 2, receipt(2)),
-            DeliveryResult::Settled(MemberInstructionDeliveryOutcome::Recorded {
-                generation: 2,
-                ..
-            })
-        ));
     }
 
     /// A slot the member's session recorded as desired but not yet in effect

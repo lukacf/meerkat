@@ -135,6 +135,8 @@ impl RecipientsFixture {
             serde_json::from_slice(self.rows[0].submission.payload()).expect("terminal payload");
         payload
             .targets
+            .into_manifest(&payload.origin_session_id)
+            .expect("committed targets")
             .iter()
             .map(|subscription| {
                 RuntimeDeliveryRecipient::new(
@@ -240,9 +242,12 @@ impl RecipientsFixture {
                 Some(&payload.terminal_result),
                 producers[index].terminal_result.as_ref()
             );
-            assert_eq!(payload.targets, producers[index].subscriptions);
-            let ids: Vec<_> = payload
+            let targets = payload
                 .targets
+                .into_manifest(&payload.origin_session_id)
+                .expect("committed targets");
+            assert_eq!(targets, producers[index].subscriptions);
+            let ids: Vec<_> = targets
                 .iter()
                 .map(|target| target.subscription_id().as_str())
                 .collect();
@@ -254,7 +259,7 @@ impl RecipientsFixture {
                     vec!["next"]
                 }
             );
-            for subscription in payload.targets {
+            for subscription in targets {
                 expected.push(JobDeliveryApplication::Notification {
                     job_id: payload.job_id.clone(),
                     delivery_sequence: payload.delivery_sequence,

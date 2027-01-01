@@ -91,6 +91,149 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
+## Unreleased changes to recovery
+
+These steps apply when you install a build with the recovery changes.
+Plan downtime for everyone sharing a store. Even opening a store for a
+history lookup can write new metadata.
+
+### Move readers first
+
+1. **Reconcile on the old hosts.** Drain pending approval permits, branch
+   admissions, consent notices, job deliveries, attention turns, resident
+   schedules and temporary councils while the original owners can still
+   report their outcomes. Record unresolved IDs and receipts. Keep unknown
+   outcomes pending. A timeout, a new seat or a missing worker cannot tell
+   you whether an action already happened.
+   Check for branch seats keyed only by decision ID and grants ending in
+   `/branch-controller`. Reconcile them on the original hosts before
+   upgrading. The new cleanup pass requires a controller binding and cannot
+   retire those grants automatically. Never invent a missing lineage.
+2. **Stop and back up.** Follow the [shutdown and backup steps](#steps),
+   including standby workers. Before first open, take a consistent snapshot
+   of the complete realm, configuration, gateway state and external stores.
+   Include SQLite sidecars, jobs, decision and grant journals, membership
+   and custody records, attention and external delivery ledgers. Record
+   the matching software versions. Verify that you can restore a copy.
+   Keep independent ledger and register witnesses outside the snapshot.
+3. **Upgrade every reader.** Include workers, projectors, standby hosts,
+   custom adapters and tools that read retained records. Install matching
+   Core, Meta, binary and SDK versions and exact-pin the Rust crates. Keep
+   writers stopped. Never share live stores between versions.
+4. **Verify before resuming.** Try an isolated restore with external effects
+   disabled. Run `rkat storage doctor`, [check session history](#verify)
+   and compare pending IDs, recipient bindings and receipts with your
+   inventory. Repeat the checks on the target stores. Resume ordinary
+   writes only when the readers agree. **Leave explicit-empty recipient
+   writes disabled**, including in custom importers and rewriters.
+
+### Check retained records
+
+- **Job targets.** Existing arrays remain readable. A missing SQLite
+  target list or `[]` on subscriber delivery still notifies the origin
+  without starting a turn, even after the last unsubscribe. The stock
+  producers keep writing arrays. `JobDeliveryTargets::EmptyManifestV1([])`
+  encodes zero recipients as `{"manifest_v1":[]}`. Older readers can fail
+  on that outbox page or runtime payload. Check retained rows too. Draining
+  the queue does not convert the stored representation.
+- **Member sessions.** Even with array targets, a new worker can persist
+  `member_session_v1` in the delivery authority. Older workers cannot
+  resume that binding. A missing original binding or a changed seat can
+  leave the delivery held. Restoring today's roster cannot prove who
+  received the original submission.
+- **Approvals.** Keep the original operation, request digest, consent and
+  controller lineage. An older tool grant can still follow its lifecycle
+  but may lack proof of issuance for that request. If an active approval
+  grant lacks `approval_request_digest`, Connect refuses attachment and
+  reapproval confirmation with `AttachError::Grant`. Reconcile the original
+  decision and grant before starting a fresh review. Older readers reject
+  approved grant rows containing `approval_request_digest`. Historical
+  grant approvals without a consent digest cannot establish current
+  consent. Reconcile with the original owner before offering a fresh
+  review. A steering notice with a different handling mode keeps its
+  reservation until the conflict is resolved.
+- **Attention and work.** Keep each session's retained input history with
+  its ledger. On first lookup SQLite can create `runtime_input_histories`.
+  A new history UUID cannot prove an older admission. Only a matching
+  retained history supports restart redelivery. Never invent a binding or
+  rely on a cloned or rolled-back store to deduplicate later work. A flow
+  run alone cannot replace its external delivery receipt.
+- **Schedules and councils.** Older started or accepted occurrences may
+  lack a provable resident session. Recover on the original session only.
+  A failed or misfired occurrence does not prove that nothing ran. Keep
+  council job, fork, custody and release evidence together. An old cleanup
+  summary or a matching mob ID cannot authorize destruction on its own.
+
+### Review a held session tail
+
+Stop every host using the store first. The command cannot detect every
+idle host. Preview the proposed repair and inspect the run, messages,
+closed calls and affected inputs.
+
+```bash
+rkat session resolve-held-tail <SESSION_ID> --json
+```
+
+Only if `repair.verdict` is `would_repair` and you accept those exact
+changes, pass `repair.plan_token` from that preview on the same store.
+
+```bash
+rkat session resolve-held-tail <SESSION_ID> --apply <PLAN_TOKEN>
+```
+
+For a gateway database, use the full session UUID and the same
+`--runtime-store <PATH>` on both commands. A bare `--apply` no longer
+works here. If the plan changed, the repair was refused or the outcome
+is uncertain, inspect the current state and review a fresh preview before
+taking further action. The separate `repair-wholeblob` command is unchanged.
+
+Rust callers pass `None` for a preview and `Some(&repair.plan_token)`
+for the reviewed plan to `resolve_held_durable_tail`. For archive recovery,
+obtain a fresh scope with
+`machine.prepare_session_archive_scope_before(id, deadline).await?` before
+taking the recovery gate. Pass `&scope` and the same session ID to
+`recover_durable_tail_for_session_archive`. Keep the turn boundary and
+recovery gate through settlement.
+
+### Update custom hosts and stores
+
+- Implement `RuntimeDeliveryHost::observe_member_session` and
+  `ContinuationAddressResolver::observe_member_session` with a read-only
+  observation of the exact member. The default reports `NotServed`.
+  Implement `RuntimeStore::durable_input_history` for durable attention
+  recovery. Its default returns no history. Establish the ID before first
+  submit and retain it with the admission keys.
+- Report an uncertain execution as `DecisionExecution::Indeterminate`.
+  Reattach to prior branch admissions. After a failed or cancelled grant
+  insert, a read must wait or return an error until it can see the insert
+  or prove it can never commit. Persist issuance and its audit together.
+  When requeuing an input, recheck the original run, digest and absence
+  of a boundary receipt in the same recovery transaction.
+- Claim the occurrence and enter `Dispatching` before binding a resident
+  or recording a newly materialized session. If the claim is lost before
+  admission, stop before submitting work. If the original submission may
+  already have happened, recover its receipt. Keep the actual admitted
+  session on its occurrence even when a different session became the
+  default. Implement `SurfaceScheduleSessionHost::recover_resident_admission`
+  to inspect that session without resubmitting. The default defers.
+  Compare and commit the schedule and affected occurrences atomically.
+  Check the current claim and use `Occurrence::apply_for_receipt_write`
+  when committing the transition and its optional receipt. Preserve
+  earlier receipts on late no-ops. For `ScheduleStore::commit_wait_timer_retirement`,
+  check `WaitTimerEvidence::check_retirement` against the schedule and all
+  occurrences in the deletion transaction. The default leaves the timer in place.
+
+### Restore a compatible snapshot
+
+Stop writers again and isolate the changed stores. Follow the
+[rollback steps](#if-you-need-to-roll-back) with a complete pre-upgrade
+snapshot and its matching binaries, configuration and SDKs. Never point an
+older reader at the upgraded stores. Keep independent witnesses current and
+follow [ledger recovery](#roll-back-a-core-realm-or-meta-gateway-with-a-ledger)
+and [register recovery](#register-storage-and-recovery) where applicable.
+Reconcile effects since the snapshot with the original hosts and external
+receipts before allowing any retries.
+
 ## Upgrading to 0.9.42
 
 [Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
@@ -7040,7 +7183,7 @@ struct literal, and treat an advisory you do not know as informational.
   `SESSION_DURABLE_TAIL_HELD_FOR_RECOVERY` with ambiguous evidence, such as a
   transcript that ends in a tool call without its result, can be resolved
   with
-  `rkat session resolve-held-tail <id> [--apply] [--runtime-store <FILE>] [--json]`
+  `rkat session resolve-held-tail <id> [--apply <PLAN_TOKEN>] [--runtime-store <FILE>] [--json]`
   or `meerkat_runtime::recovery::resolve_held_durable_tail`. The dry run is
   the default; applied, it commits the tail as interrupted with every row
   kept and each call without a result answered `outcome_uncertain`, once

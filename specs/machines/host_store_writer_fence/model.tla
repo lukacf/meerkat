@@ -75,6 +75,71 @@ UnchangedFrame_d9c4a63889f11dc7 == UNCHANGED << granted, own_grant, step, timed_
 UnchangedFrame_da77befc2ebaa7e3 == UNCHANGED << token, granted, own_grant, step, timed_out, waited_holder, stop_cause, lost_cause, writer_stopped, quarantined_keys, quarantine_versions, quarantine_commit_ids, poisoned_scopes, poison_tokens, scope_generations >>
 UnchangedFrame_f5bd465ad939477e == UNCHANGED << token, granted, own_grant, step, waited_holder, lost_cause, writer_stopped, open_listing_failed, quarantined_keys, quarantine_versions, quarantine_commit_ids, poisoned_scopes, poison_tokens, scope_generations >>
 
+DispatchBatchLive(pinned, in_window) ==
+    /\ phase = "Live"
+    /\ ((token = pinned) /\ in_window)
+    /\ phase' = "Live"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchStale(pinned, in_window) ==
+    /\ phase = "Live"
+    /\ (IF (token # pinned) THEN TRUE ELSE ~(in_window))
+    /\ phase' = "Live"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveUnopened(pinned, in_window) ==
+    /\ phase = "Unopened"
+    /\ phase' = "Unopened"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveStopped(pinned, in_window) ==
+    /\ phase = "Stopped"
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveAcquiring(pinned, in_window) ==
+    /\ phase = "Acquiring"
+    /\ phase' = "Acquiring"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveProving(pinned, in_window) ==
+    /\ phase = "Proving"
+    /\ phase' = "Proving"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveResuming(pinned, in_window) ==
+    /\ phase = "Resuming"
+    /\ phase' = "Resuming"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveWaitingOut(pinned, in_window) ==
+    /\ phase = "WaitingOut"
+    /\ phase' = "WaitingOut"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
+DispatchBatchNotLiveLost(pinned, in_window) ==
+    /\ phase = "Lost"
+    /\ phase' = "Lost"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_a5ed0fc77f55c3e0
+
+
 Open(arg_token) ==
     /\ phase = "Unopened"
     /\ phase' = "Live"
@@ -1355,6 +1420,15 @@ RecoverScopeLost(scope) ==
 
 
 Next ==
+    \/ (phase = "Live") /\ \E pinned \in 0..2 : DispatchBatchLive(pinned, TRUE)
+    \/ (phase = "Live") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchStale(pinned, in_window)
+    \/ (phase = "Unopened") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveUnopened(pinned, in_window)
+    \/ (phase = "Stopped") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveStopped(pinned, in_window)
+    \/ (phase = "Acquiring") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveAcquiring(pinned, in_window)
+    \/ (phase = "Proving") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveProving(pinned, in_window)
+    \/ (phase = "Resuming") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveResuming(pinned, in_window)
+    \/ (phase = "WaitingOut") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveWaitingOut(pinned, in_window)
+    \/ (phase = "Lost") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : DispatchBatchNotLiveLost(pinned, in_window)
     \/ (phase = "Unopened") /\ \E arg_token \in 0..2 : Open(arg_token)
     \/ (phase = "Live") /\ \E arg_token \in 0..2 : OpenAgainLive(arg_token)
     \/ (phase = "Stopped") /\ \E arg_token \in 0..2 : OpenAgainStopped(arg_token)

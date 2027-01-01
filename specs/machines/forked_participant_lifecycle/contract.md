@@ -939,7 +939,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `Revoke`(authentication_valid)
 - Guards:
   - `authentication_valid`
-- Emits: `RevocationConverged`
+- Emits: `RevocationPendingRecorded`
 - To: `RevocationPendingAttached`
 
 ### `RevokeRevokedReplay`

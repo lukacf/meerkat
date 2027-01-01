@@ -27,6 +27,9 @@ use meerkat_mob::{
     mob_machine_run_status_is_terminal,
 };
 
+use meerkat_mob::MobExternalDeliveryPhase;
+use meerkat_mob::run::{ScheduledFlowRecovery, mob_machine_scheduled_flow_recovery};
+
 use crate::MobMcpState;
 
 #[cfg(target_arch = "wasm32")]
@@ -720,6 +723,8 @@ pub(crate) trait ScheduleMobRuntime: Send + Sync {
         &self,
         mob_id: &MobId,
         run_id: RunId,
+        flow_id: &FlowId,
+        params: &serde_json::Value,
     ) -> Result<Option<MobRunStatus>, MobError>;
 
     async fn spawn_helper(
@@ -930,11 +935,23 @@ impl ScheduleMobRuntime for MobMcpState {
         &self,
         mob_id: &MobId,
         run_id: RunId,
+        flow_id: &FlowId,
+        params: &serde_json::Value,
     ) -> Result<Option<MobRunStatus>, MobError> {
-        Ok(self
-            .mob_flow_status(mob_id, run_id)
-            .await?
-            .map(|run| run.status))
+        let Some(run) = self.mob_flow_status(mob_id, run_id.clone()).await? else {
+            return Ok(None);
+        };
+        if run.mob_id != *mob_id
+            || run.run_id != run_id
+            || run.flow_id != *flow_id
+            || run.activation_params != *params
+            || run.role_targets.is_some()
+        {
+            return Err(MobError::Internal(format!(
+                "scheduled Flow run {run_id} does not match its delivery"
+            )));
+        }
+        Ok(Some(run.status))
     }
 
     async fn spawn_helper(
@@ -1040,25 +1057,62 @@ impl MobMcpScheduleHost {
         Self { runtime }
     }
 
-    /// Whether `mob_id` holds a durable external-delivery record of
-    /// `idempotency_key`, read without beginning a delivery: the proof an
-    /// unproven late redelivery needs before it goes down the ordinary
-    /// delivery path, which answers from that record. A record that cannot
-    /// be read leaves the occurrence reclaimable.
-    async fn late_redelivery_is_recorded(
+    /// Redelivery reads the existing admission without ever issuing a fresh
+    /// Begin. A missing record cannot explain an already recorded acceptance.
+    async fn redelivery_record(
         &self,
         mob_id: &MobId,
         idempotency_key: &str,
-    ) -> Result<bool, ScheduleDomainError> {
-        self.runtime
+        existing: ExistingDelivery,
+    ) -> Result<Option<MobExternalDeliveryRecord>, ScheduleDomainError> {
+        match self
+            .runtime
             .load_external_delivery(mob_id, idempotency_key)
             .await
-            .map(|record| record.is_some())
-            .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
-                detail: format!(
-                    "durable mob external-delivery record is unavailable for a late redelivery: {error}"
-                ),
-            })
+        {
+            Ok(None) if existing == ExistingDelivery::Admitted => {
+                Err(ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: "recorded schedule admission has no corresponding Mob delivery record"
+                        .into(),
+                })
+            }
+            Ok(record) => Ok(record),
+            Err(error) => Err(ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("durable Mob delivery record unavailable: {error}"),
+            }),
+        }
+    }
+
+    async fn admission(
+        &self,
+        intent: &MobExternalDeliveryIntent,
+        recorded: Option<MobExternalDeliveryRecord>,
+    ) -> Result<MobExternalDeliveryBeginOutcome, ScheduleDomainError> {
+        let Some(record) = recorded else {
+            return self
+                .runtime
+                .begin_external_delivery(intent)
+                .await
+                .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
+                    detail: format!("durable Mob delivery Begin unavailable: {error}"),
+                });
+        };
+        if &record.intent != intent {
+            return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "the Mob delivery record does not match the scheduled intent".into(),
+            });
+        }
+        Ok(match record.phase {
+            MobExternalDeliveryPhase::Begun { repair } => {
+                MobExternalDeliveryBeginOutcome::ExistingBegun { repair }
+            }
+            MobExternalDeliveryPhase::Realizing { run_id, repair } => {
+                MobExternalDeliveryBeginOutcome::ExistingRealizing { run_id, repair }
+            }
+            MobExternalDeliveryPhase::Terminal { terminal } => {
+                MobExternalDeliveryBeginOutcome::ExistingTerminal(terminal)
+            }
+        })
     }
 }
 
@@ -1144,6 +1198,7 @@ impl MobMcpScheduleHost {
         schedule_identity: &ScheduleDeliveryIdentity,
         binding: &MobTargetBinding,
         wake: Option<&ScheduledWake<'_>>,
+        recorded: Option<MobExternalDeliveryRecord>,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         let mob_id = MobId::from(mob_binding_mob_id(binding));
         validate_mob_delivery_binding(binding)?;
@@ -1171,14 +1226,8 @@ impl MobMcpScheduleHost {
                 .map_err(ScheduleDomainError::InvalidSchedule)?,
         )?;
         let (admission_outcome, repair_state) = match self
-            .runtime
-            .begin_external_delivery(&delivery_intent)
-            .await
-            .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
-                detail: format!(
-                    "durable mob external-delivery Begin is unavailable before target effect: {error}"
-                ),
-            })?
+            .admission(&delivery_intent, recorded)
+            .await?
         {
             MobExternalDeliveryBeginOutcome::ExistingTerminal(terminal) => {
                 return Ok(dispatch_for_external_terminal(
@@ -1189,9 +1238,8 @@ impl MobMcpScheduleHost {
                 ));
             }
             MobExternalDeliveryBeginOutcome::ExistingBegun { repair }
-                if !self
-                    .runtime
-                    .supports_external_delivery_redrive(target_kind) =>
+                if target_kind != MobExternalDeliveryTargetKind::Flow
+                    && !self.runtime.supports_external_delivery_redrive(target_kind) =>
             {
                 return Ok(repair_refused_external_delivery_dispatch(
                     occurrence,
@@ -1205,6 +1253,42 @@ impl MobMcpScheduleHost {
             MobExternalDeliveryBeginOutcome::ExistingRealizing { run_id, .. }
                 if target_kind == MobExternalDeliveryTargetKind::Flow =>
             {
+                // A realization fence proves the run was launched. Only its
+                // own successful public result completes a scheduled Flow.
+                let MobTargetBinding::Flow {
+                    flow_id, params, ..
+                } = binding
+                else {
+                    return Err(unresolved_flow("unexpected realization target"));
+                };
+                let flow_id = FlowId::from(flow_id.as_str());
+                if run_id
+                    != RunId::for_work_execution(
+                        &mob_id,
+                        &flow_id,
+                        &delivery_identity.idempotency_key,
+                    )
+                {
+                    return Err(unresolved_flow("the realization belongs to another run"));
+                }
+                let params = serde_json::from_str(params.get()).map_err(unresolved_flow)?;
+                let status = self
+                    .runtime
+                    .flow_status(&mob_id, run_id.clone(), &flow_id, &params)
+                    .await
+                    .map_err(unresolved_flow)?
+                    .ok_or_else(|| unresolved_flow("the realized run is unavailable"))?;
+                if !mob_machine_run_status_is_terminal(&run_id, &status).map_err(unresolved_flow)?
+                    || !matches!(
+                        mob_machine_run_public_result_class(&run_id, &status)
+                            .map_err(unresolved_flow)?,
+                        MobFlowRunPublicResultClass::Success
+                    )
+                {
+                    return Err(unresolved_flow(
+                        "the realized run has no successful terminal",
+                    ));
+                }
                 self.runtime
                     .complete_external_flow_realization(&delivery_intent, run_id)
                     .await
@@ -1227,13 +1311,10 @@ impl MobMcpScheduleHost {
                     ),
                 });
             }
-            MobExternalDeliveryBeginOutcome::Begun => {
-                (ScheduleAdmissionOutcome::Accepted, None)
+            MobExternalDeliveryBeginOutcome::Begun => (ScheduleAdmissionOutcome::Accepted, None),
+            MobExternalDeliveryBeginOutcome::ExistingBegun { repair } => {
+                (ScheduleAdmissionOutcome::Deduplicated, Some(repair))
             }
-            MobExternalDeliveryBeginOutcome::ExistingBegun { repair } => (
-                ScheduleAdmissionOutcome::Deduplicated,
-                Some(repair),
-            ),
         };
 
         match binding {
@@ -1332,8 +1413,53 @@ impl MobMcpScheduleHost {
                         repair_state,
                         Box::pin(async move {
                             wait_external_delivery_repair_deadline(repair_state).await?;
+                            if repair_state.is_some() {
+                                let run_id = RunId::for_work_execution(
+                                    &mob_id,
+                                    &flow_id,
+                                    &delivery_identity.idempotency_key,
+                                );
+                                let observed = effect_runtime
+                                    .flow_status(&mob_id, run_id.clone(), &flow_id, &params)
+                                    .await;
+                                match mob_machine_scheduled_flow_recovery(
+                                    &run_id,
+                                    observed.as_ref().map(Option::as_ref),
+                                    effect_runtime.supports_external_delivery_redrive(
+                                        MobExternalDeliveryTargetKind::Flow,
+                                    ),
+                                )
+                                .map_err(unresolved_flow)?
+                                {
+                                    ScheduledFlowRecovery::Observe => {
+                                        return mob_flow_completion_future(
+                                            effect_runtime,
+                                            mob_id,
+                                            run_id,
+                                            flow_id,
+                                            params,
+                                            observed.map_err(unresolved_flow)?,
+                                        )
+                                        .await;
+                                    }
+                                    ScheduledFlowRecovery::Defer => {
+                                        return Err(unresolved_flow(match observed {
+                                            Err(error) => error.to_string(),
+                                            Ok(_) => format!(
+                                                "no exact run {run_id} establishes the outcome of the earlier Begin"
+                                            ),
+                                        }));
+                                    }
+                                    ScheduledFlowRecovery::Redrive => {}
+                                }
+                            }
                             let run_id = match effect_runtime
-                                .run_flow(&mob_id, flow_id, params, &delivery_identity)
+                                .run_flow(
+                                    &mob_id,
+                                    flow_id.clone(),
+                                    params.clone(),
+                                    &delivery_identity,
+                                )
                                 .await
                             {
                                 Ok(run_id) => run_id,
@@ -1347,7 +1473,15 @@ impl MobMcpScheduleHost {
                                     .await;
                                 }
                             };
-                            mob_flow_completion_future(effect_runtime, mob_id, run_id).await
+                            mob_flow_completion_future(
+                                effect_runtime,
+                                mob_id,
+                                run_id,
+                                flow_id,
+                                params,
+                                None,
+                            )
+                            .await
                         }),
                     ),
                 ))
@@ -1456,6 +1590,7 @@ impl MobMcpScheduleHost {
         schedule_identity: &ScheduleDeliveryIdentity,
         binding: &IdentityTargetBinding,
         wake: Option<&ScheduledWake<'_>>,
+        previous: Option<MobExternalDeliveryRecord>,
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         let Some(identity) = parse_mob_member_schedule_identity(binding.identity()) else {
             return Ok(None);
@@ -1500,12 +1635,13 @@ impl MobMcpScheduleHost {
         // does not hold now has no record to answer from: its delivery is
         // held to the standing too, which ends it for a mob this host
         // destroyed and otherwise leaves it to the begin.
-        let recorded = !matches!(
-            self.runtime
-                .load_external_delivery(&mob_id, &schedule_identity.idempotency_key)
-                .await,
-            Ok(None) | Err(MobError::MobNotFound(_))
-        );
+        let recorded = previous.is_some()
+            || !matches!(
+                self.runtime
+                    .load_external_delivery(&mob_id, &schedule_identity.idempotency_key)
+                    .await,
+                Ok(None) | Err(MobError::MobNotFound(_))
+            );
         if !recorded {
             match standing {
                 // A mob this host does not hold goes on as a member that can
@@ -1555,29 +1691,16 @@ impl MobMcpScheduleHost {
                 .map_err(ScheduleDomainError::InvalidSchedule)?,
         )?;
         let (admission_outcome, repair_state) = match self
-            .runtime
-            .begin_external_delivery(&delivery_intent)
-            .await
-            .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
-                detail: format!(
-                    "durable mob external-delivery Begin is unavailable before target effect: {error}"
-                ),
-            })?
+            .admission(&delivery_intent, previous)
+            .await?
         {
-            MobExternalDeliveryBeginOutcome::Begun => {
-                (ScheduleAdmissionOutcome::Accepted, None)
-            }
+            MobExternalDeliveryBeginOutcome::Begun => (ScheduleAdmissionOutcome::Accepted, None),
             MobExternalDeliveryBeginOutcome::ExistingBegun { repair }
-                if self
-                    .runtime
-                    .supports_external_delivery_redrive(
-                        MobExternalDeliveryTargetKind::MemberSend,
-                    ) =>
+                if self.runtime.supports_external_delivery_redrive(
+                    MobExternalDeliveryTargetKind::MemberSend,
+                ) =>
             {
-                (
-                    ScheduleAdmissionOutcome::Deduplicated,
-                    Some(repair),
-                )
+                (ScheduleAdmissionOutcome::Deduplicated, Some(repair))
             }
             MobExternalDeliveryBeginOutcome::ExistingBegun { repair } => {
                 return Ok(Some(repair_refused_external_delivery_dispatch(
@@ -1591,8 +1714,9 @@ impl MobMcpScheduleHost {
             }
             MobExternalDeliveryBeginOutcome::ExistingRealizing { .. } => {
                 return Err(ScheduleDomainError::DeliveryRepairDeferred {
-                    detail: "member schedule target unexpectedly crossed the Flow realization fence"
-                        .to_string(),
+                    detail:
+                        "member schedule target unexpectedly crossed the Flow realization fence"
+                            .to_string(),
                 });
             }
             MobExternalDeliveryBeginOutcome::ExistingTerminal(terminal) => {
@@ -1847,7 +1971,7 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         schedule_identity: &ScheduleDeliveryIdentity,
         binding: &MobTargetBinding,
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-        self.deliver_mob_target_with_wake(occurrence, schedule_identity, binding, None)
+        self.deliver_mob_target_with_wake(occurrence, schedule_identity, binding, None, None)
             .await
     }
 
@@ -1857,7 +1981,7 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         schedule_identity: &ScheduleDeliveryIdentity,
         binding: &IdentityTargetBinding,
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
-        self.deliver_identity_target_with_wake(occurrence, schedule_identity, binding, None)
+        self.deliver_identity_target_with_wake(occurrence, schedule_identity, binding, None, None)
             .await
     }
 
@@ -1873,7 +1997,13 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         match &occurrence.target_snapshot {
             TargetBinding::Mob(binding) => self
-                .deliver_mob_target_with_wake(occurrence, schedule_identity, binding, Some(wake))
+                .deliver_mob_target_with_wake(
+                    occurrence,
+                    schedule_identity,
+                    binding,
+                    Some(wake),
+                    None,
+                )
                 .await
                 .map(Some),
             TargetBinding::Identity(binding) => {
@@ -1882,6 +2012,7 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
                     schedule_identity,
                     binding,
                     Some(wake),
+                    None,
                 )
                 .await
             }
@@ -1983,19 +2114,25 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         binding: &MobTargetBinding,
         existing: ExistingDelivery,
     ) -> Result<ExistingDeliveryAnswer, ScheduleDomainError> {
-        if existing != ExistingDelivery::Admitted
-            && !self
-                .late_redelivery_is_recorded(
-                    &MobId::from(mob_binding_mob_id(binding)),
-                    &schedule_identity.idempotency_key,
-                )
-                .await?
-        {
+        let Some(record) = self
+            .redelivery_record(
+                &MobId::from(mob_binding_mob_id(binding)),
+                &schedule_identity.idempotency_key,
+                existing,
+            )
+            .await?
+        else {
             return Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline);
-        }
-        self.deliver_mob_target(occurrence, schedule_identity, binding)
-            .await
-            .map(ExistingDeliveryAnswer::Dispatch)
+        };
+        self.deliver_mob_target_with_wake(
+            occurrence,
+            schedule_identity,
+            binding,
+            None,
+            Some(record),
+        )
+        .await
+        .map(ExistingDeliveryAnswer::Dispatch)
     }
 
     async fn probe_identity_target(
@@ -2060,18 +2197,24 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         let Some(member_identity) = parse_mob_member_schedule_identity(binding.identity()) else {
             return Ok(None);
         };
-        if existing != ExistingDelivery::Admitted
-            && !self
-                .late_redelivery_is_recorded(
-                    &MobId::from(member_identity.mob_id.as_str()),
-                    &schedule_identity.idempotency_key,
-                )
-                .await?
-        {
+        let Some(record) = self
+            .redelivery_record(
+                &MobId::from(member_identity.mob_id.as_str()),
+                &schedule_identity.idempotency_key,
+                existing,
+            )
+            .await?
+        else {
             return Ok(Some(ExistingDeliveryAnswer::NotAdmittedPastDeadline));
-        }
+        };
         Ok(self
-            .deliver_identity_target(occurrence, schedule_identity, binding)
+            .deliver_identity_target_with_wake(
+                occurrence,
+                schedule_identity,
+                binding,
+                None,
+                Some(record),
+            )
             .await?
             .map(ExistingDeliveryAnswer::Dispatch))
     }
@@ -2562,24 +2705,41 @@ fn mob_failure_class_for_delivery_reason(failure_reason: DeliveryFailureReason) 
     }
 }
 
+fn unresolved_flow(detail: impl std::fmt::Display) -> ScheduleDomainError {
+    ScheduleDomainError::DeliveryRepairDeferred {
+        detail: format!("scheduled Flow outcome unavailable: {detail}"),
+    }
+}
+
 fn mob_flow_completion_future(
     runtime: Arc<dyn ScheduleMobRuntime>,
     mob_id: MobId,
     run_id: RunId,
+    flow_id: FlowId,
+    params: serde_json::Value,
+    mut observed: Option<MobRunStatus>,
 ) -> DeliveryCompletion {
     Box::pin(async move {
         loop {
-            match runtime.flow_status(&mob_id, run_id.clone()).await {
+            let status = match observed.take() {
+                Some(status) => Ok(Some(status)),
+                None => {
+                    runtime
+                        .flow_status(&mob_id, run_id.clone(), &flow_id, &params)
+                        .await
+                }
+            };
+            match status {
                 Ok(Some(status)) => {
                     let terminal = match mob_machine_run_status_is_terminal(&run_id, &status) {
                         Ok(terminal) => terminal,
-                        Err(error) => return Ok(mob_delivery_failed_terminal(error)),
+                        Err(error) => return Err(unresolved_flow(error)),
                     };
                     if terminal {
                         let result_class =
                             match mob_machine_run_public_result_class(&run_id, &status) {
                                 Ok(result_class) => result_class,
-                                Err(error) => return Ok(mob_delivery_failed_terminal(error)),
+                                Err(error) => return Err(unresolved_flow(error)),
                             };
                         return Ok(match result_class {
                             MobFlowRunPublicResultClass::Success => {
@@ -2601,7 +2761,7 @@ fn mob_flow_completion_future(
                         DeliveryFailureReason::TargetMissing,
                     ));
                 }
-                Err(error) => return Ok(mob_delivery_failed_terminal(error)),
+                Err(error) => return Err(unresolved_flow(error)),
             }
         }
     })
@@ -2934,9 +3094,18 @@ mod tests {
         async fn flow_status(
             &self,
             _mob_id: &MobId,
-            _run_id: RunId,
+            run_id: RunId,
+            _flow_id: &FlowId,
+            _params: &serde_json::Value,
         ) -> Result<Option<MobRunStatus>, MobError> {
-            if *self.flow_run_missing.lock().expect("flow run missing lock") {
+            if *self.flow_run_missing.lock().expect("flow run missing lock")
+                || !self
+                    .flow_runs
+                    .lock()
+                    .expect("flow runs lock")
+                    .values()
+                    .any(|id| *id == run_id)
+            {
                 return Ok(None);
             }
             Ok(Some(

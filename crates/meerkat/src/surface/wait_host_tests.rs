@@ -85,10 +85,12 @@ struct Gate {
 }
 
 /// A session host that records every wake it is asked to deliver. It keeps
-/// no admission of its own: a wake delivered twice is recorded twice, so a
-/// test sees a second delivery.
+/// no admission of its own by default. The lost-record test uses the
+/// recipient's runtime driver to distinguish an admission from a retry.
 #[derive(Default)]
 struct RecordingSessionHost {
+    runtimes:
+        Option<tokio::sync::Mutex<HashMap<SessionId, meerkat_runtime::EphemeralRuntimeDriver>>>,
     delivered: Mutex<Vec<DeliveredWake>>,
     /// The idempotency key of every call, admitted or not.
     attempts: Mutex<Vec<String>>,
@@ -380,6 +382,24 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
             return Err(ScheduleDomainError::DeliveryRepairDeferred {
                 detail: "the session cannot be woken right now".to_string(),
             });
+        }
+        if let Some(runtimes) = &self.runtimes {
+            use meerkat_runtime::{EphemeralRuntimeDriver, LogicalRuntimeId, RuntimeDriver};
+            let admission =
+                crate::surface::admit_wake_prompt(identity, dispatch.clone(), |input| async move {
+                    let mut runtimes = runtimes.lock().await;
+                    let driver = runtimes.entry(session_id.clone()).or_insert_with(|| {
+                        EphemeralRuntimeDriver::new(LogicalRuntimeId::for_session(session_id))
+                    });
+                    driver
+                        .accept_input(input)
+                        .await
+                        .map(|outcome| (outcome, None))
+                })
+                .await?;
+            if admission == ScheduleAdmissionOutcome::Deduplicated {
+                return Ok(WakePromptDelivery::admitted(admission));
+            }
         }
         let prompt = match dispatch.prompt {
             ContentInput::Text(text) => text,

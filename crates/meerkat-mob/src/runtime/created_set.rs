@@ -34,7 +34,7 @@ use crate::machines::mob_machine as mob_dsl;
 use super::identity_change::{
     ChangeAdmissionFacts, ChangeAttribution, IdentityChangeCommand, IdentityChangeConsentInput,
     IdentityChangeGrant, IdentityChangeOutcome, IdentityChangeRefusal,
-    IdentityChangeRequesterInput, IdentityOperation, PurgeRefusedReason, now_ms, refused,
+    IdentityChangeRequesterInput, IdentityOperation, PurgeRefusedReason, refused,
 };
 
 /// The host operator's purge of a mob's rows of schema version 2 and later
@@ -468,7 +468,7 @@ impl super::MobHandle {
             consent,
         } = ChangeAttribution::of(requester, consent, &operation)?;
         let commit = ImportCommit {
-            facts: consent_facts.at(now_ms()),
+            facts: consent_facts,
             operation,
             grant,
             decided,

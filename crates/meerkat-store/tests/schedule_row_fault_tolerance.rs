@@ -1311,3 +1311,286 @@ async fn a_receipt_whose_other_fields_do_not_decode_still_yields_its_stage() {
         );
     }
 }
+
+mod reclaimed_dispatch_session_binding {
+    use super::*;
+    use meerkat_schedule::{OccurrenceFilter, ScheduleId};
+
+    async fn dispatch(store: &dyn ScheduleStore, lease: Duration) -> Occurrence {
+        let claims = claim_due_in(store, lease).await;
+        assert!(claims.row_faults.is_empty(), "{:?}", claims.row_faults);
+        assert_eq!(claims.transitions.len(), 1);
+        start_dispatch(
+            store,
+            claims.transitions[0].successor(),
+            claims.store_now_utc,
+        )
+        .await
+    }
+
+    async fn start_dispatch(
+        store: &dyn ScheduleStore,
+        claimed: &Occurrence,
+        at_utc: chrono::DateTime<Utc>,
+    ) -> Occurrence {
+        assert_eq!(claimed.phase, OccurrencePhase::Claimed);
+        let started = store
+            .transition_occurrence_with_receipt_if_current(
+                &claimed.occurrence_id,
+                claimed.attempt_count,
+                claimed.claim_token(),
+                OccurrenceLifecycleInput::DispatchStarted {
+                    correlation_id: Some(claimed.occurrence_id.to_string()),
+                    at_utc,
+                },
+                None,
+            )
+            .await
+            .expect("start dispatch")
+            .expect("current claim");
+        assert_eq!(started.successor().phase, OccurrencePhase::Dispatching);
+        started.successor().clone()
+    }
+
+    async fn stored(store: &dyn ScheduleStore, id: &ScheduleId) -> (Schedule, Vec<Occurrence>) {
+        let schedule = store.get_schedule(id).await.unwrap().expect("schedule");
+        let mut rows = store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(id.clone()),
+                include_terminal: true,
+                ..Default::default()
+            })
+            .await
+            .expect("read all occurrences");
+        rows.sort_by_key(|row| row.occurrence_ordinal);
+        (schedule, rows)
+    }
+
+    fn materializing_target() -> TargetBinding {
+        TargetBinding::session(SessionTargetBinding::materialize_on_demand(
+            serde_json::from_value(serde_json::json!({"model": "claude-sonnet-4-6"}))
+                .expect("session spec"),
+            ScheduledSessionAction::Prompt {
+                prompt: ContentInput::from("scheduled prompt"),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        ))
+    }
+
+    async fn only_current_dispatch_binds(store: Arc<dyn ScheduleStore>) {
+        let service = ScheduleService::new(Arc::clone(&store));
+        let target = materializing_target();
+        let schedule = service
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc: Utc::now() - Duration::seconds(1),
+                    every_seconds: 3600,
+                    end_at_utc: None,
+                }),
+                planning_horizon_occurrences: Some(3),
+                target: target.clone(),
+                ..sample_schedule_request("reclaimed-materialization")
+            })
+            .await
+            .expect("one due and two future occurrences");
+        let id = &schedule.schedule_id;
+        let store = store.as_ref();
+        let old = dispatch(store, Duration::milliseconds(50)).await;
+        let expiry = old.lease_expires_at_utc.expect("first lease");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while store.get_store_time_utc().await.unwrap() <= expiry {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first lease expires");
+        let current = dispatch(store, Duration::minutes(5)).await;
+        assert_eq!(old.occurrence_id, current.occurrence_id);
+        assert_eq!(old.schedule_revision, current.schedule_revision);
+        assert_eq!((old.attempt_count, current.attempt_count), (1, 2));
+        assert_ne!(old.claim_token(), current.claim_token());
+        let before = stored(store, id).await;
+        assert_eq!(before.0.revision, old.schedule_revision);
+        assert_eq!(before.0.target, target);
+        assert_eq!(before.1.len(), 3);
+        assert_eq!(before.1[0], current);
+        assert!(
+            before.1[1..]
+                .iter()
+                .all(|row| row.phase == OccurrencePhase::Pending && row.target_snapshot == target)
+        );
+
+        // Even the correct deterministic session id cannot authorize the
+        // old dispatch to publish this binding ahead of its replacement.
+        let session = current.materialized_session_id();
+        let _stale = service
+            .bind_materialized_session_for_occurrence(&old, &session)
+            .await;
+        assert_eq!(stored(store, id).await, before);
+
+        service
+            .bind_materialized_session_for_occurrence(&current, &session)
+            .await
+            .expect("bind the current dispatch");
+        let bound = stored(store, id).await;
+        let mut expected = target;
+        assert!(expected.bind_materialized_session(&session));
+        assert_eq!(bound.0.revision, current.schedule_revision);
+        assert_eq!(bound.0.target, expected);
+        assert_eq!(bound.1.len(), before.1.len());
+        for (prior, row) in before.1.iter().zip(&bound.1) {
+            assert_eq!(row.occurrence_id, prior.occurrence_id);
+            assert_eq!(row.phase, prior.phase);
+            assert_eq!(row.attempt_count, prior.attempt_count);
+            assert_eq!(row.claim_token(), prior.claim_token());
+            assert_eq!(row.target_snapshot, expected);
+        }
+
+        // A different late result cannot replace the winner's session.
+        let _late = service
+            .bind_materialized_session_for_occurrence(&old, &SessionId::new())
+            .await;
+        assert_eq!(stored(store, id).await, bound);
+    }
+
+    #[tokio::test]
+    async fn memory_only_current_dispatch_binds() {
+        only_current_dispatch_binds(Arc::new(MemoryScheduleStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_only_current_dispatch_binds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            SqliteScheduleStore::open(dir.path().join("schedules.sqlite3")).expect("open store");
+        only_current_dispatch_binds(Arc::new(store)).await;
+    }
+
+    async fn concurrent_dispatch_binding(store: Arc<dyn ScheduleStore>) {
+        let service = ScheduleService::new(Arc::clone(&store));
+        let competitor = ScheduleService::new(Arc::clone(&store));
+        let store = store.as_ref();
+        let target = materializing_target();
+        let schedule = service
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc: Utc::now() - Duration::seconds(32),
+                    every_seconds: 30,
+                    end_at_utc: None,
+                }),
+                planning_horizon_occurrences: Some(3),
+                overlap_policy: OverlapPolicy::AllowConcurrent,
+                target: target.clone(),
+                ..sample_schedule_request("concurrent-materialization")
+            })
+            .await
+            .expect("two due occurrences and a future fire");
+        let id = &schedule.schedule_id;
+        let planned = stored(store, id).await;
+        assert_eq!(planned.1.len(), 3);
+        let pending = &planned.1[2];
+        assert_eq!(pending.phase, OccurrencePhase::Pending);
+        assert_eq!(pending.claim_token(), None);
+        assert!(
+            competitor
+                .bind_materialized_session_for_occurrence(
+                    pending,
+                    &pending.materialized_session_id()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            competitor
+                .record_dispatch_materialization(
+                    pending.clone(),
+                    &pending.materialized_session_id()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            stored(store, id).await,
+            planned,
+            "a tokenless request cannot publish"
+        );
+
+        // Both fires start from the same unbound schedule. Pause B after
+        // DispatchStarted so A wins the bind before B requests admission.
+        let claims = claim_due_in(store, Duration::minutes(5)).await;
+        assert!(claims.row_faults.is_empty(), "{:?}", claims.row_faults);
+        assert_eq!(claims.transitions.len(), 2);
+        let a = start_dispatch(
+            store,
+            claims.transitions[0].successor(),
+            claims.store_now_utc,
+        )
+        .await;
+        let b = start_dispatch(
+            store,
+            claims.transitions[1].successor(),
+            claims.store_now_utc,
+        )
+        .await;
+        assert_eq!(a.schedule_revision, b.schedule_revision);
+        assert_eq!(a.target_snapshot, target);
+        assert_eq!(b.target_snapshot, target);
+        let winner = a.materialized_session_id();
+        let competing = b.materialized_session_id();
+        assert_ne!(winner, competing);
+
+        service
+            .bind_materialized_session_for_occurrence(&a, &winner)
+            .await
+            .expect("A wins the binding");
+        let bound = stored(store, id).await;
+        let mut expected = target;
+        assert!(expected.bind_materialized_session(&winner));
+        assert_eq!(bound.0.target, expected);
+        assert_eq!(bound.0.revision, b.schedule_revision);
+        assert_eq!(
+            current_occurrence(store, &a.occurrence_id)
+                .await
+                .target_snapshot,
+            expected
+        );
+        assert_eq!(
+            current_occurrence(store, &pending.occurrence_id)
+                .await
+                .target_snapshot,
+            expected
+        );
+        assert_eq!(
+            current_occurrence(store, &b.occurrence_id).await,
+            b,
+            "B is still current, dispatching and unbound"
+        );
+        let receipts = store.list_receipts(&b.occurrence_id).await.unwrap();
+
+        let result = competitor
+            .bind_materialized_session_for_occurrence(&b, &competing)
+            .await;
+        assert!(result.is_err(), "B must be rejected before admission");
+        assert_eq!(stored(store, id).await, bound);
+        assert_eq!(
+            store.list_receipts(&b.occurrence_id).await.unwrap(),
+            receipts
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_concurrent_dispatch_binding() {
+        concurrent_dispatch_binding(Arc::new(MemoryScheduleStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_concurrent_dispatch_binding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            SqliteScheduleStore::open(dir.path().join("schedules.sqlite3")).expect("open store");
+        concurrent_dispatch_binding(Arc::new(store)).await;
+    }
+}

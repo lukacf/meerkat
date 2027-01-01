@@ -34,10 +34,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Review`(verdict: DurableDecisionReviewVerdict, reviewer: DecisionParty, digest: DecisionDigest, evidence_digest: Option<String>, now_ms: u64)
 - `Withdraw`(withdrawer: DecisionParty, by_host: Bool, now_ms: u64)
 - `Expire`(now_ms: u64)
+- `PlanExecutor`
 - `AuthorizeExecution`(operation_id: String, request_digest: DecisionDigest, approver_current: Bool, now_ms: u64)
-- `ReleaseExecution`(now_ms: u64)
-- `RecordExecuted`(operation_id: String, request_digest: DecisionDigest, now_ms: u64)
-- `CloseRefused`(now_ms: u64)
+- `ObserveExecution`(observation: DurableDecisionObservation, operation_id: String, request_digest: DecisionDigest, now_ms: u64)
 - `SettleNotice`(delivered: Bool)
 - `OweCleanup`
 - `SettleCleanup`
@@ -58,6 +57,11 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 - `Expired`(decision_id: String, deadline_at_ms: u64, observed_at_ms: u64)
 - `Withdrawn`(decision_id: String, observed_at_ms: u64)
 - `ExecutionAuthorized`(decision_id: String, operation_id: String, request_digest: DecisionDigest, deadline_at_ms: u64)
+- `InspectReceipt`(decision_id: String)
+- `SeekAuthorization`(decision_id: String)
+- `DeliverNotice`(decision_id: String)
+- `ExecutorIdle`(decision_id: String)
+- `ReceiptPending`(decision_id: String)
 - `ExecutionReleased`(decision_id: String)
 - `Executed`(decision_id: String, operation_id: String, request_digest: DecisionDigest, executed_at_ms: u64)
 - `ExecutionReplayed`(decision_id: String)
@@ -874,6 +878,110 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 - On: `Expire`(now_ms)
 - To: `ExecutionRefused`
 
+### `PlanInspectReceipt`
+- From: `Approved`
+- On: `PlanExecutor`()
+- Guards:
+  - `outstanding`
+- Emits: `InspectReceipt`
+- To: `Approved`
+
+### `PlanSeekAuthorization`
+- From: `Approved`
+- On: `PlanExecutor`()
+- Guards:
+  - `unissued`
+- Emits: `SeekAuthorization`
+- To: `Approved`
+
+### `PlanDeliverNoticeRejected`
+- From: `Rejected`
+- On: `PlanExecutor`()
+- Guards:
+  - `notice_owed`
+- Emits: `DeliverNotice`
+- To: `Rejected`
+
+### `PlanDeliverNoticeExpired`
+- From: `Expired`
+- On: `PlanExecutor`()
+- Guards:
+  - `notice_owed`
+- Emits: `DeliverNotice`
+- To: `Expired`
+
+### `PlanDeliverNoticeWithdrawn`
+- From: `Withdrawn`
+- On: `PlanExecutor`()
+- Guards:
+  - `notice_owed`
+- Emits: `DeliverNotice`
+- To: `Withdrawn`
+
+### `PlanDeliverNoticeExecuted`
+- From: `Executed`
+- On: `PlanExecutor`()
+- Guards:
+  - `notice_owed`
+- Emits: `DeliverNotice`
+- To: `Executed`
+
+### `PlanDeliverNoticeExecutionRefused`
+- From: `ExecutionRefused`
+- On: `PlanExecutor`()
+- Guards:
+  - `notice_owed`
+- Emits: `DeliverNotice`
+- To: `ExecutionRefused`
+
+### `PlanIdleOpen`
+- From: `Open`
+- On: `PlanExecutor`()
+- Guards:
+  - `no_notice_owed`
+- Emits: `ExecutorIdle`
+- To: `Open`
+
+### `PlanIdleRejected`
+- From: `Rejected`
+- On: `PlanExecutor`()
+- Guards:
+  - `no_notice_owed`
+- Emits: `ExecutorIdle`
+- To: `Rejected`
+
+### `PlanIdleExpired`
+- From: `Expired`
+- On: `PlanExecutor`()
+- Guards:
+  - `no_notice_owed`
+- Emits: `ExecutorIdle`
+- To: `Expired`
+
+### `PlanIdleWithdrawn`
+- From: `Withdrawn`
+- On: `PlanExecutor`()
+- Guards:
+  - `no_notice_owed`
+- Emits: `ExecutorIdle`
+- To: `Withdrawn`
+
+### `PlanIdleExecuted`
+- From: `Executed`
+- On: `PlanExecutor`()
+- Guards:
+  - `no_notice_owed`
+- Emits: `ExecutorIdle`
+- To: `Executed`
+
+### `PlanIdleExecutionRefused`
+- From: `ExecutionRefused`
+- On: `PlanExecutor`()
+- Guards:
+  - `no_notice_owed`
+- Emits: `ExecutorIdle`
+- To: `ExecutionRefused`
+
 ### `AuthorizeExecution`
 - From: `Approved`
 - On: `AuthorizeExecution`(operation_id, request_digest, approver_current, now_ms)
@@ -882,6 +990,7 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
   - `same_request`
   - `before_deadline`
   - `approver_current`
+  - `no_permit`
 - Emits: `ExecutionAuthorized`
 - To: `Approved`
 
@@ -902,7 +1011,7 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 - Guards:
   - `same_operation`
   - `same_request`
-  - `deadline_reached`
+  - `deadline_or_current`
   - `permit_outstanding`
 - Emits: `Refused`
 - To: `Approved`
@@ -951,10 +1060,92 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 - Emits: `Refused`
 - To: `ExecutionRefused`
 
+### `AwaitExecutionReceipt`
+- From: `Approved`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+  - `same_operation`
+  - `same_request`
+  - `outstanding`
+- Emits: `ReceiptPending`
+- To: `Approved`
+
+### `ObservationRefusedNotAuthorized`
+- From: `Approved`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+  - `same_operation`
+  - `same_request`
+  - `no_permit`
+- Emits: `Refused`
+- To: `Approved`
+
+### `ObservationRefusedNotApprovedOpen`
+- From: `Open`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+- Emits: `Refused`
+- To: `Open`
+
+### `ObservationRefusedNotApprovedRejected`
+- From: `Rejected`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+- Emits: `Refused`
+- To: `Rejected`
+
+### `ObservationRefusedNotApprovedExpired`
+- From: `Expired`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+- Emits: `Refused`
+- To: `Expired`
+
+### `ObservationRefusedNotApprovedWithdrawn`
+- From: `Withdrawn`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+- Emits: `Refused`
+- To: `Withdrawn`
+
+### `ObservationRefusedNotApprovedExecuted`
+- From: `Executed`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+- Emits: `Refused`
+- To: `Executed`
+
+### `ObservationRefusedNotApprovedExecutionRefused`
+- From: `ExecutionRefused`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `unavailable`
+- Emits: `Refused`
+- To: `ExecutionRefused`
+
+### `ExecutionObservationMismatch`
+- From: `Approved`
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `other_observation`
+  - `binding_differs`
+- Emits: `Refused`
+- To: `Approved`
+
 ### `ReleaseExecution`
 - From: `Approved`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_absent`
+  - `same_operation`
+  - `same_request`
   - `permit_outstanding`
   - `before_deadline`
 - Emits: `ExecutionReleased`
@@ -962,8 +1153,11 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `ReleaseExecutionAtDeadline`
 - From: `Approved`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_absent`
+  - `same_operation`
+  - `same_request`
   - `permit_outstanding`
   - `deadline_reached`
 - Emits: `ExecutionReleased`, `Expired`
@@ -971,52 +1165,68 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `ReleaseExecutionRefusedNotAuthorized`
 - From: `Approved`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_absent`
+  - `same_operation`
+  - `same_request`
   - `no_permit`
 - Emits: `Refused`
 - To: `Approved`
 
 ### `ReleaseExecutionRefusedNotApprovedOpen`
 - From: `Open`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_absent`
 - Emits: `Refused`
 - To: `Open`
 
 ### `ReleaseExecutionRefusedNotApprovedRejected`
 - From: `Rejected`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_absent`
 - Emits: `Refused`
 - To: `Rejected`
 
 ### `ReleaseExecutionRefusedNotApprovedExpired`
 - From: `Expired`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_absent`
 - Emits: `Refused`
 - To: `Expired`
 
 ### `ReleaseExecutionRefusedNotApprovedWithdrawn`
 - From: `Withdrawn`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_absent`
 - Emits: `Refused`
 - To: `Withdrawn`
 
 ### `ReleaseExecutionRefusedNotApprovedExecuted`
 - From: `Executed`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_absent`
 - Emits: `Refused`
 - To: `Executed`
 
 ### `ReleaseExecutionRefusedNotApprovedExecutionRefused`
 - From: `ExecutionRefused`
-- On: `ReleaseExecution`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_absent`
 - Emits: `Refused`
 - To: `ExecutionRefused`
 
 ### `RecordExecuted`
 - From: `Approved`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_committed`
   - `same_operation`
   - `same_request`
   - `permit_outstanding`
@@ -1025,8 +1235,9 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `RecordExecutedRefusedNotAuthorized`
 - From: `Approved`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_committed`
   - `same_operation`
   - `same_request`
   - `no_permit`
@@ -1035,16 +1246,18 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `RecordExecutedRefusedBinding`
 - From: `Approved`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_committed`
   - `binding_differs`
 - Emits: `Refused`
 - To: `Approved`
 
 ### `RecordExecutedReplayed`
 - From: `Executed`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_committed`
   - `same_operation`
   - `same_request`
 - Emits: `ExecutionReplayed`
@@ -1052,54 +1265,71 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `RecordExecutedReplayRefusedBinding`
 - From: `Executed`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_committed`
   - `binding_differs`
 - Emits: `Refused`
 - To: `Executed`
 
 ### `RecordExecutedRefusedNotApprovedOpen`
 - From: `Open`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_committed`
 - Emits: `Refused`
 - To: `Open`
 
 ### `RecordExecutedRefusedNotApprovedRejected`
 - From: `Rejected`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_committed`
 - Emits: `Refused`
 - To: `Rejected`
 
 ### `RecordExecutedRefusedNotApprovedExpired`
 - From: `Expired`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_committed`
 - Emits: `Refused`
 - To: `Expired`
 
 ### `RecordExecutedRefusedNotApprovedWithdrawn`
 - From: `Withdrawn`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_committed`
 - Emits: `Refused`
 - To: `Withdrawn`
 
 ### `RecordExecutedRefusedNotApprovedExecutionRefused`
 - From: `ExecutionRefused`
-- On: `RecordExecuted`(operation_id, request_digest, now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_committed`
 - Emits: `Refused`
 - To: `ExecutionRefused`
 
 ### `CloseRefused`
 - From: `Approved`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_refused`
+  - `same_operation`
+  - `same_request`
   - `before_deadline`
 - Emits: `ExecutionRefused`
 - To: `ExecutionRefused`
 
 ### `CloseRefusedWithPermit`
 - From: `Approved`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_refused`
+  - `same_operation`
+  - `same_request`
   - `deadline_reached`
   - `permit_outstanding`
 - Emits: `ExecutionRefused`
@@ -1107,8 +1337,11 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `CloseRefusedAtDeadline`
 - From: `Approved`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
 - Guards:
+  - `observed_refused`
+  - `same_operation`
+  - `same_request`
   - `deadline_reached`
   - `no_permit`
 - Emits: `Expired`, `Refused`
@@ -1116,37 +1349,49 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 
 ### `CloseRefusedNotApprovedOpen`
 - From: `Open`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_refused`
 - Emits: `Refused`
 - To: `Open`
 
 ### `CloseRefusedNotApprovedRejected`
 - From: `Rejected`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_refused`
 - Emits: `Refused`
 - To: `Rejected`
 
 ### `CloseRefusedNotApprovedExpired`
 - From: `Expired`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_refused`
 - Emits: `Refused`
 - To: `Expired`
 
 ### `CloseRefusedNotApprovedWithdrawn`
 - From: `Withdrawn`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_refused`
 - Emits: `Refused`
 - To: `Withdrawn`
 
 ### `CloseRefusedNotApprovedExecuted`
 - From: `Executed`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_refused`
 - Emits: `Refused`
 - To: `Executed`
 
 ### `CloseRefusedNotApprovedExecutionRefused`
 - From: `ExecutionRefused`
-- On: `CloseRefused`(now_ms)
+- On: `ObserveExecution`(observation, operation_id, request_digest, now_ms)
+- Guards:
+  - `observed_refused`
 - Emits: `Refused`
 - To: `ExecutionRefused`
 
@@ -1564,8 +1809,10 @@ The CI profile samples `Decide`.`carried_audience` as `{Some("alpha")}`, `Decide
 - `durable_decision_review` — durable_decision_machine.rs::review_allows_denies_escalates_and_refuses_another_reviewer lets the sealed reviewer allow, deny or escalate a presented decision, hands an escalation to the human approver, and refuses another reviewer, missing evidence, a changed subject, a missing presentation and a verdict in the human stage
 - `durable_decision_deadline` — durable_decision_machine.rs::a_touch_at_the_deadline_records_expiry and an_approved_decision_expires_at_its_deadline_unless_a_permit_is_outstanding record the expiry of an open decision at any touch at or after its deadline, let an approved decision with no outstanding permit lapse at its deadline, and hold the expiry off while a permit is outstanding
 - `durable_decision_withdrawal` — durable_decision_machine.rs::withdraw_is_open_only_by_requester_or_host withdraws an open decision by its requester or the host before its deadline and refuses another withdrawer and a decided decision
+- `durable_decision_executor_plan` — durable_decision_machine.rs::executor_plans_exactly_one_action_without_changing_the_decision checks the exact action and decision ID across both permit states, every notice status at each end and the open phase
 - `durable_decision_execution` — durable_decision_machine.rs::execution_is_authorized_only_while_approved_with_the_held_binding, executed_replays_and_a_mismatched_binding_is_refused, a_permit_outstanding_across_the_deadline_settles_executed_or_expired and close_refused_never_follows_executed authorize a permit only for the held binding of an approved decision, record the execution only under an outstanding permit, replay it, release a permit with no commit, and close a permanent refusal
 - `durable_decision_approver_currentness` — durable_decision_machine.rs::an_approver_who_is_no_longer_current_gets_no_permit refuses a permit when the approver who decided is no longer current, ends a decision with no outstanding permit refused with its notice owed, and holds one whose permit is outstanding until its owner settles it
+- `durable_decision_observation` — durable_decision_machine.rs::only_an_exact_execution_observation_can_settle_a_permit keeps an outstanding permit on unreadable evidence and rejects stale observations
 - `durable_decision_notice` — durable_decision_machine.rs::notice_is_owed_once_at_the_end_for_routable_decisions owes one requester notice at every end of a routable decision, settles it delivered or failed, replays the same receipt and refuses a contradicting one, an unroutable requester's and a notice before the end
 - `durable_decision_cleanup` — durable_decision_machine.rs::a_cleanup_is_opened_under_a_permit_and_settled_after_the_end opens an owner's cleanup only while it holds its permit, replays an open cleanup, keeps it owed across a release, a refusal and an expiry, settles it only after the decision ended, refuses a settlement before the end and once nothing is owed, and refuses an opening outside an approved decision
 - `durable_decision_reply` — durable_decision_machine.rs::one_reply_settles_for_an_executed_decision settles the first reply of an executed decision by its digest, replays the same one, refuses another, and refuses a reply of a decision that did not execute

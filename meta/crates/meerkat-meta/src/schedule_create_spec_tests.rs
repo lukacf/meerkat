@@ -304,25 +304,69 @@ fn due_now(create: &Value) -> CreateScheduleRequest {
     serde_json::from_value(args).unwrap()
 }
 
-/// The one planned occurrence of the schedule `service` creates from
-/// `request`, or the refusal of the create.
-async fn planned_by(
+/// Start the fire through the same store transitions as the driver. The
+/// adapter may bind a materialized session only for the current dispatch.
+async fn dispatch_started_by(
     service: &ScheduleService,
     request: CreateScheduleRequest,
 ) -> Result<Occurrence, ScheduleDomainError> {
+    use meerkat_schedule::{
+        AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
+        OccurrenceLifecycleInput,
+    };
+
     let schedule = service.create(request).await?;
-    Ok(service
-        .list_occurrences(&schedule.schedule_id)
-        .await
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("the create planned an occurrence"))
+    let store = service.store();
+    let owner = "create-spec-test";
+    let AcquireScheduleExecutorLeaseOutcome::Acquired(lease) = store
+        .acquire_executor_lease(AcquireScheduleExecutorLeaseRequest {
+            owner_id: owner.into(),
+            lease_duration: chrono::Duration::minutes(5),
+        })
+        .await?
+    else {
+        panic!("the private store already has a schedule executor");
+    };
+    let claims = store
+        .claim_due_occurrences(
+            &lease,
+            meerkat::ClaimDueRequest {
+                owner_id: owner.into(),
+                limit: 8,
+                lease_duration: chrono::Duration::minutes(1),
+            },
+        )
+        .await?;
+    store.release_executor_lease(lease).await?;
+    // The realm check also writes two other due schedules to this store.
+    let claim = claims
+        .transitions
+        .iter()
+        .map(|commit| commit.successor())
+        .find(|row| {
+            row.schedule_id == schedule.schedule_id && row.phase == OccurrencePhase::Claimed
+        })
+        .expect("the new schedule was claimed");
+    let identity = ScheduleDeliveryIdentity::for_occurrence(claim);
+    let started = store
+        .transition_occurrence_with_receipt_if_current(
+            &claim.occurrence_id,
+            claim.attempt_count,
+            claim.claim_token(),
+            OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: Some(identity.correlation_id),
+                at_utc: claims.store_now_utc,
+            },
+            None,
+        )
+        .await?
+        .expect("the original claim still owns the dispatch");
+    Ok(started.successor().clone())
 }
 
 /// A due schedule in `store` whose fire builds a session from `create`,
 /// written through a service that keeps no label, as a release before the
-/// labels were kept stored it: its one planned occurrence.
+/// labels were kept stored it: its one dispatching occurrence.
 async fn stored_earlier(store: &Arc<dyn ScheduleStore>, create: &Value) -> Occurrence {
     stored_earlier_in(store, create, None).await
 }
@@ -336,7 +380,7 @@ async fn stored_earlier_in(
 ) -> Occurrence {
     let earlier = ScheduleService::new(Arc::clone(store));
     earlier.stand_in_realm(realm.cloned());
-    planned_by(&earlier, due_now(create))
+    dispatch_started_by(&earlier, due_now(create))
         .await
         .expect("a service that keeps no label stores the schedule")
 }
@@ -548,7 +592,7 @@ async fn a_gateway_takes_a_create_spec_that_names_its_own_realm_or_none_and_no_o
 async fn a_spec_that_names_no_realm_reaches_a_gateways_session_host_naming_none() {
     let state = tempfile::tempdir().expect("tempdir");
     let (service, _own) = gateway_over(state.path());
-    let occurrence = planned_by(&service, due_now(&naming(None)))
+    let occurrence = dispatch_started_by(&service, due_now(&naming(None)))
         .await
         .expect("a spec that names no realm is taken");
 
@@ -664,8 +708,8 @@ async fn a_create_spec_on_a_gateway_names_no_profile() {
 
     for (label, create) in create_specs_that_name_a_profile() {
         let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
-        let planned = stored_earlier(&store, &json!({ "model": "claude-sonnet-4-5" })).await;
-        let occurrence = with_stored_create_spec(planned, &create);
+        let dispatching = stored_earlier(&store, &json!({ "model": "claude-sonnet-4-5" })).await;
+        let occurrence = with_stored_create_spec(dispatching, &create);
 
         let (phase, reason, detail, built) = fired_on_a_gateway(store, &occurrence).await;
 

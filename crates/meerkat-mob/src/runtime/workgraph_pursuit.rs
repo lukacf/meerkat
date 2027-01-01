@@ -115,12 +115,11 @@
 //! never have reached the member's session, it may wait or run there, or
 //! its run may be over. The pass asks the machine whether the same attempt
 //! may be handed over a second time
-//! (`WorkGraphService::hand_over_attention_turn_again`), and states one
-//! fact of the target: whether the member session's runtime keeps its
-//! inputs in a persistent store, so that a second input under the
-//! attempt's key is answered as the first. Only the machine's "hand over
-//! again" reaches the session, as the same attempt under the same key. No
-//! start is recorded and none is taken back, whatever the session answers.
+//! (`WorkGraphService::hand_over_attention_turn_again`). The target binds
+//! the session to the runtime's durable input history. A retry requires a
+//! retained history and the machine's target match. Only the machine's
+//! "hand over again" reaches the session, as the same attempt under the
+//! same key. No start is recorded or taken back, whatever the session answers.
 //! A session that never held the input admits it now; one that holds it
 //! takes no second one and answers for the first. When that answer is the
 //! receipt of a completed run, the pursuit records the completion from it;
@@ -1334,10 +1333,7 @@ struct PreparedTurn {
     /// The member's session: where the turn is handed, and whose runtime
     /// holds the record of the turn's input.
     session_id: meerkat_core::SessionId,
-    /// The member's session as the WorkGraph names a session's hand-over
-    /// target: where the turn would be handed. It goes to the entry as it
-    /// is, and nothing here compares it.
-    handover_target: String,
+    handover_target: HandOverTarget,
     /// The continuation of the binding's projection as it stood when the
     /// turn was prepared. The hand-over gives it the started turn and the
     /// attempt's key.
@@ -1409,7 +1405,15 @@ async fn prepare_turn(
         Ok(continuation) => Some(PreparedTurn {
             projection: ProjectionRevisions::from(&projection),
             member: member.clone(),
-            handover_target: meerkat::workgraph_attention_session_handover_target(&session_id),
+            handover_target: hand_over_target(
+                weighing
+                    .mob
+                    .runtime_adapter
+                    .as_deref()
+                    .filter(|_| weighing.service.attention_ledger_opt_in().is_opted_in()),
+                &session_id,
+            )
+            .await,
             session_id,
             continuation,
         }),
@@ -1484,7 +1488,7 @@ async fn ask_the_entry(
     };
     match weighing
         .service
-        .offer_owed_attention_turn(item, binding, &prepared.handover_target, &hand_over)
+        .offer_owed_attention_turn(item, binding, &prepared.handover_target.name, &hand_over)
         .await
     {
         Ok(Start::HandedOver(turn)) => Decision::HandedOver {
@@ -1760,24 +1764,39 @@ impl meerkat::AttentionTurnHandOver for MemberHandOver<'_> {
     }
 }
 
-/// What this host states about a member session's hand-over target when
-/// it asks whether an attempt may be handed over a second time.
-///
-/// A member's session admits a continuation under the attempt's key
-/// (`continuation_of_started_turn`), and its runtime answers a second
-/// input of a key it holds as the first. That answer outlives the process
-/// only where the runtime keeps its inputs in a persistent store, which is
-/// the runtime's own typed fact. Where it does not, nothing is stated, and
-/// the machine allows no second hand-over.
-fn hand_over_deduplication(mob: &MobHandle) -> meerkat::AttentionTurnHandOverDeduplication {
-    if mob
-        .runtime_adapter
-        .as_ref()
-        .is_some_and(|runtime| runtime.has_runtime_persistence())
-    {
-        meerkat::AttentionTurnHandOverDeduplication::DurableForTheTarget
-    } else {
-        meerkat::AttentionTurnHandOverDeduplication::NotStated
+/// The ledger stores the whole name with the start, before any admission.
+/// Its machine checks that name again on retry. A session-only start
+/// (including an older host's) cannot acquire a history retroactively.
+pub(super) struct HandOverTarget {
+    pub(super) name: String,
+    pub(super) deduplication: meerkat::AttentionTurnHandOverDeduplication,
+}
+
+pub(super) async fn hand_over_target(
+    runtime: Option<&meerkat_runtime::MeerkatMachine>,
+    session_id: &meerkat_core::SessionId,
+) -> HandOverTarget {
+    use meerkat::AttentionTurnHandOverDeduplication::{DurableForTheTarget, NotStated};
+    use meerkat_runtime::store::DurableInputHistory::{Established, Retained};
+
+    let history = match runtime {
+        Some(runtime) => match runtime.durable_input_history(session_id).await {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "cannot attest the session's admission history");
+                None
+            }
+        },
+        None => None,
+    };
+    let (id, deduplication) = match history {
+        Some(Established(id)) => (Some(id), NotStated),
+        Some(Retained(id)) => (Some(id), DurableForTheTarget),
+        None => (None, NotStated),
+    };
+    HandOverTarget {
+        name: meerkat::workgraph_attention_session_target(session_id, id),
+        deduplication,
     }
 }
 
@@ -1805,7 +1824,6 @@ async fn hand_over_again(
     let mob_id = weighing.mob.mob_id();
     let member = &prepared.member;
     let starts = turn.attempt().starts;
-    let deduplication = hand_over_deduplication(&weighing.mob);
     let hand_over = MemberHandOver {
         weighing,
         binding,
@@ -1816,8 +1834,8 @@ async fn hand_over_again(
         .service
         .hand_over_attention_turn_again(
             turn.attempt(),
-            &prepared.handover_target,
-            deduplication,
+            &prepared.handover_target.name,
+            prepared.handover_target.deduplication,
             &hand_over,
         )
         .await
@@ -1851,7 +1869,7 @@ async fn hand_over_again(
             binding_id = %binding.binding_id,
             starts,
             ?why,
-            ?deduplication,
+            deduplication = ?prepared.handover_target.deduplication,
             "an attention turn that was outstanding at the host start is not handed over again; the record stays started"
         ),
         Err(refusal) => tracing::warn!(

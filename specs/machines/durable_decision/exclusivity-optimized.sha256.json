@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "8e95c73aa919e743b5367f4dd0688600c584a4b052c623fcabd6d99eb3ef0849",
-    "config_sha256": "ad0794e4557b0f9af76a5670fae249d2578f6f58ac356aa6d56efc8d6d7e02f3",
-    "incoming_companion_sha256": "25527e8af268a506c7689a7108935479292c429268c566c3c8790761636e3393",
-    "output_companion_sha256": "62c988dbe4c0ad431dce7073ff3a2c1b9048d950beefb85f4f24dd96ea9a8b0c",
+    "model_sha256": "ee9e2bf39043be617870795599fb6a4a1fbdeed39ce42a838eef831d87c11998",
+    "config_sha256": "34960ad056a21f1990e206ae209f1eb5fc7a1f68cad2d3a6be329b9177da2859",
+    "incoming_companion_sha256": "22e179363e7e9658c65dad2f247e0a71a94d35523076df5c7706b1f557e9f769",
+    "output_companion_sha256": "5c876353645826aa024190e4d2d74d86f853b5a6b67c6d5c775d7445c9d53c16",
     "admitted_transitions": {
       "AuthorizeExecution": [
         "StringValues",
@@ -83,22 +83,70 @@
         "BOOLEAN",
         "0..2"
       ],
+      "AwaitExecutionReceipt": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "CloseRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "CloseRefusedAtDeadline": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
       "CloseRefusedNotApprovedExecuted": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "CloseRefusedWithPermit": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ExecutionObservationMismatch": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ExpireSettledExecuted": [
@@ -332,6 +380,48 @@
         "OptionDecisionPartyValues",
         "BOOLEAN"
       ],
+      "ObservationRefusedNotApprovedExecuted": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotAuthorized": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
       "PresentAtDeadline": [
         "DecisionPartyValues",
         "DecisionDigestValues",
@@ -445,80 +535,117 @@
         "0..2"
       ],
       "RecordExecuted": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedBinding": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotAuthorized": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedReplayRefusedBinding": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedReplayed": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecution": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionAtDeadline": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotAuthorized": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReviewAllowed": [
@@ -707,6 +834,7 @@
     "domain_recipes": {
       "cfg:DecisionDigestValues": "DecisionDigestValuesCi",
       "cfg:DecisionPartyValues": "DecisionPartyValuesCi",
+      "cfg:DurableDecisionObservationValues": "{\"Unavailable\", \"Committed\", \"Absent\", \"Refused\"}",
       "cfg:DurableDecisionReviewVerdictValues": "{\"Allow\", \"Deny\", \"Escalate\"}",
       "cfg:NatValues": "{1}",
       "cfg:StringValues": "{\"alpha\"}",
@@ -786,25 +914,73 @@
       "AuthorizeExecutionRefusedSettlementOwed": [
         "operation_id",
         "request_digest",
-        "now_ms",
-        "approver_current"
+        "approver_current",
+        "now_ms"
+      ],
+      "AwaitExecutionReceipt": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "CloseRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "CloseRefusedAtDeadline": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
       ],
       "CloseRefusedNotApprovedExecuted": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedExecutionRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedExpired": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedOpen": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedRejected": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedWithdrawn": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "CloseRefusedWithPermit": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ExecutionObservationMismatch": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ExpireSettledExecuted": [
@@ -1038,6 +1214,48 @@
         "approver_id",
         "notice_routable"
       ],
+      "ObservationRefusedNotApprovedExecuted": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedExecutionRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedExpired": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedOpen": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedRejected": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedWithdrawn": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotAuthorized": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
       "PresentAtDeadline": [
         "now_ms",
         "audience",
@@ -1151,80 +1369,117 @@
         "presented_at_ms"
       ],
       "RecordExecuted": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedBinding": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedExpired": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedOpen": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedRejected": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotAuthorized": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedReplayRefusedBinding": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedReplayed": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "ReleaseExecution": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionAtDeadline": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExpired": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedOpen": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedRejected": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotAuthorized": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReviewAllowed": [
@@ -1448,19 +1703,29 @@
         "now_ms"
       ],
       "CloseRefusedNotApprovedExecutionRefused": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedExpired": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedOpen": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedRejected": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedWithdrawn": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ExpireSettledExecuted": [
         "now_ms"
@@ -1531,6 +1796,34 @@
       "HoldReplayedWithdrawn": [
         "now_ms"
       ],
+      "ObservationRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedExecutionRefused": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedExpired": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedOpen": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedRejected": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedWithdrawn": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
       "PresentRefusedNotOpenApproved": [
         "audience",
         "complete",
@@ -1579,9 +1872,6 @@
         "now_ms",
         "presented_at_ms"
       ],
-      "RecordExecutedRefusedBinding": [
-        "now_ms"
-      ],
       "RecordExecutedRefusedNotApprovedExecutionRefused": [
         "now_ms",
         "operation_id",
@@ -1607,9 +1897,6 @@
         "operation_id",
         "request_digest"
       ],
-      "RecordExecutedRefusedNotAuthorized": [
-        "now_ms"
-      ],
       "RecordExecutedReplayRefusedBinding": [
         "now_ms"
       ],
@@ -1620,19 +1907,29 @@
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedExpired": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedOpen": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedRejected": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedWithdrawn": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReviewRefusedNotOpenApproved": [
         "digest",
@@ -1736,10 +2033,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "8e95c73aa919e743b5367f4dd0688600c584a4b052c623fcabd6d99eb3ef0849",
-    "config_sha256": "fecdf8c622ede020a08aec6c7e5327462917b7c36a0db2e5da79b9466db39c0b",
-    "incoming_companion_sha256": "25527e8af268a506c7689a7108935479292c429268c566c3c8790761636e3393",
-    "output_companion_sha256": "a104325fe8d8b2663c306e869bdef55d6451eef597d05f88c165e23c5f5728ff",
+    "model_sha256": "ee9e2bf39043be617870795599fb6a4a1fbdeed39ce42a838eef831d87c11998",
+    "config_sha256": "9c566e16efe63b474a80cb446cb886784dce49c926fb3a6a3aec5ad02de6f311",
+    "incoming_companion_sha256": "22e179363e7e9658c65dad2f247e0a71a94d35523076df5c7706b1f557e9f769",
+    "output_companion_sha256": "410e6e02988b7a80dace7eccc7711f20f623c195b343e4d80a5011fac5d63a73",
     "admitted_transitions": {
       "AuthorizeExecution": [
         "StringValues",
@@ -1813,22 +2110,64 @@
         "BOOLEAN",
         "0..2"
       ],
+      "AwaitExecutionReceipt": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "CloseRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "CloseRefusedAtDeadline": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
       "CloseRefusedNotApprovedExecuted": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "CloseRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "CloseRefusedWithPermit": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "DecideApproved": [
@@ -2071,6 +2410,12 @@
         "0..2",
         "0..2"
       ],
+      "ExecutionObservationMismatch": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
       "ExpireSettledExecuted": [
         "0..2"
       ],
@@ -2302,6 +2647,48 @@
         "OptionDecisionPartyValues",
         "BOOLEAN"
       ],
+      "ObservationRefusedNotApprovedExecuted": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
+      "ObservationRefusedNotAuthorized": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
+        "0..2"
+      ],
       "PresentAtDeadline": [
         "DecisionPartyValues",
         "DecisionDigestValues",
@@ -2415,80 +2802,117 @@
         "0..2"
       ],
       "RecordExecuted": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedBinding": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedRefusedNotAuthorized": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedReplayRefusedBinding": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "RecordExecutedReplayed": [
+        "DurableDecisionObservationValues",
         "StringValues",
         "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecution": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionAtDeadline": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedExpired": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedOpen": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedRejected": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReleaseExecutionRefusedNotAuthorized": [
+        "DurableDecisionObservationValues",
+        "StringValues",
+        "DecisionDigestValues",
         "0..2"
       ],
       "ReviewAllowed": [
@@ -2677,6 +3101,7 @@
     "domain_recipes": {
       "cfg:DecisionDigestValues": "DecisionDigestValuesDeep",
       "cfg:DecisionPartyValues": "DecisionPartyValuesDeep",
+      "cfg:DurableDecisionObservationValues": "{\"Unavailable\", \"Committed\", \"Absent\", \"Refused\"}",
       "cfg:DurableDecisionReviewVerdictValues": "{\"Allow\", \"Deny\", \"Escalate\"}",
       "cfg:InputSamples_Decide_carried_audience": "InputSamples_Decide_carried_audienceDeep",
       "cfg:InputSamples_Decide_carried_complete": "InputSamples_Decide_carried_completeDeep",
@@ -2764,25 +3189,67 @@
       "AuthorizeExecutionRefusedSettlementOwed": [
         "operation_id",
         "request_digest",
-        "now_ms",
-        "approver_current"
+        "approver_current",
+        "now_ms"
+      ],
+      "AwaitExecutionReceipt": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "CloseRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "CloseRefusedAtDeadline": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
       ],
       "CloseRefusedNotApprovedExecuted": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedExecutionRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedExpired": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedOpen": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedRejected": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "CloseRefusedNotApprovedWithdrawn": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "CloseRefusedWithPermit": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "DecideApproved": [
@@ -3018,6 +3485,12 @@
         "carried_link_served_digest",
         "observed_at_ms"
       ],
+      "ExecutionObservationMismatch": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
       "ExpireSettledExecuted": [
         "now_ms"
       ],
@@ -3249,6 +3722,48 @@
         "approver_id",
         "notice_routable"
       ],
+      "ObservationRefusedNotApprovedExecuted": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedExecutionRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedExpired": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedOpen": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedRejected": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedWithdrawn": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
+      "ObservationRefusedNotAuthorized": [
+        "observation",
+        "operation_id",
+        "request_digest",
+        "now_ms"
+      ],
       "PresentAtDeadline": [
         "now_ms",
         "audience",
@@ -3362,80 +3877,117 @@
         "presented_at_ms"
       ],
       "RecordExecuted": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedBinding": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedExecutionRefused": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedExpired": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedOpen": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedRejected": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotApprovedWithdrawn": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedRefusedNotAuthorized": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedReplayRefusedBinding": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "RecordExecutedReplayed": [
+        "observation",
         "operation_id",
         "request_digest",
         "now_ms"
       ],
       "ReleaseExecution": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionAtDeadline": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExecuted": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExpired": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedOpen": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedRejected": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedWithdrawn": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotAuthorized": [
+        "observation",
+        "operation_id",
+        "request_digest",
         "now_ms"
       ],
       "ReviewAllowed": [
@@ -3659,19 +4211,29 @@
         "now_ms"
       ],
       "CloseRefusedNotApprovedExecutionRefused": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedExpired": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedOpen": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedRejected": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "CloseRefusedNotApprovedWithdrawn": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "DecideRefusedNotOpenApproved": [
         "approve",
@@ -3832,6 +4394,34 @@
       "HoldReplayedWithdrawn": [
         "now_ms"
       ],
+      "ObservationRefusedNotApprovedExecuted": [
+        "now_ms"
+      ],
+      "ObservationRefusedNotApprovedExecutionRefused": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedExpired": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedOpen": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedRejected": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
+      "ObservationRefusedNotApprovedWithdrawn": [
+        "now_ms",
+        "operation_id",
+        "request_digest"
+      ],
       "PresentRefusedNotOpenApproved": [
         "audience",
         "complete",
@@ -3880,9 +4470,6 @@
         "now_ms",
         "presented_at_ms"
       ],
-      "RecordExecutedRefusedBinding": [
-        "now_ms"
-      ],
       "RecordExecutedRefusedNotApprovedExecutionRefused": [
         "now_ms",
         "operation_id",
@@ -3908,9 +4495,6 @@
         "operation_id",
         "request_digest"
       ],
-      "RecordExecutedRefusedNotAuthorized": [
-        "now_ms"
-      ],
       "RecordExecutedReplayRefusedBinding": [
         "now_ms"
       ],
@@ -3921,19 +4505,29 @@
         "now_ms"
       ],
       "ReleaseExecutionRefusedNotApprovedExecutionRefused": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedExpired": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedOpen": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedRejected": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReleaseExecutionRefusedNotApprovedWithdrawn": [
-        "now_ms"
+        "now_ms",
+        "operation_id",
+        "request_digest"
       ],
       "ReviewRefusedNotOpenApproved": [
         "digest",

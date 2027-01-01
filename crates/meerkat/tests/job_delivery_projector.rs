@@ -12,10 +12,11 @@ use std::sync::Arc;
 use meerkat::{
     AttemptClaim, CanonicalArgumentsHash, DetachedJobService, DetachedJobStore,
     InteractionLineageId, JobDeliveryApplication, JobDeliveryApplyError, JobDeliveryKind,
-    JobDeliverySink, JobId, JobNotification, JobNotificationDeliveryPayload, JobOutboxProjector,
-    JobResultRef, JobRuntimeDeliveryApplier, JobSpec, JobSubmissionKey, JobSubscription,
-    JobSubscriptionId, JobTerminalDeliveryPayload, JobTerminalResult, MemoryDetachedJobStore,
-    RestartClass, RunnerHandleRef, RunnerIdentity, SessionId, ToolIdentity, WorkerId,
+    JobDeliverySink, JobDeliveryTargets, JobId, JobNotification, JobNotificationDeliveryPayload,
+    JobOutboxProjector, JobResultRef, JobRuntimeDeliveryApplier, JobSpec, JobSubmissionKey,
+    JobSubscription, JobSubscriptionId, JobTerminalDeliveryPayload, JobTerminalResult,
+    MemoryDetachedJobStore, RestartClass, RunnerHandleRef, RunnerIdentity, SessionId, ToolIdentity,
+    WorkerId,
 };
 use meerkat_core::HandlingMode;
 use meerkat_runtime::{
@@ -928,7 +929,20 @@ async fn monitor_job_with_notification_then_terminal(
     session_id: SessionId,
     key: &str,
 ) -> JobId {
-    let receipt = jobs.submit(spec(key, session_id)).await.expect("submit");
+    monitor_job_for_spec(jobs, spec(key, session_id), None).await
+}
+
+async fn monitor_job_for_spec(
+    jobs: &DetachedJobService,
+    job_spec: JobSpec,
+    subscription: Option<JobSubscription>,
+) -> JobId {
+    let receipt = jobs.submit(job_spec).await.expect("submit");
+    if let Some(subscription) = subscription {
+        jobs.subscribe(&receipt.job_id, subscription)
+            .await
+            .expect("subscribe");
+    }
     let claim = jobs
         .claim_attempt(
             &receipt.job_id,
@@ -959,6 +973,192 @@ async fn monitor_job_with_notification_then_terminal(
     .await
     .expect("complete");
     receipt.job_id
+}
+
+// Released projectors emit these fields in this order. Inbox identity
+// includes the complete bytes even when a retry comes from a different host.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReleasedNotification {
+    job_id: JobId,
+    delivery_sequence: u64,
+    origin_session_id: SessionId,
+    interaction_lineage_id: InteractionLineageId,
+    targets: Vec<JobSubscription>,
+    notification: JobNotification,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReleasedTerminal {
+    job_id: JobId,
+    delivery_sequence: u64,
+    origin_session_id: SessionId,
+    interaction_lineage_id: InteractionLineageId,
+    targets: Vec<JobSubscription>,
+    terminal_result: JobTerminalResult,
+}
+
+#[tokio::test]
+async fn resolved_targets_and_producer_terminals_retry_with_released_projector_bytes() {
+    for subscription in [
+        None,
+        Some(JobSubscription::new(
+            JobSubscriptionId::new("subscriber").expect("id"),
+            SessionId::new(),
+            JobDeliveryKind::Notification,
+        )),
+    ] {
+        let store = Arc::new(MemoryDetachedJobStore::new());
+        let jobs = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let job_id = monitor_job_for_spec(
+            &jobs,
+            spec("v4-producer", session.clone())
+                .with_terminal_application(meerkat::JobTerminalApplication::Producer),
+            subscription.clone(),
+        )
+        .await;
+        let job = store.get(&job_id).await.expect("read").expect("job");
+        let inbox = RuntimeDeliveryInbox::new(Arc::new(InMemoryRuntimeStore::new()));
+        let projector = JobOutboxProjector::new(store, inbox.clone());
+        let notification = projector
+            .prepare(&job.outbox[0])
+            .await
+            .expect("notification");
+        let terminal = projector.prepare(&job.outbox[1]).await.expect("terminal");
+        assert!(!notification.producer_applied);
+        assert!(terminal.producer_applied);
+
+        let bytes = notification.submission.payload();
+        let old: ReleasedNotification =
+            serde_json::from_slice(bytes).expect("released notification");
+        assert_eq!(
+            old.targets,
+            vec![subscription.clone().unwrap_or_else(|| JobSubscription::new(
+                JobSubscriptionId::new("origin").expect("id"),
+                session.clone(),
+                JobDeliveryKind::Notification,
+            ))]
+        );
+        assert_eq!(serde_json::to_vec(&old).expect("v4 notification"), bytes);
+        let bytes = terminal.submission.payload();
+        let old: ReleasedTerminal = serde_json::from_slice(bytes).expect("released terminal");
+        assert_eq!(old.targets, subscription.into_iter().collect::<Vec<_>>());
+        assert_eq!(serde_json::to_vec(&old).expect("v4 terminal"), bytes);
+
+        // Lose both job acknowledgements after the inbox has committed.
+        notification
+            .submit(&inbox)
+            .await
+            .expect("deliver notification");
+        terminal
+            .submit(&inbox)
+            .await
+            .expect("preacknowledge terminal");
+        let pass = projector.project_pending(10).await.expect("redrive");
+        assert!(pass.is_fully_projected());
+        assert_eq!(pass.projected.len(), 2);
+        assert!(pass.projected.iter().all(|row| row.runtime_deduplicated));
+        let sink = Arc::new(RecordingDeliverySink::default());
+        let drain = JobRuntimeDeliveryApplier::new(inbox, sink.clone())
+            .apply_pending(&LogicalRuntimeId::for_session(&session), 10)
+            .await
+            .expect("drain");
+        assert!(drain.is_fully_drained());
+        assert!(matches!(
+            sink.applications.lock().await.as_slice(),
+            [JobDeliveryApplication::Notification {
+                delivery_sequence: 1,
+                ..
+            }]
+        ));
+    }
+}
+
+/// Reopen a committed outbox with an explicitly empty notification followed
+/// by a released terminal whose empty subscription list implied the origin.
+/// Lose the projection response before the job acknowledged either entry.
+#[tokio::test]
+async fn an_empty_manifest_advances_and_a_legacy_empty_list_still_notifies_the_origin() {
+    let source = Arc::new(MemoryDetachedJobStore::new());
+    let session = SessionId::new();
+    let job_id = monitor_job_with_notification_then_terminal(
+        &DetachedJobService::new(source.clone()),
+        session.clone(),
+        "manifest-upgrade",
+    )
+    .await;
+    let mut job = source.get(&job_id).await.expect("read").expect("job");
+    let origin = JobSubscription::new(
+        JobSubscriptionId::new("origin").expect("origin id"),
+        session.clone(),
+        JobDeliveryKind::Notification,
+    );
+    for entry in &job.outbox {
+        assert_eq!(
+            entry.targets,
+            JobDeliveryTargets::Subscriptions(vec![origin.clone()])
+        );
+    }
+    job.outbox[0].targets = JobDeliveryTargets::EmptyManifestV1([]);
+    job.outbox[1].targets = JobDeliveryTargets::Subscriptions(Vec::new());
+
+    let store = Arc::new(MemoryDetachedJobStore::new());
+    store
+        .insert_deduplicated(job.clone())
+        .await
+        .expect("restore");
+    let inbox = RuntimeDeliveryInbox::new(Arc::new(InMemoryRuntimeStore::new()));
+    let projector = JobOutboxProjector::new(store, inbox.clone());
+    let runtime_id = LogicalRuntimeId::for_session(&session);
+    for entry in &job.outbox {
+        let prepared = projector.prepare(entry).await.expect("prepare");
+        let bytes = prepared.submission.payload();
+        let value: serde_json::Value = serde_json::from_slice(bytes).expect("payload");
+        if matches!(entry.targets, JobDeliveryTargets::EmptyManifestV1([])) {
+            assert_eq!(value["targets"], serde_json::json!({"manifest_v1":[]}));
+            assert!(serde_json::from_slice::<ReleasedNotification>(bytes).is_err());
+            let mut malformed = value;
+            malformed["targets"] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<JobNotificationDeliveryPayload>(malformed).is_err());
+        } else {
+            assert_eq!(value["targets"], serde_json::json!([]));
+            let old: ReleasedTerminal = serde_json::from_slice(bytes).expect("released terminal");
+            assert_eq!(serde_json::to_vec(&old).expect("v4 terminal"), bytes);
+        }
+        inbox
+            .submit(&runtime_id, prepared.submission)
+            .await
+            .expect("land");
+    }
+    let projection = projector.project_pending(10).await.expect("redrive");
+    assert!(projection.is_fully_projected());
+    assert_eq!(projection.projected.len(), 2);
+    assert!(
+        projection
+            .projected
+            .iter()
+            .all(|row| row.runtime_deduplicated)
+    );
+
+    let sink = Arc::new(RecordingDeliverySink::default());
+    let applier = JobRuntimeDeliveryApplier::new(inbox.clone(), sink.clone());
+    let drain = applier.apply_pending(&runtime_id, 10).await.expect("drain");
+    assert!(drain.is_fully_drained());
+    assert_eq!(drain.applied.len(), 2);
+    assert_eq!(drain.applied[0].applications, 0);
+    assert_eq!(drain.applied[1].applications, 1);
+    assert!(matches!(
+        sink.applications.lock().await.as_slice(),
+        [JobDeliveryApplication::Notification { subscription, delivery_sequence: 2, .. }]
+            if subscription == &origin
+    ));
+    assert!(
+        inbox
+            .list_pending(&runtime_id, 10)
+            .await
+            .expect("pending")
+            .is_empty()
+    );
 }
 
 /// Wedge mode 1: a monitor job's notification row precedes its terminal row.

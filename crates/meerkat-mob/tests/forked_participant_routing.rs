@@ -592,6 +592,14 @@ async fn local_attachment_refuses_host_and_tampered_references_after_retirement(
         Err(MobError::ForkedParticipantRefused(_))
     ));
 
+    assert!(matches!(
+        controlling
+            .handle
+            .revoke_forked_participant(MobControlPrincipal::Owner, &tampered)
+            .await,
+        Err(MobError::ForkedParticipantRefused(_))
+    ));
+
     let attachment = attachment("after-retirement");
     controlling
         .handle

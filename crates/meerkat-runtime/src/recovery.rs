@@ -31,7 +31,12 @@
 //! non-terminal, content-carrying input is reported to the machine as
 //! unattributable evidence, and the machine holds the recovery intact.
 //!
-//! The one machine-owned exception is the retain-inputs commit: for a clean
+//! An explicit operator repair can also address stranded inputs beside an
+//! interrupted tail. The machine keeps the unbound observation, classifies
+//! each row, and requires a matching snapshot and proof of an uncommitted
+//! run for each requeue before authorizing the interrupted boundary.
+//!
+//! Ordinary recovery has a retain-inputs commit for a clean
 //! COMPLETED candidate with an unbound content input the machine commits the
 //! proved transcript and RETAINS the unbound row in its own lifecycle for
 //! ordinary redelivery, terminalizing only rows the observation proved bound
@@ -150,7 +155,7 @@ struct PreparedRecoveryCandidate {
     /// one that disagrees (a stale or unreadable one, which does not show
     /// what the tail holds). An operator's requeue of another run's stranded
     /// inputs needs an agreeing cursor and never touches one of these (see
-    /// [`observe_stranded_run_inputs`]).
+    /// [`TailInputManifest`]).
     cursor_bound_inputs: Option<Vec<InputId>>,
 }
 
@@ -264,6 +269,8 @@ pub enum HeldTailResolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HeldTailRepair {
+    /// Exact review witness. Pass this token back to apply this plan once.
+    pub plan_token: String,
     /// The exact candidate the repair commits, as the recovery row records it.
     pub candidate_id: String,
     /// The run the tail belongs to.
@@ -1846,18 +1853,66 @@ fn bind_recovered_store_document(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A first write must realize the reviewed manifest. Exact convergence
+/// instead reconstructs the already committed evidence, without new writes.
+enum RecoverySealInputs<'a> {
+    Fresh {
+        manifest: &'a TailInputManifest,
+        updates: Vec<InputStatePersistenceRecord>,
+        boundary_sequence: u64,
+    },
+    Committed(&'a CommittedRecoveryBoundary),
+}
+
 fn seal_recovery_evidence(
     candidate: &PreparedRecoveryCandidate,
     document: Option<&BoundSessionCommit>,
     disposition: DurableTailRecoveryDisposition,
     receipt_digest_enrichments: Vec<PreparedRecoveryReceiptDigestEnrichment>,
-    predecessor_nonterminal_input_set_revision: RecoveryInputSetRevision,
-    predecessor_nonterminal_input_set_token: String,
-    input_updates: Vec<InputStatePersistenceRecord>,
+    inputs: RecoverySealInputs<'_>,
     receipt: &RunBoundaryReceipt,
     lifecycle: &MachineLifecycleCommit,
 ) -> Result<PreparedRecoveryEvidence, RuntimeStoreError> {
+    let (
+        predecessor_nonterminal_input_set_revision,
+        predecessor_nonterminal_input_set_token,
+        input_updates,
+    ) = match inputs {
+        RecoverySealInputs::Fresh {
+            manifest,
+            updates,
+            boundary_sequence,
+        } => {
+            let mismatch = || RuntimeStoreError::SessionPersistenceAuthorityConflict {
+                runtime_id: candidate.session_id.to_string(),
+                detail: "recovery updates or receipt disagree with the authorized input manifest"
+                    .to_owned(),
+            };
+            if !manifest.matches_realization(
+                &candidate.candidate_run_id,
+                boundary_sequence,
+                &updates,
+                receipt,
+            ) {
+                return Err(mismatch());
+            }
+            (
+                manifest.revision.ok_or_else(mismatch)?,
+                manifest.set_token.clone().ok_or_else(mismatch)?,
+                updates,
+            )
+        }
+        RecoverySealInputs::Committed(committed) => (
+            committed
+                .evidence()
+                .predecessor_nonterminal_input_set_revision(),
+            committed
+                .evidence()
+                .predecessor_nonterminal_input_set_token()
+                .to_owned(),
+            committed.evidence().cloned_input_updates(),
+        ),
+    };
     match &candidate.store_transition {
         PreparedRecoveryStoreTransition::WholeBlob {
             base_store_revision,
@@ -1940,14 +1995,7 @@ fn verify_exact_committed_recovery(
         document.as_ref(),
         committed.evidence().disposition(),
         committed.evidence().receipt_digest_enrichments().to_vec(),
-        committed
-            .evidence()
-            .predecessor_nonterminal_input_set_revision(),
-        committed
-            .evidence()
-            .predecessor_nonterminal_input_set_token()
-            .to_owned(),
-        committed.evidence().cloned_input_updates(),
+        RecoverySealInputs::Committed(committed),
         receipt,
         lifecycle,
     )?;
@@ -2100,6 +2148,7 @@ pub async fn observe_resumable_run(
             session_id,
             PreparationMode::Recovery,
             &discarded,
+            load_bound_input_runs(store, &runtime_id).await?,
         )
         .await?
     else {
@@ -2337,6 +2386,8 @@ pub enum DurableTailRecoveryError {
 /// observed, carried alongside the exact row version so the eventual commit
 /// can fence on precisely the evidence the machine judged.
 struct ObservedPersistedLifecycle {
+    /// Physical phase before any operator normalization.
+    observed_state: Option<mm_dsl::RuntimeLifecycleObservedState>,
     lifecycle: mm_dsl::DurableRecoveryObservedLifecycle,
     current_run: mm_dsl::DurableRecoveryObservedRun,
     expected_version: MachineLifecycleExpectedVersion,
@@ -2360,15 +2411,8 @@ struct ObservedPersistedLifecycle {
 
 /// Project the persisted lifecycle row into what the recovery machine judges.
 ///
-/// The archive of a session that is ending (`DriveMode::SessionArchive`)
-/// reads every quiescent persisted runtime as `Retired`: a missing row,
-/// `Idle`, `Stopped` (its executor exited) and `Retired` itself. The session
-/// ends with that archive and no later start resumes its run, so the machine
-/// never continues a run there: it repairs a continuable tail and commits it
-/// as interrupted. The re-asserted phase stays the observed one, and the
-/// persisted current run keeps its own guard. Every other drive reads each
-/// phase as persisted; a `Stopped` runtime is not quiescent there, because a
-/// later start may resume its run.
+/// Archive carries the same physical phase as ordinary recovery. Its
+/// dedicated machine input carries the purpose and gate evidence separately.
 ///
 /// An operator's drive (`resolve-held-tail`) runs under an exclusive open of
 /// the runtime database, which proves no live process owns the session, and
@@ -2384,9 +2428,8 @@ struct ObservedPersistedLifecycle {
 fn observe_persisted_lifecycle(
     observation: MachineLifecycleObservation,
     candidate_run_id: &meerkat_core::RunId,
-    mode: DriveMode,
+    mode: DriveMode<'_>,
 ) -> ObservedPersistedLifecycle {
-    let ending_session = mode == DriveMode::SessionArchive;
     let normalizes_stopped = matches!(mode, DriveMode::Operator { .. })
         && matches!(
             &observation,
@@ -2401,8 +2444,9 @@ fn observe_persisted_lifecycle(
             ),
             Ok(mm_dsl::RuntimeAuthorityReconcileDecision::NormalizeOrReplace)
         );
-    let mut observed = match observation {
+    match observation {
         MachineLifecycleObservation::Missing => ObservedPersistedLifecycle {
+            observed_state: None,
             lifecycle: mm_dsl::DurableRecoveryObservedLifecycle::MissingRow,
             current_run: mm_dsl::DurableRecoveryObservedRun::NoRun,
             expected_version: MachineLifecycleExpectedVersion::Missing,
@@ -2423,10 +2467,6 @@ fn observe_persisted_lifecycle(
                 Some(RuntimeState::Retired) => (
                     mm_dsl::DurableRecoveryObservedLifecycle::Retired,
                     RuntimeState::Retired,
-                ),
-                Some(RuntimeState::Stopped) if ending_session => (
-                    mm_dsl::DurableRecoveryObservedLifecycle::Retired,
-                    RuntimeState::Stopped,
                 ),
                 Some(RuntimeState::Stopped) if normalizes_stopped => (
                     mm_dsl::DurableRecoveryObservedLifecycle::Idle,
@@ -2451,10 +2491,19 @@ fn observe_persisted_lifecycle(
                 Some(_) => mm_dsl::DurableRecoveryObservedRun::OtherRun,
             };
             ObservedPersistedLifecycle {
+                observed_state: record
+                    .runtime_state()
+                    .map(crate::meerkat_machine::dsl_authority::observed_runtime_lifecycle_state),
                 lifecycle,
                 current_run,
                 expected_version: MachineLifecycleExpectedVersion::Version(version),
-                reassert_state,
+                // The exact-retry check compares the original archive image.
+                // First apply also requires the machine's target below.
+                reassert_state: if matches!(mode, DriveMode::SessionArchive(_)) {
+                    record.runtime_state().unwrap_or(reassert_state)
+                } else {
+                    reassert_state
+                },
                 // The normalized row is unbound, as registration's replacement.
                 binding: if normalizes_stopped {
                     MachineLifecycleBindingFacts::default()
@@ -2470,6 +2519,7 @@ fn observe_persisted_lifecycle(
         }
         MachineLifecycleObservation::Unsupported { version, .. }
         | MachineLifecycleObservation::Malformed { version, .. } => ObservedPersistedLifecycle {
+            observed_state: None,
             lifecycle: mm_dsl::DurableRecoveryObservedLifecycle::Undecodable,
             current_run: mm_dsl::DurableRecoveryObservedRun::OtherRun,
             expected_version: MachineLifecycleExpectedVersion::Version(version),
@@ -2481,17 +2531,7 @@ fn observe_persisted_lifecycle(
             placement_witness: None,
             normalizes_stopped: false,
         },
-    };
-    if ending_session
-        && matches!(
-            observed.lifecycle,
-            mm_dsl::DurableRecoveryObservedLifecycle::MissingRow
-                | mm_dsl::DurableRecoveryObservedLifecycle::Idle
-        )
-    {
-        observed.lifecycle = mm_dsl::DurableRecoveryObservedLifecycle::Retired;
     }
-    observed
 }
 
 fn durable_tail_lifecycle_reassertion(
@@ -2748,25 +2788,9 @@ async fn load_bound_input_runs(
     store: &dyn RuntimeStore,
     runtime_id: &LogicalRuntimeId,
 ) -> Result<HashMap<InputId, RunId>, DurableTailRecoveryError> {
-    let snapshot = match store.load_input_states_with_versions(runtime_id).await {
-        Ok(snapshot) => snapshot,
-        Err(RuntimeStoreError::Unsupported(_)) => return Ok(HashMap::new()),
-        Err(error) => return Err(error.into()),
-    };
-    if snapshot.runtime_id() != runtime_id {
-        return Err(DurableTailRecoveryError::Authority(format!(
-            "store returned an input snapshot for {}, not {runtime_id}",
-            snapshot.runtime_id()
-        )));
-    }
-    let (rows, _revision, _token) = snapshot.into_parts();
-    let mut bound = HashMap::new();
-    for (bundle, _digest) in rows {
-        if let Some(run_id) = stored_input_bound_run(&bundle)? {
-            bound.insert(bundle.state.input_id, run_id);
-        }
-    }
-    Ok(bound)
+    TailInputManifest::load(store, runtime_id)
+        .await?
+        .bound_input_runs()
 }
 
 /// The run a stored input row keeps bound for a run cursor: the row's last
@@ -2909,8 +2933,8 @@ async fn load_recovery_preparation_less_discarded_cursor_inputs(
     session_id: &SessionId,
     mode: PreparationMode,
     discarded: &HashSet<InputId>,
+    mut bound_input_runs: HashMap<InputId, RunId>,
 ) -> Result<(RecoveryCandidatePreparation, Vec<InputId>), DurableTailRecoveryError> {
-    let mut bound_input_runs = load_bound_input_runs(store, runtime_id).await?;
     let preparation =
         load_recovery_preparation_with(store, runtime_id, session_id, mode, &bound_input_runs)
             .await?;
@@ -3115,7 +3139,7 @@ pub async fn recover_durable_tail_for_run(
 /// dispatched the run, and every input it bound to the run has ended in the
 /// commit before this call. `ended_inputs` therefore name the tail's inputs
 /// as an agreeing cursor's list does, and an input queued beside the run
-/// stays for redelivery (see `observe_candidate_run_inputs`). A tail that
+/// stays for redelivery (see `tail_row_action`). A tail that
 /// still carries an agreeing cursor is judged by that cursor, as always.
 ///
 /// The caller holds the session's driver lock across the call, as for
@@ -3154,10 +3178,10 @@ pub(crate) async fn recover_durable_tail_for_ended_run(
 /// no current run, no prior commit that covers or contradicts the tail,
 /// attributable inputs) and refuses otherwise. An interrupted tail ordinary
 /// recovery holds only beside another run's stranded inputs
-/// ([`HeldTailResolution::StrandedInputs`]) takes ordinary recovery's own
-/// `AuthorizeDurableTailRecovery`, with those inputs attributed to their own
-/// run by their run binding; its repair commits the tail as ordinary recovery
-/// commits an interrupted tail and requeues those inputs in the same commit.
+/// ([`HeldTailResolution::StrandedInputs`]) takes `AuthorizeStrandedTailRepair`.
+/// The machine judges the original input evidence and the row plan together.
+/// Its interrupted boundary consumes the cursor's inputs and requeues the
+/// other run's stranded inputs in the same commit.
 ///
 /// The caller opens the store exclusively, so no live process owns the
 /// session, and nothing registers its runtime. A lifecycle row a host left
@@ -3167,9 +3191,9 @@ pub(crate) async fn recover_durable_tail_for_ended_run(
 /// ([`HeldTailRepair::normalizes_stopped_lifecycle`]), and an applied repair
 /// writes that row with its commit, fenced on the observed row version.
 ///
-/// With `apply` false (the dry run) nothing is written: the answer reports
-/// what the repair keeps, answers, terminalizes and requeues, and the
-/// verdict. With `apply` true an authorized repair commits the tail as
+/// Pass `None` for a read-only preview. Apply only with that preview's
+/// [`HeldTailRepair::plan_token`]. If the candidate, input set, actions or
+/// lifecycle changed, the authorization refuses. An authorized repair commits the tail as
 /// interrupted through the ordinary recovery commit: every durable row kept,
 /// the open calls answered as outcome unknown, the interrupted notice (for an
 /// ambiguous tail it names the verb and the candidate), the inputs proved
@@ -3183,19 +3207,29 @@ pub(crate) async fn recover_durable_tail_for_ended_run(
 pub async fn resolve_held_durable_tail(
     store: &dyn RuntimeStore,
     session_id: &SessionId,
-    apply: bool,
+    reviewed_plan_token: Option<&str>,
 ) -> Result<HeldTailResolution, DurableTailRecoveryError> {
     let answer = recover_durable_tail_capturing(
         store,
         session_id,
         &mut None,
         None,
-        DriveMode::Operator { apply },
+        DriveMode::Operator {
+            reviewed_plan_token,
+        },
         mm_dsl::DurableRecoveryOwnership::NotProven,
         &HashSet::new(),
     )
     .await?;
     Ok(match answer {
+        DriveAnswer::Outcome(DurableTailRecoveryOutcome::AlreadyAligned { .. })
+        | DriveAnswer::NotHeld(_)
+            if reviewed_plan_token.is_some() =>
+        {
+            HeldTailResolution::HeldOtherwise {
+                reason: "the reviewed repair no longer exists for this session".to_owned(),
+            }
+        }
         DriveAnswer::Outcome(DurableTailRecoveryOutcome::AlreadyAligned { .. }) => {
             HeldTailResolution::NoTail
         }
@@ -3218,23 +3252,30 @@ pub async fn resolve_held_durable_tail(
     })
 }
 
+/// The registered driver and its lease are checked together by the archive
+/// preparation. An absent registration must survive revalidation under the
+/// recovery gate with the same durable phase and row version.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveWitness<'a> {
+    Lease(&'a SessionId),
+    RevalidatedAbsent(MachineLifecycleExpectedVersion),
+}
+
 /// Who drives a recovery: ordinary recovery, the archive of a session that is
-/// ending, or an operator resolving a held tail (a dry run unless `apply`).
+/// ending, or an operator reviewing a held tail or applying a reviewed plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DriveMode {
+enum DriveMode<'a> {
     Recovery,
-    /// Ordinary recovery for the archive of a session that is ending; it
-    /// reads the persisted runtime as retired (`observe_persisted_lifecycle`).
-    SessionArchive,
+    SessionArchive(&'a ArchiveWitness<'a>),
     Operator {
-        apply: bool,
+        reviewed_plan_token: Option<&'a str>,
     },
 }
 
-impl DriveMode {
+impl DriveMode<'_> {
     fn preparation(self) -> PreparationMode {
         match self {
-            Self::Recovery | Self::SessionArchive => PreparationMode::Recovery,
+            Self::Recovery | Self::SessionArchive(_) => PreparationMode::Recovery,
             Self::Operator { .. } => PreparationMode::Operator,
         }
     }
@@ -3278,9 +3319,11 @@ fn operator_plan(
     inputs: &CandidateInputObservation,
     stranded: Option<&[(StoredInputState, String)]>,
     observed: &ObservedPersistedLifecycle,
+    plan_token: String,
     verdict: HeldTailRepairVerdict,
 ) -> HeldTailRepair {
     HeldTailRepair {
+        plan_token,
         candidate_id: candidate.candidate_id.clone(),
         run_id: candidate.candidate_run_id.clone(),
         facts: candidate.tail_facts.clone(),
@@ -3382,22 +3425,13 @@ pub async fn recover_durable_tail_retaining_committed_whole_blob_under_owner(
 /// [`recover_durable_tail_retaining_committed_whole_blob`] for the archive
 /// of a session that is ending.
 ///
-/// The caller is an archive that holds the session's turn boundary, its
-/// recovery gate and its runtime archive lease, and the session ends with
-/// that archive: no later start resumes its run. The persisted runtime is
-/// therefore judged as retired here whenever it is quiescent (a missing row,
-/// `Idle`, `Stopped` or `Retired`), and the recovery re-asserts the observed
-/// phase. The machine never continues a run then: a continuable tail is
-/// repaired and committed as interrupted, and its bound inputs are
-/// terminalized in the same commit, so this never answers
-/// [`DurableTailRecoveryOutcome::Continue`]. Ordinary recovery keeps
-/// refusing a `Stopped` runtime, and continues a continuable tail of a
-/// runtime that is not retired, because a later start may resume its run.
-/// Every other guard is unchanged: a persisted current run still refuses,
-/// and the commit is fenced on the exact lifecycle row version the machine
-/// judged.
+/// The session service retains its turn boundary and recovery gate. The
+/// preparation proves which lease it holds or that preparation observed no
+/// registration. The machine judges this evidence alongside the actual
+/// persisted phase, prior receipts and inputs. An archive never resumes an
+/// open run. It can instead commit it as interrupted under the exact row CAS.
 pub async fn recover_durable_tail_for_session_archive(
-    store: &dyn RuntimeStore,
+    scope: &crate::meerkat_machine::MachineSessionArchiveScope<'_>,
     session_id: &SessionId,
 ) -> Result<
     (
@@ -3406,13 +3440,14 @@ pub async fn recover_durable_tail_for_session_archive(
     ),
     DurableTailRecoveryError,
 > {
+    let (store, witness) = scope.recovery_store(session_id).await?;
     let mut committed_whole_blob = None;
     let outcome = recover_durable_tail_capturing(
         store,
         session_id,
         &mut committed_whole_blob,
         None,
-        DriveMode::SessionArchive,
+        DriveMode::SessionArchive(&witness),
         mm_dsl::DurableRecoveryOwnership::NotProven,
         &HashSet::new(),
     )
@@ -3561,13 +3596,13 @@ fn proven_ownership(
 /// `OtherRun` only when `expected_run` names a run whose tail the store does
 /// not hold, before anything is written. In operator mode it never rolls back
 /// an intent, plans only an ambiguous candidate or an interrupted one held
-/// beside another run's stranded inputs, and writes only when `apply` is set.
+/// beside another run's stranded inputs, and writes only on a matching review.
 async fn recover_durable_tail_capturing(
     store: &dyn RuntimeStore,
     session_id: &SessionId,
     aligned_committed_whole_blob: &mut Option<crate::store::CommittedWholeBlobSnapshot>,
     expected_run: Option<&RunId>,
-    mode: DriveMode,
+    mode: DriveMode<'_>,
     ownership: mm_dsl::DurableRecoveryOwnership,
     discarded_cursor_inputs: &HashSet<InputId>,
 ) -> Result<DriveAnswer, DurableTailRecoveryError> {
@@ -3594,13 +3629,14 @@ async fn recover_durable_tail_drive(
     aligned_committed_whole_blob: &mut Option<crate::store::CommittedWholeBlobSnapshot>,
     expected_run: Option<&RunId>,
     ended_run_inputs: Option<&[InputId]>,
-    mode: DriveMode,
+    mode: DriveMode<'_>,
     ownership: mm_dsl::DurableRecoveryOwnership,
     discarded_cursor_inputs: &HashSet<InputId>,
 ) -> Result<DriveAnswer, DurableTailRecoveryError> {
     let runtime_id = LogicalRuntimeId::for_session(session_id);
-    // The inputs of the tail's run cursor that the caller's registration
-    // discarded and this preparation left out of the cursor's binding rule.
+    // Keep the exact rows used to classify the cursor, including those
+    // the caller's registration discarded, through the boundary CAS.
+    let mut manifest = TailInputManifest::load(store, &runtime_id).await?;
     let (mut preparation, mut left_out_cursor_inputs) =
         load_recovery_preparation_less_discarded_cursor_inputs(
             store,
@@ -3608,6 +3644,7 @@ async fn recover_durable_tail_drive(
             session_id,
             mode.preparation(),
             discarded_cursor_inputs,
+            manifest.bound_input_runs()?,
         )
         .await?;
     let mut rolled_back_incomplete_intent = false;
@@ -3664,6 +3701,7 @@ async fn recover_durable_tail_drive(
                     "rolled back incomplete HeadCanonical provisional intent"
                 );
                 rolled_back_incomplete_intent = true;
+                manifest = TailInputManifest::load(store, &runtime_id).await?;
                 (preparation, left_out_cursor_inputs) =
                     load_recovery_preparation_less_discarded_cursor_inputs(
                         store,
@@ -3671,6 +3709,7 @@ async fn recover_durable_tail_drive(
                         session_id,
                         mode.preparation(),
                         discarded_cursor_inputs,
+                        manifest.bound_input_runs()?,
                     )
                     .await?;
             }
@@ -3683,11 +3722,13 @@ async fn recover_durable_tail_drive(
     if expected_run.is_some_and(|run| *run != candidate.candidate_run_id) {
         return Ok(DriveAnswer::OtherRun);
     }
-    // An operator's drive answers for a candidate it does not repair with
-    // ordinary recovery's own verdict, and writes nothing: such a tail may be
-    // held or refused for a reason the operator verb does not resolve.
-    let ordinary_probe = matches!(mode, DriveMode::Operator { .. })
-        && candidate.class != DurableTailRecoveryClass::Ambiguous;
+    use mm_dsl::OperatorTailRoute as Route;
+    let new_authority = || {
+        crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+            &candidate.session_id,
+        )
+        .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))
+    };
 
     let observed = match store.observe_machine_lifecycle(&runtime_id).await {
         Ok(observation) => {
@@ -3696,6 +3737,7 @@ async fn recover_durable_tail_drive(
         // A store that cannot observe its lifecycle row cannot prove
         // quiescence; the machine refuses undecodable evidence.
         Err(RuntimeStoreError::Unsupported(_)) => ObservedPersistedLifecycle {
+            observed_state: None,
             lifecycle: mm_dsl::DurableRecoveryObservedLifecycle::Undecodable,
             current_run: mm_dsl::DurableRecoveryObservedRun::OtherRun,
             expected_version: MachineLifecycleExpectedVersion::Missing,
@@ -3709,6 +3751,13 @@ async fn recover_durable_tail_drive(
         },
         Err(error) => return Err(error.into()),
     };
+    if let DriveMode::SessionArchive(ArchiveWitness::RevalidatedAbsent(version)) = mode
+        && version != &observed.expected_version
+    {
+        return Err(DurableTailRecoveryError::InvalidEvidence(
+            "archive absence was observed on a different lifecycle version".into(),
+        ));
+    }
     // Re-assert the observed quiescent lifecycle (never a new phase), fenced
     // on the exact row version the machine judged. The expected version is a
     // first-apply CAS fence; the target record itself is the durable outcome
@@ -3744,11 +3793,13 @@ async fn recover_durable_tail_drive(
             boundary_sequence,
             "durable-tail recovery converged on an exact committed witness"
         );
-        if ordinary_probe {
-            // Ordinary recovery converges on that commit at the next resume.
-            return Ok(DriveAnswer::NotHeld(candidate.class));
-        }
         if let DriveMode::Operator { .. } = mode {
+            let (route, _) =
+                TailInputManifest::default().route(&mut new_authority()?, &candidate)?;
+            if route == Route::OrdinaryProbe {
+                // Ordinary recovery converges on that commit at the next resume.
+                return Ok(DriveAnswer::NotHeld(candidate.class));
+            }
             return Ok(DriveAnswer::HeldOtherwise(format!(
                 "a recovery of this exact tail already committed at boundary sequence \
                  {boundary_sequence}"
@@ -3798,50 +3849,57 @@ async fn recover_durable_tail_drive(
         &candidate.candidate_run_id,
     );
 
-    let inputs = observe_candidate_run_inputs(
-        store,
-        &runtime_id,
-        &candidate.candidate_run_id,
-        &prior.receipt_bound_inputs,
-        candidate.cursor_bound_inputs.as_deref(),
-        ended_run_inputs,
-    )
-    .await?;
-    // An operator's drive also resolves one held shape that is not
-    // ambiguous: an interrupted tail held only beside another run's stranded
-    // inputs. The run binding of each such input proves it is not the tail's
-    // own, so the operator attests the input evidence as attributed, and the
-    // repair requeues those inputs. Ordinary recovery never takes this path.
-    let stranded = if ordinary_probe
-        && candidate.class == DurableTailRecoveryClass::InterruptedRepairableCandidate
-        && inputs.evidence == mm_dsl::DurableRecoveryInputEvidence::UnboundContentInput
-    {
-        observe_stranded_run_inputs(
-            store,
-            &runtime_id,
-            &candidate,
-            &prior.receipt_bound_inputs,
-            inputs.predecessor_nonterminal_input_set_revision,
-        )
-        .await?
-    } else {
-        None
+    let mut authority = new_authority()?;
+    manifest.project(&candidate, &prior.receipt_bound_inputs, ended_run_inputs);
+    manifest
+        .classify(store, &runtime_id, &candidate, &mut authority, false)
+        .await?;
+    let (operator_route, input_evidence) = manifest.route(&mut authority, &candidate)?;
+    let (route, reviewed_plan_token) = match mode {
+        DriveMode::Operator {
+            reviewed_plan_token,
+        } => (Some(operator_route), reviewed_plan_token.map(str::to_owned)),
+        DriveMode::Recovery | DriveMode::SessionArchive(_) => (None, None),
     };
-    let input_evidence = if stranded.is_some() {
-        mm_dsl::DurableRecoveryInputEvidence::AllBoundOrInert
+    if route == Some(Route::InspectStranded) {
+        manifest
+            .classify(store, &runtime_id, &candidate, &mut authority, true)
+            .await?;
+    }
+    let plan_token = if route.is_some() {
+        manifest.review_token(&candidate, &observed, &prior)?
     } else {
-        inputs.evidence
+        String::new()
     };
-
-    let mut authority =
-        crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
-            &candidate.session_id,
-        )
-        .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?;
-    // Only an operator's ambiguous candidate is attested; everything else
-    // takes ordinary recovery's own input.
-    let operator_attestation = matches!(mode, DriveMode::Operator { .. }) && !ordinary_probe;
-    let authorization = if operator_attestation {
+    let authorization = if route == Some(Route::InspectStranded) {
+        mm_dsl::MeerkatMachineInput::AuthorizeStrandedTailRepair {
+            session_id: mm_dsl::SessionId::from_domain(&candidate.session_id),
+            candidate_id: candidate.candidate_id.clone(),
+            candidate_run_id: mm_dsl::RunId::from_domain(&candidate.candidate_run_id),
+            class: candidate.class,
+            observed_lifecycle: observed.lifecycle,
+            observed_current_run: observed.current_run,
+            last_committed_sequence: prior.last_committed_sequence,
+            prior_commit: prior.classification,
+            row_digests: manifest.row_digests.clone(),
+            row_phases: manifest.row_phases.clone(),
+            row_runs: manifest.row_runs.clone(),
+            content_ids: manifest.content_ids.clone(),
+            cursor_present: manifest.cursor.is_some(),
+            cursor_ids: manifest.cursor.clone().unwrap_or_default(),
+            ended_present: manifest.ended.is_some(),
+            ended_ids: manifest.ended.clone().unwrap_or_default(),
+            receipt_ids: manifest.receipt_ids.clone(),
+            actions: manifest.actions.clone(),
+            probes: manifest.probes.clone(),
+            revision: manifest
+                .revision
+                .map(RecoveryInputSetRevision::store_generation),
+            set_token: manifest.set_token.clone(),
+            plan_token: plan_token.clone(),
+            reviewed_plan_token,
+        }
+    } else if route == Some(Route::Ambiguous) {
         mm_dsl::MeerkatMachineInput::AuthorizeOperatorDurableTailRepair {
             session_id: mm_dsl::SessionId::from_domain(&candidate.session_id),
             candidate_id: candidate.candidate_id.clone(),
@@ -3852,6 +3910,27 @@ async fn recover_durable_tail_drive(
             last_committed_sequence: prior.last_committed_sequence,
             prior_commit: prior.classification,
             input_evidence,
+            plan_token: plan_token.clone(),
+            reviewed_plan_token,
+        }
+    } else if let DriveMode::SessionArchive(witness) = mode {
+        let (lease_session, absence_revalidated) = match witness {
+            ArchiveWitness::Lease(id) => (Some(mm_dsl::SessionId::from_domain(id)), false),
+            ArchiveWitness::RevalidatedAbsent(_) => (None, true),
+        };
+        mm_dsl::MeerkatMachineInput::AuthorizeArchiveTailRecovery {
+            session_id: mm_dsl::SessionId::from_domain(&candidate.session_id),
+            candidate_id: candidate.candidate_id.clone(),
+            candidate_run_id: mm_dsl::RunId::from_domain(&candidate.candidate_run_id),
+            class: candidate.class,
+            observed_lifecycle: observed.lifecycle,
+            observed_state: observed.observed_state,
+            observed_current_run: observed.current_run,
+            last_committed_sequence: prior.last_committed_sequence,
+            prior_commit: prior.classification,
+            input_evidence,
+            lease_session,
+            absence_revalidated,
         }
     } else {
         mm_dsl::MeerkatMachineInput::AuthorizeDurableTailRecovery {
@@ -3878,7 +3957,25 @@ async fn recover_durable_tail_drive(
                 candidate_id,
                 disposition,
                 boundary_sequence,
-            } if *candidate_id == candidate.candidate_id => {
+            } if *candidate_id == candidate.candidate_id
+                && !matches!(mode, DriveMode::SessionArchive(_)) =>
+            {
+                commit_verdict = Some((*disposition, *boundary_sequence));
+            }
+            mm_dsl::MeerkatMachineEffect::SessionArchiveTailCommitAuthorized {
+                candidate_id,
+                disposition,
+                boundary_sequence,
+                reassert_state,
+            } if *candidate_id == candidate.candidate_id
+                && matches!(mode, DriveMode::SessionArchive(_)) =>
+            {
+                let authorized = crate::meerkat_machine::dsl_authority::runtime_state_from_observed_lifecycle_state(*reassert_state);
+                if observed.reassert_state != authorized {
+                    return Err(DurableTailRecoveryError::InvalidEvidence(
+                        "archive lifecycle target differs from the prepared witness".into(),
+                    ));
+                }
                 commit_verdict = Some((*disposition, *boundary_sequence));
             }
             mm_dsl::MeerkatMachineEffect::DurableTailRecoveryAuthorized {
@@ -3891,7 +3988,32 @@ async fn recover_durable_tail_drive(
         }
     }
 
-    if ordinary_probe && stranded.is_none() {
+    let (inputs, requeue) = manifest.materialize(input_evidence)?;
+    let stranded = (route == Some(Route::InspectStranded)).then_some(requeue);
+    if let [
+        mm_dsl::MeerkatMachineEffect::OperatorTailPreview {
+            candidate_id,
+            plan_token: witness,
+        },
+    ] = transition.effects()
+        && *candidate_id == candidate.candidate_id
+        && *witness == plan_token
+    {
+        let plan = Box::new(operator_plan(
+            &candidate,
+            &inputs,
+            stranded.as_deref(),
+            &observed,
+            plan_token,
+            HeldTailRepairVerdict::WouldRepair,
+        ));
+        return Ok(if stranded.is_some() {
+            DriveAnswer::Stranded(plan)
+        } else {
+            DriveAnswer::Operator(plan)
+        });
+    }
+    if route == Some(Route::OrdinaryProbe) {
         return match (commit_verdict, non_commit_verdict) {
             (Some(_), _) | (None, Some(DurableTailRecoveryDisposition::ContinueRun)) => {
                 Ok(DriveAnswer::NotHeld(candidate.class))
@@ -3962,17 +4084,14 @@ async fn recover_durable_tail_drive(
                 )));
             }
             match non_commit {
-                // Defensive: no operator verdict holds. The operator
-                // transitions answer a commit or a refusal, and the ordinary
-                // verdict a stranded-input drive takes holds an interrupted
-                // tail only on the input evidence that drive replaces.
+                // The operator's stranded repair holds on an incomplete
+                // row plan or a receipt probe without proof of absence.
                 DurableTailRecoveryDisposition::HoldIntact
                     if matches!(mode, DriveMode::Operator { .. }) =>
                 {
                     return Ok(DriveAnswer::HeldOtherwise(
-                        "ordinary recovery holds this tail for a reason other than the inputs \
-                         another run left beside it"
-                            .to_string(),
+                        "the machine cannot prove a complete repair for these input rows"
+                            .to_owned(),
                     ));
                 }
                 DurableTailRecoveryDisposition::HoldIntact => {
@@ -3993,6 +4112,7 @@ async fn recover_durable_tail_drive(
                             &inputs,
                             stranded.as_deref(),
                             &observed,
+                            plan_token,
                             HeldTailRepairVerdict::Refused,
                         ));
                         return Ok(if stranded.is_some() {
@@ -4061,24 +4181,15 @@ async fn recover_durable_tail_drive(
     };
 
     let operator_repair = match mode {
-        DriveMode::Recovery | DriveMode::SessionArchive => None,
-        DriveMode::Operator { apply } => {
-            let plan = operator_plan(
-                &candidate,
-                &inputs,
-                stranded.as_deref(),
-                &observed,
-                HeldTailRepairVerdict::WouldRepair,
-            );
-            if !apply {
-                return Ok(if stranded.is_some() {
-                    DriveAnswer::Stranded(Box::new(plan))
-                } else {
-                    DriveAnswer::Operator(Box::new(plan))
-                });
-            }
-            Some(plan)
-        }
+        DriveMode::Recovery | DriveMode::SessionArchive(_) => None,
+        DriveMode::Operator { .. } => Some(operator_plan(
+            &candidate,
+            &inputs,
+            stranded.as_deref(),
+            &observed,
+            plan_token,
+            HeldTailRepairVerdict::Repaired { boundary_sequence },
+        )),
     };
     let stranded_shape = stranded.is_some();
 
@@ -4095,25 +4206,7 @@ async fn recover_durable_tail_drive(
     // re-executes a turn the boundary just committed. Attribution is the
     // safety property; it is enforced by the observation, which only ever
     // attributes a row on durable run-binding evidence.
-    let CandidateInputObservation {
-        evidence: _,
-        predecessor_nonterminal_input_set_revision,
-        predecessor_nonterminal_input_set_token,
-        attributed,
-    } = inputs;
-    let predecessor_nonterminal_input_set_revision = predecessor_nonterminal_input_set_revision
-        .ok_or_else(|| {
-            DurableTailRecoveryError::Authority(
-                "machine authorized recovery without an exact input-set revision".to_string(),
-            )
-        })?;
-    let predecessor_nonterminal_input_set_token = predecessor_nonterminal_input_set_token
-        .ok_or_else(|| {
-            DurableTailRecoveryError::Authority(
-                "machine authorized recovery without an exact nonterminal input-set witness"
-                    .to_string(),
-            )
-        })?;
+    let attributed = inputs.attributed;
     // The contributors this boundary consumes get their terminal in the same
     // fenced commit: one run-scoped terminal-completion batch, and a directed
     // outbox for each directed contributor, which the next drain finalizes
@@ -4174,9 +4267,11 @@ async fn recover_durable_tail_drive(
         document.as_ref(),
         disposition,
         receipt_digest_enrichments,
-        predecessor_nonterminal_input_set_revision,
-        predecessor_nonterminal_input_set_token,
-        input_updates,
+        RecoverySealInputs::Fresh {
+            manifest: &manifest,
+            updates: input_updates,
+            boundary_sequence,
+        },
         &receipt,
         &lifecycle,
     )?;
@@ -4279,8 +4374,7 @@ async fn recover_durable_tail_drive(
     .await;
     let outcome = committed_recovery_outcome(candidate, disposition, boundary_sequence);
     Ok(match operator_repair {
-        Some(mut repair) => {
-            repair.verdict = HeldTailRepairVerdict::Repaired { boundary_sequence };
+        Some(repair) => {
             if stranded_shape {
                 DriveAnswer::Stranded(Box::new(repair))
             } else {
@@ -4296,30 +4390,13 @@ async fn recover_durable_tail_drive(
 /// attributed rows are realized only after a commit verdict.
 struct CandidateInputObservation {
     evidence: mm_dsl::DurableRecoveryInputEvidence,
-    /// Store-owned revision observed in the same backend snapshot as the
-    /// classified rows. First apply compares it in O(1) inside the write
-    /// transaction, including for the empty-set absence case.
-    predecessor_nonterminal_input_set_revision: Option<RecoveryInputSetRevision>,
-    /// Exact store-owned set/absence token over every nonterminal row that
-    /// could affect this classification. `None` means the store could not
-    /// provide an atomically enforceable complete-set witness.
-    predecessor_nonterminal_input_set_token: Option<String>,
+
     /// Non-terminal rows durable identity attributed to the candidate run,
     /// each paired with the row digest the commit fences on. Populated
     /// whenever the rows could be scanned — including under
     /// `UnboundContentInput`, where the retain-inputs commit still
     /// terminalizes exactly these proven-bound rows.
     attributed: Vec<(StoredInputState, String)>,
-}
-
-fn is_terminal(phase: InputLifecycleState) -> bool {
-    matches!(
-        phase,
-        InputLifecycleState::Consumed
-            | InputLifecycleState::Superseded
-            | InputLifecycleState::Coalesced
-            | InputLifecycleState::Abandoned
-    )
 }
 
 /// Does this input carry redeliverable content? A content input the delivery
@@ -4337,144 +4414,378 @@ fn carries_redeliverable_content(input: Option<&crate::input::Input>) -> bool {
     )
 }
 
-/// Observation pass: classify the input-lifecycle evidence the machine judges,
-/// on durable identity only.
-///
-/// A tail whose run cursor agrees with it (a round commit's) names its own
-/// inputs: every round commit lists in the cursor each input the run wrote
-/// into its turn, its batch at run start and each join at the boundary that
-/// appended it. So the cursor's inputs, and those a committed receipt for the
-/// candidate run names, are attributed to the candidate; nothing else is,
-/// even a row naming the candidate (a join the cancel requeued before any
-/// round commit listed it is not in the tail, so it is redelivered, not
-/// consumed with the tail). A content row the cursor does not list is inert
-/// when it names no run or the candidate: it cannot be in the tail. One
-/// naming another run is reported as `UnboundContentInput`.
-///
-/// A tail without an agreeing cursor (a closing save, an older shape, or a
-/// cursor the classifier judged to disagree with the tail) keeps the durable
-/// run association:
-/// 1. Records the persisted machine facts already bound to the candidate run
-///    (`seed.last_run_id`).
-/// 2. Records a durably committed receipt for the candidate run names in its
-///    `contributing_input_ids`.
-///
-/// Without an agreeing cursor, anything else that is non-terminal and carries
-/// redeliverable content might be the tail's own input whose binding never
-/// became durable (text equality is content evidence, never identity), and
-/// is reported as `UnboundContentInput`. A store that cannot version input
-/// rows while blocking rows exist is reported as `Unfenceable`. The
-/// DISPOSITION for both belongs to the machine.
-///
-/// A tail without an agreeing cursor whose run the caller ended in this
-/// process is the one exception (`ended_run_inputs`, see
-/// [`recover_durable_tail_for_ended_run`]): the caller ran the run, so it
-/// knows the run's inputs, and it committed their end before it asked. Those
-/// inputs name the candidate's inputs as an agreeing cursor's list does, so
-/// a content row they do not list is not the tail's own: it stays for
-/// redelivery when it names no run or the candidate, and holds only when it
-/// names another run.
-async fn observe_candidate_run_inputs(
-    store: &dyn RuntimeStore,
-    runtime_id: &LogicalRuntimeId,
-    candidate_run_id: &meerkat_core::RunId,
-    receipt_bound_inputs: &BTreeSet<String>,
-    cursor_bound_inputs: Option<&[InputId]>,
-    ended_run_inputs: Option<&[InputId]>,
-) -> Result<CandidateInputObservation, DurableTailRecoveryError> {
-    // The list that names the candidate's inputs: the agreeing cursor's, or,
-    // for a tail without one, the inputs its caller ended with the run.
-    let cursor_bound_inputs = cursor_bound_inputs.or(ended_run_inputs);
-    let snapshot = match store.load_input_states_with_versions(runtime_id).await {
-        Ok(snapshot) => snapshot,
-        // An unversioned row scan cannot be carried into the atomic recovery
-        // commit: even an empty result has no range/absence fence and can race
-        // a durable input insertion. Unsupported therefore proves no
-        // observation capability, never "this store has no input state".
-        // A future no-input store needs an explicit sealed capability.
-        Err(RuntimeStoreError::Unsupported(_)) => {
-            return Ok(CandidateInputObservation {
-                evidence: mm_dsl::DurableRecoveryInputEvidence::Unfenceable,
-                predecessor_nonterminal_input_set_revision: None,
-                predecessor_nonterminal_input_set_token: None,
-                attributed: Vec::new(),
-            });
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if snapshot.runtime_id() != runtime_id {
-        return Err(DurableTailRecoveryError::Authority(format!(
-            "store returned a recovery input snapshot for {}, not {runtime_id}",
-            snapshot.runtime_id()
-        )));
-    }
-    let (rows, predecessor_nonterminal_input_set_revision, predecessor_nonterminal_input_set_token) =
-        snapshot.into_parts();
+/// One store-sealed census, plus the generated verdict for each exact row.
+/// The candidate and revision stay fixed through all receipt reads. An
+/// unavailable snapshot has neither a revision nor an exact-set token.
+#[derive(Default)]
+struct TailInputManifest {
+    rows: Vec<(StoredInputState, String)>,
+    revision: Option<RecoveryInputSetRevision>,
+    set_token: Option<String>,
+    row_digests: BTreeMap<String, String>,
+    row_phases: BTreeMap<String, mm_dsl::RecoveredInputObservedPhase>,
+    row_runs: BTreeMap<String, mm_dsl::RunId>,
+    content_ids: BTreeSet<String>,
+    cursor: Option<BTreeSet<String>>,
+    ended: Option<BTreeSet<String>>,
+    receipt_ids: BTreeSet<String>,
+    actions: BTreeMap<String, mm_dsl::OperatorTailRowAction>,
+    probes: BTreeMap<mm_dsl::RunId, bool>,
+}
 
-    // Scan EVERY row before deciding. An unbound content row sets the
-    // evidence class, but it must not erase the rows this same scan proved
-    // bound to the candidate run: those were consumed by the very tail being
-    // adopted (durable staging bindings, or a committed boundary receipt
-    // naming them). Returning early with an empty attribution — as this did
-    // — strands them non-terminal, and the input lifecycle then rolls
-    // Staged back to Queued and re-admits them, re-executing an
-    // already-committed turn: a duplicate provider call with re-fired tool
-    // side effects. Proven-bound rows are terminalized; only genuinely
-    // unbound rows are retained for redelivery.
-    //
-    let cursor_bound_inputs = cursor_bound_inputs.map(|inputs| {
-        inputs
-            .iter()
-            .map(ToString::to_string)
-            .collect::<BTreeSet<_>>()
-    });
-    let mut attributed = Vec::new();
-    let mut unbound_content_input = false;
-    for (bundle, row_digest) in rows {
-        if is_terminal(bundle.seed.phase) {
-            continue;
-        }
-        let input_id = bundle.state.input_id.to_string();
-        let receipt_bound = receipt_bound_inputs.contains(&input_id);
-        let bound_to_candidate = match cursor_bound_inputs.as_ref() {
-            Some(cursor_bound) => cursor_bound.contains(&input_id) || receipt_bound,
-            None => bundle.seed.last_run_id.as_ref() == Some(candidate_run_id) || receipt_bound,
+impl TailInputManifest {
+    async fn load(
+        store: &dyn RuntimeStore,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<Self, DurableTailRecoveryError> {
+        let snapshot = match store.load_input_states_with_versions(runtime_id).await {
+            Ok(snapshot) => snapshot,
+            Err(RuntimeStoreError::Unsupported(_)) => return Ok(Self::default()),
+            Err(error) => return Err(error.into()),
         };
-        if bound_to_candidate {
-            attributed.push((bundle, row_digest));
-            continue;
+        if snapshot.runtime_id() != runtime_id {
+            return Err(DurableTailRecoveryError::Authority(format!(
+                "store returned a recovery input snapshot for {}, not {runtime_id}",
+                snapshot.runtime_id()
+            )));
         }
-        if !carries_redeliverable_content(bundle.state.persisted_input.as_ref()) {
-            continue;
+        let (rows, revision, token) = snapshot.into_parts();
+        Ok(Self {
+            rows,
+            revision: Some(revision),
+            set_token: Some(token),
+            ..Self::default()
+        })
+    }
+
+    fn bound_input_runs(&self) -> Result<HashMap<InputId, RunId>, DurableTailRecoveryError> {
+        let mut bound = HashMap::new();
+        for (bundle, _) in &self.rows {
+            if let Some(run_id) = stored_input_bound_run(bundle)? {
+                bound.insert(bundle.state.input_id.clone(), run_id);
+            }
         }
-        // Beside an agreeing cursor, a row the cursor does not list that
-        // names no run, or the candidate, is not in the tail and stays for
-        // redelivery. One naming another run is not proven either way, so it
-        // holds. Without an agreeing cursor every such row holds.
-        let holds = match cursor_bound_inputs {
-            Some(_) => bundle
-                .seed
-                .last_run_id
-                .as_ref()
-                .is_some_and(|run_id| run_id != candidate_run_id),
-            None => true,
-        };
-        if holds {
-            unbound_content_input = true;
+        Ok(bound)
+    }
+
+    fn project(
+        &mut self,
+        candidate: &PreparedRecoveryCandidate,
+        receipt_ids: &BTreeSet<String>,
+        ended: Option<&[InputId]>,
+    ) {
+        let ids = |rows: &[InputId]| rows.iter().map(ToString::to_string).collect();
+        self.cursor = candidate.cursor_bound_inputs.as_deref().map(ids);
+        self.ended = ended.map(ids);
+        self.receipt_ids.clone_from(receipt_ids);
+        // PreparedRecoveryInputSnapshot rejects terminal or duplicate rows.
+        for (bundle, digest) in &self.rows {
+            let id = bundle.state.input_id.to_string();
+            self.row_digests.insert(id.clone(), digest.clone());
+            self.row_phases.insert(
+                id.clone(),
+                crate::meerkat_machine::observed_input_phase(bundle.seed.phase),
+            );
+            if let Some(run) = &bundle.seed.last_run_id {
+                self.row_runs
+                    .insert(id.clone(), mm_dsl::RunId::from_domain(run));
+            }
+            if carries_redeliverable_content(bundle.state.persisted_input.as_ref()) {
+                self.content_ids.insert(id);
+            }
         }
     }
-    Ok(CandidateInputObservation {
-        evidence: if unbound_content_input {
-            mm_dsl::DurableRecoveryInputEvidence::UnboundContentInput
-        } else {
-            mm_dsl::DurableRecoveryInputEvidence::AllBoundOrInert
-        },
-        predecessor_nonterminal_input_set_revision: Some(
-            predecessor_nonterminal_input_set_revision,
+
+    async fn classify(
+        &mut self,
+        store: &dyn RuntimeStore,
+        runtime_id: &LogicalRuntimeId,
+        candidate: &PreparedRecoveryCandidate,
+        authority: &mut mm_dsl::MeerkatMachineAuthority,
+        stranded: bool,
+    ) -> Result<(), DurableTailRecoveryError> {
+        use mm_dsl::OperatorTailRowAction as Action;
+        self.actions.clear();
+        for (bundle, row_digest) in &self.rows {
+            let input_id = bundle.state.input_id.to_string();
+            let mut classify = |inspected_run, receipts_empty| {
+                let row = mm_dsl::MeerkatMachineInput::ClassifyOperatorTailRow {
+                    candidate_id: candidate.candidate_id.clone(),
+                    candidate_run_id: mm_dsl::RunId::from_domain(&candidate.candidate_run_id),
+                    input_id: input_id.clone(),
+                    row_digest: row_digest.clone(),
+                    phase: crate::meerkat_machine::observed_input_phase(bundle.seed.phase),
+                    row_run: self.row_runs.get(&input_id).cloned(),
+                    stranded,
+                    cursor_present: self.cursor.is_some(),
+                    cursor_bound: self
+                        .cursor
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&input_id)),
+                    ended_present: self.ended.is_some(),
+                    ended_bound: self
+                        .ended
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&input_id)),
+                    receipt_bound: self.receipt_ids.contains(&input_id),
+                    redeliverable: self.content_ids.contains(&input_id),
+                    inspected_run,
+                    receipts_empty,
+                };
+                let transition = mm_dsl::MeerkatMachineMutator::apply(authority, row)
+                    .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?;
+                match transition.effects() {
+                    [
+                        mm_dsl::MeerkatMachineEffect::OperatorTailRowClassified {
+                            candidate_id,
+                            input_id: id,
+                            row_digest: digest,
+                            action,
+                        },
+                    ] if candidate_id == &candidate.candidate_id
+                        && id == &input_id
+                        && digest == row_digest =>
+                    {
+                        Ok(*action)
+                    }
+                    _ => Err(DurableTailRecoveryError::Authority(
+                        "missing exact recovery row verdict".to_owned(),
+                    )),
+                }
+            };
+            let mut action = classify(None, false)?;
+            if action == Action::InspectReceipts {
+                let run_id = bundle.seed.last_run_id.as_ref().ok_or_else(|| {
+                    DurableTailRecoveryError::Authority("receipt probe without a run".to_owned())
+                })?;
+                let key = mm_dsl::RunId::from_domain(run_id);
+                let empty = if let Some(empty) = self.probes.get(&key) {
+                    *empty
+                } else {
+                    let empty = match store
+                        .load_durable_tail_recovery_receipts(runtime_id, run_id)
+                        .await
+                    {
+                        Ok(rows) => rows.is_empty(),
+                        Err(
+                            RuntimeStoreError::Unsupported(_)
+                            | RuntimeStoreError::PreparedRecoveryRequiresAtomicPhysicalHeadCas {
+                                ..
+                            },
+                        ) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    self.probes.insert(key.clone(), empty);
+                    empty
+                };
+                action = classify(Some(key), empty)?;
+            }
+            self.actions.insert(input_id, action);
+        }
+        Ok(())
+    }
+
+    fn route(
+        &self,
+        authority: &mut mm_dsl::MeerkatMachineAuthority,
+        candidate: &PreparedRecoveryCandidate,
+    ) -> Result<
+        (
+            mm_dsl::OperatorTailRoute,
+            mm_dsl::DurableRecoveryInputEvidence,
         ),
-        predecessor_nonterminal_input_set_token: Some(predecessor_nonterminal_input_set_token),
-        attributed,
-    })
+        DurableTailRecoveryError,
+    > {
+        let request = mm_dsl::MeerkatMachineInput::RouteOperatorTailRepair {
+            candidate_id: candidate.candidate_id.clone(),
+            candidate_run_id: mm_dsl::RunId::from_domain(&candidate.candidate_run_id),
+            class: candidate.class,
+            row_digests: self.row_digests.clone(),
+            row_phases: self.row_phases.clone(),
+            row_runs: self.row_runs.clone(),
+            content_ids: self.content_ids.clone(),
+            cursor_present: self.cursor.is_some(),
+            cursor_ids: self.cursor.clone().unwrap_or_default(),
+            ended_present: self.ended.is_some(),
+            ended_ids: self.ended.clone().unwrap_or_default(),
+            receipt_ids: self.receipt_ids.clone(),
+            actions: self.actions.clone(),
+            probes: self.probes.clone(),
+            revision: self
+                .revision
+                .map(RecoveryInputSetRevision::store_generation),
+            set_token: self.set_token.clone(),
+        };
+        let transition = mm_dsl::MeerkatMachineMutator::apply(authority, request)
+            .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?;
+        match transition.effects() {
+            [
+                mm_dsl::MeerkatMachineEffect::OperatorTailRouted {
+                    candidate_id,
+                    route,
+                    input_evidence,
+                    row_digests,
+                    actions,
+                    revision,
+                    set_token,
+                },
+            ] if candidate_id == &candidate.candidate_id
+                && row_digests == &self.row_digests
+                && actions == &self.actions
+                && *revision
+                    == self
+                        .revision
+                        .map(RecoveryInputSetRevision::store_generation)
+                && set_token == &self.set_token =>
+            {
+                Ok((*route, *input_evidence))
+            }
+            _ => Err(DurableTailRecoveryError::Authority(
+                "missing exact recovery input manifest".to_owned(),
+            )),
+        }
+    }
+
+    /// Bind operator review to the same ordered identities, row bytes and
+    /// actions that the generated authorization and fenced commit consume.
+    fn review_token(
+        &self,
+        candidate: &PreparedRecoveryCandidate,
+        observed: &ObservedPersistedLifecycle,
+        prior: &PriorCommitObservation,
+    ) -> Result<String, DurableTailRecoveryError> {
+        let version = match &observed.expected_version {
+            MachineLifecycleExpectedVersion::Missing => None,
+            MachineLifecycleExpectedVersion::Version(v) => Some(v.as_str()),
+        };
+        let bytes = serde_json::to_vec(&(
+            "meerkat.held-tail-review.v1",
+            &candidate.session_id,
+            &candidate.candidate_id,
+            &candidate.candidate_run_id,
+            candidate.class as u8,
+            &candidate.closed_call_ids,
+            (
+                version,
+                observed.normalizes_stopped,
+                observed.lifecycle as u8,
+                observed.current_run as u8,
+            ),
+            (
+                prior.last_committed_sequence,
+                prior.classification as u8,
+                &self.receipt_ids,
+            ),
+            self.revision
+                .map(RecoveryInputSetRevision::store_generation),
+            &self.set_token,
+            &self.cursor,
+            &self.ended,
+            &self.row_digests,
+            self.actions
+                .iter()
+                .map(|(id, action)| (id, *action as u8))
+                .collect::<Vec<_>>(),
+            self.probes
+                .iter()
+                .map(|(run, empty)| (&run.0, empty))
+                .collect::<Vec<_>>(),
+        ))
+        .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?;
+        Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+    }
+
+    /// Both iterators use the canonical snapshot's input-id order. Each
+    /// write and contributor must be consumed once, under the original
+    /// digest and the exact run and sequence the machine authorized.
+    fn matches_realization(
+        &self,
+        run: &RunId,
+        sequence: u64,
+        updates: &[InputStatePersistenceRecord],
+        receipt: &RunBoundaryReceipt,
+    ) -> bool {
+        use mm_dsl::OperatorTailRowAction as Action;
+        if &receipt.run_id != run
+            || receipt.sequence != sequence
+            || !self.actions.keys().eq(self.row_digests.keys())
+        {
+            return false;
+        }
+        let mut updates = updates.iter();
+        let mut contributors = receipt.contributing_input_ids.iter();
+        for (id, action) in &self.actions {
+            match action {
+                Action::Retain | Action::Unbound => continue,
+                Action::Hold | Action::InspectReceipts => return false,
+                Action::Consume | Action::Requeue => {}
+            }
+            let Some(update) = updates.next() else {
+                return false;
+            };
+            let row = update.as_stored();
+            if row.state.input_id.to_string() != *id
+                || update.expected_row_digest() != self.row_digests.get(id).map(String::as_str)
+            {
+                return false;
+            }
+            let matches = match action {
+                Action::Consume => {
+                    row.seed.phase == InputLifecycleState::Consumed
+                        && row.seed.last_run_id.as_ref() == Some(run)
+                        && row.seed.last_boundary_sequence == Some(sequence)
+                        && contributors.next() == Some(&row.state.input_id)
+                }
+                Action::Requeue => {
+                    row.seed.phase == InputLifecycleState::Queued
+                        && row.seed.last_run_id.is_none()
+                        && row
+                            .state
+                            .persisted_input
+                            .as_ref()
+                            .is_some_and(|input| input.id() == &row.state.input_id)
+                }
+                _ => false,
+            };
+            if !matches {
+                return false;
+            }
+        }
+        updates.next().is_none() && contributors.next().is_none()
+    }
+
+    fn materialize(
+        &mut self,
+        evidence: mm_dsl::DurableRecoveryInputEvidence,
+    ) -> Result<
+        (CandidateInputObservation, Vec<(StoredInputState, String)>),
+        DurableTailRecoveryError,
+    > {
+        use mm_dsl::OperatorTailRowAction as Action;
+        let mut attributed = Vec::new();
+        let mut requeue = Vec::new();
+        for row in std::mem::take(&mut self.rows) {
+            let id = row.0.state.input_id.to_string();
+            match self.actions.get(&id) {
+                Some(Action::Consume) => attributed.push(row),
+                Some(Action::Requeue) => requeue.push(row),
+                Some(Action::Retain | Action::Unbound | Action::Hold) => {}
+                Some(Action::InspectReceipts) | None => {
+                    return Err(DurableTailRecoveryError::Authority(
+                        "incomplete recovery input manifest".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok((
+            CandidateInputObservation {
+                evidence,
+
+                attributed,
+            },
+            requeue,
+        ))
+    }
 }
 
 /// Realize pass: terminalize the observed rows the recovered boundary
@@ -4884,107 +5195,6 @@ async fn run_scoped_terminal_batch_pending(
     }
 }
 
-/// Operator pass: the inputs of another run stranded beside an interrupted
-/// tail, when they are the only reason ordinary recovery holds it.
-///
-/// Every row is read again from a snapshot at the same input-set revision the
-/// observation read (a moved set answers `None`). The tail must carry a run
-/// cursor that agrees with it, whose bound inputs are exactly the inputs
-/// whose content the tail holds. Each non-terminal row is then judged as the
-/// observation attributes it ([`observe_candidate_run_inputs`]):
-/// - a row the cursor binds is the tail's own, whatever run it names now (a
-///   join the cancel requeued and a later run staged again, for one): the
-///   observation attributed it, so the repair commit consumes it with the
-///   tail, once, and it is never requeued;
-/// - a content row that names no run is not in the tail: it stays queued for
-///   ordinary delivery;
-/// - a content row that names another run, and is Staged or Queued, is
-///   stranded, when that run has no boundary receipt in the store. The store
-///   keeps one provisional tail per session, the candidate's, so such a run
-///   has no tail either: it never committed.
-///
-/// Any other non-terminal row answers `None`: one naming the candidate run
-/// that the cursor does not bind, one a receipt binds, and a content row in
-/// another phase. That binding is the proof that an input is not the tail's
-/// own: nothing is inferred from order or timing. Rows without content
-/// (operations, continuations, external events) are left as they are, as
-/// ordinary recovery leaves them. `None` leaves the tail to today's verdict.
-async fn observe_stranded_run_inputs(
-    store: &dyn RuntimeStore,
-    runtime_id: &LogicalRuntimeId,
-    candidate: &PreparedRecoveryCandidate,
-    receipt_bound_inputs: &BTreeSet<String>,
-    observed_revision: Option<RecoveryInputSetRevision>,
-) -> Result<Option<Vec<(StoredInputState, String)>>, DurableTailRecoveryError> {
-    let snapshot = match store.load_input_states_with_versions(runtime_id).await {
-        Ok(snapshot) => snapshot,
-        Err(RuntimeStoreError::Unsupported(_)) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if snapshot.runtime_id() != runtime_id {
-        return Err(DurableTailRecoveryError::Authority(format!(
-            "store returned a recovery input snapshot for {}, not {runtime_id}",
-            snapshot.runtime_id()
-        )));
-    }
-    let (rows, revision, _token) = snapshot.into_parts();
-    if observed_revision != Some(revision) {
-        return Ok(None);
-    }
-    let Some(cursor_bound_inputs) = candidate.cursor_bound_inputs.as_deref() else {
-        return Ok(None);
-    };
-    let mut stranded = Vec::new();
-    let mut stranding_runs: BTreeMap<String, RunId> = BTreeMap::new();
-    for (bundle, row_digest) in rows {
-        if is_terminal(bundle.seed.phase) {
-            continue;
-        }
-        // The tail's own content: attributed, so the repair consumes it.
-        if cursor_bound_inputs.contains(&bundle.state.input_id) {
-            continue;
-        }
-        if bundle.seed.last_run_id.as_ref() == Some(&candidate.candidate_run_id)
-            || receipt_bound_inputs.contains(&bundle.state.input_id.to_string())
-        {
-            return Ok(None);
-        }
-        if !carries_redeliverable_content(bundle.state.persisted_input.as_ref()) {
-            continue;
-        }
-        // Not in the tail, and no run's: it stays queued.
-        let Some(run_id) = bundle.seed.last_run_id.clone() else {
-            continue;
-        };
-        if !matches!(
-            bundle.seed.phase,
-            InputLifecycleState::Staged | InputLifecycleState::Queued
-        ) {
-            return Ok(None);
-        }
-        stranding_runs.insert(run_id.to_string(), run_id);
-        stranded.push((bundle, row_digest));
-    }
-    if stranded.is_empty() {
-        return Ok(None);
-    }
-    for run_id in stranding_runs.values() {
-        match store
-            .load_durable_tail_recovery_receipts(runtime_id, run_id)
-            .await
-        {
-            Ok(receipts) if receipts.is_empty() => {}
-            Ok(_)
-            | Err(
-                RuntimeStoreError::Unsupported(_)
-                | RuntimeStoreError::PreparedRecoveryRequiresAtomicPhysicalHeadCas { .. },
-            ) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(Some(stranded))
-}
-
 /// Realize pass of an operator's stranded-input repair: each input goes back
 /// to its lane with its content, as a staged rollback puts it back (the run
 /// association ends, the attempt count and lane stay), fenced on the exact row
@@ -5296,18 +5506,180 @@ mod store_authority_tests {
         );
     }
 
-    /// The archive of a session that is ending reads every quiescent
-    /// persisted runtime (a missing row, `Idle`, `Stopped`, `Retired`) as
-    /// `Retired` and re-asserts the observed phase, so the machine never
-    /// continues a run there. Ordinary recovery reads each phase as
-    /// persisted, `Stopped` as not quiescent; the operator verb reads a clean
-    /// `Stopped` row as the `Idle` row a registration normalizes it to. A
-    /// running runtime is not quiescent for any drive. RED before: an
-    /// archive's recovery read an `Idle` runtime as `Idle`, so a continuable
-    /// tail answered `Continue` inside the archive. Unrun: written while
-    /// Cargo is not run.
     #[test]
-    fn a_session_archive_reads_every_quiescent_persisted_runtime_as_retired() {
+    fn archive_machine_requires_exact_phase_lease_and_run_evidence() {
+        use mm_dsl::{
+            DurableRecoveryInputEvidence as Inputs, DurableRecoveryObservedLifecycle as Lifecycle,
+            DurableRecoveryObservedRun as Run, DurableRecoveryPriorCommit as Prior,
+            DurableTailRecoveryClass as Class, DurableTailRecoveryDisposition as Verdict,
+            MeerkatMachineEffect as Effect, RuntimeLifecycleObservedState as State,
+        };
+        let session = SessionId::new();
+        let lease = Some(mm_dsl::SessionId::from_domain(&session));
+        let decide = |observed_lifecycle,
+                      observed_state,
+                      lease_session,
+                      absence_revalidated,
+                      observed_current_run,
+                      class,
+                      input_evidence,
+                      prior_commit| {
+            let mut authority =
+                crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                    &session,
+                )
+                .unwrap();
+            let transition = mm_dsl::MeerkatMachineMutator::apply(
+                &mut authority,
+                mm_dsl::MeerkatMachineInput::AuthorizeArchiveTailRecovery {
+                    session_id: mm_dsl::SessionId::from_domain(&session),
+                    candidate_id: "tail".into(),
+                    candidate_run_id: mm_dsl::RunId("candidate".into()),
+                    class,
+                    observed_lifecycle,
+                    observed_state,
+                    observed_current_run,
+                    last_committed_sequence: 1,
+                    prior_commit,
+                    input_evidence,
+                    lease_session,
+                    absence_revalidated,
+                },
+            )
+            .unwrap();
+            match transition.effects() {
+                [
+                    Effect::SessionArchiveTailCommitAuthorized {
+                        candidate_id,
+                        disposition,
+                        boundary_sequence: 2,
+                        reassert_state,
+                    },
+                ] if candidate_id == "tail" => (*disposition, Some(*reassert_state)),
+                [
+                    Effect::DurableTailRecoveryAuthorized {
+                        candidate_id,
+                        disposition,
+                    },
+                ] if candidate_id == "tail" => (*disposition, None),
+                effects => panic!("unexpected archive verdict {effects:?}"),
+            }
+        };
+        let continued = |life, state, owner, absent, run| {
+            decide(
+                life,
+                state,
+                owner,
+                absent,
+                run,
+                Class::ContinuableCandidate,
+                Inputs::AllBoundOrInert,
+                Prior::PrecedesCandidate,
+            )
+        };
+        for (life, state, target) in [
+            (Lifecycle::MissingRow, None, State::Idle),
+            (Lifecycle::Idle, Some(State::Idle), State::Idle),
+            (Lifecycle::Retired, Some(State::Retired), State::Retired),
+            (
+                Lifecycle::NonQuiescent,
+                Some(State::Stopped),
+                State::Stopped,
+            ),
+        ] {
+            let repaired = (Verdict::RepairAndCommitInterrupted, Some(target));
+            assert_eq!(
+                continued(life, state, lease.clone(), false, Run::NoRun),
+                repaired
+            );
+            let refused = (Verdict::RefuseRecovery, None);
+            assert_eq!(
+                continued(life, state, None, true, Run::NoRun),
+                if target == State::Stopped {
+                    refused
+                } else {
+                    repaired
+                }
+            );
+            for (owner, absent, run) in [
+                (None, false, Run::NoRun),
+                (
+                    Some(mm_dsl::SessionId::from_domain(&SessionId::new())),
+                    false,
+                    Run::NoRun,
+                ),
+                (lease.clone(), true, Run::NoRun),
+                (lease.clone(), false, Run::CandidateRun),
+                (lease.clone(), false, Run::OtherRun),
+            ] {
+                assert_eq!(continued(life, state, owner, absent, run), refused);
+            }
+        }
+        for (life, state) in [
+            (Lifecycle::Retired, Some(State::Stopped)),
+            (Lifecycle::Retired, Some(State::Idle)),
+            (Lifecycle::Retired, None),
+            (Lifecycle::NonQuiescent, Some(State::Running)),
+            (Lifecycle::Undecodable, None),
+        ] {
+            assert_eq!(
+                continued(life, state, lease.clone(), false, Run::NoRun),
+                (Verdict::RefuseRecovery, None)
+            );
+        }
+        for (class, inputs, prior, outcome) in [
+            (
+                Class::Ambiguous,
+                Inputs::AllBoundOrInert,
+                Prior::PrecedesCandidate,
+                (Verdict::HoldIntact, None),
+            ),
+            (
+                Class::ContinuableCandidate,
+                Inputs::UnboundContentInput,
+                Prior::PrecedesCandidate,
+                (Verdict::HoldIntact, None),
+            ),
+            (
+                Class::InterruptedRepairableCandidate,
+                Inputs::Unfenceable,
+                Prior::PrecedesCandidate,
+                (Verdict::HoldIntact, None),
+            ),
+            (
+                Class::CompletedCandidate,
+                Inputs::AllBoundOrInert,
+                Prior::MatchesCandidate,
+                (Verdict::RefuseRecovery, None),
+            ),
+            (
+                Class::CompletedCandidate,
+                Inputs::UnboundContentInput,
+                Prior::PrecedesCandidate,
+                (Verdict::CommitCompletedRetainInputs, Some(State::Idle)),
+            ),
+        ] {
+            assert_eq!(
+                decide(
+                    Lifecycle::Idle,
+                    Some(State::Idle),
+                    lease.clone(),
+                    false,
+                    Run::NoRun,
+                    class,
+                    inputs,
+                    prior
+                ),
+                outcome
+            );
+        }
+    }
+
+    /// The archive purpose cannot rewrite physical evidence at the boundary.
+    #[test]
+    fn archive_and_recovery_observe_the_same_lifecycle() {
+        let session_id = SessionId::new();
+        let witness = ArchiveWitness::Lease(&session_id);
         use crate::meerkat_machine::dsl::DurableRecoveryObservedLifecycle as Observed;
 
         fn persisted(state: RuntimeState) -> MachineLifecycleObservation {
@@ -5336,9 +5708,18 @@ mod store_authority_tests {
             ),
             (RuntimeState::Retired, Observed::Retired, Observed::Retired),
         ] {
-            let archive =
-                observe_persisted_lifecycle(persisted(state), &run_id, DriveMode::SessionArchive);
-            assert_eq!(archive.lifecycle, Observed::Retired, "{state}");
+            let archive = observe_persisted_lifecycle(
+                persisted(state),
+                &run_id,
+                DriveMode::SessionArchive(&witness),
+            );
+            assert_eq!(archive.lifecycle, as_persisted, "{state}");
+            assert_eq!(
+                archive.observed_state,
+                Some(
+                    crate::meerkat_machine::dsl_authority::observed_runtime_lifecycle_state(state)
+                )
+            );
             assert_eq!(archive.reassert_state, state, "{state}");
             assert_eq!(
                 archive.current_run,
@@ -5362,7 +5743,9 @@ mod store_authority_tests {
                 observe_persisted_lifecycle(
                     persisted(state),
                     &run_id,
-                    DriveMode::Operator { apply: true },
+                    DriveMode::Operator {
+                        reviewed_plan_token: Some("review")
+                    },
                 )
                 .lifecycle,
                 for_operator,
@@ -5373,9 +5756,10 @@ mod store_authority_tests {
         let archive = observe_persisted_lifecycle(
             MachineLifecycleObservation::Missing,
             &run_id,
-            DriveMode::SessionArchive,
+            DriveMode::SessionArchive(&witness),
         );
-        assert_eq!(archive.lifecycle, Observed::Retired);
+        assert_eq!(archive.lifecycle, Observed::MissingRow);
+        assert_eq!(archive.observed_state, None);
         assert_eq!(archive.reassert_state, RuntimeState::Idle);
         assert!(matches!(
             archive.expected_version,
@@ -5393,8 +5777,10 @@ mod store_authority_tests {
 
         for mode in [
             DriveMode::Recovery,
-            DriveMode::SessionArchive,
-            DriveMode::Operator { apply: true },
+            DriveMode::SessionArchive(&witness),
+            DriveMode::Operator {
+                reviewed_plan_token: Some("review"),
+            },
         ] {
             assert_eq!(
                 observe_persisted_lifecycle(persisted(RuntimeState::Running), &run_id, mode)
@@ -5445,7 +5831,9 @@ mod store_authority_tests {
         }
 
         let run_id = RunId::new();
-        let operator = DriveMode::Operator { apply: false };
+        let operator = DriveMode::Operator {
+            reviewed_plan_token: None,
+        };
         let clean = observe_persisted_lifecycle(
             stopped(MachineLifecycleRunFacts::default(), None),
             &run_id,
@@ -6150,6 +6538,499 @@ mod store_authority_tests {
             candidate.class,
             DurableTailRecoveryClass::InterruptedRepairableCandidate
         );
+    }
+
+    #[tokio::test]
+    async fn operator_stranded_inputs_consume_by_cursor_and_requeue_by_run() {
+        let store: &dyn RuntimeStore = &crate::store::memory::InMemoryRuntimeStore::new();
+        let mut session = Session::new();
+        session.push(Message::User(UserMessage::text("committed input")));
+        let rid = LogicalRuntimeId::for_session(session.id());
+        store
+            .commit_session_snapshot(
+                &rid,
+                crate::store::SerializedSessionSnapshot {
+                    session_snapshot: session.to_persisted_bytes().unwrap().into(),
+                },
+            )
+            .await
+            .unwrap();
+        let base = store
+            .load_whole_blob_store_authority(&rid)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = RunId::new();
+        let other = RunId::new();
+        // Both rows have the same content and now name the same later run.
+        // Only one was bound by the provisional tail's cursor.
+        let staged = || {
+            let mut row = applied_row(
+                crate::input::Input::Prompt(crate::input::PromptInput::new("same", None)),
+                &other,
+            );
+            row.seed.phase = InputLifecycleState::Staged;
+            row
+        };
+        let (owned, stranded) = (staged(), staged());
+        let owned_id = owned.state.input_id.clone();
+        let stranded_id = stranded.state.input_id.clone();
+        for row in [owned, stranded] {
+            let record = InputStatePersistenceRecord::from_machine_snapshot(row).unwrap();
+            store.persist_input_state(&rid, &record).await.unwrap();
+        }
+        session.push(Message::User(UserMessage::text("same")));
+        session
+            .set_run_cursor(&cursor(
+                &run,
+                vec![owned_id.clone()],
+                RunResumePoint::AwaitingModel,
+            ))
+            .unwrap();
+        let prepared = crate::store::PreparedWholeBlobProvisionalTail::prepare_from_session(
+            base,
+            run.clone(),
+            1,
+            &session,
+        )
+        .unwrap();
+        store
+            .write_prepared_whole_blob_provisional_tail(&rid, prepared)
+            .await
+            .unwrap();
+        let before = store.load_input_states_with_versions(&rid).await.unwrap();
+        assert!(matches!(
+            recover_durable_tail(store, session.id()).await.unwrap(),
+            DurableTailRecoveryOutcome::Held
+        ));
+        let resolution = resolve_held_durable_tail(store, session.id(), None)
+            .await
+            .unwrap();
+        let HeldTailResolution::StrandedInputs(plan) = resolution else {
+            panic!("expected a stranded-input plan, got {resolution:?}");
+        };
+        assert_eq!(plan.verdict, HeldTailRepairVerdict::WouldRepair);
+        assert_eq!(plan.terminalized_inputs, [owned_id.clone()]);
+        assert_eq!(plan.requeued_inputs, [stranded_id.clone()]);
+        let after = store.load_input_states_with_versions(&rid).await.unwrap();
+        assert_eq!(before.exact_set_token(), after.exact_set_token());
+        // A retained row changes neither visible action list. Its addition
+        // still invalidates the review of the previous exact set.
+        let mut retained = staged();
+        retained.seed.phase = InputLifecycleState::Queued;
+        retained.seed.last_run_id = None;
+        let record = InputStatePersistenceRecord::from_machine_snapshot(retained).unwrap();
+        store.persist_input_state(&rid, &record).await.unwrap();
+        let moved = store.load_input_states_with_versions(&rid).await.unwrap();
+        let refused = resolve_held_durable_tail(store, session.id(), Some(&plan.plan_token))
+            .await
+            .unwrap();
+        let HeldTailResolution::StrandedInputs(refused) = refused else {
+            panic!("expected a stale review to be refused");
+        };
+        assert_eq!(refused.verdict, HeldTailRepairVerdict::Refused);
+        assert_ne!(plan.plan_token, refused.plan_token);
+        assert_eq!(
+            moved.exact_set_token(),
+            store
+                .load_input_states_with_versions(&rid)
+                .await
+                .unwrap()
+                .exact_set_token()
+        );
+        let HeldTailResolution::StrandedInputs(plan) =
+            resolve_held_durable_tail(store, session.id(), None)
+                .await
+                .unwrap()
+        else {
+            panic!("the newer plan remains reviewable");
+        };
+        assert_eq!(plan.terminalized_inputs, refused.terminalized_inputs);
+        assert_eq!(plan.requeued_inputs, refused.requeued_inputs);
+        assert_eq!(plan.plan_token, refused.plan_token);
+        let resolution = resolve_held_durable_tail(store, session.id(), Some(&plan.plan_token))
+            .await
+            .unwrap();
+        let HeldTailResolution::StrandedInputs(done) = resolution else {
+            panic!("expected a stranded-input repair, got {resolution:?}");
+        };
+        assert_eq!(done.candidate_id, plan.candidate_id);
+        let HeldTailRepairVerdict::Repaired { boundary_sequence } = done.verdict else {
+            panic!("expected the atomic repair to commit");
+        };
+        let receipt = store
+            .load_boundary_receipt(&rid, &run, boundary_sequence)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.contributing_input_ids, [owned_id]);
+        let queued = store
+            .load_input_state(&rid, &stranded_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.seed.phase, InputLifecycleState::Queued);
+        assert!(queued.seed.last_run_id.is_none());
+        assert!(queued.state.persisted_input.is_some());
+        assert!(matches!(
+            resolve_held_durable_tail(store, session.id(), Some(&plan.plan_token))
+                .await
+                .unwrap(),
+            HeldTailResolution::HeldOtherwise { .. }
+        ));
+    }
+
+    #[test]
+    fn recovery_seal_rejects_swapped_omitted_or_extra_realizations() {
+        use mm_dsl::OperatorTailRowAction::{Consume, Requeue};
+        let run = RunId::new();
+        let other = RunId::new();
+        let staged = || {
+            let mut row = applied_row(
+                crate::input::Input::Prompt(crate::input::PromptInput::new("same", None)),
+                &other,
+            );
+            row.seed.phase = InputLifecycleState::Staged;
+            row
+        };
+        let (a, b) = (staged(), staged());
+        let aid = a.state.input_id.to_string();
+        let bid = b.state.input_id.to_string();
+        let manifest = TailInputManifest {
+            actions: BTreeMap::from([(aid.clone(), Consume), (bid.clone(), Requeue)]),
+            row_digests: BTreeMap::from([(aid, "aa".into()), (bid, "bb".into())]),
+            ..Default::default()
+        };
+        let receipt = RunBoundaryReceipt {
+            run_id: run.clone(),
+            boundary: RunApplyBoundary::Immediate,
+            contributing_input_ids: vec![a.state.input_id.clone()],
+            conversation_digest: None,
+            message_count: 0,
+            sequence: 1,
+            owner_contributions: Vec::new(),
+        };
+        let realize = |swap| {
+            let mut own = (a.clone(), "aa".into());
+            let mut queued = (b.clone(), "bb".into());
+            if swap {
+                std::mem::swap(&mut own, &mut queued);
+            }
+            let mut updates = terminalize_attributed_inputs(vec![own], &run, 1, None).unwrap();
+            updates.extend(requeue_stranded_inputs(vec![queued]).unwrap());
+            updates.sort_by_key(|update| update.as_stored().state.input_id.to_string());
+            updates
+        };
+        let valid = realize(false);
+        let check = |updates: &[InputStatePersistenceRecord]| {
+            manifest.matches_realization(&run, 1, updates, &receipt)
+        };
+        assert!(check(&valid));
+        assert!(!check(&realize(true)));
+        assert!(!check(&valid[..1]));
+        let mut extra = realize(false);
+        extra.extend(realize(false));
+        assert!(!check(&extra));
+        let mut changed = realize(false);
+        let last = changed.pop().unwrap();
+        changed.push(last.with_expected_row_digest("other".to_owned()));
+        assert!(!check(&changed));
+        let mut wrong_receipt = receipt;
+        wrong_receipt.contributing_input_ids = vec![b.state.input_id.clone()];
+        assert!(!manifest.matches_realization(&run, 1, &valid, &wrong_receipt));
+    }
+
+    #[test]
+    fn missing_cursor_keeps_an_unbound_interrupted_tail_on_the_read_only_probe() {
+        use mm_dsl::{
+            DurableRecoveryInputEvidence::UnboundContentInput, OperatorTailRoute::OrdinaryProbe,
+        };
+        let session = Session::new();
+        let mut authority =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                session.id(),
+            )
+            .unwrap();
+        let request = mm_dsl::MeerkatMachineInput::RouteOperatorTailRepair {
+            candidate_id: "tail".into(),
+            candidate_run_id: mm_dsl::RunId("candidate".into()),
+            class: DurableTailRecoveryClass::InterruptedRepairableCandidate,
+            row_digests: BTreeMap::from([("a".into(), "aa".into())]),
+            row_phases: BTreeMap::from([("a".into(), mm_dsl::RecoveredInputObservedPhase::Staged)]),
+            row_runs: BTreeMap::from([("a".into(), mm_dsl::RunId("other".into()))]),
+            content_ids: BTreeSet::from(["a".into()]),
+            cursor_present: false,
+            cursor_ids: BTreeSet::new(),
+            ended_present: false,
+            ended_ids: BTreeSet::new(),
+            receipt_ids: BTreeSet::new(),
+            actions: BTreeMap::from([("a".into(), mm_dsl::OperatorTailRowAction::Unbound)]),
+            probes: BTreeMap::new(),
+            revision: Some(7),
+            set_token: Some("exact".into()),
+        };
+        let transition = mm_dsl::MeerkatMachineMutator::apply(&mut authority, request).unwrap();
+        assert!(matches!(
+            transition.effects(),
+            [mm_dsl::MeerkatMachineEffect::OperatorTailRouted {
+                route: OrdinaryProbe,
+                input_evidence: UnboundContentInput,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn operator_route_rejects_spoofed_ordinary_attribution() {
+        let session = Session::new();
+        let mut authority =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                session.id(),
+            )
+            .unwrap();
+        let request = mm_dsl::MeerkatMachineInput::RouteOperatorTailRepair {
+            candidate_id: "tail".into(),
+            candidate_run_id: mm_dsl::RunId("candidate".into()),
+            class: DurableTailRecoveryClass::InterruptedRepairableCandidate,
+            row_digests: BTreeMap::from([("a".into(), "aa".into())]),
+            row_phases: BTreeMap::from([("a".into(), mm_dsl::RecoveredInputObservedPhase::Queued)]),
+            row_runs: BTreeMap::new(),
+            content_ids: BTreeSet::from(["a".into()]),
+            cursor_present: false,
+            cursor_ids: BTreeSet::new(),
+            ended_present: false,
+            ended_ids: BTreeSet::new(),
+            receipt_ids: BTreeSet::new(),
+            actions: BTreeMap::from([("a".into(), mm_dsl::OperatorTailRowAction::Consume)]),
+            probes: BTreeMap::new(),
+            revision: Some(7),
+            set_token: Some("exact".into()),
+        };
+        assert!(mm_dsl::MeerkatMachineMutator::apply(&mut authority, request).is_err());
+    }
+
+    #[test]
+    fn operator_stranded_input_requires_empty_receipts_for_the_exact_run() {
+        use mm_dsl::{
+            OperatorTailRowAction::{Hold, InspectReceipts, Requeue, Retain},
+            RecoveredInputObservedPhase::{Applied, Queued, Staged},
+        };
+        let session = Session::new();
+        let mut authority =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                session.id(),
+            )
+            .unwrap();
+        let candidate = mm_dsl::RunId::from_domain(&RunId::new());
+        let other_run = mm_dsl::RunId::from_domain(&RunId::new());
+        let wrong_run = mm_dsl::RunId::from_domain(&RunId::new());
+        let (other, wrong) = (Some(&other_run), Some(&wrong_run));
+        for (phase, row_run, inspected_run, receipts_empty, receipt_bound, expected) in [
+            (Queued, None, None, false, false, Retain),
+            (Staged, Some(&candidate), None, false, false, Hold),
+            (Staged, other, None, false, false, InspectReceipts),
+            (Queued, other, other, true, false, Requeue),
+            (Queued, other, wrong, true, false, Hold),
+            (Staged, other, other, false, false, Hold),
+            (Applied, other, other, true, false, Hold),
+            (Queued, other, other, true, true, Hold),
+        ] {
+            let row = mm_dsl::MeerkatMachineInput::ClassifyOperatorTailRow {
+                candidate_id: "tail".into(),
+                candidate_run_id: candidate.clone(),
+                input_id: "row".into(),
+                row_digest: "digest".into(),
+                phase,
+                row_run: row_run.cloned(),
+                stranded: true,
+                cursor_present: true,
+                ended_present: false,
+                ended_bound: false,
+                cursor_bound: false,
+                receipt_bound,
+                redeliverable: true,
+                inspected_run: inspected_run.cloned(),
+                receipts_empty,
+            };
+            let transition = mm_dsl::MeerkatMachineMutator::apply(&mut authority, row).unwrap();
+            assert!(matches!(transition.effects(),
+                [mm_dsl::MeerkatMachineEffect::OperatorTailRowClassified { action, .. }]
+                    if *action == expected
+            ));
+        }
+    }
+
+    fn stranded_request(session: &Session) -> mm_dsl::MeerkatMachineInput {
+        use mm_dsl::{
+            OperatorTailRowAction::{Consume, Requeue},
+            RecoveredInputObservedPhase::Staged,
+        };
+        let other = mm_dsl::RunId("other".into());
+        mm_dsl::MeerkatMachineInput::AuthorizeStrandedTailRepair {
+            session_id: mm_dsl::SessionId::from_domain(session.id()),
+            candidate_id: "tail".into(),
+            candidate_run_id: mm_dsl::RunId("candidate".into()),
+            class: DurableTailRecoveryClass::InterruptedRepairableCandidate,
+            observed_lifecycle: mm_dsl::DurableRecoveryObservedLifecycle::Idle,
+            observed_current_run: mm_dsl::DurableRecoveryObservedRun::NoRun,
+            last_committed_sequence: 0,
+            prior_commit: mm_dsl::DurableRecoveryPriorCommit::NoPriorCommit,
+            row_digests: BTreeMap::from([("a".into(), "aa".into()), ("b".into(), "bb".into())]),
+            row_phases: BTreeMap::from([("a".into(), Staged), ("b".into(), Staged)]),
+            row_runs: BTreeMap::from([("a".into(), other.clone()), ("b".into(), other.clone())]),
+            content_ids: BTreeSet::from(["a".into(), "b".into()]),
+            cursor_present: true,
+            cursor_ids: BTreeSet::from(["a".into()]),
+            ended_present: false,
+            ended_ids: BTreeSet::new(),
+            receipt_ids: BTreeSet::new(),
+            actions: BTreeMap::from([("a".into(), Consume), ("b".into(), Requeue)]),
+            probes: BTreeMap::from([(other, true)]),
+            revision: Some(7),
+            set_token: Some("exact".into()),
+            plan_token: "review".into(),
+            reviewed_plan_token: Some("review".into()),
+        }
+    }
+
+    #[test]
+    fn operator_stranded_manifest_rejects_partial_swapped_or_unproved_answers() {
+        use mm_dsl::OperatorTailRowAction::{Consume, Requeue};
+        let session = Session::new();
+        let mut authority =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                session.id(),
+            )
+            .unwrap();
+        for fault in [
+            "omitted",
+            "extra",
+            "swap",
+            "wrong-run",
+            "missing-proof",
+            "receipt",
+            "cursor",
+            "revision",
+            "token",
+            "digest",
+            "conflict",
+            "phase",
+        ] {
+            let mut repair = stranded_request(&session);
+            let mm_dsl::MeerkatMachineInput::AuthorizeStrandedTailRepair {
+                actions,
+                probes,
+                cursor_present,
+                revision,
+                set_token,
+                row_digests,
+                receipt_ids,
+                row_phases,
+                ..
+            } = &mut repair
+            else {
+                unreachable!()
+            };
+            match fault {
+                "omitted" => {
+                    actions.remove("a");
+                }
+                "extra" => {
+                    actions.insert("c".into(), Consume);
+                }
+                "swap" => {
+                    actions.insert("a".into(), Requeue);
+                    actions.insert("b".into(), Consume);
+                }
+                "wrong-run" => *probes = BTreeMap::from([(mm_dsl::RunId("wrong".into()), true)]),
+                "missing-proof" => probes.clear(),
+                "receipt" => *probes.values_mut().next().unwrap() = false,
+                "cursor" => *cursor_present = false,
+                "revision" => *revision = None,
+                "token" => *set_token = None,
+                "digest" => {
+                    row_digests.remove("b");
+                }
+                "conflict" => {
+                    receipt_ids.insert("b".into());
+                }
+                "phase" => {
+                    row_phases.insert("b".into(), mm_dsl::RecoveredInputObservedPhase::Applied);
+                }
+                _ => unreachable!(),
+            }
+            let transition = mm_dsl::MeerkatMachineMutator::apply(&mut authority, repair).unwrap();
+            assert!(
+                matches!(
+                    transition.effects(),
+                    [
+                        mm_dsl::MeerkatMachineEffect::DurableTailRecoveryAuthorized {
+                            disposition: DurableTailRecoveryDisposition::HoldIntact,
+                            ..
+                        }
+                    ]
+                ),
+                "{fault}"
+            );
+        }
+        let transition =
+            mm_dsl::MeerkatMachineMutator::apply(&mut authority, stranded_request(&session))
+                .unwrap();
+        assert!(matches!(
+            transition.effects(),
+            [
+                mm_dsl::MeerkatMachineEffect::DurableTailRecoveryCommitAuthorized {
+                    boundary_sequence: 1,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn operator_stranded_input_plan_cannot_overrule_lifecycle_or_receipt_conflicts() {
+        use mm_dsl::{
+            DurableRecoveryObservedLifecycle as Lifecycle, DurableRecoveryObservedRun as Run,
+            DurableRecoveryPriorCommit as Prior,
+        };
+        let session = Session::new();
+        let mut authority =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                session.id(),
+            )
+            .unwrap();
+        for (observed_lifecycle, observed_current_run, prior_commit) in [
+            (Lifecycle::NonQuiescent, Run::NoRun, Prior::NoPriorCommit),
+            (Lifecycle::Undecodable, Run::NoRun, Prior::NoPriorCommit),
+            (Lifecycle::Idle, Run::CandidateRun, Prior::NoPriorCommit),
+            (Lifecycle::Idle, Run::OtherRun, Prior::NoPriorCommit),
+            (Lifecycle::Idle, Run::NoRun, Prior::MatchesCandidate),
+            (Lifecycle::Idle, Run::NoRun, Prior::DivergesFromCandidate),
+        ] {
+            let mut repair = stranded_request(&session);
+            let mm_dsl::MeerkatMachineInput::AuthorizeStrandedTailRepair {
+                observed_lifecycle: lifecycle,
+                observed_current_run: current,
+                prior_commit: prior,
+                ..
+            } = &mut repair
+            else {
+                unreachable!()
+            };
+            *lifecycle = observed_lifecycle;
+            *current = observed_current_run;
+            *prior = prior_commit;
+            let transition = mm_dsl::MeerkatMachineMutator::apply(&mut authority, repair).unwrap();
+            assert!(matches!(
+                transition.effects(),
+                [
+                    mm_dsl::MeerkatMachineEffect::DurableTailRecoveryAuthorized {
+                        disposition: DurableTailRecoveryDisposition::RefuseRecovery,
+                        ..
+                    }
+                ]
+            ));
+        }
     }
 
     /// Which inputs of a cursor a restart's discards leave out of the

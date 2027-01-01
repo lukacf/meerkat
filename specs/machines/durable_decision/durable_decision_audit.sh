@@ -21,7 +21,7 @@
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
-# bound and its eighteen invariants, and checks them over the whole bounded
+# bound and its twenty-two invariants, and checks them over the whole bounded
 # space (safety) with TLC coverage: every wrapper in covered_actions below
 # (one per generated arm, a per-phase arm's phases sharing one, and the
 # owner's commit) must generate a successor state, and the space must keep
@@ -69,7 +69,14 @@
 #     (LinkedPresentationThenApproved);
 #   - a decision carrying a presentation that does not count, with none
 #     recorded, refused as incomplete, then an approval
-#     (UncountedCarriedThenApproved).
+#     (UncountedCarriedThenApproved);
+#   - a planner seeking authorization after a release, inspecting a permit
+#     after a commit and a deadline observation, delivering the notice of
+#     an execution and going idle after delivery (ReleasedPlansAuthorization,
+#     CommittedPlansInspectionAcrossDeadline, ExecutedPlansNotice,
+#     DeliveredPlansIdle);
+#   - unavailable receipts before a commit and at the deadline after one
+#     (UnreadableBeforeCommit, UnreadableAfterCommitAtDeadline).
 # With --mutants it seeds one defect into a copy of the generated model per
 # mutant and requires TLC to refuse each with its property. TLC stops at its
 # first violation and reports only the first violated invariant of a state,
@@ -119,7 +126,15 @@
 #     settled cleanup that a second settlement reopens
 #     (AuditCleanupSettledAfterTheEnd);
 #   - another reply that overwrites the settled one, and a reply settled
-#     before the execution (AuditReplySettledOnce).
+#     before the execution (AuditReplySettledOnce);
+#   - missing receipt inspection, authorization with a permit outstanding,
+#     delivery with no notice owed and idling with an owed notice
+#     (AuditPlanMatchesDecision), and inspection that clears the permit
+#     (AuditPlanIsReadOnly);
+#   - an unavailable receipt that clears a permit or expires a decision,
+#     absence for another operation that releases a permit
+#     (AuditUnknownReceiptPreservesDecision), a disabled wait and a permit
+#     issued twice (AuditOutstandingPermitBlocksRetry).
 # The executor's obligations are assumed, not checked: the machine records
 # that a permit is outstanding, not who holds it or whether a commit landed.
 # The audit models one executor per decision (one owner drives the permit),
@@ -245,6 +260,10 @@ covered_actions=(
   AuditExpireApprovedSettlementOwed
   AuditExpireApprovedNotDue
   AuditExpireSettled
+  AuditPlanInspectReceipt
+  AuditPlanSeekAuthorization
+  AuditPlanDeliverNotice
+  AuditPlanIdle
   AuditAuthorizeExecution
   AuditAuthorizeExecutionAtDeadline
   AuditAuthorizeExecutionRefusedSettlementOwed
@@ -252,6 +271,10 @@ covered_actions=(
   AuditAuthorizeExecutionRefusedNotApproved
   AuditAuthorizeExecutionRefusedApproverRevoked
   AuditAuthorizeExecutionRefusedRevokedSettlementOwed
+  AuditAwaitExecutionReceipt
+  AuditObservationRefusedNotAuthorized
+  AuditObservationRefusedNotApproved
+  AuditExecutionObservationMismatch
   AuditReleaseExecution
   AuditReleaseExecutionAtDeadline
   AuditReleaseExecutionRefusedNotAuthorized
@@ -317,6 +340,10 @@ audit_invariants=(
   AuditCleanupOwedUnderPermit
   AuditCleanupSettledAfterTheEnd
   AuditReplySettledOnce
+  AuditPlanMatchesDecision
+  AuditPlanIsReadOnly
+  AuditUnknownReceiptPreservesDecision
+  AuditOutstandingPermitBlocksRetry
 )
 
 # usage: write_cfg <file> <first invariant or ""> <extra invariant lines>
@@ -436,7 +463,9 @@ if [[ "${run_witnesses}" == "true" ]]; then
     AuthorizeAtDeadlineRefused DecidedBeforePresentationRefused ApprovedAtThePresentation \
     ApproverRevokedEndsRefused RevokedPermitSettledExecuted CleanupSettledAfterExecution \
     CleanupSettledAfterExpiry ReplySettledThenAnotherRefused LinkedPresentationThenApproved \
-    UncountedCarriedThenApproved; do
+    UncountedCarriedThenApproved ReleasedPlansAuthorization \
+    CommittedPlansInspectionAcrossDeadline ExecutedPlansNotice DeliveredPlansIdle \
+    UnreadableBeforeCommit UnreadableAfterCommitAtDeadline; do
     cfg="${work_dir}/witness-${witness}.cfg"
     write_cfg "${cfg}" "" "
     NotAuditWitness${witness}"
@@ -756,6 +785,69 @@ EOF
 
   frame_update SettleReplyRefusedNotExecutedApproved reply_digest 'Some(digest)' > "${edits}"
   mutate reply_before_execution AuditReplySettledOnce "${edits}"
+
+  # Cover both a missing choice and overlaps with the correct choice.
+  cat > "${edits}" <<'EOF'
+PlanInspectReceipt
+/\ permit_issued
+/\ FALSE
+EOF
+  mutate plan_skips_inspection AuditPlanMatchesDecision "${edits}"
+
+  cat > "${edits}" <<'EOF'
+PlanSeekAuthorization
+/\ ~(permit_issued)
+/\ TRUE
+EOF
+  mutate plan_authorizes_outstanding AuditPlanMatchesDecision "${edits}"
+
+  cat > "${edits}" <<'EOF'
+PlanDeliverNoticeRejected
+/\ (notice = "Owed")
+/\ TRUE
+EOF
+  mutate plan_delivers_unowed AuditPlanMatchesDecision "${edits}"
+
+  cat > "${edits}" <<'EOF'
+PlanIdleWithdrawn
+/\ (notice # "Owed")
+/\ TRUE
+EOF
+  mutate plan_idle_with_notice AuditPlanMatchesDecision "${edits}"
+
+  frame_update PlanInspectReceipt permit_issued FALSE > "${edits}"
+  mutate plan_clears_permit AuditPlanIsReadOnly "${edits}"
+
+  frame_update AwaitExecutionReceipt permit_issued FALSE > "${edits}"
+  mutate unreadable_releases_permit AuditUnknownReceiptPreservesDecision "${edits}"
+
+  cat > "${edits}" <<'EOF'
+AwaitExecutionReceipt
+/\ phase' = "Approved"
+/\ phase' = (IF deadline_at_ms <= now_ms THEN "Expired" ELSE "Approved")
+EOF
+  mutate unreadable_expires_permit AuditUnknownReceiptPreservesDecision "${edits}"
+
+  cat > "${edits}" <<'EOF'
+ReleaseExecution
+/\ (arg_operation_id = operation_id)
+/\ TRUE
+EOF
+  mutate absence_of_another_operation AuditUnknownReceiptPreservesDecision "${edits}"
+
+  cat > "${edits}" <<'EOF'
+AwaitExecutionReceipt
+/\ permit_issued
+/\ FALSE
+EOF
+  mutate unreadable_cannot_wait AuditOutstandingPermitBlocksRetry "${edits}"
+
+  cat > "${edits}" <<'EOF'
+AuthorizeExecution
+/\ ~(permit_issued)
+/\ TRUE
+EOF
+  mutate authorize_while_outstanding AuditOutstandingPermitBlocksRetry "${edits}"
 fi
 if [[ "${part}" == "all" ]]; then
   echo "durable decision audit passed at model_step_count <= ${max_steps}"

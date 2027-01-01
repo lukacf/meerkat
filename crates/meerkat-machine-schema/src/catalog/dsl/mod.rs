@@ -2083,6 +2083,21 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "DurableRecoveryInputEvidence",
                 &["Unfenceable", "UnboundContentInput", "AllBoundOrInert"],
             ),
+            NamedTypeBinding::string_enum(
+                "OperatorTailRoute",
+                &["OrdinaryProbe", "Ambiguous", "InspectStranded"],
+            ),
+            NamedTypeBinding::string_enum(
+                "OperatorTailRowAction",
+                &[
+                    "Hold",
+                    "Consume",
+                    "Retain",
+                    "InspectReceipts",
+                    "Requeue",
+                    "Unbound",
+                ],
+            ),
             // The recovery drive's store-proven exclusive write authority over
             // the session, and its role. The fail-closed NotProven is FIRST,
             // as above.
@@ -4068,6 +4083,11 @@ runtime_internal_inputs!(
         ObserveBoundaryCancellation,
         PlanBoundaryCompletion,
         ClassifyBuildReleaseIngress,
+        RouteOperatorTailRepair,
+        ClassifyOperatorTailRow,
+        AuthorizeArchiveTailRecovery,
+        AuthorizeStrandedTailRepair,
+        CheckToolGrantRun,
     ]
 );
 
@@ -5719,6 +5739,7 @@ runtime_internal_inputs!(
         ClassifyFlowRunTerminality,
         ClassifyFlowStepTerminality,
         ClassifyFlowFrameTerminalStatus,
+        ClassifyScheduledFlowRecovery,
         ClassifyFlowRunPublicResult,
         BindOwnerBridgeSession,
         ClassifyMemberWait,
@@ -6222,6 +6243,8 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "PlanStandsFor",
                     "RecordReplacedDueTimes",
                     "ResolveCondition",
+                    "ClassifyDeferredRedrive",
+                    "ResolveResidentSession",
                 ],
             ),
             NamedTypeBinding::string_enum(
@@ -7427,6 +7450,32 @@ pub fn work_declared_rows_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "Unresolved",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "WorkImagePlace",
+                &["NoImage", "Present", "Used", "Omitted", "Absent"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkRowRead",
+                &[
+                    "Unknown",
+                    "CandidateLaunch",
+                    "SeatEnded",
+                    "Used",
+                    "InForce",
+                    "MemberNotSeated",
+                    "Expired",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkRowChoice",
+                &[
+                    "Skip",
+                    "Select",
+                    "StopUnknown",
+                    "RememberUnknown",
+                    "RememberUsed",
+                ],
+            ),
             NamedTypeBinding::string_enum("WorkDeclaredRowKind", &["Grant", "Succession"]),
             NamedTypeBinding::string_enum(
                 "WorkDeclaredSpeaking",
@@ -7974,6 +8023,56 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
     machine_schema_metadata(
         vec![
             NamedTypeBinding::string_enum(
+                "WorkWaitWakeForm",
+                &["Other", "Session", "Member", "Name"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeAccess",
+                &["Unavailable", "Given", "Withheld"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeStanding",
+                &["Unanswered", "Lookup", "Ready", "Absent", "Refused", "Gone"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeAction",
+                &[
+                    "Retain",
+                    "Retry",
+                    "Blocked",
+                    "Lookup",
+                    "NameCutoff",
+                    "Denied",
+                    "Deliver",
+                    "Reduced",
+                    "ReportAbsent",
+                    "ReportRefused",
+                    "ReportGone",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeEvidence",
+                &[
+                    "NotDeliveredByThisHost",
+                    "NoMemberWokenHere",
+                    "HolderNotGivenItem",
+                    "AwaitsCarrier",
+                    "CarrierPaused",
+                    "ScheduleMandateRefused",
+                    "RecipientNotFound",
+                    "RecipientMobUnknown",
+                    "RecipientMobUnanswered",
+                    "RecipientRefused",
+                    "NeverDeliveredHere",
+                    "NotWakeableNow",
+                    "DeliveryNotRecorded",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeReport",
+                &["Leave", "TellNeverDeliveredHere", "TellOwnerNotFound"],
+            ),
+            NamedTypeBinding::string_enum(
                 "WorkWaitLifecycleState",
                 &["Waiting", "Satisfied", "TimedOut", "ItemClosed"],
             ),
@@ -8036,6 +8135,11 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         crate::identity::FieldId::from_trusted_catalog_literal("observed_at_utc_ms"),
         crate::InputFieldDomainKind::AdditionalValues([604_800_002].into_iter().collect()),
     )
+    .with_input_field_domain(
+        input_variant_id("ClassifyWakeAge"),
+        crate::identity::FieldId::from_trusted_catalog_literal("observed_at_utc_ms"),
+        crate::InputFieldDomainKind::AdditionalValues([604_800_002].into_iter().collect()),
+    )
     // The second aged fact compares the same bound: the same observation
     // time reaches its end and the verdicts after it.
     .with_input_field_domain(
@@ -8047,10 +8151,31 @@ pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
 
 pub fn work_execution_lifecycle_schema_metadata() -> MachineSchemaMetadata {
     machine_schema_metadata(
-        vec![NamedTypeBinding::string_enum(
-            "WorkExecutionEvidenceKind",
-            &["Completed", "Failed", "Canceled", "LaunchFailed", "RunLost"],
-        )],
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkExecutionEvidenceKind",
+                &["Completed", "Failed", "Canceled", "LaunchFailed", "RunLost"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkExecutionDelivery",
+                &["Absent", "Begun", "Realizing", "Completed", "Failed"],
+            ),
+            NamedTypeBinding::string_enum("WorkExecutionRun", &["Absent", "Pending", "Started"]),
+            NamedTypeBinding::string_enum(
+                "WorkExecutionDeliveryAction",
+                &[
+                    "Await",
+                    "Begin",
+                    "Repair",
+                    "CompleteRealization",
+                    "Admit",
+                    "ReportFailure",
+                    "ReportMissingRun",
+                    "RejectUntrackedRun",
+                    "Quarantine",
+                ],
+            ),
+        ],
         vec![],
     )
 }
@@ -8275,6 +8400,10 @@ pub fn durable_decision_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string_enum(
                 "DurableDecisionNotice",
                 &["NotRequired", "NotDue", "Owed", "Delivered", "Failed"],
+            ),
+            NamedTypeBinding::string_enum(
+                "DurableDecisionObservation",
+                &["Unavailable", "Committed", "Absent", "Refused"],
             ),
             NamedTypeBinding::string_enum(
                 "DurableDecisionReviewVerdict",

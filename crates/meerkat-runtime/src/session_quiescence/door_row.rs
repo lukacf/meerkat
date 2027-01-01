@@ -405,6 +405,22 @@ const ALLOWLIST: &[Listed] = &[
             "a fresh registered authority without a runtime entry, for one durable-tail authorization",
         ),
     ),
+    listed(
+        "recovery.rs",
+        "let transition = mm_dsl::MeerkatMachineMutator::apply(authority, request)",
+        0,
+        Reason::LocalAuthority(
+            "the recovery drive's fresh authority selects an operator route for the exact candidate",
+        ),
+    ),
+    listed(
+        "recovery.rs",
+        "let transition = mm_dsl::MeerkatMachineMutator::apply(authority, row)",
+        0,
+        Reason::LocalAuthority(
+            "the recovery drive's fresh authority judges each operator input before authorization",
+        ),
+    ),
     // Static variants: the door's argument is the one variant named, spelled in the
     // call, and it is none of the run triggers and none of the sampled-fact
     // writers.

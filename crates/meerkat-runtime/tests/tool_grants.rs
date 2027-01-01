@@ -33,6 +33,8 @@ use meerkat_core::approval::decision::{
     Sha256Digest, StoredDecision,
 };
 use meerkat_core::approval::{ApprovalAssurance, ApprovalConsentDeliveryState};
+use meerkat_core::handles::TurnStateHandle;
+use meerkat_core::service::LiveMobIncarnation;
 use meerkat_core::session_owner_wake::{
     SessionOwnerWakeFuture, SessionOwnerWakeOutcome, SessionOwnerWakeRegistry, SessionOwnerWaker,
 };
@@ -42,9 +44,7 @@ use meerkat_core::tool_grant::{
     ToolGrantIssuer, ToolGrantRefusal, ToolGrantSubject, ToolGrantTarget,
 };
 use meerkat_core::types::{SessionId, ToolDef, ToolName, ToolProvenance, ToolSourceKind};
-use meerkat_core::{
-    GeneratedToolVisibilityOwner, PrincipalKind, PrincipalRef, RunId, TrustDomainId,
-};
+use meerkat_core::{PrincipalKind, PrincipalRef, RunId, TrustDomainId};
 use meerkat_runtime::MeerkatMachine;
 use meerkat_runtime::decision::{
     DecisionApproverCurrentness, DecisionClock, DecisionClockError, DecisionError,
@@ -182,9 +182,9 @@ fn shell_grant(session_id: &SessionId, lifetime: Duration) -> ToolGrantRequest {
 /// A served session: its tool scope over the runtime's visibility owner,
 /// and its grant gate over the runtime's grants, read through that owner.
 struct Served {
+    turn: Arc<dyn TurnStateHandle>,
     scope: ToolScope,
     gate: ToolGrantGate,
-    owner: GeneratedToolVisibilityOwner,
 }
 
 /// The build's gate as the visibility owner installs it.
@@ -193,6 +193,14 @@ fn gate_install() -> InstalledToolGrantGate {
 }
 
 async fn serve(machine: &MeerkatMachine, session_id: &SessionId) -> Served {
+    serve_subject(machine, session_id, None).await
+}
+
+async fn serve_subject(
+    machine: &MeerkatMachine,
+    session_id: &SessionId,
+    member: Option<&ToolGrantSubject>,
+) -> Served {
     let bindings = machine
         .prepare_bindings(session_id.clone())
         .await
@@ -202,6 +210,29 @@ async fn serve(machine: &MeerkatMachine, session_id: &SessionId) -> Served {
             .tool_grants()
             .expect("the runtime carries the session's grants"),
     );
+    let grants = match member {
+        None => grants,
+        Some(ToolGrantSubject::Identity {
+            mob_id,
+            mob_incarnation,
+            identity,
+        }) => {
+            // Test-only incarnation of a synthetic roster with no running mob.
+            #[allow(clippy::disallowed_methods)]
+            let incarnation = LiveMobIncarnation::witnessed(mob_incarnation.parse().unwrap());
+            grants
+                .for_member(
+                    &meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: "worker".into(),
+                        member: identity.clone(),
+                    },
+                    &incarnation,
+                )
+                .unwrap()
+        }
+        Some(_) => panic!("expected an identity subject"),
+    };
     let tools: Arc<[Arc<ToolDef>]> = ["read_file", "shell", "shell_job_status", "deploy"]
         .into_iter()
         .map(tool)
@@ -214,9 +245,9 @@ async fn serve(machine: &MeerkatMachine, session_id: &SessionId) -> Served {
         .replace_tool_grant_gate(gate_install())
         .expect("the build installs its gate");
     Served {
+        turn: Arc::clone(bindings.turn_state()),
         scope,
-        gate: ToolGrantGate::new(grants, gate_install(), owner.clone()),
-        owner,
+        gate: ToolGrantGate::new(grants, gate_install(), owner),
     }
 }
 
@@ -1126,6 +1157,25 @@ fn deploy_window_grant(session_id: &SessionId, lifetime: Duration) -> ToolGrantR
     }
 }
 
+fn start_turn(turn: &dyn TurnStateHandle, run: &RunId) {
+    use meerkat_core::turn_execution_authority::{ContentShape, TurnPrimitiveKind};
+    turn.start_conversation_run(
+        run.clone(),
+        TurnPrimitiveKind::ConversationTurn,
+        ContentShape::Conversation,
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    turn.primitive_applied(run.clone()).unwrap();
+}
+
+fn cancel_turn(turn: &dyn TurnStateHandle, run: &RunId) {
+    turn.cancel_now(run.clone()).unwrap();
+    turn.cancellation_observed(run.clone()).unwrap();
+}
+
 impl Served {
     /// One model-request boundary of the run `run_id`: no MCP server serves
     /// these tools, so the view is the machine's gated names.
@@ -1195,6 +1245,7 @@ async fn a_run_scoped_grant_admits_only_its_run() {
         assert_eq!(grant.run_scope, Some(run_1.clone()), "{backend:?}");
 
         // Its own run: the boundary shows the family, and a call is handed on.
+        start_turn(served.turn.as_ref(), &run_1);
         served.boundary_in(Some(&run_1)).await.unwrap();
         assert_eq!(
             served.visible(),
@@ -1202,16 +1253,27 @@ async fn a_run_scoped_grant_admits_only_its_run() {
             "{backend:?}: its run sees the family"
         );
         served
+            .turn
+            .llm_returned_tool_calls(run_1.clone(), 1)
+            .unwrap();
+        served
             .call_in("shell", "call-in-its-run", Some(&run_1))
             .await
             .expect("a call of the grant's own run is admitted");
 
-        // Another run: the call is refused; no grant covers the name there.
+        // A caller presenting an unowned run cannot retire the current grant.
         let refusal = served
             .call_in("shell", "call-in-another-run", Some(&run_2))
             .await
             .expect_err("a call of another run is refused");
-        assert_eq!(refusal, ToolGrantRefusal::Required, "{backend:?}");
+        assert!(
+            matches!(refusal, ToolGrantRefusal::Unavailable { .. }),
+            "{backend:?}"
+        );
+        assert_eq!(
+            stored(&*durable.open(), &grant).await.status,
+            ToolGrantStatus::Active
+        );
 
         let listed = machine
             .list_tool_grants(
@@ -1225,6 +1287,122 @@ async fn a_run_scoped_grant_admits_only_its_run() {
             listed.grants[0].run_scope,
             Some(run_1.clone()),
             "{backend:?}: the listing names the grant's run"
+        );
+    }
+}
+
+/// The clock runs after the store reads. Cancel at that precise point,
+/// leaving the grant active as if its run-end notification were lost.
+#[tokio::test]
+async fn cancellation_after_grant_reads_closes_both_window_and_scoped_dispatch() {
+    struct CancelAtObservation {
+        turn: Arc<dyn TurnStateHandle>,
+        run: RunId,
+    }
+
+    impl ToolGrantClock for CancelAtObservation {
+        fn now_ms(&self) -> Result<u64, ToolGrantClockError> {
+            self.turn.cancel_now(self.run.clone()).unwrap();
+            Ok(T0)
+        }
+    }
+
+    for backend in BACKENDS {
+        for scoped in [false, true] {
+            let durable = Durable::new(backend);
+            let machine = durable.machine(&FakeClock::at(T0));
+            let session = SessionId::new();
+            let served = serve(&machine, &session).await;
+            let run = RunId::new();
+            start_turn(served.turn.as_ref(), &run);
+            let mut request = shell_grant(&session, Duration::from_mins(10));
+            request.run_scope = scoped.then(|| run.clone());
+            // Issue directly so the clock belongs only to this dispatch.
+            let grant = machine.tool_grant_service().grant(request).await.unwrap();
+            served.turn.llm_returned_tool_calls(run.clone(), 1).unwrap();
+            machine.set_tool_grant_clock(Arc::new(CancelAtObservation {
+                turn: Arc::clone(&served.turn),
+                run: run.clone(),
+            }));
+            let refused = served
+                .gate
+                .admit_dispatch("shell", "late", Some(&run), &[])
+                .await
+                .expect_err("the generated turn is already cancelling");
+            assert!(matches!(
+                refused.refusal,
+                ToolGrantRefusal::Unavailable { .. }
+            ));
+            let store = durable.open();
+            assert_eq!(stored(&*store, &grant).await, grant, "{backend:?}");
+            assert!(matches!(
+                audit_events(&*store, &session).await.as_slice(),
+                [
+                    ToolGrantAuditEvent::Granted { .. },
+                    ToolGrantAuditEvent::Refused {
+                        reason: ToolGrantRefusalKind::Unavailable,
+                        ..
+                    }
+                ]
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_boundary_and_dispatch_cannot_retire_the_replacement_runs_only_grant() {
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let machine = durable.machine(&FakeClock::at(T0));
+        let session = SessionId::new();
+        let served = serve(&machine, &session).await;
+        let earlier = RunId::new();
+        let current = RunId::new();
+        start_turn(served.turn.as_ref(), &earlier);
+        served
+            .turn
+            .llm_returned_tool_calls(earlier.clone(), 1)
+            .unwrap();
+        cancel_turn(served.turn.as_ref(), &earlier);
+        start_turn(served.turn.as_ref(), &current);
+        let grant = machine
+            .grant_tool(
+                run_scoped_shell_grant(&session, &current, Duration::from_mins(10)),
+                Some(&session),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            served.boundary_in(Some(&earlier)).await,
+            Err(ToolGrantRefusal::Unavailable { .. })
+        ));
+        served.boundary_in(Some(&current)).await.unwrap();
+        assert_eq!(served.visible(), OPEN, "{backend:?}");
+        served
+            .turn
+            .llm_returned_tool_calls(current.clone(), 1)
+            .unwrap();
+        let refused = served
+            .gate
+            .admit_dispatch("shell", "late", Some(&earlier), &[])
+            .await
+            .expect_err("the earlier call cannot retire the new grant");
+        assert!(matches!(
+            refused.refusal,
+            ToolGrantRefusal::Unavailable { .. }
+        ));
+        served
+            .gate
+            .admit_dispatch("shell", "live", Some(&current), &[])
+            .await
+            .expect("the current call still owns the grant");
+        let store = durable.open();
+        assert_eq!(stored(&*store, &grant).await, grant, "{backend:?}");
+        assert!(
+            !audit_events(&*store, &session)
+                .await
+                .iter()
+                .any(|event| matches!(event, ToolGrantAuditEvent::RunEnded { .. }))
         );
     }
 }
@@ -1254,6 +1432,7 @@ async fn run_end_ends_the_grant() {
             )
             .await
             .unwrap();
+        start_turn(served.turn.as_ref(), &run_1);
         served.boundary_in(Some(&run_1)).await.unwrap();
         assert_eq!(
             served.visible(),
@@ -1296,6 +1475,8 @@ async fn run_end_ends_the_grant() {
         );
 
         // The next run's first boundary shows only what the window grant opens.
+        cancel_turn(served.turn.as_ref(), &run_1);
+        start_turn(served.turn.as_ref(), &run_2);
         served.boundary_in(Some(&run_2)).await.unwrap();
         assert_eq!(served.visible(), ["deploy", "read_file"], "{backend:?}");
 
@@ -1329,12 +1510,15 @@ async fn a_later_run_ends_a_stale_run_scoped_grant_at_use() {
             )
             .await
             .unwrap();
+        start_turn(served.turn.as_ref(), &run_1);
         served.boundary_in(Some(&run_1)).await.unwrap();
         assert_eq!(served.visible(), OPEN, "{backend:?}");
 
         // The session's next run: its first boundary ends the stale grant,
         // because a session has one current run.
         clock.set(T0 + 2_000);
+        cancel_turn(served.turn.as_ref(), &run_1);
+        start_turn(served.turn.as_ref(), &run_2);
         served.boundary_in(Some(&run_2)).await.unwrap();
         assert_eq!(served.visible(), CLOSED, "{backend:?}");
         let store = durable.open();
@@ -1355,6 +1539,12 @@ async fn a_later_run_ends_a_stale_run_scoped_grant_at_use() {
             .await
             .unwrap();
         clock.set(T0 + 3_000);
+        cancel_turn(served.turn.as_ref(), &run_2);
+        start_turn(served.turn.as_ref(), &run_3);
+        served
+            .turn
+            .llm_returned_tool_calls(run_3.clone(), 1)
+            .unwrap();
         let refusal = served
             .call_in("deploy", "call-in-a-later-run", Some(&run_3))
             .await
@@ -1430,8 +1620,13 @@ async fn a_host_call_outside_a_run_is_refused_without_ending_the_grant() {
         );
 
         // The grant's own run still uses it.
+        start_turn(served.turn.as_ref(), &run_1);
         served.boundary_in(Some(&run_1)).await.unwrap();
         assert_eq!(served.visible(), OPEN, "{backend:?}");
+        served
+            .turn
+            .llm_returned_tool_calls(run_1.clone(), 1)
+            .unwrap();
         served
             .call_in("shell", "call-in-its-run", Some(&run_1))
             .await
@@ -1778,6 +1973,16 @@ impl RequestRig {
         request_id: &str,
         run_scope: Option<RunId>,
     ) -> StoredDecision {
+        self.request_for_duration(subject, request_id, run_scope, REQUESTED_FOR)
+    }
+
+    fn request_for_duration(
+        &self,
+        subject: ToolGrantSubject,
+        request_id: &str,
+        run_scope: Option<RunId>,
+        duration: Duration,
+    ) -> StoredDecision {
         let subject_life = self
             .runs
             .lives
@@ -1795,7 +2000,7 @@ impl RequestRig {
                 target: ToolGrantTarget::Tool {
                     name: ToolName::from("deploy"),
                 },
-                duration: REQUESTED_FOR,
+                duration,
                 run_scope,
                 reason: Some("ship the fix".to_owned()),
                 origin: ToolGrantRequestOrigin::Host {
@@ -1911,11 +2116,7 @@ async fn a_request_holds_a_decision_and_issues_nothing_until_approved() {
             "{backend:?}: nothing is issued before a person approves"
         );
         assert!(
-            rig.grants
-                .issued_for(&held.decision_id)
-                .await
-                .unwrap()
-                .is_none(),
+            rig.grants.issued_for(&held).await.unwrap().is_none(),
             "{backend:?}"
         );
         let requests = tool_grant_requests_of(&rig.decisions, &subject, None).unwrap();
@@ -1951,7 +2152,7 @@ async fn an_approved_request_issues_one_grant_with_the_decision_as_issuer() {
         );
         let grant = rig
             .grants
-            .issued_for(&held.decision_id)
+            .issued_for(&held)
             .await
             .unwrap()
             .expect("the approved grant");
@@ -1998,6 +2199,244 @@ async fn an_approved_request_issues_one_grant_with_the_decision_as_issuer() {
             )],
             "{backend:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_lost_grant_acknowledgement_settles_from_the_row_even_after_the_deadline() {
+    let durable = Durable::new(Backend::Memory);
+    let rig = RequestRig::new(&durable);
+    let session_id = SessionId::new();
+    let held = rig.request(&session_id, "lost-ack", None);
+    rig.decide(&held, true);
+
+    durable.memory.lose_tool_grant_insert_ack_for_test();
+    rig.pass().await;
+    let outstanding = rig.decisions.get(&held.decision_id).unwrap();
+    assert!(outstanding.state.permit_issued);
+    assert_eq!(outstanding.state.phase, DecisionPhase::Approved);
+    assert_eq!(audit_events(&durable.memory, &session_id).await.len(), 1);
+
+    // Neither a failed settlement read nor the deadline proves absence.
+    rig.clock.set(held.descriptor.deadline_at_ms);
+    durable
+        .memory
+        .fail_tool_grant_store_for_test(Some("offline"));
+    rig.pass().await;
+    assert!(
+        rig.decisions
+            .get(&held.decision_id)
+            .unwrap()
+            .state
+            .permit_issued
+    );
+    assert!(rig.notices.outcomes().is_empty());
+
+    durable.memory.fail_tool_grant_store_for_test(None);
+    let pass = rig.pass().await;
+    assert_eq!(
+        outcome_of(&pass, &held.decision_id),
+        vec![DecisionPassOutcome::SettledExecuted]
+    );
+    assert_eq!(
+        rig.decisions.get(&held.decision_id).unwrap().state.phase,
+        DecisionPhase::Executed
+    );
+    assert_eq!(audit_events(&durable.memory, &session_id).await.len(), 1);
+}
+
+#[test]
+fn a_dropped_sqlite_grant_insert_cannot_land_after_settlement_proves_absence() {
+    let durable = Durable::new(Backend::Sqlite);
+    let rig = RequestRig::new(&durable);
+    let session_id = SessionId::new();
+    let held = rig.request(&session_id, "queued-insert", None);
+    rig.decide(&held, true);
+
+    // Occupy the sole blocking worker. The first poll of this pass queues
+    // the insert, then dropping the pass leaves an outstanding permit.
+    let writer = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = writer.spawn_blocking(move || wait.recv_timeout(Duration::from_secs(30)));
+    writer.block_on(async {
+        tokio::select! {
+            biased;
+            pass = rig.pass() => panic!("the insert did not queue: {pass:?}"),
+            () = std::future::ready(()) => {}
+        }
+    });
+    assert!(
+        rig.decisions
+            .get(&held.decision_id)
+            .unwrap()
+            .state
+            .permit_issued
+    );
+
+    // A different blocking pool can settle before the queued worker runs.
+    // At the deadline, release ends the request so there can be no retry.
+    let reader = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rig.clock.set(held.descriptor.deadline_at_ms);
+    let pass = reader.block_on(rig.pass());
+    assert_eq!(
+        outcome_of(&pass, &held.decision_id),
+        vec![DecisionPassOutcome::SettledReleased]
+    );
+    assert_eq!(
+        rig.decisions.get(&held.decision_id).unwrap().state.phase,
+        DecisionPhase::Expired
+    );
+
+    release.send(()).unwrap();
+    writer.block_on(blocker).unwrap().unwrap();
+    // Drain the single worker past the queued insert, then reopen the file.
+    writer.block_on(writer.spawn_blocking(|| ())).unwrap();
+    reader.block_on(async {
+        let reopened = durable.open();
+        let grants = ToolGrantService::new(Arc::clone(&reopened));
+        assert!(grants.issued_for(&held).await.unwrap().is_none());
+        assert!(
+            audit_events(reopened.as_ref(), &session_id)
+                .await
+                .is_empty()
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_shared_grant_store_certifies_only_the_exact_approved_terms() {
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let first = RequestRig::new(&durable);
+        let member = member_subject();
+        first.runs.set_life(&member, "life-1");
+        let original = first.request_for(member.clone(), "shared", None);
+        first.decide(&original, true);
+        first.pass().await;
+        let grant = first.grants.issued_for(&original).await.unwrap().unwrap();
+        assert!(grant.issued_for(&original).unwrap());
+
+        // Only the grant store is shared. Each new decision store can hold
+        // its own terms for this same subject, target and request ID.
+        for (life, run, duration) in [
+            ("life-2", None, REQUESTED_FOR),
+            ("life-1", Some(RunId::new()), REQUESTED_FOR),
+            ("life-1", None, Duration::from_mins(1)),
+        ] {
+            let other = RequestRig::new(&durable);
+            other.runs.set_life(&member, life);
+            other.runs.set_subject(&member, run.clone());
+            let held = other.request_for_duration(member.clone(), "shared", run, duration);
+            assert_eq!(held.decision_id, original.decision_id);
+            assert_ne!(
+                held.descriptor.request_digest,
+                original.descriptor.request_digest
+            );
+            assert!(!grant.issued_for(&held).unwrap());
+            assert!(other.grants.issued_for(&held).await.unwrap().is_none());
+
+            // Recovery must not settle as executed. A fresh attempt must
+            // refuse the occupied ID rather than adopt a different grant.
+            let approved = other.decide(&held, true);
+            let permit = other
+                .decisions
+                .authorize_execution(
+                    &held.decision_id,
+                    &approved.descriptor.operation_id,
+                    &approved.descriptor.request_digest,
+                    &ConsentEligibilityAnswer::Eligible(Arc::new(CurrentApprover)),
+                )
+                .unwrap();
+            drop(permit);
+            let pass = other.pass().await;
+            assert_eq!(
+                outcome_of(&pass, &held.decision_id),
+                vec![
+                    DecisionPassOutcome::SettledReleased,
+                    DecisionPassOutcome::ExecutionRefused,
+                ]
+            );
+            let refused = other.decisions.get(&held.decision_id).unwrap();
+            assert_eq!(
+                refused.execution_refusal.unwrap().as_str(),
+                "grant_id_taken"
+            );
+
+            let mut torn = original.clone();
+            torn.descriptor.request = held.descriptor.request;
+            assert!(grant.issued_for(&torn).is_err());
+        }
+
+        // Projection through a lifecycle change keeps the original receipt.
+        first
+            .grants
+            .revoke(&grant.record.grant_id, ToolGrantRevocation::default())
+            .await
+            .unwrap();
+        let reopened = ToolGrantService::new(durable.open());
+        let ended = reopened.issued_for(&original).await.unwrap().unwrap();
+        assert_eq!(ended.status, ToolGrantStatus::Revoked);
+    }
+}
+
+#[tokio::test]
+async fn a_grant_without_a_retained_digest_remains_readable_but_cannot_settle_a_permit() {
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let first = RequestRig::new(&durable);
+        let session_id = SessionId::new();
+        let original = first.request(&session_id, "legacy", None);
+        first.decide(&original, true);
+        first.pass().await;
+        let grant = first.grants.issued_for(&original).await.unwrap().unwrap();
+
+        // Recreate the pre-binding durable format exactly.
+        let store = durable.open();
+        let id = grant.record.grant_id.to_string();
+        let bytes = store.load_tool_grant(&id).await.unwrap().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("approval_request_digest")
+            .unwrap();
+        assert!(
+            store
+                .compare_and_put_tool_grant(
+                    &id,
+                    grant.record.subject.key().as_str(),
+                    &bytes,
+                    &serde_json::to_vec(&legacy).unwrap(),
+                    &[],
+                )
+                .await
+                .unwrap()
+        );
+
+        let later = RequestRig::new(&durable);
+        let listed = later.grants.list(&grant.record.subject).await.unwrap();
+        assert!(listed.unreadable.is_empty());
+        assert_eq!(listed.grants[0].status, ToolGrantStatus::Active);
+        let held = later.request(&session_id, "legacy", None);
+        assert!(matches!(
+            listed.grants[0].issued_for(&held),
+            Err(ToolGrantServiceError::ApprovalBinding { .. })
+        ));
+        later.decide(&held, true);
+        later.pass().await;
+        assert!(later.executor.committed(&held).await.is_err());
+        later.pass().await;
+        let pending = later.decisions.get(&held.decision_id).unwrap();
+        assert_eq!(pending.state.phase, DecisionPhase::Approved);
+        assert!(pending.state.permit_issued);
+        assert_eq!(audit_events(store.as_ref(), &session_id).await.len(), 1);
     }
 }
 
@@ -2245,7 +2684,7 @@ async fn a_current_run_request_approved_after_its_run_ended_is_closed_run_ended(
         );
         let grant = rig
             .grants
-            .issued_for(&timely.decision_id)
+            .issued_for(&timely)
             .await
             .unwrap()
             .expect("the run-scoped grant");
@@ -2278,7 +2717,7 @@ async fn an_identity_current_run_request_issues_for_its_members_run() {
         );
         let grant = rig
             .grants
-            .issued_for(&timely.decision_id)
+            .issued_for(&timely)
             .await
             .unwrap()
             .expect("the identity's run-scoped grant");
@@ -2356,11 +2795,7 @@ async fn an_approved_request_to_an_ended_identity_issues_nothing() {
             "{backend:?}"
         );
         assert!(
-            rig.grants
-                .issued_for(&held.decision_id)
-                .await
-                .unwrap()
-                .is_none(),
+            rig.grants.issued_for(&held).await.unwrap().is_none(),
             "{backend:?}: nothing is issued to an ended identity"
         );
     }
@@ -2408,19 +2843,11 @@ async fn an_approval_executed_in_another_life_of_the_identity_issues_nothing() {
             "{backend:?}"
         );
         assert!(
-            rig.grants
-                .issued_for(&earlier.decision_id)
-                .await
-                .unwrap()
-                .is_none(),
+            rig.grants.issued_for(&earlier).await.unwrap().is_none(),
             "{backend:?}: nothing is issued to a later life"
         );
         assert!(
-            rig.grants
-                .issued_for(&later.decision_id)
-                .await
-                .unwrap()
-                .is_some(),
+            rig.grants.issued_for(&later).await.unwrap().is_some(),
             "{backend:?}: the request of the life the identity lives issues"
         );
 
@@ -2479,11 +2906,7 @@ async fn an_approved_request_whose_subject_the_host_cannot_tell_issues_nothing()
         rig.runs.set_unknown(&member, false);
         rig.pass().await;
         assert!(
-            rig.grants
-                .issued_for(&held.decision_id)
-                .await
-                .unwrap()
-                .is_none(),
+            rig.grants.issued_for(&held).await.unwrap().is_none(),
             "{backend:?}: never issued, even once the host can tell again"
         );
     }
@@ -3015,7 +3438,7 @@ async fn a_declined_request_is_listed_only_within_the_grant_lifetime() {
 fn member_subject() -> ToolGrantSubject {
     ToolGrantSubject::Identity {
         mob_id: "mob-1".to_string(),
-        mob_incarnation: "incarnation-1".to_string(),
+        mob_incarnation: "00000000-0000-4000-8000-000000000001".to_string(),
         identity: "worker-1".to_string(),
     }
 }
@@ -3034,17 +3457,102 @@ async fn serve_member(
     session_id: &SessionId,
     member: &ToolGrantSubject,
 ) -> Served {
-    let session = serve(machine, session_id).await;
-    let grants = Arc::new(RuntimeSessionToolGrants::for_member_subject(
-        machine.tool_grant_service(),
-        machine.tool_grant_deadlines().clone(),
-        session_id.clone(),
-        member,
-    ));
-    Served {
-        scope: session.scope,
-        gate: ToolGrantGate::new(grants, gate_install(), session.owner.clone()),
-        owner: session.owner,
+    serve_subject(machine, session_id, Some(member)).await
+}
+
+#[tokio::test]
+async fn a_monitor_uses_one_clock_for_a_family_or_two_independent_grants() {
+    struct CountReads(AtomicUsize);
+    impl ToolGrantClock for CountReads {
+        fn now_ms(&self) -> Result<u64, ToolGrantClockError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(T0)
+        }
+    }
+
+    for backend in BACKENDS {
+        let durable = Durable::new(backend);
+        let machine = durable.machine(&FakeClock::at(T0));
+        let session = SessionId::new();
+        let member = member_subject();
+        let tools: Arc<[Arc<ToolDef>]> = ["shell", "monitor_start"].into_iter().map(tool).collect();
+        let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+        let owner = bindings.tool_visibility_owner().clone();
+        let scope = ToolScope::new_with_visibility_owner(
+            Arc::clone(&tools),
+            HashSet::new(),
+            HashSet::new(),
+            owner.clone(),
+        )
+        .unwrap();
+        let names = BTreeSet::from([ToolName::from("shell"), ToolName::from("monitor_start")]);
+        let install = InstalledToolGrantGate::names(names.clone());
+        scope.replace_tool_grant_gate(install.clone()).unwrap();
+        let service = machine.tool_grant_service();
+        let seam = RuntimeSessionToolGrants::for_member_subject(
+            Arc::clone(&service),
+            machine.tool_grant_deadlines().clone(),
+            session.clone(),
+            &member,
+        );
+        let gate = ToolGrantGate::new(Arc::new(seam), install, owner);
+        let clock = Arc::new(CountReads(AtomicUsize::new(0)));
+        service.set_clock(clock.clone());
+        let check = || gate.admit_dispatch("monitor_start", "monitor-call", None, &tools);
+
+        let bound = service
+            .grant(ToolGrantRequest {
+                target: ToolGrantTarget::Tool {
+                    name: ToolName::from("shell"),
+                },
+                ..member_shell_grant(&member, REQUESTED_FOR)
+            })
+            .await
+            .unwrap();
+        clock.0.store(0, Ordering::SeqCst);
+        let missing = check().await.unwrap_err();
+        assert_eq!(missing.name, "monitor_start");
+        assert_eq!(missing.refusal, ToolGrantRefusal::Required);
+        assert_eq!(clock.0.load(Ordering::SeqCst), 1);
+
+        let own = service
+            .grant(ToolGrantRequest {
+                target: ToolGrantTarget::Tool {
+                    name: ToolName::from("monitor_start"),
+                },
+                ..shell_grant(&session, REQUESTED_FOR)
+            })
+            .await
+            .unwrap();
+        clock.0.store(0, Ordering::SeqCst);
+        check().await.expect("two live grants across both subjects");
+        assert_eq!(clock.0.load(Ordering::SeqCst), 1);
+
+        service
+            .revoke(&bound.record.grant_id, ToolGrantRevocation::default())
+            .await
+            .unwrap();
+        let revoked = check().await.unwrap_err();
+        assert_eq!(revoked.name, "shell");
+        assert!(matches!(revoked.refusal, ToolGrantRefusal::Revoked { .. }));
+        service
+            .revoke(&own.record.grant_id, ToolGrantRevocation::default())
+            .await
+            .unwrap();
+
+        service
+            .grant(ToolGrantRequest {
+                target: ToolGrantTarget::Family {
+                    family: "shell".into(),
+                    names,
+                },
+                ..shell_grant(&session, REQUESTED_FOR)
+            })
+            .await
+            .unwrap();
+        clock.0.store(0, Ordering::SeqCst);
+        check().await.expect("one family covers both requirements");
+        assert_eq!(clock.0.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -3118,7 +3626,7 @@ async fn a_member_seam_reads_its_identity_then_its_session() {
         let session_only = SessionId::new();
         let other_member = ToolGrantSubject::Identity {
             mob_id: "mob-1".to_string(),
-            mob_incarnation: "incarnation-1".to_string(),
+            mob_incarnation: "00000000-0000-4000-8000-000000000001".to_string(),
             identity: "worker-2".to_string(),
         };
         let other = serve_member(&machine, &session_only, &other_member).await;
@@ -3228,7 +3736,7 @@ async fn ending_a_subject_revokes_its_live_grants_only() {
         let member = member_subject();
         let other = ToolGrantSubject::Identity {
             mob_id: "mob-1".to_string(),
-            mob_incarnation: "incarnation-1".to_string(),
+            mob_incarnation: "00000000-0000-4000-8000-000000000001".to_string(),
             identity: "worker-2".to_string(),
         };
         let first = machine
@@ -3415,6 +3923,7 @@ async fn a_run_scoped_identity_grant_ends_with_its_identity() {
             )
             .await
             .unwrap();
+        start_turn(served.turn.as_ref(), &run);
         served.boundary_in(Some(&run)).await.unwrap();
         assert_eq!(served.visible(), OPEN, "{backend:?}");
 
@@ -3437,6 +3946,9 @@ async fn a_run_scoped_identity_grant_ends_with_its_identity() {
         assert_eq!(ended.ended_at_ms, Some(T0 + 1_000), "{backend:?}");
         assert_eq!(ended.run_scope, Some(run.clone()), "{backend:?}");
 
+        served.boundary_in(Some(&run)).await.unwrap();
+        assert_eq!(served.visible(), CLOSED, "{backend:?}");
+        served.turn.llm_returned_tool_calls(run.clone(), 1).unwrap();
         let refusal = served
             .call_in("shell", "call-of-its-run-after-the-end", Some(&run))
             .await
@@ -3446,8 +3958,6 @@ async fn a_run_scoped_identity_grant_ends_with_its_identity() {
             ToolGrantRefusal::Required,
             "{backend:?}: no grant is cited"
         );
-        served.boundary_in(Some(&run)).await.unwrap();
-        assert_eq!(served.visible(), CLOSED, "{backend:?}");
 
         served.gate.end_run(&run).await.unwrap();
         assert_eq!(
@@ -3497,6 +4007,7 @@ async fn an_identity_end_after_its_grants_run_ended_changes_nothing() {
             )
             .await
             .unwrap();
+        start_turn(served.turn.as_ref(), &run);
         served.boundary_in(Some(&run)).await.unwrap();
         assert_eq!(served.visible(), OPEN, "{backend:?}");
 
@@ -3540,8 +4051,13 @@ async fn an_identity_end_after_its_grants_run_ended_changes_nothing() {
         let later_session = SessionId::new();
         let later = serve_member(&machine, &later_session, &member).await;
         let later_run = RunId::new();
+        start_turn(later.turn.as_ref(), &later_run);
         later.boundary_in(Some(&later_run)).await.unwrap();
         assert_eq!(later.visible(), CLOSED, "{backend:?}");
+        later
+            .turn
+            .llm_returned_tool_calls(later_run.clone(), 1)
+            .unwrap();
         let refusal = later
             .call_in("shell", "call-of-a-later-member", Some(&later_run))
             .await
@@ -3943,6 +4459,7 @@ async fn a_run_scoped_server_grant_opens_its_server_in_its_run_only() {
         assert_eq!(grant.run_scope, Some(run.clone()), "{backend:?}");
         let view = tickets_view();
 
+        start_turn(bindings.turn_state().as_ref(), &run);
         let open: BTreeSet<ToolName> = grants
             .open_names(&view, Some(&run))
             .await
@@ -3955,6 +4472,10 @@ async fn a_run_scoped_server_grant_opens_its_server_in_its_run_only() {
             view.gated().clone(),
             "{backend:?}: its run opens them"
         );
+        bindings
+            .turn_state()
+            .llm_returned_tool_calls(run.clone(), 1)
+            .unwrap();
         grants
             .admit_call(ToolGrantCall {
                 name: "open_ticket",
@@ -4020,6 +4541,7 @@ async fn a_later_runs_boundary_ends_a_run_scoped_server_grant() {
         let view = tickets_view();
 
         clock.set(T0 + 1_000);
+        start_turn(bindings.turn_state().as_ref(), &later);
         assert!(
             grants
                 .open_names(&view, Some(&later))
@@ -4046,13 +4568,11 @@ async fn a_later_runs_boundary_ends_a_run_scoped_server_grant() {
             "{backend:?}: the boundary ended it with its run: {events:?}"
         );
         assert!(
-            grants
-                .open_names(&view, Some(&earlier))
-                .await
-                .expect("the grants read")
-                .into_inner()
-                .is_empty(),
-            "{backend:?}: an ended grant opens nothing in its own run either"
+            matches!(
+                grants.open_names(&view, Some(&earlier)).await,
+                Err(ToolGrantRefusal::Unavailable { .. })
+            ),
+            "{backend:?}: a stale run cannot establish a model boundary"
         );
     }
 }

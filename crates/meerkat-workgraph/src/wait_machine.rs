@@ -24,6 +24,19 @@ use crate::wait::{
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WorkWaitMachine;
 
+pub use wait_dsl::{
+    WorkWaitWakeAction, WorkWaitWakeEvidence, WorkWaitWakeReport, WorkWaitWakeStanding,
+};
+
+/// The host's next actions for a wake still owed. An age carrier asks
+/// again at the cutoff. It never reports the cached answer as fresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkWaitWakePlan {
+    pub report: WorkWaitWakeReport,
+    pub retry: bool,
+    pub carrier_at_age: bool,
+}
+
 /// What a report that the condition is met found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -362,6 +375,119 @@ impl WorkWaitMachine {
                 observed_at_utc_ms,
             },
         )
+    }
+
+    /// Check the recovered record itself, including both recipients.
+    pub fn permits_timer_retirement(wait: &WorkWait) -> bool {
+        if Self::validate_projection(wait).is_err() {
+            return false;
+        }
+        let Ok(mut authority) = wait_dsl::WorkWaitLifecycleMachineAuthority::recover_from_state(
+            wait.machine_state.clone(),
+        ) else {
+            return false;
+        };
+        wait_dsl::WorkWaitLifecycleMachineMutator::apply(
+            &mut authority,
+            wait_dsl::WorkWaitLifecycleInput::PermitWaitTimerRetirement,
+        )
+        .is_ok()
+    }
+
+    // The three host projections are read-only. No synthetic wait is
+    // opened and no observation can settle a durable row through them.
+    fn classify(
+        input: wait_dsl::WorkWaitLifecycleInput,
+    ) -> Option<wait_dsl::WorkWaitLifecycleEffect> {
+        let mut authority = wait_dsl::WorkWaitLifecycleMachineAuthority::new();
+        let result =
+            wait_dsl::WorkWaitLifecycleMachineMutator::apply(&mut authority, input).ok()?;
+        match result.effects() {
+            [effect] => Some(effect.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn wake_plan(evidence: WorkWaitWakeEvidence, fresh: bool) -> WorkWaitWakePlan {
+        match Self::classify(wait_dsl::WorkWaitLifecycleInput::ClassifyWakeObservation {
+            evidence,
+            fresh,
+        }) {
+            Some(wait_dsl::WorkWaitLifecycleEffect::WakeObservationClassified {
+                report,
+                retry,
+                carrier_at_age,
+            }) => WorkWaitWakePlan {
+                report,
+                retry,
+                carrier_at_age,
+            },
+            _ => WorkWaitWakePlan {
+                report: WorkWaitWakeReport::Leave,
+                retry: true,
+                carrier_at_age: false,
+            },
+        }
+    }
+
+    /// Use the same rounded deadline and observation as the durable
+    /// report. An invalid time is no authority to look up a name or age it.
+    pub fn wake_age_reached(deadline: DateTime<Utc>, observed_at: DateTime<Utc>) -> Option<bool> {
+        match Self::classify(wait_dsl::WorkWaitLifecycleInput::ClassifyWakeAge {
+            deadline_ms: deadline_to_millis(deadline)?,
+            observed_at_utc_ms: datetime_to_millis(observed_at)?,
+        }) {
+            Some(wait_dsl::WorkWaitLifecycleEffect::WakeAgeClassified { reached }) => Some(reached),
+            _ => None,
+        }
+    }
+
+    /// Project the reader, recipient and current host observations into
+    /// one decision. A reduced waiter wake can still be admitted. Only a
+    /// current observation may report an owner's absence or refusal.
+    pub fn decide_wake(
+        owed: &crate::WorkWaitOwedWake,
+        standing: WorkWaitWakeStanding,
+        fresh: bool,
+        mandate: bool,
+        observed_at: DateTime<Utc>,
+    ) -> WorkWaitWakeAction {
+        use crate::{WorkOwnerKind, WorkWaitItemAccess, WorkWaitWakeRecipient};
+        use wait_dsl::{WorkWaitWakeAccess as Access, WorkWaitWakeForm as Form};
+        let form = match &owed.wake.recipient {
+            WorkWaitWakeRecipient::Waiter {
+                target: GoalAttentionTarget::Session { .. },
+            } => Form::Session,
+            WorkWaitWakeRecipient::Waiter {
+                target: GoalAttentionTarget::Owner { owner_key },
+            }
+            | WorkWaitWakeRecipient::Owner { owner_key } => match owner_key.kind {
+                WorkOwnerKind::Session => Form::Session,
+                WorkOwnerKind::Agent if owner_key.as_mob_agent().is_some() => Form::Member,
+                WorkOwnerKind::Agent => Form::Name,
+                WorkOwnerKind::Principal | WorkOwnerKind::Label | WorkOwnerKind::Mob => Form::Other,
+            },
+        };
+        let access = match owed.item_access {
+            WorkWaitItemAccess::Given => Access::Given,
+            WorkWaitItemAccess::Withheld => Access::Withheld,
+            WorkWaitItemAccess::Unavailable => Access::Unavailable,
+        };
+        let Some(aged) = Self::wake_age_reached(owed.deadline_at, observed_at) else {
+            return WorkWaitWakeAction::Retry;
+        };
+        match Self::classify(wait_dsl::WorkWaitLifecycleInput::DecideWake {
+            recipient: machine_recipient(owed.wake.recipient.kind()),
+            form,
+            standing,
+            access,
+            fresh,
+            mandate,
+            aged,
+        }) {
+            Some(wait_dsl::WorkWaitLifecycleEffect::WakeDecided { action }) => action,
+            _ => WorkWaitWakeAction::Retry,
+        }
     }
 
     /// A stored wait's `status` and `deadline_at` must be the projection of
@@ -724,6 +850,53 @@ mod tests {
             evidence_count_at_open,
         })
         .expect("open the wait")
+    }
+
+    #[test]
+    fn timer_retirement_requires_both_recipient_outcomes_after_restore() {
+        let wait = opened(WorkWaitCondition::Closed, WorkWaitOn::Item, None);
+        assert!(!WorkWaitMachine::permits_timer_retirement(&wait));
+        let (wait, _, wakes) = WorkWaitMachine::observe_deadline(
+            wait,
+            at(3_600),
+            Some(WorkOwnerKey::agent("owner").expect("owner")),
+        )
+        .expect("timeout");
+        assert_eq!(wakes.len(), 2);
+        for (first, second) in [
+            (
+                WorkWaitWakeRecipientKind::Owner,
+                WorkWaitWakeRecipientKind::Waiter,
+            ),
+            (
+                WorkWaitWakeRecipientKind::Waiter,
+                WorkWaitWakeRecipientKind::Owner,
+            ),
+        ] {
+            let (partial, _) =
+                WorkWaitMachine::record_wake_delivered(wait.clone(), first).expect("first");
+            let restored: WorkWait =
+                serde_json::from_value(serde_json::to_value(partial).expect("write"))
+                    .expect("read");
+            assert!(!WorkWaitMachine::permits_timer_retirement(&restored));
+            let boundary = restored.deadline_at + Duration::days(7);
+            let before = boundary - Duration::milliseconds(1);
+            assert_eq!(
+                WorkWaitMachine::wake_age_reached(restored.deadline_at, before),
+                Some(false)
+            );
+            assert_eq!(
+                WorkWaitMachine::wake_age_reached(restored.deadline_at, boundary),
+                Some(true)
+            );
+            let (early, _) = WorkWaitMachine::record_wake_owner_not_found(restored, second, before)
+                .expect("early");
+            assert!(!WorkWaitMachine::permits_timer_retirement(&early));
+            let (settled, _) =
+                WorkWaitMachine::record_wake_owner_not_found(early, second, boundary)
+                    .expect("aged");
+            assert!(WorkWaitMachine::permits_timer_retirement(&settled));
+        }
     }
 
     /// The commit that records a wait for evidence opens it again at the

@@ -2792,8 +2792,9 @@ restores its persisted mobs with `with_mob_restore_policy`:
   mob from its actor, which still runs. The
   mob is not hidden meanwhile: `mob_list` and `MobInventory::managed` list
   it until its actor closed, and it is `dormant` only once that actor has
-  ended. The question is bounded at 30 seconds; an actor that gives no
-  answer in that time is read as busy and its mob is served again.
+  ended. After 30 seconds without an answer the attempt ends. The unload
+  remains pending until a lookup or a later pass reconciles it with the
+  same actor.
 
 Under either policy every persisted mob is hosted from the first verb on:
 its id is taken (a create of a mob from a definition under it is refused
@@ -2867,7 +2868,11 @@ flows (`mob_member_send`, `mob_member_send_with_external_identity`,
 `mob_run_flow_with_stream`, `mob_run_flow_with_external_identity`; a host's
 own call asks `MobMcpState::handle_for_work`) are refused as the loaded
 stopped mob refuses them, `MobError::InvalidTransition` from `Stopped` to
-`Running`, and do not load it. Every other call loads it, and the stopped
+`Running`, and do not load it. When the store cannot establish whether
+the mob is stopped, a work demand returns `MobError::StorageError` and
+leaves the store dormant. A session wake can retry after recovery.
+A separate operator lookup can still load or quarantine the store.
+Other calls load it, and the stopped
 mob answers for itself: a read, an operator's verb (only a resume starts
 it), a keyed send, a turn start, an ingress interaction, submitted work,
 the begin of an external delivery, an agent's mob tools. The refusal is
@@ -2974,13 +2979,11 @@ included, for the moment its actor takes to answer, once every ten minutes.
   from the last state of the mob that was unloaded. A handle kept across
   an unload reaches an actor that has ended; a host that keeps handles
   holds an owner lease or looks the mob up per call.
-- **An actor that is deciding the idle question when its bound passes can
-  close after its mob was returned to service.** A question that is
-  abandoned at its bound before the actor reached it closes nothing: the
-  actor skips a question nobody waits for. Only an actor that was already
-  deciding it at that moment can still close idle. The mob then refuses
-  new work with the same `AdmissionClosed` until the next unload pass,
-  which unloads it.
+- **An unanswered idle question can delay service.** The actor may have
+  closed its admission even if the caller missed the reply. The next
+  lookup or unload pass checks the same actor. It finishes the shutdown
+  if the actor already closed idle, or asks again if admission remains
+  open. A busy answer makes the original actor available again.
 - **A mob whose actor does not end stays not served.** The unload gives
   an actor that closed idle ten minutes to answer its shutdown and then
   ten minutes to end. An actor that misses either bound keeps its store:

@@ -161,6 +161,21 @@ pub mod types {
         Failed,
     }
 
+    /// What the owner can establish about one bound operation. Absence
+    /// requires an ordered read after all outstanding writes are fenced.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum DurableDecisionObservation {
+        /// No definitive receipt is available yet.
+        #[default]
+        Unavailable,
+        /// The owner confirms the exact request committed.
+        Committed,
+        /// No write landed or can still land from this attempt.
+        Absent,
+        /// The owner permanently refused the held request.
+        Refused,
+    }
+
     /// A reviewer's verdict on an open decision in its review stage.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum DurableDecisionReviewVerdict {
@@ -251,7 +266,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
     ($rust_crate:literal, $rust_module:literal) => {
         pub use $crate::catalog::dsl::durable_decision::types::{
             DecisionDigest, DecisionParty, DurableDecisionCleanup, DurableDecisionNotice,
-            DurableDecisionRefusal, DurableDecisionReviewVerdict, DurableDecisionStage,
+            DurableDecisionObservation, DurableDecisionRefusal, DurableDecisionReviewVerdict,
+            DurableDecisionStage,
         };
 
         meerkat_machine_dsl::machine! {
@@ -423,6 +439,9 @@ macro_rules! durable_decision_catalog_machine_dsl {
                     Withdraw { withdrawer: DecisionParty, by_host: bool, now_ms: u64 },
                     // A deadline driver or a read observed the clock.
                     Expire { now_ms: u64 },
+                    // Ask which step a pass may take on this stored decision.
+                    // This observation never issues a permit or changes the row.
+                    PlanExecutor {},
                     // The owner asks for a permit to execute the held request.
                     // `approver_current` is the host's answer, at this
                     // authorization, that the approver who decided may still
@@ -433,16 +452,14 @@ macro_rules! durable_decision_catalog_machine_dsl {
                         approver_current: bool,
                         now_ms: u64,
                     },
-                    // The owner made no commit under the outstanding permit.
-                    ReleaseExecution { now_ms: u64 },
-                    // The owner committed the held request.
-                    RecordExecuted {
+                    // Inline completion and recovery report the same facts.
+                    // Only the machine decides what settles the permit.
+                    ObserveExecution {
+                        observation: Enum<DurableDecisionObservation>,
                         operation_id: String,
                         request_digest: DecisionDigest,
                         now_ms: u64,
                     },
-                    // The owner refused the held request permanently.
-                    CloseRefused { now_ms: u64 },
                     // The requester notice's delivery receipt.
                     SettleNotice { delivered: bool },
                     // The owner, holding its permit, is about to create work
@@ -471,6 +488,11 @@ macro_rules! durable_decision_catalog_machine_dsl {
                         request_digest: DecisionDigest,
                         deadline_at_ms: u64,
                     },
+                    InspectReceipt { decision_id: String },
+                    SeekAuthorization { decision_id: String },
+                    DeliverNotice { decision_id: String },
+                    ExecutorIdle { decision_id: String },
+                    ReceiptPending { decision_id: String },
                     ExecutionReleased { decision_id: String },
                     Executed {
                         decision_id: String,
@@ -757,6 +779,11 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 disposition Rejected => local seam OwnerRealizationOnly,
                 disposition Expired => local seam OwnerRealizationOnly,
                 disposition Withdrawn => local seam OwnerRealizationOnly,
+                disposition InspectReceipt => local seam OwnerRealizationOnly,
+                disposition SeekAuthorization => local seam OwnerRealizationOnly,
+                disposition DeliverNotice => local seam OwnerRealizationOnly,
+                disposition ExecutorIdle => local seam OwnerRealizationOnly,
+                disposition ReceiptPending => local seam OwnerRealizationOnly,
                 disposition ExecutionAuthorized => local seam OwnerRealizationOnly,
                 disposition ExecutionReleased => local seam OwnerRealizationOnly,
                 disposition Executed => local seam OwnerRealizationOnly,
@@ -1803,6 +1830,49 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 }
 
                 // ----------------------------------------------------------
+                // PlanExecutor
+                // ----------------------------------------------------------
+
+                // Only the execution owner can establish what landed. Until
+                // it can answer, even a passed deadline cannot allow a new
+                // attempt or make the outstanding permit disappear.
+                transition PlanInspectReceipt {
+                    on input PlanExecutor {}
+                    guard "approved" { self.lifecycle_phase == Phase::Approved }
+                    guard "outstanding" { self.permit_issued }
+                    update {}
+                    to Approved
+                    emit InspectReceipt { decision_id: self.decision_id }
+                }
+
+                transition PlanSeekAuthorization {
+                    on input PlanExecutor {}
+                    guard "approved" { self.lifecycle_phase == Phase::Approved }
+                    guard "unissued" { !self.permit_issued }
+                    update {}
+                    to Approved
+                    emit SeekAuthorization { decision_id: self.decision_id }
+                }
+
+                transition PlanDeliverNotice {
+                    per_phase [Rejected, Expired, Withdrawn, Executed, ExecutionRefused]
+                    on input PlanExecutor {}
+                    guard "notice_owed" { self.notice == DurableDecisionNotice::Owed }
+                    update {}
+                    to Rejected
+                    emit DeliverNotice { decision_id: self.decision_id }
+                }
+
+                transition PlanIdle {
+                    per_phase [Open, Rejected, Expired, Withdrawn, Executed, ExecutionRefused]
+                    on input PlanExecutor {}
+                    guard "no_notice_owed" { self.notice != DurableDecisionNotice::Owed }
+                    update {}
+                    to Open
+                    emit ExecutorIdle { decision_id: self.decision_id }
+                }
+
+                // ----------------------------------------------------------
                 // AuthorizeExecution
                 // ----------------------------------------------------------
 
@@ -1816,6 +1886,7 @@ macro_rules! durable_decision_catalog_machine_dsl {
                     guard "same_request" { request_digest == self.request_digest }
                     guard "before_deadline" { now_ms < self.deadline_at_ms }
                     guard "approver_current" { approver_current }
+                    guard "no_permit" { !self.permit_issued }
                     update {
                         self.permit_issued = true;
                     }
@@ -1853,7 +1924,7 @@ macro_rules! durable_decision_catalog_machine_dsl {
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "same_operation" { operation_id == self.operation_id }
                     guard "same_request" { request_digest == self.request_digest }
-                    guard "deadline_reached" { self.deadline_at_ms <= now_ms }
+                    guard "deadline_or_current" { self.deadline_at_ms <= now_ms || approver_current }
                     guard "permit_outstanding" { self.permit_issued }
                     update {}
                     to Approved
@@ -1889,6 +1960,57 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 }
 
                 // ----------------------------------------------------------
+                // ObserveExecution
+                // ----------------------------------------------------------
+
+                // An unavailable receipt cannot authorize another attempt,
+                // expire a permit, or settle a decision, even at its deadline.
+                transition AwaitExecutionReceipt {
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "approved" { self.lifecycle_phase == Phase::Approved }
+                    guard "unavailable" { observation == DurableDecisionObservation::Unavailable }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
+                    guard "outstanding" { self.permit_issued }
+                    update {}
+                    to Approved
+                    emit ReceiptPending { decision_id: self.decision_id }
+                }
+
+                transition ObservationRefusedNotAuthorized {
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "approved" { self.lifecycle_phase == Phase::Approved }
+                    guard "unavailable" { observation == DurableDecisionObservation::Unavailable }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
+                    guard "no_permit" { !self.permit_issued }
+                    update {}
+                    to Approved
+                    emit Refused { decision_id: self.decision_id, reason: DurableDecisionRefusal::NotAuthorized }
+                }
+
+                transition ObservationRefusedNotApproved {
+                    per_phase [Open, Rejected, Expired, Withdrawn, Executed, ExecutionRefused]
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "unavailable" { observation == DurableDecisionObservation::Unavailable }
+                    update {}
+                    to Open
+                    emit Refused { decision_id: self.decision_id, reason: DurableDecisionRefusal::NotApproved }
+                }
+
+                transition ExecutionObservationMismatch {
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "approved" { self.lifecycle_phase == Phase::Approved }
+                    guard "other_observation" { observation != DurableDecisionObservation::Committed }
+                    guard "binding_differs" {
+                        operation_id != self.operation_id || request_digest != self.request_digest
+                    }
+                    update {}
+                    to Approved
+                    emit Refused { decision_id: self.decision_id, reason: DurableDecisionRefusal::BindingMismatch }
+                }
+
+                // ----------------------------------------------------------
                 // ReleaseExecution
                 // ----------------------------------------------------------
 
@@ -1896,7 +2018,10 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // retryable refusal, or a crash before the commit): the
                 // decision stays approved and owed.
                 transition ReleaseExecution {
-                    on input ReleaseExecution { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_absent" { observation == DurableDecisionObservation::Absent }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "permit_outstanding" { self.permit_issued }
                     guard "before_deadline" { now_ms < self.deadline_at_ms }
@@ -1910,7 +2035,10 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // A release at or after the deadline records the expiry the
                 // outstanding permit held off.
                 transition ReleaseExecutionAtDeadline {
-                    on input ReleaseExecution { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_absent" { observation == DurableDecisionObservation::Absent }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "permit_outstanding" { self.permit_issued }
                     guard "deadline_reached" { self.deadline_at_ms <= now_ms }
@@ -1929,7 +2057,10 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 }
 
                 transition ReleaseExecutionRefusedNotAuthorized {
-                    on input ReleaseExecution { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_absent" { observation == DurableDecisionObservation::Absent }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "no_permit" { !self.permit_issued }
                     update {}
@@ -1942,7 +2073,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
 
                 transition ReleaseExecutionRefusedNotApproved {
                     per_phase [Open, Rejected, Expired, Withdrawn, Executed, ExecutionRefused]
-                    on input ReleaseExecution { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_absent" { observation == DurableDecisionObservation::Absent }
                     update {}
                     to Open
                     emit Refused {
@@ -1959,7 +2091,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // permit. Accepted at any time: it settles a commit already
                 // made, so the deadline is not compared.
                 transition RecordExecuted {
-                    on input RecordExecuted { operation_id, request_digest, now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_committed" { observation == DurableDecisionObservation::Committed }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "same_operation" { operation_id == self.operation_id }
                     guard "same_request" { request_digest == self.request_digest }
@@ -1980,7 +2113,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 }
 
                 transition RecordExecutedRefusedNotAuthorized {
-                    on input RecordExecuted { operation_id, request_digest, now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_committed" { observation == DurableDecisionObservation::Committed }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "same_operation" { operation_id == self.operation_id }
                     guard "same_request" { request_digest == self.request_digest }
@@ -1994,7 +2128,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 }
 
                 transition RecordExecutedRefusedBinding {
-                    on input RecordExecuted { operation_id, request_digest, now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_committed" { observation == DurableDecisionObservation::Committed }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "binding_differs" {
                         operation_id != self.operation_id || request_digest != self.request_digest
@@ -2010,7 +2145,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // The same settlement again changes nothing: the executor's
                 // normal path and a settlement after a crash are one input.
                 transition RecordExecutedReplayed {
-                    on input RecordExecuted { operation_id, request_digest, now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_committed" { observation == DurableDecisionObservation::Committed }
                     guard "executed" { self.lifecycle_phase == Phase::Executed }
                     guard "same_operation" { operation_id == self.operation_id }
                     guard "same_request" { request_digest == self.request_digest }
@@ -2020,7 +2156,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 }
 
                 transition RecordExecutedReplayRefusedBinding {
-                    on input RecordExecuted { operation_id, request_digest, now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_committed" { observation == DurableDecisionObservation::Committed }
                     guard "executed" { self.lifecycle_phase == Phase::Executed }
                     guard "binding_differs" {
                         operation_id != self.operation_id || request_digest != self.request_digest
@@ -2035,7 +2172,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
 
                 transition RecordExecutedRefusedNotApproved {
                     per_phase [Open, Rejected, Expired, Withdrawn, ExecutionRefused]
-                    on input RecordExecuted { operation_id, request_digest, now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_committed" { observation == DurableDecisionObservation::Committed }
                     update {}
                     to Open
                     emit Refused {
@@ -2051,7 +2189,10 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // The owner refused the held request permanently before the
                 // deadline: the decision closes and owes its notice.
                 transition CloseRefused {
-                    on input CloseRefused { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_refused" { observation == DurableDecisionObservation::Refused }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "before_deadline" { now_ms < self.deadline_at_ms }
                     update {
@@ -2066,7 +2207,10 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // At or after the deadline a permanent refusal settles the
                 // outstanding permit: no commit was made.
                 transition CloseRefusedWithPermit {
-                    on input CloseRefused { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_refused" { observation == DurableDecisionObservation::Refused }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "deadline_reached" { self.deadline_at_ms <= now_ms }
                     guard "permit_outstanding" { self.permit_issued }
@@ -2082,7 +2226,10 @@ macro_rules! durable_decision_catalog_machine_dsl {
                 // With no permit outstanding the approval had already lapsed:
                 // the refusal records the expiry instead.
                 transition CloseRefusedAtDeadline {
-                    on input CloseRefused { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_refused" { observation == DurableDecisionObservation::Refused }
+                    guard "same_operation" { operation_id == self.operation_id }
+                    guard "same_request" { request_digest == self.request_digest }
                     guard "approved" { self.lifecycle_phase == Phase::Approved }
                     guard "deadline_reached" { self.deadline_at_ms <= now_ms }
                     guard "no_permit" { !self.permit_issued }
@@ -2101,7 +2248,8 @@ macro_rules! durable_decision_catalog_machine_dsl {
 
                 transition CloseRefusedNotApproved {
                     per_phase [Open, Rejected, Expired, Withdrawn, Executed, ExecutionRefused]
-                    on input CloseRefused { now_ms }
+                    on input ObserveExecution { observation, operation_id, request_digest, now_ms }
+                    guard "observed_refused" { observation == DurableDecisionObservation::Refused }
                     update {}
                     to Open
                     emit Refused {

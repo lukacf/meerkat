@@ -53,7 +53,7 @@ use super::DeclaredEntryOutcome;
 use super::identity_change::{
     ChangeAdmissionFacts, ChangeAttribution, IdentityChangeCommand, IdentityChangeConsentInput,
     IdentityChangeGrant, IdentityChangeOutcome, IdentityChangeRefusal,
-    IdentityChangeRequesterInput, IdentityOperation, now_ms, refused,
+    IdentityChangeRequesterInput, IdentityOperation, refused,
 };
 
 /// How a held construction ended
@@ -973,7 +973,7 @@ impl super::MobHandle {
                         attempt,
                         expected_spec_digest,
                         operation,
-                        facts: consent_facts.at(now_ms()),
+                        facts: consent_facts,
                         grant,
                         decided,
                         requester,

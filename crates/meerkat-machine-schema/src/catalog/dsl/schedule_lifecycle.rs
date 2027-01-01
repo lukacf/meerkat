@@ -209,6 +209,16 @@ machine! {
             // that end. Appended last: no existing input's discriminant
             // moves.
             RecordExpiryTold { at_utc_ms: u64 },
+            // Asked inside the delete transaction, over the exact inspected
+            // schedule and the store's complete occurrence census.
+            PermitWaitTimerRetirement {
+                settled: bool,
+                has_pending: bool,
+                has_claimed: bool,
+                has_dispatching: bool,
+                has_awaiting_completion: bool,
+                has_ended: bool,
+            },
         }
 
         effect ScheduleLifecycleEffect {
@@ -542,6 +552,23 @@ machine! {
             }
             to Active
             emit EmitScheduleNotice { new_state: self.lifecycle_phase, revision: self.revision }
+        }
+
+        // Keep an executing timer even after the last wake was paid. A
+        // timer with no stored wait may precede its opening commit. Require
+        // positive evidence that this revision ran to a terminal phase.
+        transition PermitWaitTimerRetirement {
+            per_phase [Active, Paused]
+            on input PermitWaitTimerRetirement {
+                settled, has_pending, has_claimed, has_dispatching,
+                has_awaiting_completion, has_ended
+            }
+            guard "not_running" { !has_dispatching && !has_awaiting_completion }
+            guard "released_or_spent_orphan" {
+                settled || (has_ended && !has_pending && !has_claimed)
+            }
+            update {}
+            to Active
         }
 
         // --- Delete (per-phase, bumps revision) ---

@@ -8,7 +8,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `WorkExecutionLifecycleMachine`
 
 ### Code Anchors
-- `work_execution_lifecycle` (machine `WorkExecutionLifecycleMachine`): `crates/meerkat-workgraph/src/execution_machine.rs` — WorkExecutionMachine owns the durable bind, launch uncertainty, Flow observation, evidence projection, and WorkGraph closure handoff lifecycle
+- `work_execution_lifecycle` (machine `WorkExecutionLifecycleMachine`): `crates/meerkat-workgraph/src/execution_machine.rs` — WorkExecutionMachine owns the durable bind, launch uncertainty, Flow observation, evidence projection, and WorkGraph closure handoff lifecycle. It classifies delivery evidence for a requested launch and for every subsequent phase without advancing the attempt.
 
 ### Scenarios
 - `work_execution_recovery_and_completion` — A binding commits before launch, ambiguous launch remains fail-closed, Flow success requests idempotent evidence, and closure feedback records either WorkClosed or EvidenceProjected
@@ -107,6 +107,48 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecordWorkClosureRefusal`
   - anchors: `work_execution_lifecycle`
   - scenarios: `work_execution_recovery_and_completion`
+- `ClassifyRequestedDeliveryLaunchRequested`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryLaunchUncertain`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryLaunchQuarantined`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryRunning`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryEvidenceProjectionRequested`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryWorkClosureRequested`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryFlowFailed`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryFlowCanceled`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryEvidenceProjected`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryWorkClosed`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
+- `ClassifyOutstandingDeliveryLaunchFailed`
+  - anchors: `work_execution_lifecycle`
+  - scenarios: (unclaimed)
 - `ClassifyRetryEligibilityTerminalFlowFailed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -197,6 +239,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `work_execution_lifecycle`
   - scenarios: `work_execution_recovery_and_completion`
 - `RetryEligibilityClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeliveryClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

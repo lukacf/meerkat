@@ -48,7 +48,11 @@ impl ApprovalUseCurrentness for DecisionApprovalUseCurrentness {
         let Ok(decision) = self.decisions.get(&approval.decision_id) else {
             return ApprovalUseAnswer::Unsettled;
         };
-        if decision.descriptor.approver_id != approval.approver_id {
+        if decision.descriptor.approver_id != approval.approver_id
+            || decision.descriptor.request_digest != approval.request_digest
+            || approval.consent_digest.is_none()
+            || approval.consent_digest != super::body::consent_digest(&decision)
+        {
             return ApprovalUseAnswer::NotCurrent;
         }
         match self.approver.approver_answer(&decision) {

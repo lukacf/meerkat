@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "de74c749f21cd817e4245ed79f605a061a894ce1a8de56267f12a536c0885d9f",
+    "model_sha256": "0197ed91a97e54c41c9a2d695157625212144107fb84c39f802792197c9d0621",
     "config_sha256": "ab82e27daea5c7bc7ddd1c9a0c2525f49f746870339b8fad3571a12b50dc7819",
-    "incoming_companion_sha256": "337bbee3e8b0994cad1f460c0524bcb5b895dc5b5a5dcbedbbc0852fb60db576",
-    "output_companion_sha256": "12218f60194d4e1ef5e5725e09c637ac9a3d7f779b176b6af164afcc19879bc7",
+    "incoming_companion_sha256": "babf6078fc93bd834dde0667e6638234cd73618aa952f02e6a6c51edaccb5938",
+    "output_companion_sha256": "7c301d5725bfc0a5b496d134525bd731159461cd871c229a44ae91dad4e3162c",
     "admitted_transitions": {
       "AbortSpawnExecDestroyed": [
         "AgentIdentityValues"
@@ -4580,10 +4580,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "de74c749f21cd817e4245ed79f605a061a894ce1a8de56267f12a536c0885d9f",
+    "model_sha256": "0197ed91a97e54c41c9a2d695157625212144107fb84c39f802792197c9d0621",
     "config_sha256": "048979d5d6dd90acd03c62a72ee32aa601e0841e365b6f3db6c039101fa88695",
-    "incoming_companion_sha256": "337bbee3e8b0994cad1f460c0524bcb5b895dc5b5a5dcbedbbc0852fb60db576",
-    "output_companion_sha256": "edce684f521d92f7793bb42a5d36abe19f09beb28f7ed05f0b40052279dc6569",
+    "incoming_companion_sha256": "babf6078fc93bd834dde0667e6638234cd73618aa952f02e6a6c51edaccb5938",
+    "output_companion_sha256": "8517eb66602cba3729ea8d928286c2c9c7c6a28b6c9900871ea9d7a0245f9018",
     "admitted_transitions": {
       "AbandonMemberWakeBrokenRunning": [
         "AgentIdentityValues",
@@ -7099,6 +7099,14 @@
         "BOOLEAN",
         "BOOLEAN"
       ],
+      "BindMemberInstructionAttemptRunning": [
+        "AgentIdentityValues",
+        "StringValues"
+      ],
+      "BindMemberInstructionAttemptStopped": [
+        "AgentIdentityValues",
+        "StringValues"
+      ],
       "BindObjectiveOwnerRunning": [
         "AgentIdentityValues",
         "StringValues"
@@ -8104,6 +8112,11 @@
         "WiringEdgeValues",
         "AgentIdentityValues"
       ],
+      "DeferUncertainScheduledFlowRunning": [
+        "RunIdValues",
+        "OptionFlowRunStatusValues",
+        "BOOLEAN"
+      ],
       "DestroyMob": [
         "SessionIdValues"
       ],
@@ -8455,6 +8468,11 @@
         "GenerationValues",
         "OptionSessionIdValues",
         "MemberSessionDisposalValues"
+      ],
+      "ObserveExistingScheduledFlowRunning": [
+        "RunIdValues",
+        "OptionFlowRunStatusValues",
+        "BOOLEAN"
       ],
       "ObserveMemberProgressChangedIdleRunning": [
         "AgentIdentityValues",
@@ -9841,6 +9859,11 @@
       ],
       "RecoverRowlessCreatedEntryReservedStopped": [
         "AgentIdentityValues"
+      ],
+      "RedriveReplayableScheduledFlowRunning": [
+        "RunIdValues",
+        "OptionFlowRunStatusValues",
+        "BOOLEAN"
       ],
       "RefuseMemberInstructionTargetBlockedCompleted": [
         "AgentIdentityValues",
@@ -11948,6 +11971,7 @@
       "model:OptionAgentRuntimeIdValues": "{None} \\cup {Some(x) : x \\in AgentRuntimeIdValues}",
       "model:OptionFenceTokenValues": "{None} \\cup {Some(x) : x \\in FenceTokenValues}",
       "model:OptionFlowNodeIdValues": "{None} \\cup {Some(x) : x \\in FlowNodeIdValues}",
+      "model:OptionFlowRunStatusValues": "{None} \\cup {Some(x) : x \\in FlowRunStatusValues}",
       "model:OptionFrameIdValues": "{None} \\cup {Some(x) : x \\in FrameIdValues}",
       "model:OptionFrameStatusValues": "{None} \\cup {Some(x) : x \\in FrameStatusValues}",
       "model:OptionGenerationValues": "{None} \\cup {Some(x) : x \\in GenerationValues}",
@@ -14300,6 +14324,14 @@
         "effective_profile_override_present",
         "effective_model_override_present"
       ],
+      "BindMemberInstructionAttemptRunning": [
+        "agent_identity",
+        "attempt"
+      ],
+      "BindMemberInstructionAttemptStopped": [
+        "agent_identity",
+        "attempt"
+      ],
       "BindObjectiveOwnerRunning": [
         "objective_id",
         "owner_id"
@@ -15275,6 +15307,11 @@
         "edge",
         "owner"
       ],
+      "DeferUncertainScheduledFlowRunning": [
+        "status",
+        "replay_safe",
+        "run_id"
+      ],
       "DestroyMob": [
         "session_id"
       ],
@@ -15626,6 +15663,11 @@
         "generation",
         "fence_token",
         "session_id"
+      ],
+      "ObserveExistingScheduledFlowRunning": [
+        "status",
+        "run_id",
+        "replay_safe"
       ],
       "ObserveMemberProgressChangedIdleRunning": [
         "agent_identity",
@@ -16992,6 +17034,10 @@
       ],
       "RecoverRowlessCreatedEntryReservedStopped": [
         "agent_identity"
+      ],
+      "RedriveReplayableScheduledFlowRunning": [
+        "status",
+        "run_id"
       ],
       "RefuseMemberInstructionTargetBlockedCompleted": [
         "agent_identity",
@@ -19397,6 +19443,9 @@
         "edge",
         "owner"
       ],
+      "DeferUncertainScheduledFlowRunning": [
+        "run_id"
+      ],
       "DestroyMob": [
         "session_id"
       ],
@@ -19573,6 +19622,9 @@
       ],
       "KickoffResolveStartedDestroyed": [
         "member_id"
+      ],
+      "ObserveExistingScheduledFlowRunning": [
+        "run_id"
       ],
       "ObserveMemberProgressStaleRunning": [
         "in_flight_work"
@@ -19764,6 +19816,9 @@
       ],
       "RecoverOrdinaryHostBindRequestStopped": [
         "expected_endpoint"
+      ],
+      "RedriveReplayableScheduledFlowRunning": [
+        "run_id"
       ],
       "RefuseMemberInstructionTargetNotOwedCompleted": [
         "block"

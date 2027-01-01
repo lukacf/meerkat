@@ -481,6 +481,200 @@ impl std::fmt::Display for WorkDeclaredSpeaking {
         f.write_str(self.as_str())
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkImagePlace {
+    #[default]
+    #[serde(rename = "NoImage")]
+    NoImage,
+    #[serde(rename = "Present")]
+    Present,
+    #[serde(rename = "Used")]
+    Used,
+    #[serde(rename = "Omitted")]
+    Omitted,
+    #[serde(rename = "Absent")]
+    Absent,
+}
+impl WorkImagePlace {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoImage => "NoImage",
+            Self::Present => "Present",
+            Self::Used => "Used",
+            Self::Omitted => "Omitted",
+            Self::Absent => "Absent",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkImagePlace {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NoImage" => Ok(Self::NoImage),
+            "Present" => Ok(Self::Present),
+            "Used" => Ok(Self::Used),
+            "Omitted" => Ok(Self::Omitted),
+            "Absent" => Ok(Self::Absent),
+            other => Err(format!("invalid WorkImagePlace value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkImagePlace {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkImagePlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkRowChoice {
+    #[default]
+    #[serde(rename = "Skip")]
+    Skip,
+    #[serde(rename = "Select")]
+    Select,
+    #[serde(rename = "StopUnknown")]
+    StopUnknown,
+    #[serde(rename = "RememberUnknown")]
+    RememberUnknown,
+    #[serde(rename = "RememberUsed")]
+    RememberUsed,
+}
+impl WorkRowChoice {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Skip => "Skip",
+            Self::Select => "Select",
+            Self::StopUnknown => "StopUnknown",
+            Self::RememberUnknown => "RememberUnknown",
+            Self::RememberUsed => "RememberUsed",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkRowChoice {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Skip" => Ok(Self::Skip),
+            "Select" => Ok(Self::Select),
+            "StopUnknown" => Ok(Self::StopUnknown),
+            "RememberUnknown" => Ok(Self::RememberUnknown),
+            "RememberUsed" => Ok(Self::RememberUsed),
+            other => Err(format!("invalid WorkRowChoice value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkRowChoice {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkRowChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkRowRead {
+    #[default]
+    #[serde(rename = "Unknown")]
+    Unknown,
+    #[serde(rename = "CandidateLaunch")]
+    CandidateLaunch,
+    #[serde(rename = "SeatEnded")]
+    SeatEnded,
+    #[serde(rename = "Used")]
+    Used,
+    #[serde(rename = "InForce")]
+    InForce,
+    #[serde(rename = "MemberNotSeated")]
+    MemberNotSeated,
+    #[serde(rename = "Expired")]
+    Expired,
+}
+impl WorkRowRead {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::CandidateLaunch => "CandidateLaunch",
+            Self::SeatEnded => "SeatEnded",
+            Self::Used => "Used",
+            Self::InForce => "InForce",
+            Self::MemberNotSeated => "MemberNotSeated",
+            Self::Expired => "Expired",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkRowRead {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unknown" => Ok(Self::Unknown),
+            "CandidateLaunch" => Ok(Self::CandidateLaunch),
+            "SeatEnded" => Ok(Self::SeatEnded),
+            "Used" => Ok(Self::Used),
+            "InForce" => Ok(Self::InForce),
+            "MemberNotSeated" => Ok(Self::MemberNotSeated),
+            "Expired" => Ok(Self::Expired),
+            other => Err(format!("invalid WorkRowRead value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkRowRead {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkRowRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub trait Context {}
 pub struct EmptyContext;

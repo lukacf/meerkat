@@ -145,6 +145,10 @@ pub mod types {
         pub tier: GrantDecisionTier,
         pub assurance: GrantDecisionAssurance,
         pub request_digest: Sha256Digest,
+        /// The sealed consent including the evidence and presented
+        /// request. Absent only in journals written before this binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub consent_digest: Option<Sha256Digest>,
         pub requester: GrantPrincipal,
         pub work: OriginalWorkRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +276,7 @@ macro_rules! grant_authority_catalog_machine_dsl {
                     UseConsumed { #[redacted] leaf: GrantRecord },
                     CustodyReleased,
                     CustodyUncertain,
+                    UseRefusedApproverNotCurrent { #[redacted] leaf: GrantRecord },
                 }
                 disposition Configured => local seam OwnerRealizationOnly,
                 disposition Issued => local seam OwnerRealizationOnly,
@@ -280,6 +285,7 @@ macro_rules! grant_authority_catalog_machine_dsl {
                 disposition UseConsumed => local seam OwnerRealizationOnly,
                 disposition CustodyReleased => local seam OwnerRealizationOnly,
                 disposition CustodyUncertain => local seam OwnerRealizationOnly,
+                disposition UseRefusedApproverNotCurrent => local seam SurfaceResultAlignment,
 
                 helper lifetime_current(restrictions: ExecutionRestrictions, now_ms: u64) -> bool {
                     restrictions.lifetime.unresolved.len() == 0
@@ -529,6 +535,7 @@ macro_rules! grant_authority_catalog_machine_dsl {
                     guard { approver_current == false }
                     update {}
                     to Active
+                    emit UseRefusedApproverNotCurrent { leaf: leaf }
                 }
                 // The host's close ends the owner's custody after its last
                 // legitimate change. Every later change and use is refused,
@@ -637,6 +644,7 @@ pub fn schema_metadata() -> super::MachineSchemaMetadata {
                 F::named("tier", "GrantDecisionTier"),
                 F::named("assurance", "GrantDecisionAssurance"),
                 F::named("request_digest", "Sha256Digest"),
+                F::optional_named("consent_digest", "Sha256Digest"),
                 F::named("requester", "GrantPrincipal"),
                 F::named("work", "OriginalWorkRef"),
                 F::optional_named("operation", "GrantOperationBinding"),

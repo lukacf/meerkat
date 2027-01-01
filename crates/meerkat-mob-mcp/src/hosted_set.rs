@@ -1296,10 +1296,28 @@ impl HostedStores {
         store.storage_path()
     }
 
+    /// The begin of the load, retry or registration currently holding
+    /// this path. It survives a successful resume and its idle unload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live_begin_at(&self, path: &Path) -> Option<u64> {
+        self.stores()
+            .find(|store| store.phase() != Phase::Gone && store.path.as_deref() == Some(path))
+            .map(|store| store.record.state().begin)
+    }
+
+    /// The generated begin identifies this visit to Dormant. A load or a
+    /// replacement at the same path takes a new begin, even if the next
+    /// unload leaves the stop unread. Compare under the guard that consumes
+    /// a read before attributing it to the current record.
+    pub(crate) fn dormant_begin_at(&self, path: &Path) -> Option<u64> {
+        self.stores()
+            .find(|store| store.phase() == Phase::Dormant && store.path.as_deref() == Some(path))
+            .map(|store| store.record.state().begin)
+    }
+
     /// Whether the store at `path` is dormant now.
     pub(crate) fn is_dormant_at(&self, path: &Path) -> bool {
-        self.stores()
-            .any(|store| store.phase() == Phase::Dormant && store.path.as_deref() == Some(path))
+        self.dormant_begin_at(path).is_some()
     }
 
     /// The mobs an idle unload pass turns to: each has been managed for at
@@ -2426,7 +2444,10 @@ impl HostedStores {
     }
 
     /// The actor `actor` observes answered the unload its mob's record
-    /// admitted. `Closed`: the actor closed idle and has ended, so the record
+    /// admitted. A later unload of the very same actor has a different
+    /// attempt token. Neither a reply to that earlier attempt nor an old
+    /// actor's reply may release the current attempt.
+    /// `Closed`: the actor closed idle and has ended, so the record
     /// returns to Dormant and the next lookup loads the mob again. `Busy`:
     /// the actor declined, so the record returns to Managed and the same mob
     /// is served again. `true` when the mob was unloaded.
@@ -2442,11 +2463,13 @@ impl HostedStores {
         &mut self,
         mob_id: &MobId,
         actor: &meerkat_mob::MobActorTaskWatch,
+        attempt: &Arc<AttemptToken>,
         outcome: UnloadOutcome,
         stopped: Option<bool>,
     ) -> bool {
         let Some(store) = self.stores_of_mut(mob_id).find(|store| {
             store.phase() == Phase::Unloading
+                && store.admitted_last(attempt)
                 && store
                     .loaded_handle()
                     .is_some_and(|handle| actor.observes(handle))

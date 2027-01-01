@@ -14,6 +14,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `temporary_council_request_identity_binding` — One council id binds exactly one canonical request fingerprint: the exact request replays, a materially different request is a typed conflict that never rebinds the identity, and an empty fingerprint is refused outright
 - `temporary_council_advance_and_result_seal` — A council advances Preparing -> Running -> Merging with idempotent replays, seals exactly one immutable result, and refuses a second seal under a different terminal class; a council that never reached a runnable discussion still enters merge so the explicit merge-back policy can produce its typed not-attempted outcome
 - `temporary_council_single_executor_claim_and_fencing` — Exactly one coordinator executes a council at a time: an unheld record grants, the same holder renews, a second coordinator is refused busy while the lease is not observed expired, an observed-expired lease admits a takeover that advances the epoch, and every command carrying the superseded epoch is fenced without mutating anything
+- `temporary_council_cleanup_requires_creation_receipt` — Only a sealed council with cleanup outstanding may retire or destroy a live or retained target, and only at its recorded creation incarnation
 - `temporary_council_interrupted_recovery_and_cleanup_convergence` — A coordinator that dies in any unsealed phase is sealed exactly once as CoordinatorInterrupted and never re-executed, cleanup debt is retained across attempts with a monotonic attempt count, a later attempt converges to Settled, and the recovery sweep verdict comes from the machine rather than a shell phase predicate
 
 ### Transitions
@@ -251,17 +252,17 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecordCleanupSettledReplay`
   - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
-- `RecordCleanupSettledNotSealedEmpty`
-  - anchors: (unclaimed)
+- `RecordCleanupNotSealedEmpty`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
-- `RecordCleanupSettledNotSealedPreparing`
-  - anchors: (unclaimed)
+- `RecordCleanupNotSealedPreparing`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
-- `RecordCleanupSettledNotSealedRunning`
-  - anchors: (unclaimed)
+- `RecordCleanupNotSealedRunning`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
-- `RecordCleanupSettledNotSealedMerging`
-  - anchors: (unclaimed)
+- `RecordCleanupNotSealedMerging`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
 - `RecordCleanupDebtConcluded`
   - anchors: `temporary_council_lifecycle`
@@ -272,18 +273,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecordCleanupDebtAlreadySettled`
   - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
-- `RecordCleanupDebtNotSealedEmpty`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RecordCleanupDebtNotSealedPreparing`
-  - anchors: (unclaimed)
-  - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
-- `RecordCleanupDebtNotSealedRunning`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RecordCleanupDebtNotSealedMerging`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `StartDiscussionFencedPreparing`
   - anchors: (unclaimed)
   - scenarios: `temporary_council_single_executor_claim_and_fencing`
@@ -356,42 +345,51 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `SealInterruptedResultFencedSettled`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `RecordCleanupSettledFencedPreparing`
-  - anchors: (unclaimed)
+- `RecordCleanupFencedPreparing`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
-- `RecordCleanupSettledFencedRunning`
-  - anchors: (unclaimed)
+- `RecordCleanupFencedRunning`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
-- `RecordCleanupSettledFencedMerging`
-  - anchors: (unclaimed)
+- `RecordCleanupFencedMerging`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
-- `RecordCleanupSettledFencedConcluded`
+- `RecordCleanupFencedConcluded`
   - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_single_executor_claim_and_fencing`
-- `RecordCleanupSettledFencedCleanupDebt`
-  - anchors: (unclaimed)
+- `RecordCleanupFencedCleanupDebt`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
-- `RecordCleanupSettledFencedSettled`
-  - anchors: (unclaimed)
+- `RecordCleanupFencedSettled`
+  - anchors: `temporary_council_lifecycle`
   - scenarios: (unclaimed)
-- `RecordCleanupDebtFencedPreparing`
+- `CleanupTargetUnprovedEmpty`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RecordCleanupDebtFencedRunning`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetUnprovedPreparing`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RecordCleanupDebtFencedMerging`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetUnprovedRunning`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RecordCleanupDebtFencedConcluded`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetUnprovedMerging`
   - anchors: (unclaimed)
-  - scenarios: `temporary_council_single_executor_claim_and_fencing`
-- `RecordCleanupDebtFencedCleanupDebt`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetMatchConcluded`
+  - anchors: `temporary_council_lifecycle`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetUnprovedConcluded`
+  - anchors: `temporary_council_lifecycle`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetMatchCleanupDebt`
+  - anchors: `temporary_council_lifecycle`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetUnprovedCleanupDebt`
+  - anchors: `temporary_council_lifecycle`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
+- `CleanupTargetUnprovedSettled`
   - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RecordCleanupDebtFencedSettled`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
 - `ClassifyRecoveryEmpty`
   - anchors: (unclaimed)
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
@@ -460,6 +458,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `CleanupRejected`
   - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`
+- `CleanupTargetClassified`
+  - anchors: `temporary_council_lifecycle`
+  - scenarios: `temporary_council_cleanup_requires_creation_receipt`
 - `RecoveryClassified`
   - anchors: `temporary_council_lifecycle`
   - scenarios: `temporary_council_interrupted_recovery_and_cleanup_convergence`

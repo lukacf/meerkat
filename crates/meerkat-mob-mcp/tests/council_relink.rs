@@ -143,6 +143,120 @@ fn one_participant_request(fixture: &CouncilFixture, id: &str) -> TemporaryCounc
     )
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_council_seal_survives_a_failed_cleanup_write_or_lost_acknowledgement() {
+    use std::sync::{Arc, OnceLock};
+    use support::{CouncilCommitFault, OneShotFailingCouncilStore};
+
+    for fault in [
+        CouncilCommitFault::BeforeCleanup,
+        CouncilCommitFault::LostCleanupAck,
+        CouncilCommitFault::LostSealAck,
+    ] {
+        let injected = OnceLock::new();
+        let fixture = CouncilFixture::new_with(
+            |_| ScriptedTurn::Text("SEALED-POSITION".into()),
+            |state, root| {
+                let path = MobMcpState::persistent_forked_participant_store_path(root);
+                let inner = meerkat_mob::store::SqliteTemporaryCouncilStore::open(path)
+                    .expect("open the council store");
+                let store = Arc::new(OneShotFailingCouncilStore::with_fault(
+                    Arc::new(inner),
+                    fault,
+                ));
+                let _ = injected.set(store.clone());
+                state.with_temporary_council_store(store)
+            },
+        );
+        fixture.seed_source_mob(&["convener", "researcher"]).await;
+        let owner = member_session(&fixture, "convener").await;
+        let job_id = "cleanup-write-job";
+        let request = one_participant_request(&fixture, "cleanup-write");
+        let id = request.council_id.clone();
+        let council = fixture.state.temporary_council();
+        let outcome = council
+            .run_detached(
+                request.clone(),
+                TemporaryCouncilJobBinding::new(job_id, owner.clone()),
+            )
+            .await
+            .expect("the committed seal survives");
+        assert!(
+            injected.get().expect("fault installed").fired(),
+            "{fault:?}"
+        );
+        assert!(!outcome.replayed);
+        assert_eq!(
+            outcome.result.exit_reason,
+            meerkat_mob::temporary_council::TemporaryCouncilExitReason::Completed
+        );
+        let record = council.load(&id).await.unwrap().unwrap();
+        assert!(record.recovery_verdict().unwrap().result_sealed);
+        assert_eq!(record.result.as_ref(), Some(&outcome.result));
+        if matches!(fault, CouncilCommitFault::LostCleanupAck) {
+            assert_eq!(record.cleanup.as_ref(), Some(&outcome.cleanup));
+        } else {
+            assert!(record.cleanup.is_none());
+            assert!(record.is_unfinished());
+            assert!(!outcome.cleanup.settled());
+            assert_eq!(outcome.cleanup.attempts, 0);
+        }
+        let replay = council.run(request).await.expect("same request replays");
+        assert!(replay.replayed);
+        assert_eq!(replay.result, outcome.result);
+        assert_eq!(replay.cleanup, outcome.cleanup);
+
+        // A digest of the caller's error payload says nothing about the
+        // stored seal. Only the owner may supply the terminal for delivery.
+        let mut candidate = record;
+        let failed = serde_json::json!({"error": "cleanup write failed"});
+        candidate.detached_job.as_mut().unwrap().terminal = Some(
+            meerkat_mob::temporary_council::TemporaryCouncilJobTerminal {
+                status: meerkat_core::event::BackgroundJobTerminalStatus::Failed,
+                result_digest: meerkat_mob::detached_outcome_digest(&failed),
+                outcome: failed,
+            },
+        );
+        let report =
+            meerkat_mob_mcp::council_relink::relink_council(&fixture.state, candidate).await;
+        assert_eq!(report.action, CouncilRelinkAction::Delivered);
+        let delivered = await_completion_records(&fixture, &owner, job_id).await;
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].contains("SEALED-POSITION"));
+        let terminal = council
+            .load(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detached_job
+            .unwrap()
+            .terminal
+            .unwrap();
+        assert_eq!(
+            terminal.status,
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed
+        );
+        assert_eq!(
+            terminal.outcome["result"],
+            serde_json::json!(outcome.result)
+        );
+        assert_eq!(
+            terminal.result_digest,
+            meerkat_mob::detached_outcome_digest(&terminal.outcome)
+        );
+
+        // Recovering the cleanup later must leave the delivered digest alone.
+        fixture
+            .state
+            .set_temporary_council_clock_offset(chrono::Duration::hours(1));
+        council.recover_unfinished().await.expect("retry cleanup");
+        let recovered = council.load(&id).await.unwrap().unwrap();
+        assert!(recovered.cleanup.is_some());
+        assert_eq!(recovered.result.as_ref(), Some(&outcome.result));
+        assert_eq!(recovered.detached_job.unwrap().terminal, Some(terminal));
+    }
+}
+
 /// The council finished before the restart, but the process died before its
 /// outcome reached the convener. The re-link delivers the council's REAL
 /// result once, and a later re-link records nothing more.
@@ -179,6 +293,32 @@ async fn relink_delivers_a_council_sealed_before_the_restart_exactly_once() {
         .await
         .unwrap()
         .unwrap();
+    // A stale scanner cannot substitute a different job or recipient for
+    // this seal. Neither attempt may spend the real binding before restart.
+    let other = member_session(&fixture, "researcher").await;
+    for (candidate_id, candidate_owner) in [("another-job", &owner), (job_id, &other)] {
+        let mut candidate = record.clone();
+        let job = candidate.detached_job.as_mut().unwrap();
+        job.job_id = candidate_id.to_string();
+        job.owner_session_id = candidate_owner.clone();
+        let report =
+            meerkat_mob_mcp::council_relink::relink_council(&fixture.state, candidate).await;
+        assert!(matches!(report.action, CouncilRelinkAction::Failed(_)));
+        assert!(
+            completion_records(&fixture, candidate_owner, candidate_id)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .load(&record.council_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .detached_job,
+            record.detached_job
+        );
+    }
     let binding = record.detached_job.expect("the job is bound durably");
     assert_eq!(binding.job_id, job_id);
     assert_eq!(binding.owner_session_id, owner);

@@ -1441,16 +1441,29 @@ pub fn identity(name: &str) -> AgentIdentity {
 // Fault-injection wrappers over the injectable durable seams
 // ===========================================================================
 
-/// A council store that fails one chosen commit exactly once.
+/// A council store with an unavailable admission read or a single failed write.
 ///
 /// This injects a fault at the DURABLE SEAM, not inside the coordinator: the
 /// coordinator's own logic is fully exercised, and the resulting record is
 /// exactly the shape a process crash leaves behind.
 pub struct OneShotFailingCouncilStore {
     inner: Arc<dyn meerkat_mob::store::TemporaryCouncilStore>,
-    fail_at_commit: usize,
+    fault: CouncilCommitFault,
     commits: AtomicUsize,
     fired: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CouncilCommitFault {
+    AdmissionReadUnavailable,
+    LostInsertAck,
+    OtherInsert,
+    BeforeCommit(usize),
+    BeforeHostRelease,
+    LostHostReleaseAck,
+    BeforeCleanup,
+    LostCleanupAck,
+    LostSealAck,
 }
 
 impl OneShotFailingCouncilStore {
@@ -1458,9 +1471,16 @@ impl OneShotFailingCouncilStore {
         inner: Arc<dyn meerkat_mob::store::TemporaryCouncilStore>,
         fail_at_commit: usize,
     ) -> Self {
+        Self::with_fault(inner, CouncilCommitFault::BeforeCommit(fail_at_commit))
+    }
+
+    pub fn with_fault(
+        inner: Arc<dyn meerkat_mob::store::TemporaryCouncilStore>,
+        fault: CouncilCommitFault,
+    ) -> Self {
         Self {
             inner,
-            fail_at_commit,
+            fault,
             commits: AtomicUsize::new(0),
             fired: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1481,7 +1501,33 @@ impl meerkat_mob::store::TemporaryCouncilStore for OneShotFailingCouncilStore {
         &self,
         record: &meerkat_mob::store::TemporaryCouncilRecord,
     ) -> Result<meerkat_mob::store::TemporaryCouncilRecord, meerkat_mob::store::MobStoreError> {
-        self.inner.insert_new(record).await
+        if matches!(self.fault, CouncilCommitFault::OtherInsert)
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            // A different coordinator inserts the same request first, with
+            // its own binding. Leave the initial execution claim open.
+            let mut other = record.clone();
+            let session = meerkat_core::SessionId::new();
+            other.convener = Some(
+                meerkat_mob::temporary_council::TemporaryCouncilConvener::new(session.clone()),
+            );
+            other.detached_job = Some(
+                meerkat_mob::temporary_council::TemporaryCouncilJobBinding::new(
+                    "other-coordinator-job".to_owned(),
+                    session,
+                ),
+            );
+            self.inner.insert_new(&other).await?;
+        }
+        let inserted = self.inner.insert_new(record).await?;
+        if matches!(self.fault, CouncilCommitFault::LostInsertAck)
+            && !self.fired.swap(true, Ordering::SeqCst)
+        {
+            return Err(meerkat_mob::store::MobStoreError::WriteFailed(
+                "lost council insert acknowledgment".into(),
+            ));
+        }
+        Ok(inserted)
     }
 
     async fn load(
@@ -1489,6 +1535,12 @@ impl meerkat_mob::store::TemporaryCouncilStore for OneShotFailingCouncilStore {
         council_id: &meerkat_mob::temporary_council::TemporaryCouncilId,
     ) -> Result<Option<meerkat_mob::store::TemporaryCouncilRecord>, meerkat_mob::store::MobStoreError>
     {
+        if matches!(self.fault, CouncilCommitFault::AdmissionReadUnavailable) {
+            self.fired.store(true, Ordering::SeqCst);
+            return Err(meerkat_mob::store::MobStoreError::ReadFailed(
+                "council admission read unavailable".into(),
+            ));
+        }
         self.inner.load(council_id).await
     }
 
@@ -1497,7 +1549,23 @@ impl meerkat_mob::store::TemporaryCouncilStore for OneShotFailingCouncilStore {
         record: &meerkat_mob::store::TemporaryCouncilRecord,
     ) -> Result<meerkat_mob::store::TemporaryCouncilRecord, meerkat_mob::store::MobStoreError> {
         let index = self.commits.fetch_add(1, Ordering::SeqCst);
-        if index == self.fail_at_commit && !self.fired.swap(true, Ordering::SeqCst) {
+        let (inject, commit_first) = match self.fault {
+            CouncilCommitFault::AdmissionReadUnavailable
+            | CouncilCommitFault::OtherInsert
+            | CouncilCommitFault::LostInsertAck => (false, false),
+            CouncilCommitFault::BeforeCommit(at) => (index == at, false),
+            CouncilCommitFault::BeforeHostRelease | CouncilCommitFault::LostHostReleaseAck => (
+                record.participants.iter().any(|p| p.host_release.is_some()),
+                matches!(self.fault, CouncilCommitFault::LostHostReleaseAck),
+            ),
+            CouncilCommitFault::BeforeCleanup => (record.cleanup.is_some(), false),
+            CouncilCommitFault::LostCleanupAck => (record.cleanup.is_some(), true),
+            CouncilCommitFault::LostSealAck => (record.result.is_some(), true),
+        };
+        if inject && !self.fired.swap(true, Ordering::SeqCst) {
+            if commit_first {
+                self.inner.commit(record).await?;
+            }
             return Err(meerkat_mob::store::MobStoreError::WriteFailed(
                 "injected council custody write fault".to_string(),
             ));

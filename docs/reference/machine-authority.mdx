@@ -880,6 +880,86 @@ The canonical registry is `canonical_composition_schemas()` in
 These compositions are not marketing concepts or public APIs. They are
 contributor-facing guardrails for the runtime implementation.
 
+### Executing a durable decision
+
+A lost reply can leave an approved action in flight past its deadline.
+The deadline limits when work may start. It cannot tell the host whether an
+earlier attempt committed.
+
+The executor asks `DurableDecisionMachine` for its next step with
+`PlanExecutor`. The machine can request authorization, ask for the operation
+receipt, order notice delivery or go idle. An outstanding permit blocks a
+second authorization even when the original approver remains eligible.
+
+Live execution and recovery submit the same `ObserveExecution` input,
+bound to the operation and request digest. The effect owner supplies the
+observation. The decision machine selects the outcome.
+
+| What the owner can establish | Effect on an outstanding permit |
+| --- | --- |
+| The exact operation committed | Record execution, even after the deadline. |
+| No write landed or can still land | Release the permit. Expire the decision if its deadline has passed. |
+| The owner permanently refused the operation | Record the refusal. |
+| The receipt is unavailable | Preserve the permit and the row revision. Ask again on a later pass. |
+
+An identity change reads its receipt through the Mob actor that accepted
+the change. This orders the read after any queued write even if the caller
+disconnected. The actor samples the admission clock after reading the
+receipt and checking the grant. A queued command has no right to commit
+just because it was sent before the deadline. A receipt for an earlier
+commit still counts after the deadline if it seals the same consent.
+
+For a tool grant, the grant owner retains the approved request digest and
+terms through expiry and revocation. For an approval branch, the child
+grant records a digest of the entire decided consent, including the
+presented request, decision time and evidence. Issuing a controller alone
+cannot prove that the child was issued. Losing the controller later cannot
+erase a child that already committed. Admission and cleanup have their
+own receipts.
+
+When upgrading, drain pending grant approvals and their branches on the
+previous version. Older records without a binding remain readable. They
+cannot prove execution or authorize cleanup of an object found by ID
+alone. An unresolved legacy record needs explicit reconciliation by its
+owner. A timeout does not settle it.
+
+The bounded checks below exercise the generated participants together.
+Run each script under `specs/machines/durable_decision/` with TLC on
+`PATH`.
+
+| Check | Scope |
+| --- | --- |
+| `identity_joint.sh` | One create, an actor queue, a competing receipt, cancellation, restart and a withheld read. |
+| `tool_grant_joint.sh` | One grant key, two permits, one crash and one unavailable observation. |
+| `approval_joint.sh` | One attempt, one branch, controller and child issuance, revocation, a crash and an unreadable receipt. |
+
+The models assume atomic store writes and model the order of reads relative
+to outstanding writes. Rust tests exercise these assumptions with the actor
+and stores. The checks cover safety and reachable outcomes within their
+bounds. They do not establish eventual delivery or cover every replacement
+of a live host.
+
+### Host requests and lost replies
+
+The host can read a clock, send a request and report a timeout. The
+machine decides whether those observations allow the next operation.
+
+- **Writer dispatch.** A lease renewal can fail while a batch is outstanding.
+  `HostStoreWriterFence` judges the pinned token and the current window on
+  each dispatch, including a retry or final publication. A matching stored
+  head can still settle a commit after the writer stops. The bounded check
+  in `specs/machines/host_store_writer_fence/stopped_writer_dispatch.sh`
+  separates dispatch, the host write and its acknowledgement.
+- **Dormant Mob.** The store lifecycle distinguishes work demands from
+  operator lookups. An unreadable stop leaves the demand unresolved.
+  A missed idle response leaves the unload outstanding until a new lookup
+  or pass checks the same actor. The bounded check in
+  `specs/machines/mob_store_restore_lifecycle/dormant_demand.sh` exercises
+  the generated store actions with an abstract actor, one demand retry,
+  one observer and one resumption after timeout. It checks that both a
+  returned busy answer and a completed shutdown are reachable after a
+  timeout. It assumes one store and excludes actor replacement.
+
 ## Generated Artifacts
 
 ```mermaid

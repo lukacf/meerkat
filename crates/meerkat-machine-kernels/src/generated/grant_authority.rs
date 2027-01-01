@@ -336,6 +336,17 @@ pub mod effects {
     pub struct CustodyReleased {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct CustodyUncertain {}
+    #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct UseRefusedApproverNotCurrent {
+        pub leaf: GrantRecord,
+    }
+    impl std::fmt::Debug for UseRefusedApproverNotCurrent {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("UseRefusedApproverNotCurrent")
+                .field("leaf", &"<redacted>")
+                .finish()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -347,6 +358,7 @@ pub enum Effect {
     UseConsumed(effects::UseConsumed),
     CustodyReleased(effects::CustodyReleased),
     CustodyUncertain(effects::CustodyUncertain),
+    UseRefusedApproverNotCurrent(effects::UseRefusedApproverNotCurrent),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -357,6 +369,7 @@ pub enum EffectKind {
     UseConsumed,
     CustodyReleased,
     CustodyUncertain,
+    UseRefusedApproverNotCurrent,
 }
 
 #[allow(non_camel_case_types)]

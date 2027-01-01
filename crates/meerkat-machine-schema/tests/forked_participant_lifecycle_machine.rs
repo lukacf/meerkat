@@ -1146,13 +1146,16 @@ fn revoking_an_attached_capability_defers_cleanup_until_the_exact_release() {
 }
 
 #[test]
-fn revoke_replay_converges_in_pending_and_terminal_states() {
+fn revoke_replay_converges_only_after_the_exact_release() {
     let mut authority = attached_capability(2, ATTACHMENT_A);
     apply(&mut authority, revoke(true));
     let pending_state = authority.state().clone();
 
     let pending_replay = apply(&mut authority, revoke(true));
-    assert_eq!(single_effect(&pending_replay), Effect::RevocationConverged);
+    assert_eq!(
+        single_effect(&pending_replay),
+        Effect::RevocationPendingRecorded
+    );
     assert_eq!(authority.state(), &pending_state);
 
     apply(&mut authority, release(ATTACHMENT_A));

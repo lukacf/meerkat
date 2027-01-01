@@ -447,20 +447,8 @@ impl<T: AgentToolDispatcher + ?Sized> ExecutionPolicyGatedDispatcher<T> {
         }
     }
 
-    /// The grant gate's admission of one call: `Ok` for an ungated call or
-    /// a gated call a live grant admits. A call is gated by its name or by
-    /// the MCP server its tool's provenance names, read from the dispatcher
-    /// that serves it, so a gated server's tool that appeared after the last
-    /// boundary is gated too. The seam reads the clock after its own awaits,
-    /// so the caller hands the call on with no await in between.
-    ///
-    /// A tool that is never wider than another
-    /// ([`crate::tool_scope::tool_never_wider_than`]) stands on that tool's
-    /// grant: where the gate gates the bound, the call is first adjudicated
-    /// as a use of the bound, under the bound's name, so a grant of `shell`
-    /// that ended since the model request refuses a `monitor_start` call as
-    /// it refuses `shell`. The call's own gate, when it has one, is
-    /// adjudicated last, so its reading is the one the call is handed on at.
+    /// The build gate resolves the called name, its bound and both MCP
+    /// provenances as one dispatch. This is the final await before handoff.
     async fn admit_grant_gated_call(
         &self,
         call: ToolCallView<'_>,
@@ -469,32 +457,14 @@ impl<T: AgentToolDispatcher + ?Sized> ExecutionPolicyGatedDispatcher<T> {
         let Some(gate) = self.tool_grant_gate.as_ref() else {
             return Ok(());
         };
-        let tools = self.inner.tools();
-        let names = crate::tool_scope::tool_never_wider_than(call.name)
-            .into_iter()
-            .chain(std::iter::once(call.name));
-        for name in names {
-            let provenance = tools
-                .iter()
-                .find(|tool| tool.name == name)
-                .and_then(|tool| tool.provenance.clone());
-            if !gate.is_gated(name, provenance.as_ref()) {
-                continue;
-            }
-            let server = provenance
-                .as_ref()
-                .filter(|provenance| provenance.kind == crate::types::ToolSourceKind::Mcp)
-                .map(|provenance| provenance.source_id.as_str());
-            gate.admit_call(crate::tool_grant::ToolGrantCall {
-                name,
-                server,
-                call_id: call.id,
-                run_id: context.and_then(ToolDispatchContext::run_id),
-            })
-            .await
-            .map_err(|refusal| refusal.into_tool_error(name))?;
-        }
-        Ok(())
+        gate.admit_dispatch(
+            call.name,
+            call.id,
+            context.and_then(ToolDispatchContext::run_id),
+            &self.inner.tools(),
+        )
+        .await
+        .map_err(|error| error.refusal.into_tool_error(&error.name))
     }
 
     async fn evaluate_consequence_policy(
@@ -2930,7 +2900,7 @@ pub(crate) mod tests {
     struct ClockedGrants {
         clock: Arc<std::sync::atomic::AtomicU64>,
         deadline: u64,
-        asked: Mutex<Vec<String>>,
+        asked: Mutex<Vec<Vec<String>>>,
     }
 
     impl ClockedGrants {
@@ -2943,7 +2913,13 @@ pub(crate) mod tests {
         }
 
         fn asked(&self) -> Vec<String> {
-            self.asked.lock().unwrap().clone()
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .cloned()
+                .collect()
         }
     }
 
@@ -2961,20 +2937,27 @@ pub(crate) mod tests {
             })
         }
 
-        async fn admit_call(
+        async fn admit_dispatch(
             &self,
-            call: crate::tool_grant::ToolGrantCall<'_>,
-        ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-            self.asked.lock().unwrap().push(call.name.to_string());
+            dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+        ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+            self.asked.lock().unwrap().push(
+                dispatch
+                    .targets()
+                    .map(|call| call.name.to_owned())
+                    .collect(),
+            );
             // The seam's own await (its row read) comes before its clock read.
             tokio::task::yield_now().await;
             if self.clock.load(Ordering::SeqCst) < self.deadline {
                 Ok(())
             } else {
-                Err(crate::tool_grant::ToolGrantRefusal::Expired {
-                    grant_id: crate::tool_grant::ToolGrantId::mint(),
-                    expires_at_ms: self.deadline,
-                })
+                Err(dispatch
+                    .first()
+                    .refused(crate::tool_grant::ToolGrantRefusal::Expired {
+                        grant_id: crate::tool_grant::ToolGrantId::mint(),
+                        expires_at_ms: self.deadline,
+                    }))
             }
         }
 
@@ -3144,8 +3127,7 @@ pub(crate) mod tests {
             .expect("a monitor runs under a live grant of shell");
         assert_eq!(inner.dispatched(), ["monitor_start"]);
 
-        // Where both names are gated, the call needs both grants: the one of
-        // `shell` it stands on, then its own.
+        // Both gated names must reach the owner in a single request.
         let both_grants = Arc::new(ClockedGrants::new(&clock, 1_000));
         let both = ExecutionPolicyGatedDispatcher::new(
             Arc::clone(&inner),
@@ -3158,7 +3140,73 @@ pub(crate) mod tests {
         dispatch_named(&both, "monitor_start")
             .await
             .expect("both grants are live");
-        assert_eq!(both_grants.asked(), ["shell", "monitor_start"]);
+        assert_eq!(
+            *both_grants.asked.lock().unwrap(),
+            [["shell", "monitor_start"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_monitor_cannot_combine_two_nonoverlapping_grants() {
+        use crate::tool_grant::{
+            GatedToolView, SessionToolGrants, ToolGrantDispatch, ToolGrantDispatchRefusal,
+            ToolGrantRefusal,
+        };
+
+        // Each observation replaces the only live grant. A dispatcher asking
+        // separately would see shell first and monitor_start next, admitting
+        // the call without a point where both requirements were satisfied.
+        #[derive(Default)]
+        struct Alternating(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl SessionToolGrants for Alternating {
+            async fn open_names(
+                &self,
+                _view: &GatedToolView,
+                _run_id: Option<&crate::RunId>,
+            ) -> Result<ToolNameSet, ToolGrantRefusal> {
+                Ok(ToolNameSet::new())
+            }
+
+            async fn admit_dispatch(
+                &self,
+                dispatch: ToolGrantDispatch<'_>,
+            ) -> Result<(), ToolGrantDispatchRefusal> {
+                tokio::task::yield_now().await;
+                let live = ["shell", "monitor_start"][self.0.fetch_add(1, Ordering::SeqCst) % 2];
+                for target in dispatch.targets() {
+                    if target.name != live {
+                        return Err(target.refused(ToolGrantRefusal::Required));
+                    }
+                }
+                Ok(())
+            }
+
+            async fn end_run(&self, _run: &crate::RunId) -> Result<(), ToolGrantRefusal> {
+                Ok(())
+            }
+        }
+
+        let grants = Arc::new(Alternating::default());
+        let inner = Arc::new(SpyDispatcher::new(&["shell", "monitor_start"]));
+        let gated = ExecutionPolicyGatedDispatcher::new(
+            Arc::clone(&inner),
+            ToolExecutionPolicy::unrestricted(),
+        )
+        .with_tool_grant_gate(crate::tool_grant::gate_over_names(
+            grants.clone(),
+            &["shell", "monitor_start"],
+        ));
+        let error = dispatch_named(&gated, "monitor_start").await.unwrap_err();
+        assert_grant_refusal(&error, crate::tool_grant::TOOL_GRANT_REQUIRED_CODE);
+        assert_eq!(grants.0.load(Ordering::SeqCst), 1);
+        let error = dispatch_named_with_context(&gated, "monitor_start")
+            .await
+            .unwrap_err();
+        assert_grant_refusal(&error, crate::tool_grant::TOOL_GRANT_REQUIRED_CODE);
+        assert_eq!(grants.0.load(Ordering::SeqCst), 2);
+        assert!(inner.dispatched().is_empty());
     }
 
     /// Admits a gated call only when it comes from an MCP server the test
@@ -3186,22 +3234,24 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        async fn admit_call(
+        async fn admit_dispatch(
             &self,
-            call: crate::tool_grant::ToolGrantCall<'_>,
-        ) -> Result<(), crate::tool_grant::ToolGrantRefusal> {
-            self.asked
-                .lock()
-                .unwrap()
-                .push((call.name.to_string(), call.server.map(str::to_owned)));
-            if call
-                .server
-                .is_some_and(|server| self.granted.lock().unwrap().iter().any(|g| g == server))
-            {
-                Ok(())
-            } else {
-                Err(crate::tool_grant::ToolGrantRefusal::Required)
+            dispatch: crate::tool_grant::ToolGrantDispatch<'_>,
+        ) -> Result<(), crate::tool_grant::ToolGrantDispatchRefusal> {
+            let granted = self.granted.lock().unwrap();
+            for call in dispatch.targets() {
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push((call.name.to_string(), call.server.map(str::to_owned)));
+                if !call
+                    .server
+                    .is_some_and(|server| granted.iter().any(|g| g == server))
+                {
+                    return Err(call.refused(crate::tool_grant::ToolGrantRefusal::Required));
+                }
             }
+            Ok(())
         }
     }
 

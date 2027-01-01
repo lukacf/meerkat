@@ -242,11 +242,7 @@ impl RestScheduleContext {
             .session_service
             .has_live_session(session_id)
             .await
-            .map_err(|error| {
-                ScheduleDomainError::Internal(format!(
-                    "failed to read whether session {session_id} is live: {error}"
-                ))
-            })?;
+            .map_err(meerkat::surface::schedule_session_read_error)?;
 
         // A scheduled delivery to a dormant mob member's session wakes the
         // member through its owner, as a host delivery does, instead of
@@ -424,15 +420,12 @@ impl RestScheduleContext {
         &self,
         session_id: &SessionId,
     ) -> Result<(), ScheduleDomainError> {
-        match self.runtime.session_service.read(session_id).await {
-            Ok(_) => Ok(()),
-            Err(meerkat_core::service::SessionError::NotFound { .. }) => Err(
-                ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}")),
-            ),
-            Err(error) => Err(ScheduleDomainError::Internal(format!(
-                "failed to read session target {session_id}: {error}"
-            ))),
-        }
+        self.runtime
+            .session_service
+            .read(session_id)
+            .await
+            .map(|_| ())
+            .map_err(meerkat::surface::schedule_session_read_error)
     }
 
     async fn materialize_scheduled_session(
@@ -1002,7 +995,7 @@ async fn update_peer_ingress_context(
         .session_service
         .load_committed_session_tolerating_tail(session_id)
         .await
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
+        .map_err(meerkat::surface::schedule_session_read_error)?
         .ok_or_else(|| {
             ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
         })?;

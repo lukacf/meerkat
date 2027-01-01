@@ -227,6 +227,82 @@ pub enum WorkWaitWakeDeliveryVerdict {
     NeverDeliveredHereTooEarly,
 }
 
+/// The form named by the recorded recipient, before a host may look it up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitWakeForm {
+    #[default]
+    Other,
+    Session,
+    Member,
+    Name,
+}
+
+/// The reader judgment, including a failed or missing observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitWakeAccess {
+    #[default]
+    Unavailable,
+    Given,
+    Withheld,
+}
+
+/// What the host knows about the recipient at this step of delivery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitWakeStanding {
+    #[default]
+    Unanswered,
+    Lookup,
+    Ready,
+    Absent,
+    Refused,
+    Gone,
+}
+
+/// The next allowed operation. Reporting an observation never pays a wake itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitWakeAction {
+    #[default]
+    Retain,
+    Retry,
+    Blocked,
+    Lookup,
+    NameCutoff,
+    Denied,
+    Deliver,
+    Reduced,
+    ReportAbsent,
+    ReportRefused,
+    ReportGone,
+}
+
+/// What a wake host observed, before deciding whether to report it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitWakeEvidence {
+    #[default]
+    NotDeliveredByThisHost,
+    NoMemberWokenHere,
+    HolderNotGivenItem,
+    AwaitsCarrier,
+    CarrierPaused,
+    ScheduleMandateRefused,
+    RecipientNotFound,
+    RecipientMobUnknown,
+    RecipientMobUnanswered,
+    RecipientRefused,
+    NeverDeliveredHere,
+    NotWakeableNow,
+    DeliveryNotRecorded,
+}
+
+/// Which ageing report the wait may receive from this observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkWaitWakeReport {
+    #[default]
+    Leave,
+    TellNeverDeliveredHere,
+    TellOwnerNotFound,
+}
+
 /// How long after its wait's deadline an owed wake whose owner no host can
 /// find stays owed: seven days, in milliseconds. The guards of the machine
 /// spell it as the literal 604800000; a test pins the two equal.
@@ -352,6 +428,19 @@ machine! {
             // The item of a wait for evidence, or of a wait judged over
             // entries, closed, in the commit that applies this input.
             ObserveItemClosed { at_utc_ms: u64 },
+            // Pure host projections. A cached observation can schedule
+            // another look but cannot supply evidence of permanent loss.
+            ClassifyWakeObservation { evidence: Enum<WorkWaitWakeEvidence>, fresh: bool },
+            ClassifyWakeAge { deadline_ms: u64, observed_at_utc_ms: u64 },
+            DecideWake {
+                recipient: Enum<WorkWaitWakeRecipient>,
+                form: Enum<WorkWaitWakeForm>,
+                standing: Enum<WorkWaitWakeStanding>,
+                access: Enum<WorkWaitWakeAccess>,
+                fresh: bool, mandate: bool, aged: bool,
+            },
+            // This one reads the recovered wait itself.
+            PermitWaitTimerRetirement,
         }
 
         effect WorkWaitLifecycleEffect {
@@ -362,6 +451,13 @@ machine! {
             OwnerWakeOwed { reason: Enum<WorkWaitWakeCause> },
             WakeDeliveryObserved { verdict: Enum<WorkWaitWakeDeliveryVerdict> },
             WaitEvidenceObserved { verdict: Enum<WorkWaitEvidenceVerdict> },
+            WakeObservationClassified {
+                report: Enum<WorkWaitWakeReport>,
+                retry: bool,
+                carrier_at_age: bool,
+            },
+            WakeAgeClassified { reached: bool },
+            WakeDecided { action: Enum<WorkWaitWakeAction> },
         }
 
         // A wait that goes on has not ended and owes nobody a wake.
@@ -488,6 +584,298 @@ machine! {
         disposition WaitConditionObserved => local seam SurfaceResultAlignment,
         disposition WakeDeliveryObserved => local seam SurfaceResultAlignment,
         disposition WaitEvidenceObserved => local seam SurfaceResultAlignment,
+
+        disposition WakeObservationClassified => local seam SurfaceResultAlignment,
+        disposition WakeAgeClassified => local seam SurfaceResultAlignment,
+        disposition WakeDecided => local seam SurfaceResultAlignment,
+
+        // The timer protects the deadline while waiting, and the mandate
+        // for every unpaid wake after that. A read or recovery failure
+        // cannot produce this permission.
+        transition PermitWaitTimerRetirement {
+            per_phase [Satisfied, TimedOut, ItemClosed]
+            on input PermitWaitTimerRetirement
+            guard "waiter_settled" {
+                self.waiter_wake_delivered || self.waiter_wake_undeliverable
+                || self.waiter_wake_owner_not_found
+            }
+            guard "owner_settled" {
+                self.owner_wake == None || self.owner_wake_delivered
+                || self.owner_wake_undeliverable || self.owner_wake_owner_not_found
+            }
+            update {}
+            to Satisfied
+        }
+
+        // Classifications use a transient authority, never the durable
+        // row. Only the existing RecordWake* transitions settle a wake.
+        transition WakeObservationOwnerMissing {
+            on input ClassifyWakeObservation { evidence, fresh }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                fresh && (evidence == WorkWaitWakeEvidence::RecipientNotFound
+                || evidence == WorkWaitWakeEvidence::RecipientMobUnknown)
+            }
+            update {}
+            to Waiting
+            emit WakeObservationClassified {
+                report: WorkWaitWakeReport::TellOwnerNotFound, retry: false, carrier_at_age: true
+            }
+        }
+
+        transition WakeObservationHolderRefused {
+            on input ClassifyWakeObservation { evidence, fresh }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                fresh && (evidence == WorkWaitWakeEvidence::NoMemberWokenHere
+                || evidence == WorkWaitWakeEvidence::HolderNotGivenItem)
+            }
+            update {}
+            to Waiting
+            emit WakeObservationClassified {
+                report: WorkWaitWakeReport::TellNeverDeliveredHere, retry: false, carrier_at_age: true
+            }
+        }
+
+        transition WakeObservationCachedForAge {
+            on input ClassifyWakeObservation { evidence, fresh }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                !fresh && (evidence == WorkWaitWakeEvidence::RecipientNotFound
+                || evidence == WorkWaitWakeEvidence::RecipientMobUnknown
+                || evidence == WorkWaitWakeEvidence::NoMemberWokenHere
+                || evidence == WorkWaitWakeEvidence::HolderNotGivenItem)
+            }
+            update {}
+            to Waiting
+            emit WakeObservationClassified {
+                report: WorkWaitWakeReport::Leave, retry: false, carrier_at_age: true
+            }
+        }
+
+        transition WakeObservationSessionRefused {
+            on input ClassifyWakeObservation { evidence, fresh }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                fresh && evidence == WorkWaitWakeEvidence::NeverDeliveredHere
+            }
+            update {}
+            to Waiting
+            emit WakeObservationClassified {
+                report: WorkWaitWakeReport::TellNeverDeliveredHere, retry: false, carrier_at_age: false
+            }
+        }
+
+        transition WakeObservationRetry {
+            on input ClassifyWakeObservation { evidence, fresh }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                evidence == WorkWaitWakeEvidence::NotWakeableNow
+                || evidence == WorkWaitWakeEvidence::DeliveryNotRecorded
+            }
+            update {}
+            to Waiting
+            emit WakeObservationClassified {
+                report: WorkWaitWakeReport::Leave, retry: true, carrier_at_age: false
+            }
+        }
+
+        transition WakeObservationKeep {
+            on input ClassifyWakeObservation { evidence, fresh }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                (!fresh && evidence == WorkWaitWakeEvidence::NeverDeliveredHere)
+                || evidence == WorkWaitWakeEvidence::NotDeliveredByThisHost
+                || evidence == WorkWaitWakeEvidence::AwaitsCarrier
+                || evidence == WorkWaitWakeEvidence::CarrierPaused
+                || evidence == WorkWaitWakeEvidence::ScheduleMandateRefused
+                || evidence == WorkWaitWakeEvidence::RecipientMobUnanswered
+                || evidence == WorkWaitWakeEvidence::RecipientRefused
+            }
+            update {}
+            to Waiting
+            emit WakeObservationClassified {
+                report: WorkWaitWakeReport::Leave, retry: false, carrier_at_age: false
+            }
+        }
+
+        transition WakeAgeReached {
+            on input ClassifyWakeAge { deadline_ms, observed_at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard { deadline_ms + 604800000 <= observed_at_utc_ms }
+            update {}
+            to Waiting
+            emit WakeAgeClassified { reached: true }
+        }
+
+        transition WakeAgeBefore {
+            on input ClassifyWakeAge { deadline_ms, observed_at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard { deadline_ms + 604800000 > observed_at_utc_ms }
+            update {}
+            to Waiting
+            emit WakeAgeClassified { reached: false }
+        }
+
+        // One decision for the observed recipient. A waiter may receive
+        // a reduced wake. An unavailable holder judgment precedes even
+        // the name cutoff and never becomes a permanent refusal. Lookup
+        // does not confer access on a member resolved from another key.
+        transition DecideWakeBlocked {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                !mandate
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Blocked }
+        }
+
+        transition DecideWakeRetain {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && (!fresh || form == WorkWaitWakeForm::Other)
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Retain }
+        }
+
+        transition DecideWakeRetry {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && recipient == WorkWaitWakeRecipient::Owner && access == WorkWaitWakeAccess::Unavailable
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Retry }
+        }
+
+        transition DecideWakeUnanswered {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Unanswered
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Retain }
+        }
+
+        transition DecideWakeLookup {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Lookup
+                && (form != WorkWaitWakeForm::Name || !aged)
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Lookup }
+        }
+
+        transition DecideWakeNameCutoff {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Lookup
+                && form == WorkWaitWakeForm::Name && aged
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::NameCutoff }
+        }
+
+        transition DecideWakeDenied {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Ready
+                && recipient == WorkWaitWakeRecipient::Owner && access == WorkWaitWakeAccess::Withheld
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Denied }
+        }
+
+        transition DecideWakeDeliver {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Ready
+                && access == WorkWaitWakeAccess::Given
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Deliver }
+        }
+
+        transition DecideWakeReduced {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Ready
+                && recipient == WorkWaitWakeRecipient::Waiter && access != WorkWaitWakeAccess::Given
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::Reduced }
+        }
+
+        transition DecideWakeReportAbsent {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Absent
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::ReportAbsent }
+        }
+
+        transition DecideWakeReportRefused {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Refused
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::ReportRefused }
+        }
+
+        transition DecideWakeReportGone {
+            on input DecideWake { recipient, form, standing, access, fresh, mandate, aged }
+            guard { self.lifecycle_phase == Phase::Waiting }
+            guard {
+                mandate && fresh && form != WorkWaitWakeForm::Other
+                && (recipient == WorkWaitWakeRecipient::Waiter || access != WorkWaitWakeAccess::Unavailable)
+                && standing == WorkWaitWakeStanding::Gone
+            }
+            update {}
+            to Waiting
+            emit WakeDecided { action: WorkWaitWakeAction::ReportGone }
+        }
 
         // --- Open ---
 

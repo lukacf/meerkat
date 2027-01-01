@@ -214,15 +214,17 @@ use meerkat_schedule::{
     OverlapPolicy, Schedule, ScheduleDeliveryIdentity, ScheduleDomainError, ScheduleId,
     SchedulePhase, ScheduleService, ScheduleStoreError, ScheduledSessionAction,
     SessionTargetBinding, TargetBinding, TargetProbeOutcome, TriggerSpec, UpdateScheduleRequest,
+    WorkWaitScheduleParams,
 };
 use meerkat_workgraph::{
     GoalAttentionTarget, WORK_WAIT_OWNER_NOT_FOUND_AGE, WorkGraphStore, WorkNamespace,
-    WorkOwnerKey, WorkOwnerKind, WorkWaitCondition, WorkWaitHost, WorkWaitId, WorkWaitOn,
-    WorkWaitOwedWake, WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest,
-    WorkWaitTimerSlot, WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakeReason,
-    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeTargetKind,
+    WorkOwnerKey, WorkOwnerKind, WorkWaitCondition, WorkWaitHost, WorkWaitId, WorkWaitMachine,
+    WorkWaitOn, WorkWaitOwedWake, WorkWaitTimer, WorkWaitTimerArmed, WorkWaitTimerError,
+    WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitWakeAction as WakeAction,
+    WorkWaitWakeDelivery, WorkWaitWakeDeliveryOutcome, WorkWaitWakeEvidence, WorkWaitWakeReason,
+    WorkWaitWakeRecipient, WorkWaitWakeRecipientKind, WorkWaitWakeReport as OwedWakeRoute,
+    WorkWaitWakeStanding as Standing, WorkWaitWakeTargetKind,
 };
-use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -230,10 +232,9 @@ use super::{
     MobIdentityHolding, MobMemberNamed, MobMemberScheduleIdentity, ScheduleMandateGate,
     ScheduledPromptDispatch, ScheduledSessionAgentBinding, SurfaceScheduleMobHost,
     SurfaceScheduleSessionHost, WakeParty, WakePromptDelivery, WakeSessionStanding,
-    async_completion_dispatch, holder_is_not_given_the_item, holder_is_withheld_the_details,
-    mob_member_schedule_identity, optional_schedule_host_sleep, parse_mob_member_schedule_identity,
-    tells_nothing_of_the_item, wait_for_worker_shutdown, work_wait_wake_turn_context,
-    work_wait_wake_turn_context_for,
+    async_completion_dispatch, holder_is_not_given_the_item, mob_member_schedule_identity,
+    optional_schedule_host_sleep, parse_mob_member_schedule_identity, tells_nothing_of_the_item,
+    wait_for_worker_shutdown, work_wait_wake_turn_context, work_wait_wake_turn_context_for,
 };
 
 /// The host runnable every wait deadline is armed on. The schedule target
@@ -294,16 +295,6 @@ fn delivered_recipient_kinds() -> Vec<WorkWaitWakeTargetKind> {
     ]
 }
 
-/// What the payload of a timer or of a carrier names: the wait its deadline
-/// was armed for, or the wait whose wakes it carries. It grants nothing and
-/// is never needed to find a due wait or an owed wake.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct WorkWaitScheduleParams {
-    realm_id: String,
-    namespace: String,
-    wait_id: String,
-}
-
 /// The wait a carrier carries the wakes of.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CarriedWait {
@@ -332,8 +323,7 @@ impl CarriedWait {
     /// The wait a carrier's payload names; `None` for a payload that names
     /// no wait this host could hold.
     fn named_by(binding: &HostRunnableTargetBinding) -> Option<Self> {
-        let params = binding.params.as_ref()?;
-        let named: WorkWaitScheduleParams = serde_json::from_str(params.get()).ok()?;
+        let named = WorkWaitScheduleParams::from_binding(binding)?;
         Some(Self {
             realm_id: named.realm_id,
             namespace: WorkNamespace::new(named.namespace).ok()?,
@@ -341,27 +331,22 @@ impl CarriedWait {
         })
     }
 
-    /// Whether `schedule` is a carrier of this wait: a schedule on the
-    /// carrier's runnable whose payload names it.
-    fn is_carried_by(&self, schedule: &Schedule) -> bool {
+    /// A carrier is identifiable only with both its reserved runnable
+    /// and a readable, valid WorkGraph address.
+    fn carrier_target(schedule: &Schedule) -> Option<Self> {
         match &schedule.target {
-            TargetBinding::HostRunnable(binding) => {
-                binding.runnable.as_str() == WORKGRAPH_WAIT_CARRIER_RUNNABLE
-                    && Self::named_by(binding).as_ref() == Some(self)
+            TargetBinding::HostRunnable(binding)
+                if binding.runnable.as_str() == WORKGRAPH_WAIT_CARRIER_RUNNABLE =>
+            {
+                Self::named_by(binding)
             }
-            _ => false,
+            _ => None,
         }
     }
-}
 
-/// Whether `schedule` is on the carrier's runnable: a carrier, of whichever
-/// wait its payload names.
-fn is_on_the_carrier_runnable(schedule: &Schedule) -> bool {
-    matches!(
-        &schedule.target,
-        TargetBinding::HostRunnable(binding)
-            if binding.runnable.as_str() == WORKGRAPH_WAIT_CARRIER_RUNNABLE
-    )
+    fn is_carried_by(&self, schedule: &Schedule) -> bool {
+        Self::carrier_target(schedule).as_ref() == Some(self)
+    }
 }
 
 /// The wait whose timer `occurrence` is a run of: `None` for an occurrence
@@ -709,7 +694,8 @@ pub(crate) enum WorkWaitWakeOwedReason {
     NeverDeliveredHere,
     /// The recipient exists and cannot be woken right now: a session or a
     /// member that takes no delivery now, or a holder named by its name or
-    /// by a member owner key whose mob's membership cannot be read now.
+    /// by a member owner key whose mob's membership cannot be read now,
+    /// or a holder whose access to the item could not be decided.
     NotWakeableNow,
     /// The wake was delivered and the delivery could not be recorded; the
     /// next pass delivers under the same key and records then.
@@ -722,81 +708,47 @@ pub(crate) enum WorkWaitWakeOwedReason {
 const HOLDER_NOT_GIVEN_ITEM_DETAIL: &str =
     "the holder of the wait's item is not given the item and is told nothing of it";
 
-/// What a pass does with a wake it leaves owed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OwedWakeRoute {
-    /// The wait is told that this host never delivers the wake: the wake
-    /// ends as undeliverable once the wait's deadline plus the fixed age
-    /// has passed.
-    TellNeverDeliveredHere,
-    /// The wait is told that no host finds the wake's owner: the wake ends,
-    /// with that reason, once the wait's deadline plus the fixed age has
-    /// passed.
-    TellOwnerNotFound,
-    /// The wait is told nothing: the wake stays owed.
-    Leave,
-}
-
 impl WorkWaitWakeOwedReason {
-    pub(crate) fn is_transient(self) -> bool {
-        matches!(self, Self::NotWakeableNow | Self::DeliveryNotRecorded)
-    }
-
-    /// Whether the wake is owed only because its owner cannot be found at
-    /// all: a member whose mob every mob host asked states it does not
-    /// hold, or a session this host has no record of. Such a wake ends once
-    /// its wait's deadline plus the fixed age has passed, with a reason of
-    /// its own. A wake this host wakes no member for, and one it never
-    /// delivers to its session, end at the same age as undeliverable, each
-    /// by its own report ([`Self::route`]). No other reason ends a wake: an
-    /// owner a host holds and cannot wake now, an owner that refused, a
-    /// member no host answered for and an owner of a kind this host
-    /// delivers no wake to all stay owed.
-    pub(crate) fn owner_is_not_found(self) -> bool {
-        matches!(self, Self::RecipientNotFound | Self::RecipientMobUnknown)
-    }
-
-    /// Whether a member's wake that a fired occurrence left owed for this
-    /// reason ends once its wait's deadline plus the fixed age has passed:
-    /// its owner is not found at all, or the mob host answered that the
-    /// holder's name, or the id of its member owner key, names no member,
-    /// or the member the holder's name names is not given the item.
-    /// A pass outside an occurrence arms the wait's carrier for that time,
-    /// and for nothing sooner.
-    fn ends_at_the_age(self) -> bool {
-        self.owner_is_not_found()
-            || matches!(self, Self::NoMemberWokenHere | Self::HolderNotGivenItem)
-    }
-
-    /// What a pass does with a wake it leaves owed for this reason.
-    /// `answered_now` says whether a host answered for the recipient in
-    /// this pass: a wake left as an earlier occurrence found it is told to
-    /// nobody. Every reason is classed here, so a new one cannot age a wake
-    /// without a decision.
-    fn route(self, answered_now: bool) -> OwedWakeRoute {
+    // One-to-one observation mapping. Only the wait machine groups the
+    // observations into age reports, redrives and carrier obligations.
+    fn evidence(self) -> WorkWaitWakeEvidence {
         match self {
-            // The session host's statement, or the answer of the delivery
-            // this pass asked.
-            Self::NeverDeliveredHere => OwedWakeRoute::TellNeverDeliveredHere,
-            Self::NoMemberWokenHere | Self::HolderNotGivenItem if answered_now => {
-                OwedWakeRoute::TellNeverDeliveredHere
-            }
-            Self::RecipientNotFound | Self::RecipientMobUnknown if answered_now => {
-                OwedWakeRoute::TellOwnerNotFound
-            }
-            Self::NotDeliveredByThisHost
-            | Self::NoMemberWokenHere
-            | Self::HolderNotGivenItem
-            | Self::RecipientNotFound
-            | Self::RecipientMobUnknown
-            | Self::AwaitsCarrier
-            | Self::CarrierPaused
-            | Self::ScheduleMandateRefused
-            | Self::RecipientMobUnanswered
-            | Self::RecipientRefused
-            | Self::NotWakeableNow
-            | Self::DeliveryNotRecorded => OwedWakeRoute::Leave,
+            Self::NotDeliveredByThisHost => WorkWaitWakeEvidence::NotDeliveredByThisHost,
+            Self::NoMemberWokenHere => WorkWaitWakeEvidence::NoMemberWokenHere,
+            Self::HolderNotGivenItem => WorkWaitWakeEvidence::HolderNotGivenItem,
+            Self::AwaitsCarrier => WorkWaitWakeEvidence::AwaitsCarrier,
+            Self::CarrierPaused => WorkWaitWakeEvidence::CarrierPaused,
+            Self::ScheduleMandateRefused => WorkWaitWakeEvidence::ScheduleMandateRefused,
+            Self::RecipientNotFound => WorkWaitWakeEvidence::RecipientNotFound,
+            Self::RecipientMobUnknown => WorkWaitWakeEvidence::RecipientMobUnknown,
+            Self::RecipientMobUnanswered => WorkWaitWakeEvidence::RecipientMobUnanswered,
+            Self::RecipientRefused => WorkWaitWakeEvidence::RecipientRefused,
+            Self::NeverDeliveredHere => WorkWaitWakeEvidence::NeverDeliveredHere,
+            Self::NotWakeableNow => WorkWaitWakeEvidence::NotWakeableNow,
+            Self::DeliveryNotRecorded => WorkWaitWakeEvidence::DeliveryNotRecorded,
         }
+    }
+
+    pub(crate) fn is_transient(self) -> bool {
+        WorkWaitMachine::wake_plan(self.evidence(), true).retry
+    }
+
+    fn ends_at_the_age(self) -> bool {
+        WorkWaitMachine::wake_plan(self.evidence(), false).carrier_at_age
+    }
+
+    // An earlier host's appearance of loss is still an observation,
+    // but the wait machine requires freshness to act on that standing.
+    fn standing(self) -> Standing {
+        match self.route(true) {
+            OwedWakeRoute::TellNeverDeliveredHere => Standing::Refused,
+            OwedWakeRoute::TellOwnerNotFound => Standing::Absent,
+            OwedWakeRoute::Leave => Standing::Unanswered,
+        }
+    }
+
+    fn route(self, answered_now: bool) -> OwedWakeRoute {
+        WorkWaitMachine::wake_plan(self.evidence(), answered_now).report
     }
 }
 
@@ -815,13 +767,6 @@ fn owner_not_found_end(owed: &WorkWaitOwedWake) -> Option<DateTime<Utc>> {
     chrono::Duration::from_std(WORK_WAIT_OWNER_NOT_FOUND_AGE)
         .ok()
         .and_then(|age| deadline.checked_add_signed(age))
-}
-
-/// Whether `observed_at` is at or after the time a wake whose owner is not
-/// found may end at: its wait's deadline plus the fixed age. The wait's
-/// machine decides the end; this only says whether a host is asked again.
-fn past_the_owner_not_found_age(owed: &WorkWaitOwedWake, observed_at: DateTime<Utc>) -> bool {
-    owner_not_found_end(owed).is_some_and(|ends_at| observed_at >= ends_at)
 }
 
 /// What a pass says of a wait whose stored row the store cannot read,
@@ -1898,9 +1843,12 @@ impl WorkGraphWaitHost {
             if schedule.phase == SchedulePhase::Deleted {
                 continue;
             }
-            if found.is_none() && wait.is_carried_by(schedule) {
+            let Some(target) = CarriedWait::carrier_target(schedule) else {
+                continue;
+            };
+            if found.is_none() && &target == wait {
                 found = Some(schedule.clone());
-            } else if is_on_the_carrier_runnable(schedule) {
+            } else {
                 self.leave_carrier(schedule.schedule_id.clone());
             }
         }
@@ -1961,22 +1909,6 @@ impl WorkGraphWaitHost {
                     occurrence.phase,
                     OccurrencePhase::Pending | OccurrencePhase::Claimed
                 ) && occurrence.due_at_utc <= soon
-            }))
-    }
-
-    /// Whether an occurrence of the carrier has started and has not ended.
-    /// A carrier is neither deleted nor armed for the age meanwhile: either
-    /// would end that occurrence as superseded.
-    async fn has_an_occurrence_running(&self, schedule_id: &ScheduleId) -> Result<bool, String> {
-        Ok(self
-            .occurrences_not_ended(schedule_id)
-            .await?
-            .iter()
-            .any(|occurrence| {
-                !matches!(
-                    occurrence.phase,
-                    OccurrencePhase::Pending | OccurrencePhase::Claimed
-                )
             }))
     }
 
@@ -2249,101 +2181,79 @@ impl WorkGraphWaitHost {
                 return TimerLeft::Judged;
             }
         };
-        let named = match &schedule.target {
+        // An unparseable target supplies no proof of absence.
+        let Some(wait) = (match &schedule.target {
             TargetBinding::HostRunnable(binding)
                 if binding.runnable.as_str() == WORKGRAPH_WAIT_RUNNABLE =>
             {
                 CarriedWait::named_by(binding)
             }
-            // Not a timer: not this host's to judge.
-            _ => return TimerLeft::Judged,
+            _ => None,
+        }) else {
+            return TimerLeft::Judged;
         };
-        let stored = match &named {
-            None => None,
-            Some(wait) => match self
-                .waits
-                .wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
-                .await
-            {
-                Ok(stored) => stored,
-                // The timer stays: its own run, or a later list, leaves it.
-                Err(error) => {
-                    tracing::warn!(
-                        schedule_id = %timer,
-                        wait_id = %wait.wait_id,
-                        %error,
-                        "the wait a workgraph wait timer names could not be read; the timer stays"
-                    );
-                    return TimerLeft::Judged;
-                }
-            },
-        };
-        match stored {
-            // The wait still waits, or owes a wake: it needs its timer.
-            Some(stored)
-                if stored.ended_at().is_none() || !stored.undelivered_wakes().is_empty() =>
-            {
+        let evidence = match self
+            .waits
+            .wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+        {
+            Ok(Some(stored)) if WorkWaitMachine::permits_timer_retirement(&stored) => {
+                meerkat_schedule::WaitTimerEvidence::Settled
+            }
+            Ok(Some(_)) => return TimerLeft::Judged,
+            // A successful read of a named, absent row still needs evidence
+            // of an ended occurrence under this revision.
+            Ok(None) => meerkat_schedule::WaitTimerEvidence::NoStoredWait,
+            Err(error) => {
+                tracing::warn!(
+                    schedule_id = %timer,
+                    wait_id = %wait.wait_id,
+                    %error,
+                    "the wait a workgraph wait timer names could not be read; the timer stays"
+                );
                 return TimerLeft::Judged;
             }
-            Some(_) => {}
-            // No wait under its name: it goes once its one-off has run.
-            None => match self.occurrences_not_ended(schedule_id).await {
-                Ok(left) if left.is_empty() => {}
-                // Its one-off runs: the pass after the run judges it.
-                Ok(left)
-                    if left.iter().any(|occurrence| {
-                        !matches!(
-                            occurrence.phase,
-                            OccurrencePhase::Pending | OccurrencePhase::Claimed
+        };
+        let not_ended = |detail: String, pass: &mut WorkWaitDeliveryPass| {
+            pass.timers_kept.insert(wait.clone());
+            pass.failures.push(WorkWaitPassFailure::TimerNotEnded {
+                wait_id: wait.wait_id.to_string(),
+                detail,
+            });
+        };
+        // An orphan can still be awaiting its opening commit. Avoid a
+        // busy retry until its occurrence runs. The store repeats the
+        // machine check under its write lock for every retirement.
+        if evidence == meerkat_schedule::WaitTimerEvidence::NoStoredWait {
+            match self.schedule_service.list_occurrences(schedule_id).await {
+                Ok(rows) if evidence.check_retirement(&schedule, &rows).is_err() => {
+                    if rows.iter().any(|row| {
+                        matches!(
+                            row.phase,
+                            OccurrencePhase::Dispatching | OccurrencePhase::AwaitingCompletion
                         )
-                    }) =>
-                {
-                    return TimerLeft::Running;
-                }
-                // Its one-off has not run yet: the wait's row may still be
-                // written.
-                Ok(_) => return TimerLeft::Judged,
-                Err(detail) => {
-                    tracing::warn!(
-                        schedule_id = %timer,
-                        %detail,
-                        "a workgraph wait timer that names no stored wait stays"
-                    );
+                    }) {
+                        return TimerLeft::Running;
+                    }
                     return TimerLeft::Judged;
                 }
-            },
-        }
-        // To be deleted. Never while an occurrence of it runs: that
-        // occurrence would end superseded and not completed.
-        let not_ended = |detail: String, pass: &mut WorkWaitDeliveryPass| match &named {
-            Some(wait) => {
-                pass.timers_kept.insert(wait.clone());
-                pass.failures.push(WorkWaitPassFailure::TimerNotEnded {
-                    wait_id: wait.wait_id.to_string(),
-                    detail,
-                });
-            }
-            None => tracing::warn!(
-                schedule_id = %timer,
-                %detail,
-                "a timer that names no workgraph wait could not be deleted"
-            ),
-        };
-        match self.has_an_occurrence_running(schedule_id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                if let Some(wait) = &named {
-                    pass.timers_kept.insert(wait.clone());
+                Ok(_) => {}
+                Err(error) => {
+                    not_ended(error.to_string(), pass);
+                    return TimerLeft::NotEnded;
                 }
-                return TimerLeft::Running;
-            }
-            Err(detail) => {
-                not_ended(detail, pass);
-                return TimerLeft::NotEnded;
             }
         }
-        match self.delete_schedule(schedule_id).await {
-            Ok(()) => {
+        match self
+            .schedule_service
+            .retire_wait_timer(schedule, evidence)
+            .await
+        {
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(_))) => {
+                pass.timers_kept.insert(wait.clone());
+                TimerLeft::Running
+            }
+            Ok(_) => {
                 tracing::debug!(
                     schedule_id = %timer,
                     "deleted the timer of a workgraph wait that owes no wake any more"
@@ -2352,8 +2262,8 @@ impl WorkGraphWaitHost {
                 pass.timers_ended.push(timer.clone());
                 TimerLeft::Judged
             }
-            Err(detail) => {
-                not_ended(detail, pass);
+            Err(error) => {
+                not_ended(error.to_string(), pass);
                 TimerLeft::NotEnded
             }
         }
@@ -2391,11 +2301,11 @@ impl WorkGraphWaitHost {
         }
     }
 
-    /// Judge one carrier a pass was left: a carrier whose wait owes no wake
-    /// any more, or names no wait the store holds, is deleted, unless an
-    /// occurrence of it is running. One whose wait still owes a wake stays,
-    /// and the wait's record names it; a carrier beside the one the record
-    /// names is a second carrier of one wait and is deleted.
+    /// A stored wait can release carriers only when its machine confirms
+    /// settlement. A different recorded id might name a deleted schedule
+    /// after the write recording its replacement failed. Keep even a second
+    /// carrier until settlement. The schedule owner checks for running
+    /// occurrences before deleting a released carrier or a named orphan.
     async fn end_carrier_left(
         &self,
         schedule_id: &ScheduleId,
@@ -2419,126 +2329,76 @@ impl WorkGraphWaitHost {
                 return CarrierLeft::Judged;
             }
         };
-        let named = match &schedule.target {
-            TargetBinding::HostRunnable(binding)
-                if binding.runnable.as_str() == WORKGRAPH_WAIT_CARRIER_RUNNABLE =>
-            {
-                CarriedWait::named_by(binding)
-            }
-            // Not a carrier: not this host's to judge.
-            _ => return CarrierLeft::Judged,
+        // A firing or earlier scan can queue the id even if the target
+        // is now unreadable. Failed decoding is no proof of redundancy.
+        let Some(wait) = CarriedWait::carrier_target(&schedule) else {
+            return CarrierLeft::Judged;
         };
-        let recorded_here = match &named {
-            // It names no wait: it carries nothing.
-            None => false,
-            Some(wait) => match self
-                .waits
-                .wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
-                .await
-            {
-                Ok(Some(stored)) if !stored.undelivered_wakes().is_empty() => {
-                    match stored.wake_carrier_schedule_id.as_deref() {
-                        Some(recorded) if recorded == carrier => return CarrierLeft::Judged,
-                        Some(_) => false,
-                        None => {
-                            if let Err(detail) = self.record_carrier(wait, &carrier).await {
-                                tracing::warn!(
-                                    schedule_id = %carrier,
-                                    %detail,
-                                    "a workgraph wait carrier stays unrecorded"
-                                );
-                            }
-                            return CarrierLeft::Judged;
-                        }
-                    }
-                }
-                Ok(stored) => stored.is_some_and(|stored| {
-                    stored.wake_carrier_schedule_id.as_deref() == Some(carrier.as_str())
-                }),
-                // The carrier stays: its next run, or a later lookup,
-                // decides.
-                Err(error) => {
+        let recorded_here = match self
+            .waits
+            .wait(&wait.realm_id, &wait.namespace, &wait.wait_id)
+            .await
+        {
+            Ok(Some(stored)) if WorkWaitMachine::permits_timer_retirement(&stored) => {
+                stored.wake_carrier_schedule_id.as_deref() == Some(carrier.as_str())
+            }
+            Ok(Some(stored)) => {
+                if stored.wake_carrier_schedule_id.is_none()
+                    && !stored.undelivered_wakes().is_empty()
+                    && let Err(detail) = self.record_carrier(&wait, &carrier).await
+                {
                     tracing::warn!(
                         schedule_id = %carrier,
-                        wait_id = %wait.wait_id,
-                        %error,
-                        "the wait a workgraph wait carrier names could not be read; the carrier stays"
+                        %detail,
+                        "a workgraph wait carrier stays unrecorded"
                     );
-                    return CarrierLeft::Judged;
                 }
-            },
+                return CarrierLeft::Judged;
+            }
+            Ok(None) => false,
+            // The carrier stays: its next run, or a later lookup,
+            // decides.
+            Err(error) => {
+                tracing::warn!(
+                    schedule_id = %carrier,
+                    wait_id = %wait.wait_id,
+                    %error,
+                    "the wait a workgraph wait carrier names could not be read; the carrier stays"
+                );
+                return CarrierLeft::Judged;
+            }
         };
         // To be deleted. Never before a timer of its wait that stays through
         // this pass: a wait's timer goes before its carrier, so a stop
         // between the two leaves the carrier.
-        if named
-            .as_ref()
-            .is_some_and(|wait| pass.timers_kept.contains(wait))
-        {
+        if pass.timers_kept.contains(&wait) {
             return CarrierLeft::AfterItsTimer;
         }
-        // Never while an occurrence of it runs: that
-        // occurrence would end superseded and not completed.
-        match self.has_an_occurrence_running(schedule_id).await {
-            Ok(false) => {}
-            Ok(true) => return CarrierLeft::Running,
-            Err(detail) => {
-                match &named {
-                    Some(wait) => pass.failures.push(WorkWaitPassFailure::CarrierNotEnded {
-                        wait_id: wait.wait_id.to_string(),
-                        detail,
-                    }),
-                    None => tracing::warn!(
-                        schedule_id = %carrier,
-                        %detail,
-                        "a carrier that names no workgraph wait could not be deleted"
-                    ),
-                }
+        // Check the original binding and live occurrences inside the
+        // same write transaction as deletion. A lost precondition must
+        // leave the current carrier and its recorded identity intact.
+        match self
+            .schedule_service
+            .retire_wait_timer(
+                schedule,
+                meerkat_schedule::WaitTimerEvidence::ReleasedCarrier,
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(_))) => {
+                return CarrierLeft::Running;
+            }
+            Err(error) => {
+                pass.failures.push(WorkWaitPassFailure::CarrierNotEnded {
+                    wait_id: wait.wait_id.to_string(),
+                    detail: error.to_string(),
+                });
                 return CarrierLeft::Judged;
             }
         }
-        match &named {
-            Some(wait) => self.end_carrier(wait, &carrier, recorded_here, pass).await,
-            None => match self.delete_schedule(schedule_id).await {
-                Ok(()) => pass.carriers_ended.push(carrier),
-                Err(detail) => tracing::warn!(
-                    schedule_id = %carrier,
-                    %detail,
-                    "a carrier that names no workgraph wait could not be deleted"
-                ),
-            },
-        }
-        CarrierLeft::Judged
-    }
-
-    /// Delete the carrier `carrier` of `wait` and, when the wait's record
-    /// names it (`recorded`), remove its id from the record.
-    async fn end_carrier(
-        &self,
-        wait: &CarriedWait,
-        carrier: &str,
-        recorded: bool,
-        pass: &mut WorkWaitDeliveryPass,
-    ) {
-        let deleted = match ScheduleId::parse(carrier) {
-            Ok(schedule_id) => self.delete_schedule(&schedule_id).await,
-            // Not an id of this schedule service: there is nothing to delete.
-            Err(_) => Ok(()),
-        };
-        if let Err(detail) = deleted {
-            pass.failures.push(WorkWaitPassFailure::CarrierNotEnded {
-                wait_id: wait.wait_id.to_string(),
-                detail,
-            });
-            return;
-        }
-        tracing::debug!(
-            schedule_id = %carrier,
-            wait_id = %wait.wait_id,
-            "deleted the carrier of a workgraph wait whose wakes have all ended"
-        );
-        pass.carriers_ended.push(carrier.to_string());
-        if recorded
+        pass.carriers_ended.push(carrier.clone());
+        if recorded_here
             && let Err(error) = self
                 .waits
                 .record_wake_carrier(&wait.realm_id, &wait.namespace, &wait.wait_id, None)
@@ -2551,20 +2411,7 @@ impl WorkGraphWaitHost {
                 "the id of a deleted workgraph wait carrier could not be removed from its wait"
             );
         }
-    }
-
-    /// Delete one schedule of this host's; one that is not there any more
-    /// is deleted.
-    async fn delete_schedule(&self, schedule_id: &ScheduleId) -> Result<(), String> {
-        match self.schedule_service.delete(schedule_id).await {
-            Ok(_)
-            | Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => {
-                Ok(())
-            }
-            Err(error) => Err(format!(
-                "the schedule {schedule_id} could not be deleted: {error}"
-            )),
-        }
+        CarrierLeft::Judged
     }
 
     /// The agent the session host of this host's adapter binds onto its
@@ -2751,17 +2598,51 @@ impl WorkGraphWaitHost {
         // the session host states about this host. The session host was
         // read for the resolution; nothing is done on what it stated where
         // the gate refuses.
-        if let Some(detail) = self
+        let refusal = self
             .schedule_mandate_refuses(&resolution, carrier, owed)
-            .await
-        {
-            self.leave_owed(
-                owed,
-                WorkWaitWakeOwedReason::ScheduleMandateRefused,
-                detail,
-                pass,
-            );
-            return;
+            .await;
+        let standing = match &resolution {
+            RecipientResolution::Session(_)
+            | RecipientResolution::Member {
+                member: MemberRef::Id(_),
+                ..
+            } => Standing::Ready,
+            RecipientResolution::Member { .. } => Standing::Lookup,
+            RecipientResolution::Gone { .. } => Standing::Gone,
+            RecipientResolution::Owed { reason, .. } => reason.standing(),
+        };
+        let decision =
+            WorkWaitMachine::decide_wake(owed, standing, true, refusal.is_none(), observed_at);
+        match (&resolution, decision) {
+            (_, WakeAction::Blocked) => {
+                self.leave_owed(
+                    owed,
+                    WorkWaitWakeOwedReason::ScheduleMandateRefused,
+                    refusal.unwrap_or_else(|| "the schedule mandate blocks this wake".into()),
+                    pass,
+                );
+                return;
+            }
+            (RecipientResolution::Owed { .. }, _)
+            | (RecipientResolution::Gone { .. }, WakeAction::ReportGone)
+            | (
+                RecipientResolution::Session(_)
+                | RecipientResolution::Member {
+                    member: MemberRef::Id(_),
+                    ..
+                },
+                WakeAction::Deliver | WakeAction::Reduced,
+            )
+            | (RecipientResolution::Member { .. }, WakeAction::Lookup) => {}
+            _ => {
+                self.leave_owed(
+                    owed,
+                    WorkWaitWakeOwedReason::NotWakeableNow,
+                    "the wait did not authorize delivery".into(),
+                    pass,
+                );
+                return;
+            }
         }
         let outcome = match resolution {
             RecipientResolution::Session(session_id) => {
@@ -2796,13 +2677,23 @@ impl WorkGraphWaitHost {
                                 }
                                 MemberRef::Name(name) => {
                                     self.deliver_to_named_member(
-                                        occurrence, &mob_id, name, owed, &identity,
+                                        occurrence,
+                                        &mob_id,
+                                        name,
+                                        owed,
+                                        &identity,
+                                        observed_at,
                                     )
                                     .await
                                 }
                                 MemberRef::OfItsSession(member_id) => {
                                     self.deliver_to_the_member_of_the_holders_session(
-                                        occurrence, &mob_id, member_id, owed, &identity,
+                                        occurrence,
+                                        &mob_id,
+                                        member_id,
+                                        owed,
+                                        &identity,
+                                        observed_at,
                                     )
                                     .await
                                 }
@@ -2830,12 +2721,19 @@ impl WorkGraphWaitHost {
                     // the same again.
                     Some(aside)
                         if !(aside.reason.ends_at_the_age()
-                            && past_the_owner_not_found_age(owed, observed_at)
-                            && !past_the_owner_not_found_age(owed, aside.asked_at)) =>
+                            && WorkWaitMachine::wake_age_reached(
+                                owed.deadline_at,
+                                observed_at,
+                            ) == Some(true)
+                            && WorkWaitMachine::wake_age_reached(
+                                owed.deadline_at,
+                                aside.asked_at,
+                            ) == Some(false)) =>
                     {
                         answered_now = false;
                         if aside.reason.ends_at_the_age()
-                            && !past_the_owner_not_found_age(owed, observed_at)
+                            && WorkWaitMachine::wake_age_reached(owed.deadline_at, observed_at)
+                                == Some(false)
                         {
                             // It ages out, and nobody is asked before then:
                             // the wait's carrier is armed for that time.
@@ -2909,6 +2807,17 @@ impl WorkGraphWaitHost {
                 ),
             },
             WakeOutcome::Gone { detail } => {
+                if WorkWaitMachine::decide_wake(
+                    owed,
+                    Standing::Gone,
+                    answered_now,
+                    true,
+                    observed_at,
+                ) != WakeAction::ReportGone
+                {
+                    self.leave_owed(owed, WorkWaitWakeOwedReason::NotWakeableNow, detail, pass);
+                    return;
+                }
                 match self
                     .waits
                     .record_wake_undeliverable(
@@ -2939,7 +2848,13 @@ impl WorkGraphWaitHost {
                     ),
                 }
             }
-            WakeOutcome::Owed { reason, detail } => match reason.route(answered_now) {
+            WakeOutcome::Owed { reason, detail } => match WorkWaitMachine::decide_wake(
+                owed,
+                reason.standing(),
+                answered_now,
+                true,
+                observed_at,
+            ) {
                 // This host never delivers the wake. The session host
                 // states so, or the delivery this pass asked answered so;
                 // or this host wakes no member for the recipient: its key,
@@ -2951,7 +2866,7 @@ impl WorkGraphWaitHost {
                 // is still owed, the pass asks for a redrive: the delivery
                 // is asked again after the host's pause. Nothing else is
                 // asked again after a pause.
-                OwedWakeRoute::TellNeverDeliveredHere => {
+                WakeAction::ReportRefused => {
                     let still_owed = self
                         .report_never_delivered_here(owed, reason, detail, observed_at, pass)
                         .await;
@@ -2962,11 +2877,11 @@ impl WorkGraphWaitHost {
                 // No host this pass asked can find the owner at all: the
                 // wait is told, with the time of this pass, and decides
                 // whether the wake has been owed long enough to end.
-                OwedWakeRoute::TellOwnerNotFound => {
+                WakeAction::ReportAbsent => {
                     self.report_owner_not_found(owed, reason, detail, observed_at, pass)
                         .await;
                 }
-                OwedWakeRoute::Leave => self.leave_owed(owed, reason, detail, pass),
+                _ => self.leave_owed(owed, reason, detail, pass),
             },
         }
     }
@@ -3446,6 +3361,7 @@ impl WorkGraphWaitHost {
         name: &str,
         owed: &WorkWaitOwedWake,
         identity: &ScheduleDeliveryIdentity,
+        observed_at: DateTime<Utc>,
     ) -> WakeOutcome {
         match self.mob_host.member_named(mob_id, name).await {
             MobMemberNamed::Member { member_id } => {
@@ -3464,12 +3380,12 @@ impl WorkGraphWaitHost {
                 // what the host gives the member decides whether anything
                 // is said; the name routes and nothing more
                 // ([`Self::as_the_member_is_told`]).
-                let Some((told, party)) = self.as_the_member_is_told(owed, &member_key).await
-                else {
-                    return WakeOutcome::owed(
-                        WorkWaitWakeOwedReason::HolderNotGivenItem,
-                        HOLDER_NOT_GIVEN_ITEM_DETAIL,
-                    );
+                let (told, party) = match self
+                    .as_the_member_is_told(owed, &member_key, observed_at)
+                    .await
+                {
+                    Ok(delivery) => delivery,
+                    Err(owed) => return owed,
                 };
                 let binding = match member_wake_binding(mob_id, &member_id, &told, party) {
                     Ok(binding) => binding,
@@ -3558,6 +3474,7 @@ impl WorkGraphWaitHost {
         member_id: &str,
         owed: &WorkWaitOwedWake,
         identity: &ScheduleDeliveryIdentity,
+        observed_at: DateTime<Utc>,
     ) -> WakeOutcome {
         let Ok(member_key) = WorkOwnerKey::mob_agent(mob_id, member_id) else {
             return WakeOutcome::owed(
@@ -3565,11 +3482,12 @@ impl WorkGraphWaitHost {
                 "the record of the holder's session names a member that no member owner key names",
             );
         };
-        let Some((told, party)) = self.as_the_member_is_told(owed, &member_key).await else {
-            return WakeOutcome::owed(
-                WorkWaitWakeOwedReason::HolderNotGivenItem,
-                HOLDER_NOT_GIVEN_ITEM_DETAIL,
-            );
+        let (told, party) = match self
+            .as_the_member_is_told(owed, &member_key, observed_at)
+            .await
+        {
+            Ok(delivery) => delivery,
+            Err(owed) => return owed,
         };
         match self.mob_host.member_keyed(mob_id, member_id).await {
             MobMemberNamed::NoMember => {
@@ -3596,73 +3514,28 @@ impl WorkGraphWaitHost {
             .await
     }
 
-    /// What a mob member is told of a holder's wake where the member is
-    /// another party than the key the wait's record names: the member a
-    /// holder's name names, and the member a holder's session is. Answers
-    /// the wake as the member is told it and the party it is written for
-    /// ([`WakeParty`]); `None` where the member is told nothing, and its
-    /// mob host is then handed nothing.
-    ///
-    /// The wake was judged for the key the claim wrote, as every wake's
-    /// words are, and is judged here once more for the member's own member
-    /// owner key ([`WorkWaitHost::owed_wake_as_also_given_to`]), as the
-    /// member's own tool calls are bound: the member is told what both are
-    /// given. Whether anything is said is the member's own standing,
-    /// because the member is the party that is told and the recorded key
-    /// routes and nothing more. A key the host gives the item does not open
-    /// it to a member that is not given it, and a key the host does not
-    /// give the item does not silence a member that is: such a member is
-    /// told the reduced form, as before
-    /// ([`WorkWaitHost::owed_wake_item_is_given_to`] judges the member
-    /// alone where the key's judgment withheld the item). The member is
-    /// judged alone as well where a judgment withheld the wait's details
-    /// and not the item, because a judgment that could not be decided reads
-    /// the same: a member whose standing cannot be decided is told nothing.
+    /// The recorded key routes to a member. WorkGraph judges the member
+    /// as a reader and limits the wake to what both readers may see.
     async fn as_the_member_is_told(
         &self,
         owed: &WorkWaitOwedWake,
         member_key: &WorkOwnerKey,
-    ) -> Option<(WorkWaitOwedWake, WakeParty)> {
+        observed_at: DateTime<Utc>,
+    ) -> Result<(WorkWaitOwedWake, WakeParty), WakeOutcome> {
         let told = self
             .waits
             .owed_wake_as_also_given_to(owed, member_key)
             .await;
-        let party = if holder_is_not_given_the_item(&told.wake) {
-            if holder_is_not_given_the_item(&owed.wake)
-                && self
-                    .waits
-                    .owed_wake_item_is_given_to(owed, member_key)
-                    .await
-            {
-                // The recorded key is not given the item and the member is:
-                // the member is told the reduced form, as before.
-                WakeParty::GivenTheItem
-            } else {
-                // The member is not given the item, whatever the recorded
-                // key is given, or the key is not and the member's own
-                // standing cannot be decided, which is decided against it.
-                return None;
-            }
-        } else if holder_is_withheld_the_details(&told.wake)
-            && !self
-                .waits
-                .owed_wake_item_is_given_to(owed, member_key)
-                .await
-        {
-            // A judgment withheld the wait's details and not the item. That
-            // is the answer where the member is given the item and not
-            // every audience of a checklist, and also where a judgment
-            // could not be decided. The member is judged alone, and it is
-            // not given the item or its standing cannot be decided here
-            // either.
-            return None;
+        Self::holder_access(&told, observed_at)
+            .map_err(|(reason, detail)| WakeOutcome::owed(reason, detail))?;
+        let party = if holder_is_not_given_the_item(&owed.wake) {
+            // The member may read the item but the recorded key withheld
+            // it, so only the reduced form may be sent.
+            WakeParty::GivenTheItem
         } else {
-            // No judgment withheld the item, and where one withheld the
-            // wait's details the member is given the item: the wake says
-            // what both are given, as it always did.
             WakeParty::AsRecorded
         };
-        Some((told, party))
+        Ok((told, party))
     }
 
     /// What an earlier occurrence found for the wake of a holder its mob's
@@ -3769,9 +3642,9 @@ impl WorkGraphWaitHost {
     /// would tell as a session, or as a member named by its member owner
     /// key, and that is not given the item, is resolved to nobody
     /// ([`WorkWaitWakeOwedReason::HolderNotGivenItem`]): no session host is
-    /// asked how the session stands and no mob host is asked about it. So
-    /// is such a holder where it cannot be decided whether it is given the
-    /// item ([`Self::holder_is_told_nothing`]). A holder that is told as
+    /// asked how the session stands and no mob host is asked about it.
+    /// Unavailable access also blocks delivery, with the transient answer
+    /// [`WorkWaitWakeOwedReason::NotWakeableNow`]. A holder that is told as
     /// another party than its key, the member a name alone names and the
     /// member a holder's session is, is not judged here: that member is,
     /// where its wake is delivered ([`Self::as_the_member_is_told`]).
@@ -3797,6 +3670,32 @@ impl WorkGraphWaitHost {
                 );
             }
         };
+        // Routing a name is a lookup, not a grant to disclose the item.
+        // At this point no host has been asked to admit a wake.
+        match WorkWaitMachine::decide_wake(owed, Standing::Lookup, true, true, observed_at) {
+            WakeAction::Lookup => {}
+            WakeAction::NameCutoff => {
+                return RecipientResolution::owed(
+                    WorkWaitWakeOwedReason::NoMemberWokenHere,
+                    "this host names nobody by a name alone once the wait's deadline plus the fixed age has passed",
+                );
+            }
+            WakeAction::Retain => {
+                return RecipientResolution::owed(
+                    WorkWaitWakeOwedReason::NotDeliveredByThisHost,
+                    format!(
+                        "this host delivers no wake to an owner of kind {}",
+                        owner_key.kind.as_str()
+                    ),
+                );
+            }
+            _ => {
+                return RecipientResolution::owed(
+                    WorkWaitWakeOwedReason::NotWakeableNow,
+                    "the holder's access to the item could not be determined",
+                );
+            }
+        }
         // A holder this host would tell by the key the record names, a
         // session or a member owner key, and that is not given the item, is
         // resolved to nobody: no session host is asked how the session
@@ -3804,13 +3703,7 @@ impl WorkGraphWaitHost {
         // it. It is decided where the wake would go on to such a host, and
         // nowhere else: a holder this host wakes in no case keeps the answer
         // it had. A holder whose standing cannot be decided is resolved to
-        // nobody as well ([`Self::holder_is_told_nothing`]).
-        let not_given = || {
-            RecipientResolution::owed(
-                WorkWaitWakeOwedReason::HolderNotGivenItem,
-                HOLDER_NOT_GIVEN_ITEM_DETAIL,
-            )
-        };
+        // nobody as well ([`Self::holder_access`]).
         if owner_key.kind == WorkOwnerKind::Session {
             let Ok(session_id) = SessionId::parse(&owner_key.id) else {
                 return RecipientResolution::owed(
@@ -3873,8 +3766,8 @@ impl WorkGraphWaitHost {
             }
             // A session, told as one: the key the record names is the party
             // that is told.
-            if self.holder_is_told_nothing(owed, owner_key).await {
-                return not_given();
+            if let Err((reason, detail)) = Self::holder_access(owed, observed_at) {
+                return RecipientResolution::owed(reason, detail);
             }
             return self.resolve_session(session_id, owed).await;
         }
@@ -3890,8 +3783,8 @@ impl WorkGraphWaitHost {
                     "this host delivers the wake of a holder named by a member owner key only in the realm of that member's mob",
                 );
             }
-            if self.holder_is_told_nothing(owed, owner_key).await {
-                return not_given();
+            if let Err((reason, detail)) = Self::holder_access(owed, observed_at) {
+                return RecipientResolution::owed(reason, detail);
             }
             return RecipientResolution::Member {
                 mob_id: member.mob_id.to_string(),
@@ -3908,12 +3801,6 @@ impl WorkGraphWaitHost {
             // that is told, and is judged alone where the name is delivered
             // ([`Self::deliver_to_named_member`]).
             return match meerkat_core::mob_id_of_realm(&owed.realm_id) {
-                Some(_) if past_the_owner_not_found_age(owed, observed_at) => {
-                    RecipientResolution::owed(
-                        WorkWaitWakeOwedReason::NoMemberWokenHere,
-                        "this host names nobody by a name alone once the wait's deadline plus the fixed age has passed",
-                    )
-                }
                 Some(mob_id) => RecipientResolution::Member {
                     mob_id: mob_id.to_string(),
                     member: MemberRef::Name(owner_key.id.clone()),
@@ -3979,22 +3866,24 @@ impl WorkGraphWaitHost {
         Ok(member)
     }
 
-    /// Whether the holder `owed` names is told nothing of the wake, where
-    /// `told` is the key of the party this host would tell.
-    ///
-    /// The wake's own judgment decides where it withheld the item
-    /// ([`holder_is_not_given_the_item`]). Where it withheld the wait's
-    /// details and not the item ([`holder_is_withheld_the_details`]), the
-    /// holder may be given the item, or its standing may not have been
-    /// decidable when the wake was judged. `told` is then judged alone
-    /// ([`WorkWaitHost::owed_wake_item_is_given_to`]), and what cannot be
-    /// decided there either is decided against it: the wake stays owed and
-    /// a later pass that can decide delivers it or leaves it. A waiter's
-    /// wake is never asked about: the waiter named the item itself.
-    async fn holder_is_told_nothing(&self, owed: &WorkWaitOwedWake, told: &WorkOwnerKey) -> bool {
-        holder_is_not_given_the_item(&owed.wake)
-            || (holder_is_withheld_the_details(&owed.wake)
-                && !self.waits.owed_wake_item_is_given_to(owed, told).await)
+    /// The waiter named the item. For a holder, only a decided denial
+    /// supports the age-limited report. An unavailable read gives the
+    /// existing transient answer, with no item or recipient details.
+    fn holder_access(
+        owed: &WorkWaitOwedWake,
+        observed_at: DateTime<Utc>,
+    ) -> Result<(), (WorkWaitWakeOwedReason, &'static str)> {
+        match WorkWaitMachine::decide_wake(owed, Standing::Ready, true, true, observed_at) {
+            WakeAction::Deliver | WakeAction::Reduced => Ok(()),
+            WakeAction::Denied => Err((
+                WorkWaitWakeOwedReason::HolderNotGivenItem,
+                HOLDER_NOT_GIVEN_ITEM_DETAIL,
+            )),
+            _ => Err((
+                WorkWaitWakeOwedReason::NotWakeableNow,
+                "the holder's access to the item could not be determined",
+            )),
+        }
     }
 
     /// Whether a session can be woken. A session the session host states is
@@ -4596,7 +4485,7 @@ mod owed_wake_routing_rows {
         (
             Reason::NeverDeliveredHere,
             TellNeverDeliveredHere,
-            TellNeverDeliveredHere,
+            Leave,
             false,
         ),
         (Reason::RecipientNotFound, TellOwnerNotFound, Leave, true),
@@ -4636,7 +4525,7 @@ mod owed_wake_routing_rows {
         let no_wake = Reason::NotDeliveredByThisHost;
         assert_eq!(no_wake.route(true), Leave);
         assert_eq!(no_wake.route(false), Leave);
-        assert!(!no_wake.ends_at_the_age() && !no_wake.owner_is_not_found());
+        assert!(!no_wake.ends_at_the_age());
         assert!(!no_wake.is_transient());
     }
 

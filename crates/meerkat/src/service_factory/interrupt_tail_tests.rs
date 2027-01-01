@@ -1391,7 +1391,7 @@ async fn an_operator_requeues_the_input_stranded_beside_a_pre_release_interrupt(
     let store = stores.operator_store();
     let before = durable_witness(store.as_ref(), id, head_canonical).await;
     let HeldTailResolution::StrandedInputs(plan) =
-        resolve_held_durable_tail(store.as_ref(), id, false)
+        resolve_held_durable_tail(store.as_ref(), id, None)
             .await
             .expect("the dry run reads the held tail")
     else {
@@ -1416,7 +1416,7 @@ async fn an_operator_requeues_the_input_stranded_beside_a_pre_release_interrupt(
     );
 
     let HeldTailResolution::StrandedInputs(applied) =
-        resolve_held_durable_tail(store.as_ref(), id, true)
+        resolve_held_durable_tail(store.as_ref(), id, Some(&plan.plan_token))
             .await
             .expect("the repair applies")
     else {
@@ -1453,7 +1453,7 @@ async fn an_operator_requeues_the_input_stranded_beside_a_pre_release_interrupt(
         "run A's own input stays ended"
     );
     assert_eq!(
-        resolve_held_durable_tail(store.as_ref(), id, true)
+        resolve_held_durable_tail(store.as_ref(), id, None)
             .await
             .expect("a second repair reads the store"),
         HeldTailResolution::NoTail,
@@ -2083,9 +2083,10 @@ async fn the_operator_refuses_a_prompt_staged_for_a_run_that_committed(head_cano
 
     let before = durable_witness(store.as_ref(), id, head_canonical).await;
     for apply in [false, true] {
-        let resolution = resolve_held_durable_tail(store.as_ref(), id, apply)
-            .await
-            .expect("the operator reads the held tail");
+        let resolution =
+            resolve_held_durable_tail(store.as_ref(), id, apply.then_some("unreviewed"))
+                .await
+                .expect("the operator reads the held tail");
         let HeldTailResolution::HeldOtherwise { reason } = &resolution else {
             panic!("the tail stays held for its inputs (apply {apply}): {resolution:?}");
         };
@@ -2138,7 +2139,7 @@ async fn an_operator_repair_consumes_a_cursor_bound_row_staged_for_another_run_o
     write_input_row(store.as_ref(), id, row).await;
 
     let HeldTailResolution::StrandedInputs(plan) =
-        resolve_held_durable_tail(store.as_ref(), id, false)
+        resolve_held_durable_tail(store.as_ref(), id, None)
             .await
             .expect("the dry run reads the held tail")
     else {
@@ -2154,7 +2155,7 @@ async fn an_operator_repair_consumes_a_cursor_bound_row_staged_for_another_run_o
     assert_eq!(plan.requeued_inputs, vec![wedge.second.clone()]);
 
     let HeldTailResolution::StrandedInputs(applied) =
-        resolve_held_durable_tail(store.as_ref(), id, true)
+        resolve_held_durable_tail(store.as_ref(), id, Some(&plan.plan_token))
             .await
             .expect("the repair applies")
     else {
@@ -2314,7 +2315,7 @@ async fn an_unattributed_prompt_beside_an_interrupted_tail_runs_once_after_it(
         write_input_row(store.as_ref(), &id, ended).await;
         assert!(
             matches!(
-                resolve_held_durable_tail(store.as_ref(), &id, false)
+                resolve_held_durable_tail(store.as_ref(), &id, None)
                     .await
                     .expect("the operator reads the store"),
                 HeldTailResolution::NotHeld { .. }
@@ -2335,7 +2336,7 @@ async fn an_unattributed_prompt_beside_an_interrupted_tail_runs_once_after_it(
     );
     if !cold {
         assert_eq!(
-            resolve_held_durable_tail(store.as_ref(), &id, false)
+            resolve_held_durable_tail(store.as_ref(), &id, None)
                 .await
                 .expect("the operator reads the store"),
             HeldTailResolution::NoTail,
@@ -3016,7 +3017,7 @@ async fn a_listed_steer_beside_a_held_settle_is_committed_once_after_the_repair(
         }
         HeldSettleRepair::TheOperatorVerb => {
             let HeldTailResolution::StrandedInputs(plan) =
-                resolve_held_durable_tail(store.as_ref(), &id, false)
+                resolve_held_durable_tail(store.as_ref(), &id, None)
                     .await
                     .expect("the dry run reads the held tail")
             else {
@@ -3031,7 +3032,7 @@ async fn a_listed_steer_beside_a_held_settle_is_committed_once_after_the_repair(
             );
             assert_eq!(plan.requeued_inputs, vec![other_runs_input.clone()]);
             let HeldTailResolution::StrandedInputs(applied) =
-                resolve_held_durable_tail(store.as_ref(), &id, true)
+                resolve_held_durable_tail(store.as_ref(), &id, Some(&plan.plan_token))
                     .await
                     .expect("the repair applies")
             else {
@@ -3043,7 +3044,7 @@ async fn a_listed_steer_beside_a_held_settle_is_committed_once_after_the_repair(
                 applied.verdict
             );
             assert_eq!(
-                resolve_held_durable_tail(store.as_ref(), &id, true)
+                resolve_held_durable_tail(store.as_ref(), &id, None)
                     .await
                     .expect("a second repair reads the store"),
                 HeldTailResolution::NoTail,

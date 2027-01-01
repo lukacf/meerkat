@@ -8,7 +8,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ScheduleLifecycleMachine`
 
 ### Code Anchors
-- `schedule_lifecycle` (machine `ScheduleLifecycleMachine`): `crates/meerkat-schedule/src/lifecycle.rs` — Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules
+- `schedule_lifecycle` (machine `ScheduleLifecycleMachine`): `crates/meerkat-schedule/src/lifecycle.rs` — Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules. It authorizes retirement of an active or paused wait timer at the observed revision.
 
 ### Scenarios
 - `schedule_pause_resume_delete` — schedule transitions through create, pause, resume, and delete while advancing revision
@@ -48,6 +48,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `ResumeActiveOrPaused`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PermitWaitTimerRetirementActive`
+  - anchors: `schedule_lifecycle`
+  - scenarios: (unclaimed)
+- `PermitWaitTimerRetirementPaused`
+  - anchors: `schedule_lifecycle`
   - scenarios: (unclaimed)
 - `DeleteActive`
   - anchors: `schedule_lifecycle`

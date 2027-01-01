@@ -12,7 +12,7 @@
 
 use super::super::identity_change::{
     IdentityChangeRefusal, IdentityGrantRequest, change_target_profile, committed_change_events,
-    grant_covers_the_commit, now_ms, refused,
+    grant_covers_the_commit, refused,
 };
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 use super::super::identity_preparation::{
@@ -158,11 +158,11 @@ impl MobActor {
             None => (false, commit.attempt.is_some()),
         };
         let mut authority = self.dsl_authority.prepare_authority();
-        match self
+        let at_ms = match self
             .decide_change_admission(
                 &mut authority,
                 &commit.operation,
-                commit.facts,
+                &commit.facts,
                 commit.grant.as_ref(),
                 commit.decided,
                 None,
@@ -177,8 +177,8 @@ impl MobActor {
                     settlement,
                 });
             }
-            ChangeAdmission::Admitted => {}
-        }
+            ChangeAdmission::Admitted { at_ms } => at_ms,
+        };
         // A roster-owned identity's `required` preparation is settled by its
         // host's declaration, which names no preparation.
         if !store_owned
@@ -255,7 +255,6 @@ impl MobActor {
             .map(IdentityGrantRequest::for_identity)
             .as_ref(),
         )?;
-        let at_ms = now_ms();
         let receipt = |outcome: IdentityChangeEntryOutcome| {
             let mut entry = IdentityChangeReceiptEntry::new(commit.identity.clone(), outcome);
             if let Some((digest, revision)) = &current_spec {

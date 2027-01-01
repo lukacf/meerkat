@@ -106,9 +106,12 @@ async fn an_offer_approved_after_its_parent_can_run_it_expires_instead() {
     assert_eq!(stored.execution_refusal, None, "never terms_changed");
     assert!(fixture.branches.opened().is_empty(), "no branch was opened");
     assert_eq!(fixture.issued(approval_grant_id(&held.decision_id)), None);
-    assert_eq!(
-        fixture.issued(branch_controller_grant_id(&held.decision_id)),
-        None
+    assert!(
+        fixture
+            .owner
+            .unrevoked_grants(|id| super::super::body::branch_of_controller(id).is_some())
+            .expect("list controllers")
+            .is_empty()
     );
 }
 
@@ -135,10 +138,12 @@ async fn the_executor_resolves_the_parent_lineage_before_it_opens_a_branch() {
         "{pass:?}"
     );
     assert!(fixture.branches.opened().is_empty(), "no branch was opened");
-    assert_eq!(
-        fixture.issued(branch_controller_grant_id(&held.decision_id)),
-        None,
-        "no controller grant was issued"
+    assert!(
+        fixture
+            .owner
+            .unrevoked_grants(|id| super::super::body::branch_of_controller(id).is_some())
+            .expect("list controllers")
+            .is_empty()
     );
     assert_eq!(
         fixture
@@ -183,9 +188,12 @@ async fn the_executor_refuses_a_branch_that_acts_for_another_subject_since_the_h
         "{pass:?}"
     );
     assert!(fixture.branches.opened().is_empty(), "no branch was opened");
-    assert_eq!(
-        fixture.issued(branch_controller_grant_id(&held.decision_id)),
-        None
+    assert!(
+        fixture
+            .owner
+            .unrevoked_grants(|id| super::super::body::branch_of_controller(id).is_some())
+            .expect("list controllers")
+            .is_empty()
     );
     assert_eq!(fixture.issued(approval_grant_id(&held.decision_id)), None);
     assert_eq!(
@@ -364,9 +372,12 @@ async fn a_reviewer_approval_of_a_person_only_kind_is_refused_at_execution() {
     );
     assert!(fixture.branches.opened().is_empty(), "no branch was opened");
     assert_eq!(fixture.issued(approval_grant_id(&held.decision_id)), None);
-    assert_eq!(
-        fixture.issued(branch_controller_grant_id(&held.decision_id)),
-        None
+    assert!(
+        fixture
+            .owner
+            .unrevoked_grants(|id| super::super::body::branch_of_controller(id).is_some())
+            .expect("list controllers")
+            .is_empty()
     );
     assert_eq!(
         refused.state.cleanup,

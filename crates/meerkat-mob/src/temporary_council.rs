@@ -38,9 +38,10 @@
 //! results carry non-secret provenance only.
 
 use crate::forked_participant::{
-    ForkedParticipantAttachmentId, ForkedParticipantOperationScope, ForkedParticipantOwnerRoute,
-    ForkedParticipantProvenance, ForkedParticipantRef, ForkedParticipantRequestId,
-    ForkedParticipantReusePolicy, MAX_FORKED_PARTICIPANT_TTL,
+    ForkedParticipantAttachmentId, ForkedParticipantCleanupId, ForkedParticipantOperationScope,
+    ForkedParticipantOwnerRoute, ForkedParticipantProvenance, ForkedParticipantRef,
+    ForkedParticipantRequestId, ForkedParticipantReusePolicy, ForkedParticipantRevocationId,
+    MAX_FORKED_PARTICIPANT_TTL,
 };
 use crate::ids::ProfileName;
 use crate::ids::{AgentIdentity, MobId};
@@ -334,8 +335,8 @@ impl<'de> Deserialize<'de> for TemporaryCouncilId {
 /// The distinction that matters is `Pending`: the coordinator persisted the
 /// INTENT to call the source owner and then either crashed or failed its
 /// post-create commit. A capability may or may not exist. Cleanup must treat
-/// that as an explicit ambiguity to reconcile by the deterministic request
-/// identity — never as a proven absence.
+/// that as an explicit ambiguity. The deterministic request identity alone
+/// proves neither ownership of a capability nor its absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -431,15 +432,44 @@ pub struct TemporaryCouncilParticipantCustody {
     /// Fork session the seated member resumed, once seated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seated_session_id: Option<SessionId>,
+    /// Persisted before retiring a host seat so recovery can replay the same
+    /// actor barrier after losing its reply. The scope alone proves no release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_retirement_scope: Option<crate::MemberDeliveryScope>,
+    /// Exact host attachment confirmed by a scoped retirement barrier. Older
+    /// receipts could count a missing member as released, so those summaries
+    /// cannot substitute for this acknowledgement on a later cleanup pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_release: Option<ForkedParticipantAttachmentId>,
 }
 
 impl TemporaryCouncilParticipantCustody {
+    /// Return the original capability only when its immutable bindings
+    /// match this slot. A reservation under the same request name alone
+    /// cannot establish whether this coordinator acquired it.
+    pub fn held_capability(&self) -> Result<ForkedParticipantRef, &'static str> {
+        let capability = self
+            .capability_ref
+            .as_ref()
+            .ok_or("acquisition is ambiguous: the exact capability reference was not recorded")?;
+        if capability.revocation_id()
+            != &ForkedParticipantRevocationId::for_request(&self.capability_request_id)
+            || capability.cleanup_id()
+                != &ForkedParticipantCleanupId::for_request(&self.capability_request_id)
+            || capability.source_identity() != &self.source_identity
+            || capability.scope() != self.scope
+            || capability.reuse() != ForkedParticipantReusePolicy::OneShot
+        {
+            return Err("the held capability does not match the council slot");
+        }
+        Ok(capability.clone())
+    }
+
     /// Whether this slot may hold a capability that was never attached.
     ///
-    /// Those are exactly the capabilities cleanup must explicitly revoke: no
-    /// attachment/release path will ever reach them. A `Pending` acquisition
-    /// is included, because an unknown create outcome must be reconciled
-    /// rather than assumed absent.
+    /// A create or attach may have committed before the coordinator lost
+    /// its reply. Cleanup must reconcile the exact capability and keep a
+    /// pending revocation owed until the attachment owner confirms release.
     #[must_use]
     pub const fn acquired_but_unattached(&self) -> bool {
         self.acquisition.may_exist() && !self.seated
@@ -977,8 +1007,8 @@ pub struct TemporaryCouncilCleanupReceipt {
     pub attempts: u32,
     /// Whether the temporary mob is gone.
     pub temporary_mob_destroyed: bool,
-    /// Participant slots whose seated member was retired (releasing its
-    /// attachment through the ordinary association path).
+    /// Seated slots whose exact attachment release was confirmed, including
+    /// receipts recovered after the original retirement answer was lost.
     pub released_participants: Vec<u32>,
     /// Participant slots whose acquired-but-unattached capability was
     /// explicitly revoked.
@@ -1008,7 +1038,9 @@ pub enum TemporaryCouncilCleanupStatus {
 }
 
 impl TemporaryCouncilCleanupReceipt {
-    /// Whether this attempt discharged every obligation.
+    /// Read the published attempt summary. Only a lifecycle transition
+    /// against the original custody can establish slot coverage. Never
+    /// use this view to authorize settlement.
     #[must_use]
     pub fn settled(&self) -> bool {
         self.temporary_mob_destroyed && self.debts.is_empty() && !self.budget_exhausted
@@ -1209,6 +1241,8 @@ mod tests {
             acquisition: TemporaryCouncilAcquisition::Refused,
             seated: false,
             seated_session_id: None,
+            host_retirement_scope: None,
+            host_release: None,
         };
         assert!(!custody.acquired_but_unattached());
         custody.acquisition = TemporaryCouncilAcquisition::Pending;

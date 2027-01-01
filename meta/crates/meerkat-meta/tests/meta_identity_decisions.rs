@@ -55,11 +55,14 @@ use meerkat_meta::{
 };
 use meerkat_mob::{IdentityEntryRead, MobDefinition, MobHandle, ProfileName};
 use meerkat_runtime::decision::{
-    DecisionExecutorLoop, DecisionPassOutcome, DurableDecisionService,
+    DecisionClock, DecisionClockError, DecisionDeferral, DecisionExecutorLoop, DecisionPassOutcome,
+    DurableDecisionService,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+#[path = "meta_identity_decisions/bounded_receipt_exploration.rs"]
+mod bounded_receipt_exploration;
 #[path = "support/llm_usage.rs"]
 mod llm_usage;
 
@@ -259,6 +262,7 @@ struct ObservedSeam {
     asked: Mutex<Vec<Asked>>,
     landed: AtomicUsize,
     cut_after_commit: AtomicBool,
+    lose_commit_reply: AtomicBool,
     cut_reached: Notify,
 }
 
@@ -279,6 +283,7 @@ impl ObservedSeam {
             asked: Mutex::new(Vec::new()),
             landed: AtomicUsize::new(0),
             cut_after_commit: AtomicBool::new(false),
+            lose_commit_reply: AtomicBool::new(false),
             cut_reached: Notify::new(),
         })
     }
@@ -319,6 +324,11 @@ impl IdentityChangeExecutor for ObservedSeam {
             if self.cut_after_commit.load(Ordering::SeqCst) {
                 self.cut_reached.notify_one();
                 std::future::pending::<()>().await;
+            }
+            if self.lose_commit_reply.swap(false, Ordering::SeqCst) {
+                return Err(ExecutorError::Core(Box::new(
+                    meerkat_mob::MobError::ActorReplyChannelClosed,
+                )));
             }
         }
         Ok(committed)
@@ -1326,6 +1336,155 @@ async fn a_process_cut_between_the_commit_and_the_settlement_settles_executed_af
         rig.ask_create(&facts, "cut-1", &["scout"]).await.token(),
         "done"
     );
+    rig.shutdown().await;
+}
+
+/// Lose the reply to a real commit, then take its mob away until after
+/// the decision deadline. Only Core's settlement pass can end the decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_commit_reply_keeps_the_permit_until_the_receipt_is_available_past_deadline() {
+    struct Clock(AtomicU64);
+
+    impl DecisionClock for Clock {
+        fn now_ms(&self) -> Result<u64, DecisionClockError> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let rig = boot(temp.path(), &fresh_mob_id()).await;
+    let (decision_id, deadline_ms) =
+        pending(&rig.ask_create(&host_facts(), "reply-1", &["scout"]).await);
+    rig.approve(&decision_id).await;
+    let decision_id = rig.row(&decision_id).decision_id;
+    let clock = Arc::new(Clock(AtomicU64::new(now_ms())));
+    let owner = DurableDecisionService::with_clock(
+        Arc::new(meerkat_store::SqliteDecisionStore::in_store_path(
+            temp.path(),
+        )),
+        clock.clone(),
+    );
+    let mut executors = DecisionExecutorLoop::start(
+        owner.clone(),
+        rig.decisions.executors(),
+        rig.runtime.decision_approver_currentness(),
+    )
+    .expect("claim the identity decisions");
+    let deferred = vec![(
+        decision_id.clone(),
+        DecisionPassOutcome::Deferred(DecisionDeferral::RecordUnavailable),
+    )];
+
+    rig.seam.lose_commit_reply.store(true, Ordering::SeqCst);
+    assert_eq!(executors.pass().await.outcomes, deferred);
+    assert_eq!(rig.seam.landed(), 1);
+    assert!(rig.exists("scout"));
+    assert!(owner.get(&decision_id).unwrap().state.permit_issued);
+
+    let mob = rig.host.mob.lock().unwrap().take();
+    clock.0.store(deadline_ms + 1, Ordering::SeqCst);
+    assert_eq!(executors.pass().await.outcomes, deferred);
+    let waiting = owner.get(&decision_id).unwrap();
+    assert_eq!(waiting.state.phase, DecisionPhase::Approved);
+    assert!(waiting.state.permit_issued);
+    assert!(rig.notices.all().is_empty());
+
+    *rig.host.mob.lock().unwrap() = mob;
+    assert_eq!(
+        drive(&mut executors).await,
+        vec![
+            DecisionPassOutcome::SettledExecuted,
+            DecisionPassOutcome::NoticeSettled,
+        ]
+    );
+    assert_eq!(rig.seam.asked().len(), 1);
+    let settled = owner.get(&decision_id).unwrap();
+    assert_eq!(settled.state.phase, DecisionPhase::Executed);
+    assert!(!settled.state.permit_issued);
+    let notices = rig.notices.all();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].outcome.token(), "done");
+    rig.shutdown().await;
+}
+
+/// Policy consent can land the exact held request while its decision's
+/// permit is outstanding. The policy replay succeeds, but the receipt
+/// cannot settle that permit or a later attempt under the same decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_receipt_for_the_same_request_cannot_settle_a_decision() {
+    let temp = tempfile::tempdir().unwrap();
+    let rig = boot(temp.path(), &fresh_mob_id()).await;
+    let facts = host_facts();
+    let (id, _) = pending(&rig.ask_create(&facts, "policy-race", &["scout"]).await);
+    rig.approve(&id).await;
+    let row = rig.row(&id);
+    let permit = rig
+        .owner()
+        .authorize_execution(
+            &row.decision_id,
+            &row.descriptor.operation_id,
+            &row.descriptor.request_digest,
+            &rig.runtime
+                .decision_approver_currentness()
+                .approver_answer(&row),
+        )
+        .expect("the decision authorizes this request");
+    assert_eq!(row.decided_consent().as_ref(), Some(permit.consent()));
+
+    let operation_id = operation(&facts, "policy-race");
+    let request = normalized_create(&allow_policy(), &facts, &[spec("scout")]);
+    assert_eq!(
+        request.request.request_digest().unwrap().as_str(),
+        permit.request_digest().as_str()
+    );
+    let mob = rig.mob();
+    let requester = ChangeRequester::host(SURFACE);
+    let policy = ChangeCommit::new(
+        &mob,
+        &operation_id,
+        &requester,
+        consent_of_plan(&request.plan).unwrap(),
+        &request.request,
+    );
+    let executor = CoreChangeExecutor::new();
+    let landed = executor.commit(policy).await.unwrap();
+    assert_eq!(landed.outcome.token(), "done");
+    assert!(executor.commit(policy).await.unwrap().replayed);
+
+    // Recovery from a lost reply also checks the original consent.
+    let recovered = executor
+        .after_core_error(
+            &ChangeCommit::new(
+                &mob,
+                &operation_id,
+                &requester,
+                ChangeConsent::Decided(&permit),
+                &request.request,
+            ),
+            meerkat_mob::MobError::ActorReplyChannelClosed,
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused(&recovered.outcome), "operation_reused");
+    drop(permit);
+
+    let mut executors = rig.executor_loop();
+    assert_eq!(
+        drive(&mut executors).await,
+        vec![
+            DecisionPassOutcome::SettledReleased,
+            DecisionPassOutcome::ExecutionRefused,
+            DecisionPassOutcome::NoticeSettled,
+        ]
+    );
+    let settled = rig.row(&id);
+    assert_eq!(settled.state.phase, DecisionPhase::ExecutionRefused);
+    assert_eq!(
+        settled.execution_refusal.unwrap().as_str(),
+        "operation_reused"
+    );
+    assert!(rig.exists("scout"));
+    assert_eq!(rig.seam.landed(), 0);
     rig.shutdown().await;
 }
 

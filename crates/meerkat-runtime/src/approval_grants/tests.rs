@@ -113,6 +113,7 @@ fn real_now_ms() -> u64 {
 /// grant owner and the decision owner read it.
 #[derive(Default)]
 struct TestClock {
+    unavailable: AtomicBool,
     offset_ms: AtomicU64,
 }
 
@@ -138,6 +139,9 @@ impl LocalAuthorizationClock for TestClock {
 
 impl crate::decision::DecisionClock for TestClock {
     fn now_ms(&self) -> Result<u64, DecisionClockError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(DecisionClockError);
+        }
         Ok(TestClock::now(self))
     }
 }
@@ -192,9 +196,11 @@ impl ApprovalControllerCustody for Custody {
 struct Branches {
     bases: Mutex<HashMap<String, ApprovalGranteeBasis>>,
     opened: Mutex<Vec<ApprovalBranchRequest>>,
-    retired: Mutex<Vec<DecisionId>>,
+    retired: Mutex<Vec<ApprovalBranchKey>>,
     calls: Mutex<Vec<&'static str>>,
     seat_refused: AtomicBool,
+    admitted: Mutex<Option<(ApprovalBranchKey, meerkat_core::SessionId)>>,
+    admission_unavailable: AtomicBool,
     listing_unavailable: AtomicBool,
     retire_refused: AtomicBool,
 }
@@ -212,7 +218,12 @@ impl Branches {
     }
 
     fn retired(&self) -> Vec<DecisionId> {
-        self.retired.lock().expect("retired").clone()
+        self.retired
+            .lock()
+            .expect("retired")
+            .iter()
+            .map(|key| key.decision.clone())
+            .collect()
     }
 
     fn call(&self, call: &'static str) {
@@ -242,9 +253,33 @@ impl ApprovalBranchHost for Branches {
         Ok(())
     }
 
+    async fn admission(
+        &self,
+        key: &ApprovalBranchKey,
+    ) -> Result<Option<ApprovedWorkAdmission>, ApprovalBranchError> {
+        if self.admission_unavailable.load(Ordering::SeqCst) {
+            return Err(ApprovalBranchError::Unavailable(
+                "input owner unavailable".into(),
+            ));
+        }
+        Ok(self
+            .admitted
+            .lock()
+            .expect("admission")
+            .as_ref()
+            .filter(|(known, _)| known == key)
+            .map(|(_, session)| {
+                ApprovedWorkAdmission::new(
+                    session.clone(),
+                    "accepted-input".into(),
+                    Box::pin(std::future::pending()),
+                )
+            }))
+    }
+
     async fn seat(
         &self,
-        _decision: &DecisionId,
+        _key: &ApprovalBranchKey,
     ) -> Result<ApprovalBranchSeat, ApprovalBranchError> {
         self.call("seat");
         if self.seat_refused.load(Ordering::SeqCst) {
@@ -272,7 +307,7 @@ impl ApprovalBranchHost for Branches {
 
     async fn admit(
         &self,
-        _decision: &DecisionId,
+        _key: &ApprovalBranchKey,
         _input: crate::input::Input,
         _custody: Option<Box<dyn crate::input_admission_custody::NativeInputAdmissionCustody>>,
     ) -> Result<ApprovedWorkAdmission, ApprovalBranchError> {
@@ -282,29 +317,29 @@ impl ApprovalBranchHost for Branches {
         ))
     }
 
-    async fn retire(&self, decision: &DecisionId) -> Result<(), ApprovalBranchError> {
+    async fn retire(&self, key: &ApprovalBranchKey) -> Result<(), ApprovalBranchError> {
         self.call("retire");
         if self.retire_refused.load(Ordering::SeqCst) {
             return Err(ApprovalBranchError::Refused(
                 "the host keeps this branch".into(),
             ));
         }
-        self.retired.lock().expect("retired").push(decision.clone());
+        self.retired.lock().expect("retired").push(key.clone());
         Ok(())
     }
 
-    async fn open_branches(&self) -> Result<Vec<DecisionId>, ApprovalBranchError> {
+    async fn open_branches(&self) -> Result<Vec<ApprovalBranchKey>, ApprovalBranchError> {
         self.call("open_branches");
         if self.listing_unavailable.load(Ordering::SeqCst) {
             return Err(ApprovalBranchError::Unavailable(
                 "a mob holding branches is not loaded".into(),
             ));
         }
-        let retired = self.retired();
+        let retired = self.retired.lock().expect("retired").clone();
         Ok(self
             .opened()
             .into_iter()
-            .map(|request| request.decision)
+            .map(|request| request.key)
             .filter(|decision| !retired.contains(decision))
             .collect())
     }
@@ -507,6 +542,14 @@ fn grant_configuration() -> LocalGrantConfiguration {
 struct UncertainJournal {
     inner: meerkat_authorization::grants::InMemoryGrantOwnerStore,
     uncertain: AtomicBool,
+    child_fault: Mutex<Option<ChildFault>>,
+}
+
+#[derive(Clone, Copy)]
+enum ChildFault {
+    Refused,
+    UncertainBeforeWrite,
+    LostAcknowledgment,
 }
 
 impl GrantOwnerStore for UncertainJournal {
@@ -534,6 +577,20 @@ impl GrantOwnerStore for UncertainJournal {
     ) -> Result<(), meerkat_authorization::grants::GrantStoreError> {
         if self.uncertain.load(Ordering::SeqCst) {
             return Err(meerkat_authorization::grants::GrantStoreError::Uncertain);
+        }
+        // The two setup roots and the branch controller are acknowledged
+        // normally. Interrupt just the approval-carried child's append.
+        if change.revision() == 4
+            && let Some(fault) = self.child_fault.lock().expect("child fault").take()
+        {
+            use meerkat_authorization::grants::GrantStoreError;
+            if matches!(fault, ChildFault::Refused) {
+                return Err(GrantStoreError::Refused);
+            }
+            if matches!(fault, ChildFault::LostAcknowledgment) {
+                self.inner.append(guard, change)?;
+            }
+            return Err(GrantStoreError::Uncertain);
         }
         self.inner.append(guard, change)
     }
@@ -889,6 +946,10 @@ impl Fixture {
         .expect("the executor loop")
     }
 
+    fn branch_key(&self, decision: &DecisionId) -> ApprovalBranchKey {
+        ApprovalBranchKey::of(&self.stored(decision)).expect("bound request")
+    }
+
     fn stored(&self, decision: &DecisionId) -> StoredDecision {
         self.decisions.get(decision).expect("the stored decision")
     }
@@ -1128,7 +1189,13 @@ fn access_offer_refuses_a_subject_mismatch_at_hold_and_issues_nothing() {
     );
     assert_eq!(fixture.decision_count(), 0, "nothing was held");
     let decision = fixture.offered_decision();
-    assert_eq!(fixture.issued(branch_controller_grant_id(&decision)), None);
+    assert!(
+        fixture
+            .owner
+            .unrevoked_grants(|id| super::body::branch_of_controller(id).is_some())
+            .expect("list")
+            .is_empty()
+    );
     assert_eq!(fixture.issued(approval_grant_id(&decision)), None);
     assert!(fixture.branches.opened().is_empty(), "nothing was issued");
 }
@@ -1361,6 +1428,615 @@ async fn the_executor_settles_a_landed_issue_first_after_a_restart() {
     );
 }
 
+fn child_append_fault(fault: ChildFault) -> Fixture {
+    Fixture::with(Terms {
+        grant_store: Some(Arc::new(UncertainJournal {
+            child_fault: Mutex::new(Some(fault)),
+            ..UncertainJournal::default()
+        })),
+        ..Terms::default()
+    })
+}
+
+#[tokio::test]
+async fn an_uncertain_child_append_waits_for_the_journal_across_the_deadline() {
+    use crate::decision::DecisionDeferral;
+    use meerkat_core::approval::decision::DecisionNotice;
+
+    for (fault, landed) in [
+        (ChildFault::UncertainBeforeWrite, false),
+        (ChildFault::LostAcknowledgment, true),
+    ] {
+        let fixture = child_append_fault(fault);
+        let held = fixture.offer(true).expect("held");
+        fixture.decide(&held, true);
+        let decision = &held.decision_id;
+        for _ in 0..2 {
+            let pass = fixture.executor_loop().pass().await;
+            assert!(
+                pass.outcomes.contains(&(
+                    decision.clone(),
+                    DecisionPassOutcome::Deferred(DecisionDeferral::RecordUnavailable),
+                )),
+                "{pass:?}"
+            );
+            let row = fixture.stored(decision);
+            assert_eq!(row.state.phase, DecisionPhase::Approved);
+            assert!(row.state.permit_issued);
+            assert_eq!(row.state.cleanup, DecisionCleanup::Owed);
+            assert_eq!(row.state.notice, DecisionNotice::NotDue);
+            assert!(fixture.route.notices().is_empty());
+            assert!(fixture.branches.retired().is_empty());
+            fixture
+                .clock
+                .advance(DEFAULT_ACCESS_OFFER_DECISION_WINDOW_MS);
+        }
+
+        // Both journals contain the controller. Only one contains the child.
+        let fixture = fixture.restarted();
+        assert!(controller_current(&fixture, decision));
+        assert_eq!(
+            fixture.issued(approval_grant_id(decision)).is_some(),
+            landed
+        );
+        let pass = fixture.executor_loop().pass().await;
+        let (settlement, phase, notice) = if landed {
+            // The work window ended without a reply before recovery.
+            (
+                DecisionPassOutcome::SettledExecuted,
+                DecisionPhase::Executed,
+                AccessOutcome::Refused,
+            )
+        } else {
+            (
+                DecisionPassOutcome::SettledReleased,
+                DecisionPhase::Expired,
+                AccessOutcome::Expired,
+            )
+        };
+        assert!(
+            pass.outcomes.contains(&(decision.clone(), settlement)),
+            "{pass:?}"
+        );
+        let row = fixture.stored(decision);
+        assert_eq!(row.state.phase, phase);
+        assert!(!row.state.permit_issued);
+        assert_eq!(row.state.cleanup, DecisionCleanup::Settled);
+        assert!(!controller_current(&fixture, decision));
+        assert_eq!(row.state.notice, DecisionNotice::Owed);
+        assert!(fixture.route.notices().is_empty());
+        for _ in 0..2 {
+            fixture.executor_loop().pass().await;
+        }
+        assert_eq!(fixture.route.notices(), vec![(decision.clone(), notice)]);
+        assert_eq!(fixture.branches.opened().len(), 1);
+        assert!(!fixture.branches.calls().contains(&"seat"));
+    }
+}
+
+#[tokio::test]
+async fn a_definitely_refused_child_append_releases_and_retries() {
+    let fixture = child_append_fault(ChildFault::Refused);
+    let held = fixture.offer(true).expect("held");
+    fixture.decide(&held, true);
+    let decision = &held.decision_id;
+    let pass = fixture.executor_loop().pass().await;
+    assert!(
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::Released)),
+        "{pass:?}"
+    );
+    assert!(!fixture.stored(decision).state.permit_issued);
+    assert!(controller_current(&fixture, decision));
+    assert!(fixture.issued(approval_grant_id(decision)).is_none());
+    let pass = fixture.executor_loop().pass().await;
+    assert!(
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::Executed)),
+        "{pass:?}"
+    );
+    assert!(fixture.issued(approval_grant_id(decision)).is_some());
+}
+
+#[tokio::test]
+async fn the_landed_child_proves_commit_even_if_controller_custody_is_inconsistent() {
+    let fixture = Fixture::new();
+    let held = fixture.offer(true).expect("held");
+    let row = fixture.decide(&held, true);
+    let decision = &row.decision_id;
+    let request = GrantChildRequest::of(&row).expect("the held request");
+    let key = fixture.branch_key(decision);
+    let permit = fixture
+        .decisions
+        .authorize_execution(
+            decision,
+            &row.descriptor.operation_id,
+            &row.descriptor.request_digest,
+            &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+        )
+        .expect("permit");
+    fixture.decisions.owe_cleanup(&permit).expect("cleanup");
+    fixture
+        .branches
+        .open(&ApprovalBranchRequest {
+            key: key.clone(),
+            grantee: data_agent(),
+            branch: request.terms.grantee.clone(),
+            expires_at_ms: fixture.clock.now() + request.duration_ms,
+        })
+        .await
+        .expect("open");
+    fixture
+        .owner
+        .issue_root(
+            &AdmissionGuard::none(),
+            &agent("grant-root"),
+            branch_controller_grant_id(&key).expect("id"),
+            owner_agent(),
+            None,
+            ExecutionRestrictions::unrestricted(),
+        )
+        .expect("inconsistent controller");
+    fixture
+        .owner
+        .issue_approval_child(
+            &AdmissionGuard::none(),
+            &request.terms.issuer,
+            request.parent_lineage.last().expect("offering grant"),
+            approval_grant_id(decision).expect("id"),
+            request.terms.grantee.clone(),
+            super::offer::approval_child_request(fixture.clock.now(), request.duration_ms),
+            super::executor::approval_of(&row, &request).expect("approval"),
+            permit.deadline_at_ms(),
+        )
+        .expect("landed approval child");
+    drop(permit);
+    assert!(
+        fixture
+            .grants
+            .executor()
+            .committed(&row)
+            .await
+            .expect("readable receipt")
+    );
+    fixture.clock.advance(61 * MINUTE_MS);
+    let mut driver = fixture.executor_loop();
+    let pass = driver.pass().await;
+    assert!(
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::SettledExecuted)),
+        "{pass:?}"
+    );
+    driver.pass().await;
+    let settled = fixture.stored(decision);
+    assert_eq!(settled.state.phase, DecisionPhase::Executed);
+    assert_eq!(settled.state.cleanup, DecisionCleanup::Owed);
+    assert!(fixture.route.notices().is_empty());
+    assert!(fixture.branches.retired().is_empty());
+    assert!(!fixture.branches.calls().contains(&"seat"));
+}
+
+#[tokio::test]
+async fn a_retry_after_admission_observes_the_input_before_rechecking_the_grantee() {
+    let fixture = Fixture::new();
+    let decision = executed(&fixture).await;
+    let key = fixture.branch_key(&decision);
+    let session = meerkat_core::SessionId::new();
+    *fixture.branches.admitted.lock().expect("admission") = Some((key, session.clone()));
+    fixture.route.notices_down.store(true, Ordering::SeqCst);
+    let mut driver = fixture.executor_loop();
+    driver.pass().await;
+    assert!(fixture.route.notices().is_empty());
+    assert!(
+        fixture
+            .grants
+            .0
+            .watched
+            .lock()
+            .expect("watcher")
+            .contains(&decision)
+    );
+    fixture.branches.bases.lock().expect("basis").clear();
+    fixture.branches.calls.lock().expect("calls").clear();
+    fixture.route.notices_down.store(false, Ordering::SeqCst);
+    fixture
+        .branches
+        .admission_unavailable
+        .store(true, Ordering::SeqCst);
+    driver.pass().await;
+    assert!(fixture.route.notices().is_empty());
+    assert!(fixture.branches.retired().is_empty());
+    fixture
+        .branches
+        .admission_unavailable
+        .store(false, Ordering::SeqCst);
+    driver.pass().await;
+    assert_eq!(
+        fixture.route.notices(),
+        vec![(decision.clone(), AccessOutcome::Approved)]
+    );
+    assert_eq!(
+        fixture.stored(&decision).notice_receipt,
+        Some(ApprovalConsentDeliveryState::Admitted {
+            session_id: session,
+            input_id: "accepted-input".into(),
+        })
+    );
+    assert!(controller_current(&fixture, &decision));
+    assert!(fixture.branches.retired().is_empty());
+    assert!(!fixture.branches.calls().contains(&"grantee_basis"));
+    assert!(!fixture.branches.calls().contains(&"admit"));
+}
+
+#[tokio::test]
+async fn another_grant_under_the_derived_id_is_never_the_decisions_receipt() {
+    let fixture = Fixture::new();
+    let held = fixture.offer(true).expect("held");
+    let approved = fixture.decide(&held, true);
+    let decision = &held.decision_id;
+    fixture
+        .owner
+        .issue_root(
+            &AdmissionGuard::none(),
+            &agent("grant-root"),
+            approval_grant_id(decision).expect("derived id"),
+            owner_agent(),
+            None,
+            ExecutionRestrictions::unrestricted(),
+        )
+        .expect("an unrelated grant occupies the id");
+    let executor = fixture.grants.executor();
+    assert!(!executor.committed(&approved).await.expect("readable"));
+    let pass = fixture.executor_loop().pass().await;
+    assert!(
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::ExecutionRefused)),
+        "{pass:?}"
+    );
+    assert!(fixture.branches.opened().is_empty());
+    assert!(
+        fixture
+            .stored(decision)
+            .state
+            .executed_request_digest
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_grant_owner_cannot_answer_for_the_original_journal() {
+    let original = Fixture::new();
+    let decision = executed(&original).await;
+    let row = original.stored(&decision);
+    let replacement = Fixture::new();
+    let executor = replacement.grants.executor();
+    assert!(executor.committed(&row).await.is_err());
+    // Even an identical decision in the new journal has another parent
+    // incarnation. Neither absence nor the new receipt settles the old one.
+    assert_eq!(executed(&replacement).await, decision);
+    assert!(executor.committed(&row).await.is_err());
+    assert!(executor.deliver_notice(&row).await.is_none());
+    assert!(!replacement.branches.calls().contains(&"seat"));
+    assert!(replacement.route.notices().is_empty());
+}
+
+fn shorter_approval(fixture: &Fixture, other: &Fixture) -> (ApprovalGrants, StoredDecision) {
+    other_approval(fixture, other, arguments(1, MINUTE_MS))
+}
+
+fn other_approval(
+    fixture: &Fixture,
+    other: &Fixture,
+    args: AccessOfferArguments,
+) -> (ApprovalGrants, StoredDecision) {
+    // Two stores hold the same operation on the same grant journal.
+    let grants = compose(
+        &other.decisions,
+        &fixture.owner,
+        &fixture.branches,
+        &other.route,
+        &other._custody,
+        &other.clock,
+    );
+    let held = grants
+        .offer(&fixture.calling(true), args)
+        .expect("other offer");
+    let approved = other.decide(&held, true);
+    (grants, approved)
+}
+
+#[tokio::test]
+async fn the_same_terms_with_a_different_presented_summary_are_not_a_receipt() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let mut args = arguments(1, 15 * MINUTE_MS);
+    args.summary = "a different explanation".into();
+    let (grants, approved) = other_approval(&fixture, &other, args);
+    let decision = executed(&fixture).await;
+    let issued = fixture.stored(&decision);
+    assert_eq!(approved.decision_id, decision);
+    assert_eq!(
+        approved.descriptor.request_digest,
+        issued.descriptor.request_digest
+    );
+    assert_ne!(
+        approved.descriptor.subject_digest,
+        issued.descriptor.subject_digest
+    );
+    assert_ne!(
+        ApprovalBranchKey::of(&approved),
+        ApprovalBranchKey::of(&issued)
+    );
+    assert!(
+        !grants
+            .executor()
+            .committed(&approved)
+            .await
+            .expect("readable")
+    );
+    let mut driver = DecisionExecutorLoop::start(
+        other.decisions.clone(),
+        [grants.executor()],
+        Arc::new(Approvers),
+    )
+    .expect("other executor");
+    for outcome in [
+        DecisionPassOutcome::ExecutionRefused,
+        DecisionPassOutcome::NoticeSettled,
+    ] {
+        let pass = driver.pass().await;
+        assert_eq!(pass.outcomes, vec![(decision.clone(), outcome)]);
+        assert!(controller_current(&fixture, &decision));
+        assert!(fixture.branches.retired().is_empty());
+        assert!(!fixture.branches.calls().contains(&"seat"));
+    }
+}
+
+#[tokio::test]
+async fn the_same_rendering_under_a_different_consent_cannot_claim_a_landed_child() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    other.clock.advance(MINUTE_MS);
+    let (grants, approved) = other_approval(&fixture, &other, arguments(1, 15 * MINUTE_MS));
+    let decision = executed(&fixture).await;
+    let issued = fixture.stored(&decision);
+    assert_eq!(approved.decision_id, decision);
+    assert_eq!(
+        approved.descriptor.subject_digest,
+        issued.descriptor.subject_digest
+    );
+    assert_ne!(approved.decided_consent(), issued.decided_consent());
+    assert!(
+        !grants
+            .executor()
+            .committed(&approved)
+            .await
+            .expect("receipt")
+    );
+    assert!(controller_current(&fixture, &decision));
+}
+
+#[tokio::test]
+async fn cleanup_debt_does_not_own_another_stores_pre_child_branch_or_controller() {
+    for (with_controller, same_request) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let fixture = child_append_fault(ChildFault::Refused);
+        let other = Fixture::new();
+        let held = fixture.offer(true).expect("held");
+        let row = fixture.decide(&held, true);
+        let decision = &row.decision_id;
+        let (grants, shorter) = if same_request {
+            other.clock.advance(MINUTE_MS);
+            let (grants, same) = other_approval(&fixture, &other, arguments(1, 15 * MINUTE_MS));
+            assert_eq!(
+                row.descriptor.subject_digest,
+                same.descriptor.subject_digest
+            );
+            assert_ne!(row.recorded_consent(), same.recorded_consent());
+            (grants, same)
+        } else {
+            shorter_approval(&fixture, &other)
+        };
+        assert_eq!(decision, &shorter.decision_id);
+        let key = fixture.branch_key(decision);
+        assert_ne!(Some(&key), ApprovalBranchKey::of(&shorter).as_ref());
+        if with_controller {
+            let pass = fixture.executor_loop().pass().await;
+            assert!(
+                pass.outcomes
+                    .contains(&(decision.clone(), DecisionPassOutcome::Released))
+            );
+            assert!(controller_current(&fixture, decision));
+        } else {
+            let permit = fixture
+                .decisions
+                .authorize_execution(
+                    decision,
+                    &row.descriptor.operation_id,
+                    &row.descriptor.request_digest,
+                    &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+                )
+                .expect("own permit");
+            fixture.decisions.owe_cleanup(&permit).expect("own debt");
+            fixture
+                .branches
+                .open(&ApprovalBranchRequest {
+                    key: key.clone(),
+                    grantee: data_agent(),
+                    branch: approval_branch_principal(&data_agent(), decision).expect("branch"),
+                    expires_at_ms: fixture.clock.now() + 15 * MINUTE_MS,
+                })
+                .await
+                .expect("opened before crash");
+            drop(permit);
+        }
+        assert!(fixture.issued(approval_grant_id(decision)).is_none());
+        let permit = other
+            .decisions
+            .authorize_execution(
+                decision,
+                &shorter.descriptor.operation_id,
+                &shorter.descriptor.request_digest,
+                &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+            )
+            .expect("other permit");
+        other
+            .decisions
+            .owe_cleanup(&permit)
+            .expect("debt before opening");
+        drop(permit);
+        other.clock.advance(61 * MINUTE_MS);
+        let mut driver = DecisionExecutorLoop::start(
+            other.decisions.clone(),
+            [grants.executor()],
+            Arc::new(Approvers),
+        )
+        .expect("other executor");
+        for expected in [
+            DecisionPassOutcome::SettledReleased,
+            DecisionPassOutcome::NoticeSettled,
+        ] {
+            let pass = driver.pass().await;
+            assert!(
+                pass.outcomes.contains(&(decision.clone(), expected)),
+                "{pass:?}"
+            );
+            assert!(fixture.branches.retired().is_empty());
+            assert_eq!(
+                fixture.branches.open_branches().await.expect("listing"),
+                vec![key.clone()]
+            );
+            if with_controller {
+                assert!(controller_current(&fixture, decision));
+            }
+        }
+        fixture.clock.advance(61 * MINUTE_MS);
+        let _ = fixture.executor_loop().pass().await;
+        assert_eq!(fixture.branches.retired(), vec![decision.clone()]);
+        assert_eq!(
+            fixture.stored(decision).state.cleanup,
+            DecisionCleanup::Settled
+        );
+        if with_controller {
+            assert!(!controller_current(&fixture, decision));
+        }
+    }
+}
+
+#[tokio::test]
+async fn neither_the_sweep_nor_the_refusal_notice_undo_another_stores_branch() {
+    for opened_cleanup in [false, true] {
+        let fixture = Fixture::new();
+        let other = Fixture::new();
+        let (grants, approved) = shorter_approval(&fixture, &other);
+        let decision = &approved.decision_id;
+        if opened_cleanup {
+            // The shorter offer got as far as opening cleanup under a
+            // previous permit, then lost its executor before any issuance.
+            let permit = other
+                .decisions
+                .authorize_execution(
+                    decision,
+                    &approved.descriptor.operation_id,
+                    &approved.descriptor.request_digest,
+                    &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+                )
+                .expect("permit");
+            other
+                .decisions
+                .owe_cleanup(&permit)
+                .expect("cleanup opened");
+            other
+                .decisions
+                .release_execution(permit)
+                .expect("no commit");
+        }
+        assert_eq!(&executed(&fixture).await, decision);
+        let mut driver = DecisionExecutorLoop::start(
+            other.decisions.clone(),
+            [grants.executor()],
+            Arc::new(Approvers),
+        )
+        .expect("the other executor");
+        for expected in [
+            DecisionPassOutcome::ExecutionRefused,
+            DecisionPassOutcome::NoticeSettled,
+        ] {
+            let pass = driver.pass().await;
+            assert_eq!(pass.outcomes, vec![(decision.clone(), expected)]);
+            assert!(fixture.branches.retired().is_empty());
+            assert!(controller_current(&fixture, decision));
+            assert_eq!(
+                fixture.stored(decision).state.cleanup,
+                DecisionCleanup::Owed
+            );
+        }
+        assert_eq!(
+            other.route.notices(),
+            vec![(decision.clone(), AccessOutcome::Refused)]
+        );
+        assert!(fixture.route.notices().is_empty());
+        assert_eq!(
+            other.stored(decision).state.cleanup,
+            if opened_cleanup {
+                DecisionCleanup::Owed
+            } else {
+                DecisionCleanup::NotOwed
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_child_for_different_terms_neither_settles_nor_admits_the_held_work() {
+    use crate::decision::DecisionExecution;
+
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let (grants, approved) = shorter_approval(&fixture, &other);
+    let decision = executed(&fixture).await;
+    assert_eq!(decision, approved.decision_id);
+    let executor = grants.executor();
+    assert!(!executor.committed(&approved).await.expect("readable"));
+    let permit = other
+        .decisions
+        .authorize_execution(
+            &decision,
+            &approved.descriptor.operation_id,
+            &approved.descriptor.request_digest,
+            &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+        )
+        .expect("a permit for the shorter window");
+    assert_eq!(
+        executor.execute(&fixture.stored(&decision), &permit).await,
+        DecisionExecution::Released
+    );
+    assert!(matches!(
+        executor.execute(&approved, &permit).await,
+        DecisionExecution::Refused(_)
+    ));
+
+    // An old writer that accepted the id alone left an executed row.
+    // Redelivery must still consult the actual grant before seating work.
+    let row = other
+        .decisions
+        .record_executed(&decision, permit.operation_id(), permit.request_digest())
+        .expect("legacy settlement");
+    assert!(matches!(
+        executor.deliver_notice(&row).await,
+        Some(ApprovalConsentDeliveryState::Failed { .. })
+    ));
+    assert!(!fixture.branches.calls().contains(&"seat"));
+    assert!(!fixture.branches.calls().contains(&"admit"));
+    assert!(fixture.branches.retired().is_empty());
+    assert!(controller_current(&fixture, &decision));
+    assert_eq!(
+        other.route.notices(),
+        vec![(decision, AccessOutcome::Refused)]
+    );
+}
+
 #[tokio::test]
 async fn the_branch_controller_grant_is_issued_and_recovered_on_retry() {
     let fixture = Fixture::new();
@@ -1370,7 +2046,7 @@ async fn the_branch_controller_grant_is_issued_and_recovered_on_retry() {
         approval_branch_principal(&data_agent(), &held.decision_id).expect("branch principal");
     // An earlier attempt issued the branch's controller grant, then stopped.
     let intent = branch_controller_intent(
-        &held.decision_id,
+        &fixture.branch_key(&held.decision_id),
         &data_agent(),
         &ApprovalGranteeBasis::new(fixture.controller.clone(), None),
         &branch,
@@ -1397,7 +2073,9 @@ async fn the_branch_controller_grant_is_issued_and_recovered_on_retry() {
         "{pass:?}"
     );
     let controller = fixture
-        .issued(branch_controller_grant_id(&held.decision_id))
+        .issued(branch_controller_grant_id(
+            &fixture.branch_key(&held.decision_id),
+        ))
         .expect("the branch's controller grant");
     assert_eq!(
         first.last(),
@@ -1439,7 +2117,9 @@ async fn the_branch_controller_grant_is_revoked_when_the_branch_retires() {
     let branch =
         approval_branch_principal(&data_agent(), &held.decision_id).expect("branch principal");
     let controller = fixture
-        .issued(branch_controller_grant_id(&held.decision_id))
+        .issued(branch_controller_grant_id(
+            &fixture.branch_key(&held.decision_id),
+        ))
         .expect("the branch's controller grant");
     let mut lineage = fixture.controller.clone();
     lineage.push(controller);
@@ -1471,7 +2151,7 @@ async fn the_branch_controller_grant_is_revoked_when_the_branch_retires() {
 }
 
 #[tokio::test]
-async fn an_ended_offer_tells_its_origin_with_no_content_and_retires_its_branch() {
+async fn a_declined_offer_tells_its_origin_without_retiring_an_unowned_branch() {
     let fixture = Fixture::new();
     let held = fixture.offer(true).expect("held");
     fixture.decide(&held, false);
@@ -1485,7 +2165,7 @@ async fn an_ended_offer_tells_its_origin_with_no_content_and_retires_its_branch(
         *fixture.route.notices.lock().expect("notices"),
         vec![(held.decision_id.clone(), AccessOutcome::Declined)]
     );
-    assert_eq!(fixture.branches.retired(), vec![held.decision_id.clone()]);
+    assert!(fixture.branches.retired().is_empty());
     assert_eq!(fixture.issued(approval_grant_id(&held.decision_id)), None);
 }
 
@@ -1522,7 +2202,9 @@ async fn an_open_branch_past_its_window_is_retired_by_the_sweep() {
     let mut lineage = fixture.controller.clone();
     lineage.push(
         fixture
-            .issued(branch_controller_grant_id(&held.decision_id))
+            .issued(branch_controller_grant_id(
+                &fixture.branch_key(&held.decision_id),
+            ))
             .expect("the branch's controller grant"),
     );
     assert!(
@@ -1575,7 +2257,9 @@ async fn a_held_grant_log_fence_releases_the_execution_with_no_grant_issued() {
         "the decision stays approved"
     );
     assert_eq!(
-        fixture.issued(branch_controller_grant_id(&held.decision_id)),
+        fixture.issued(branch_controller_grant_id(
+            &fixture.branch_key(&held.decision_id)
+        )),
         None
     );
     assert_eq!(fixture.issued(approval_grant_id(&held.decision_id)), None);
@@ -1589,7 +2273,9 @@ async fn a_held_grant_log_fence_releases_the_execution_with_no_grant_issued() {
     );
     assert!(
         fixture
-            .issued(branch_controller_grant_id(&held.decision_id))
+            .issued(branch_controller_grant_id(
+                &fixture.branch_key(&held.decision_id)
+            ))
             .is_some()
     );
     assert!(
@@ -1770,6 +2456,37 @@ fn a_held_request_is_read_only_as_core_held_it() {
     assert!(refused.to_string().contains("approved work"), "{refused}");
 }
 
+#[test]
+fn the_presented_digest_seals_controller_custody_and_legacy_rows_stay_readable() {
+    let fixture = Fixture::new();
+    let held = fixture.offer(true).expect("held");
+    let rebound = reheld(&held, |request| {
+        request.controller_lineage = fixture.offering.clone();
+    });
+    assert_eq!(
+        rebound.descriptor.request_digest,
+        held.descriptor.request_digest
+    );
+    assert_ne!(
+        rebound.descriptor.subject_digest,
+        held.descriptor.subject_digest
+    );
+    assert!(
+        ApprovalBranchKey::of(&held).is_none(),
+        "a hold is not consent"
+    );
+    let legacy = reheld(&held, |request| request.controller_lineage.clear());
+    assert!(
+        !legacy
+            .descriptor
+            .request
+            .get()
+            .contains("controller_lineage")
+    );
+    assert!(GrantChildRequest::of(&legacy).is_ok());
+    assert!(ApprovalBranchKey::of(&legacy).is_none());
+}
+
 /// `held` with its request body edited by `edit`, held as consistently as a
 /// path other than `access_offer` could: the terms digest, the subject key
 /// and the rendering are the ones Core derives from the edited body.
@@ -1790,6 +2507,7 @@ fn reheld(held: &StoredDecision, edit: impl FnOnce(&mut GrantChildRequest)) -> S
     .expect("a subject key");
     forged.descriptor.rendering =
         super::body::render(&request, &forged.descriptor.approver_id).expect("a rendering");
+    forged.descriptor.subject_digest = forged.descriptor.rendering.subject_digest();
     forged
 }
 
@@ -1827,10 +2545,19 @@ fn branch_controller_lineage(
     fixture: &Fixture,
     decision: &DecisionId,
 ) -> (Vec<GrantLineageRef>, PrincipalRef) {
+    // Read the recorded opening even when the test has made the decision
+    // store unavailable. Checking the grant must not read or expire a row.
+    let key = fixture
+        .branches
+        .opened()
+        .into_iter()
+        .find(|opened| &opened.key.decision == decision)
+        .expect("the fixture opened this branch")
+        .key;
     let mut lineage = fixture.controller.clone();
     lineage.push(
         fixture
-            .issued(branch_controller_grant_id(decision))
+            .issued(branch_controller_grant_id(&key))
             .expect("the branch's controller grant"),
     );
     (

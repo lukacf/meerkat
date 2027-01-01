@@ -6,11 +6,101 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "dc065c6a427dd1541828eec258ef80678fc0ccddc84d41789a02c755c0275094",
-    "config_sha256": "b57b556560b419c9f89429ed472747ce418e5720342386141963f83719e2b351",
-    "incoming_companion_sha256": "7c2e1f75a7b2b0fcc60197f82d538f2120130fa8b07b9239d2d01941d404e359",
-    "output_companion_sha256": "4376897b71e07583811f2c3ae12dd7ef0200f92c419ef7acb3812d96244e0d05",
+    "model_sha256": "d4553a07c354a4f54fb7e99c144077d503a9b67ad6f10c0933a41cbdb8b26f7b",
+    "config_sha256": "456430c8def08a66f91bbc336050e8b6a9b69a1b60702abddc0e7d684c0f29f8",
+    "incoming_companion_sha256": "7e4bf12b443b2e612c505c2ccffa68d4123062a18b34fefe87cae7c9e183518e",
+    "output_companion_sha256": "3a944d1d5c493b4e45757427df3a5f3fc6ddd74ef4f92d4461da86208754cc62",
     "admitted_transitions": {
+      "DecideWakeBlocked": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeDeliver": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeDenied": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReduced": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReportAbsent": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReportGone": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReportRefused": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeRetain": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeRetry": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeUnanswered": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
       "NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut": [
         "WorkWaitWakeRecipientValues",
         "(0..2 \\cup {604800002})"
@@ -273,16 +363,96 @@
       ],
       "RecordWakeUndeliverableWaiting": [
         "WorkWaitWakeRecipientValues"
+      ],
+      "WakeObservationRetry": [
+        "WorkWaitWakeEvidenceValues",
+        "BOOLEAN"
       ]
     },
     "domain_recipes": {
       "cfg:NatValues": "{1}",
+      "cfg:WorkWaitWakeAccessValues": "{\"Unavailable\", \"Given\", \"Withheld\"}",
+      "cfg:WorkWaitWakeEvidenceValues": "{\"NotDeliveredByThisHost\", \"NoMemberWokenHere\", \"HolderNotGivenItem\", \"AwaitsCarrier\", \"CarrierPaused\", \"ScheduleMandateRefused\", \"RecipientNotFound\", \"RecipientMobUnknown\", \"RecipientMobUnanswered\", \"RecipientRefused\", \"NeverDeliveredHere\", \"NotWakeableNow\", \"DeliveryNotRecorded\"}",
+      "cfg:WorkWaitWakeFormValues": "{\"Other\", \"Session\", \"Member\", \"Name\"}",
       "cfg:WorkWaitWakeRecipientValues": "{\"Waiter\", \"Owner\"}",
+      "cfg:WorkWaitWakeStandingValues": "{\"Unanswered\", \"Lookup\", \"Ready\", \"Absent\", \"Refused\", \"Gone\"}",
       "model:None": "[tag |-> \"none\", value |-> \"none\"]",
       "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "DecideWakeBlocked": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "fresh",
+        "aged"
+      ],
+      "DecideWakeDeliver": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeDenied": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReduced": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReportAbsent": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReportGone": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReportRefused": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeRetain": [
+        "form",
+        "fresh",
+        "recipient",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeRetry": [
+        "recipient",
+        "form",
+        "access",
+        "standing",
+        "aged"
+      ],
+      "DecideWakeUnanswered": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
       "NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut": [
         "recipient",
         "observed_at_utc_ms"
@@ -545,6 +715,10 @@
       ],
       "RecordWakeUndeliverableWaiting": [
         "recipient"
+      ],
+      "WakeObservationRetry": [
+        "evidence",
+        "fresh"
       ]
     },
     "dead_bindings": {
@@ -610,11 +784,101 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "dc065c6a427dd1541828eec258ef80678fc0ccddc84d41789a02c755c0275094",
-    "config_sha256": "dbdc2f7c914b32843ee7e79468968fb313959af0ce66671cf8ced45f4191a369",
-    "incoming_companion_sha256": "7c2e1f75a7b2b0fcc60197f82d538f2120130fa8b07b9239d2d01941d404e359",
-    "output_companion_sha256": "4376897b71e07583811f2c3ae12dd7ef0200f92c419ef7acb3812d96244e0d05",
+    "model_sha256": "d4553a07c354a4f54fb7e99c144077d503a9b67ad6f10c0933a41cbdb8b26f7b",
+    "config_sha256": "2f9719d76b053097e27c2a35759b44948a802f5c73de51a816a83a1579915e6d",
+    "incoming_companion_sha256": "7e4bf12b443b2e612c505c2ccffa68d4123062a18b34fefe87cae7c9e183518e",
+    "output_companion_sha256": "3a944d1d5c493b4e45757427df3a5f3fc6ddd74ef4f92d4461da86208754cc62",
     "admitted_transitions": {
+      "DecideWakeBlocked": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeDeliver": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeDenied": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReduced": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReportAbsent": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReportGone": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeReportRefused": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeRetain": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeRetry": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "DecideWakeUnanswered": [
+        "WorkWaitWakeRecipientValues",
+        "WorkWaitWakeFormValues",
+        "WorkWaitWakeStandingValues",
+        "WorkWaitWakeAccessValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
       "NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut": [
         "WorkWaitWakeRecipientValues",
         "(0..2 \\cup {604800002})"
@@ -877,16 +1141,96 @@
       ],
       "RecordWakeUndeliverableWaiting": [
         "WorkWaitWakeRecipientValues"
+      ],
+      "WakeObservationRetry": [
+        "WorkWaitWakeEvidenceValues",
+        "BOOLEAN"
       ]
     },
     "domain_recipes": {
       "cfg:NatValues": "{0, 1, 2}",
+      "cfg:WorkWaitWakeAccessValues": "{\"Unavailable\", \"Given\", \"Withheld\"}",
+      "cfg:WorkWaitWakeEvidenceValues": "{\"NotDeliveredByThisHost\", \"NoMemberWokenHere\", \"HolderNotGivenItem\", \"AwaitsCarrier\", \"CarrierPaused\", \"ScheduleMandateRefused\", \"RecipientNotFound\", \"RecipientMobUnknown\", \"RecipientMobUnanswered\", \"RecipientRefused\", \"NeverDeliveredHere\", \"NotWakeableNow\", \"DeliveryNotRecorded\"}",
+      "cfg:WorkWaitWakeFormValues": "{\"Other\", \"Session\", \"Member\", \"Name\"}",
       "cfg:WorkWaitWakeRecipientValues": "{\"Waiter\", \"Owner\"}",
+      "cfg:WorkWaitWakeStandingValues": "{\"Unanswered\", \"Lookup\", \"Ready\", \"Absent\", \"Refused\", \"Gone\"}",
       "model:None": "[tag |-> \"none\", value |-> \"none\"]",
       "model:OptionU64Values": "{None} \\cup {Some(x) : x \\in NatValues}",
       "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
+      "DecideWakeBlocked": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "fresh",
+        "aged"
+      ],
+      "DecideWakeDeliver": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeDenied": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReduced": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReportAbsent": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReportGone": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeReportRefused": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeRetain": [
+        "form",
+        "fresh",
+        "recipient",
+        "standing",
+        "access",
+        "aged"
+      ],
+      "DecideWakeRetry": [
+        "recipient",
+        "form",
+        "access",
+        "standing",
+        "aged"
+      ],
+      "DecideWakeUnanswered": [
+        "recipient",
+        "form",
+        "standing",
+        "access",
+        "aged"
+      ],
       "NeverDeliveredHereOwnerWakeAlreadyDeliveredTimedOut": [
         "recipient",
         "observed_at_utc_ms"
@@ -1149,6 +1493,10 @@
       ],
       "RecordWakeUndeliverableWaiting": [
         "recipient"
+      ],
+      "WakeObservationRetry": [
+        "evidence",
+        "fresh"
       ]
     },
     "dead_bindings": {

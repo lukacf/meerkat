@@ -1636,14 +1636,21 @@ async fn the_retire_after_an_archive_settle_leaves_the_inputs_its_recovery_consu
         MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
             .expect("persistent machine");
     let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
-    let lease = machine
-        .prepare_session_archive_lease_before(&session_id, deadline)
+    let mut scope = machine
+        .prepare_session_archive_scope_before(&session_id, deadline)
         .await
-        .expect("the archive's lease prepares")
-        .expect("a durable session leaves the archive a runtime to retire");
+        .expect("the archive prepares");
+    assert!(
+        scope.lease().is_some(),
+        "a durable session requires retirement"
+    );
 
+    assert!(matches!(
+        recover_durable_tail_for_session_archive(&scope, &SessionId::new()).await,
+        Err(meerkat_runtime::recovery::DurableTailRecoveryError::InvalidEvidence(_))
+    ));
     let (DurableTailRecoveryOutcome::Committed { disposition, .. }, _) =
-        recover_durable_tail_for_session_archive(store.as_ref(), &session_id)
+        recover_durable_tail_for_session_archive(&scope, &session_id)
             .await
             .expect("the archive's recovery answers")
     else {
@@ -1657,7 +1664,7 @@ async fn the_retire_after_an_archive_settle_leaves_the_inputs_its_recovery_consu
     );
 
     let report = machine
-        .retire_session_with_archive_lease_before(lease, deadline)
+        .retire_session_with_archive_lease_before(scope.take_lease().unwrap(), deadline)
         .await
         .expect("the archive's runtime retire commits");
     assert_eq!(
@@ -1676,6 +1683,10 @@ async fn the_retire_after_an_archive_settle_leaves_the_inputs_its_recovery_consu
             .unwrap(),
         Some(RuntimeState::Retired)
     );
+    assert!(matches!(
+        recover_durable_tail_for_session_archive(&scope, &session_id).await,
+        Err(meerkat_runtime::recovery::DurableTailRecoveryError::InvalidEvidence(_))
+    ));
 }
 
 /// A live retire after a store-owned recovery committed a hosted session's
@@ -2168,7 +2179,7 @@ async fn a_stored_row_with_calls_and_no_result_is_still_held(
         ),
         "ordinary recovery holds a row with calls and no result under {label:?}"
     );
-    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, false)
+    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, None)
         .await
         .expect("the dry run reads the held tail")
     else {
@@ -2228,7 +2239,7 @@ async fn a_stored_row_without_calls_under_a_cut_off_label_is_held_as_before() {
         ),
         "ordinary recovery holds a cut-off reply with no call"
     );
-    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, false)
+    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, None)
         .await
         .expect("the dry run reads the held tail")
     else {
@@ -2310,7 +2321,7 @@ async fn a_stored_row_with_calls_under_a_label_the_loop_refuses_whole_is_held_as
             "ordinary recovery holds a row with calls under {label:?}"
         );
         let HeldTailResolution::Ambiguous(plan) =
-            resolve_held_durable_tail(&store, &session_id, false)
+            resolve_held_durable_tail(&store, &session_id, None)
                 .await
                 .expect("the dry run reads the held tail")
         else {
@@ -2752,13 +2763,22 @@ async fn an_archive_over_a_continuable_tail_commits_it_as_interrupted() {
     };
     use meerkat_runtime::store::{PreparedRuntimeSessionCommit, PreparedWholeBlobProvisionalTail};
 
-    let store = InMemoryRuntimeStore::new();
+    let store = Arc::new(InMemoryRuntimeStore::new());
     let run_id = RunId::new();
     let input = make_prompt("the run's prompt");
     let mut committed = meerkat_core::Session::new();
     committed.push(Message::User(UserMessage::text("the run's prompt")));
     let session_id = committed.id().clone();
     let runtime_id = LogicalRuntimeId::for_session(&session_id);
+    let machine =
+        MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
+            .expect("persistent machine");
+    let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
+    let stale = machine
+        .prepare_session_archive_scope_before(&session_id, deadline)
+        .await
+        .expect("an absent runtime can be observed");
+    assert!(stale.lease().is_none());
     let committed_authority = store
         .commit_prepared_session_boundary(
             &runtime_id,
@@ -2827,7 +2847,7 @@ async fn an_archive_over_a_continuable_tail_commits_it_as_interrupted() {
     // Ordinary recovery continues the open run and writes nothing.
     let DurableTailRecoveryOutcome::Continue {
         run_id: continued, ..
-    } = recover_durable_tail(&store, &session_id)
+    } = recover_durable_tail(store.as_ref(), &session_id)
         .await
         .expect("ordinary recovery answers")
     else {
@@ -2843,6 +2863,21 @@ async fn an_archive_over_a_continuable_tail_commits_it_as_interrupted() {
         "a continuation writes nothing"
     );
 
+    // The earlier absence is no longer valid. Only the fresh preparation
+    // can settle this tail, even though the lifecycle row is still clean.
+    assert!(matches!(
+        recover_durable_tail_for_session_archive(&stale, &session_id).await,
+        Err(meerkat_runtime::recovery::DurableTailRecoveryError::InvalidEvidence(_))
+    ));
+    let scope = machine
+        .prepare_session_archive_scope_before(&session_id, deadline)
+        .await
+        .expect("the archive prepares");
+    assert!(
+        scope.lease().is_some(),
+        "a durable session requires retirement"
+    );
+
     // The archive's recovery commits the same tail as interrupted.
     let (
         DurableTailRecoveryOutcome::Committed {
@@ -2851,7 +2886,7 @@ async fn an_archive_over_a_continuable_tail_commits_it_as_interrupted() {
             ..
         },
         _,
-    ) = recover_durable_tail_for_session_archive(&store, &session_id)
+    ) = recover_durable_tail_for_session_archive(&scope, &session_id)
         .await
         .expect("the archive's recovery answers")
     else {
@@ -2906,7 +2941,9 @@ async fn an_archive_over_a_continuable_tail_commits_it_as_interrupted() {
         Some(InputTerminalOutcome::Consumed)
     );
     assert_eq!(
-        load_runtime_state(&store, &runtime_id).await.unwrap(),
+        load_runtime_state(store.as_ref(), &runtime_id)
+            .await
+            .unwrap(),
         Some(RuntimeState::Idle)
     );
 }
@@ -3098,8 +3135,21 @@ async fn an_archive_ends_the_unresumed_work_then_commits_the_kept_runs_tail_as_i
     .await;
     let runtime_id = LogicalRuntimeId::for_session(&session_id);
 
+    let machine =
+        MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
+            .expect("persistent machine");
+    let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
+    let mut scope = machine
+        .prepare_session_archive_scope_before(&session_id, deadline)
+        .await
+        .expect("the archive prepares");
+    assert!(
+        scope.lease().is_some(),
+        "a durable session requires retirement"
+    );
+
     // The archive's recovery alone holds the tail beside the queued input.
-    let (held, _) = recover_durable_tail_for_session_archive(store.as_ref(), &session_id)
+    let (held, _) = recover_durable_tail_for_session_archive(&scope, &session_id)
         .await
         .expect("the archive's recovery answers");
     assert!(
@@ -3107,16 +3157,6 @@ async fn an_archive_ends_the_unresumed_work_then_commits_the_kept_runs_tail_as_i
         "a continuable tail beside a queued input naming another run holds"
     );
 
-    // The archive takes its lease on a runtime no start registered again.
-    let machine =
-        MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
-            .expect("persistent machine");
-    let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
-    let lease = machine
-        .prepare_session_archive_lease_before(&session_id, deadline)
-        .await
-        .expect("the archive's lease prepares")
-        .expect("a durable session leaves the archive a runtime to retire");
     assert_eq!(
         machine.resumable_run_id(&session_id).await,
         Some(run_id.clone()),
@@ -3124,7 +3164,11 @@ async fn an_archive_ends_the_unresumed_work_then_commits_the_kept_runs_tail_as_i
     );
 
     let ended = machine
-        .end_unresumed_work_with_archive_lease_before(&lease, "session archived", deadline)
+        .end_unresumed_work_with_archive_lease_before(
+            scope.lease().unwrap(),
+            "session archived",
+            deadline,
+        )
         .await
         .expect("the unresumed work ends");
     assert_eq!(
@@ -3160,7 +3204,7 @@ async fn an_archive_ends_the_unresumed_work_then_commits_the_kept_runs_tail_as_i
             ..
         },
         _,
-    ) = recover_durable_tail_for_session_archive(store.as_ref(), &session_id)
+    ) = recover_durable_tail_for_session_archive(&scope, &session_id)
         .await
         .expect("the archive's recovery answers")
     else {
@@ -3184,7 +3228,7 @@ async fn an_archive_ends_the_unresumed_work_then_commits_the_kept_runs_tail_as_i
 
     // The retire under the same lease writes nothing over the inputs.
     machine
-        .retire_session_with_archive_lease_before(lease, deadline)
+        .retire_session_with_archive_lease_before(scope.take_lease().unwrap(), deadline)
         .await
         .expect("the archive's runtime retire commits");
     let rows = store.load_input_states_strict(&runtime_id).await.unwrap();
@@ -3222,11 +3266,14 @@ async fn a_kept_run_archived_after_its_lease_registers_retires_with_its_input_co
         MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
             .expect("persistent machine");
     let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
-    let lease = machine
-        .prepare_session_archive_lease_before(&session_id, deadline)
+    let mut scope = machine
+        .prepare_session_archive_scope_before(&session_id, deadline)
         .await
-        .expect("the archive's lease prepares")
-        .expect("a durable session leaves the archive a runtime to retire");
+        .expect("the archive prepares");
+    assert!(
+        scope.lease().is_some(),
+        "a durable session requires retirement"
+    );
     assert_eq!(
         machine.resumable_run_id(&session_id).await,
         Some(run_id),
@@ -3234,7 +3281,7 @@ async fn a_kept_run_archived_after_its_lease_registers_retires_with_its_input_co
     );
 
     let (DurableTailRecoveryOutcome::Committed { disposition, .. }, _) =
-        recover_durable_tail_for_session_archive(store.as_ref(), &session_id)
+        recover_durable_tail_for_session_archive(&scope, &session_id)
             .await
             .expect("the archive's recovery answers")
     else {
@@ -3251,12 +3298,12 @@ async fn a_kept_run_archived_after_its_lease_registers_retires_with_its_input_co
     );
 
     let pending = machine
-        .session_archive_lease_has_pending_terminals(&lease)
+        .session_archive_lease_has_pending_terminals(scope.lease().unwrap())
         .await
         .expect("the archive observes its lease's pending terminals");
     assert!(!pending, "no runless carrier is owed");
     machine
-        .retire_session_with_archive_lease_before(lease, deadline)
+        .retire_session_with_archive_lease_before(scope.take_lease().unwrap(), deadline)
         .await
         .expect("the archive's runtime retire commits");
     assert_eq!(
@@ -3281,7 +3328,7 @@ async fn a_kept_run_archived_after_its_lease_registers_retires_with_its_input_co
 /// input and not the queued one, which names no run: it is not in the tail.
 /// So the archive's first recovery commits the tail as interrupted, consuming
 /// the run's input with it as for a kept run with nothing queued, and leaves
-/// the queued input queued. The archive's lease then finds no run to keep,
+/// the queued input queued. The archive's lease adopts the durable terminal,
 /// and the retire under it ends the queued input as a retire ends its queue
 /// (abandoned, retired). RED before the cursor attribution: the first
 /// recovery held the tail beside the queued input.
@@ -3303,6 +3350,19 @@ async fn an_archive_commits_the_kept_runs_tail_at_once_beside_a_queued_input_nam
     .await;
     let runtime_id = LogicalRuntimeId::for_session(&session_id);
 
+    let machine =
+        MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
+            .expect("persistent machine");
+    let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
+    let mut scope = machine
+        .prepare_session_archive_scope_before(&session_id, deadline)
+        .await
+        .expect("the archive prepares");
+    assert!(
+        scope.lease().is_some(),
+        "a durable session requires retirement"
+    );
+
     let (
         DurableTailRecoveryOutcome::Committed {
             disposition,
@@ -3310,7 +3370,7 @@ async fn an_archive_commits_the_kept_runs_tail_at_once_beside_a_queued_input_nam
             ..
         },
         _,
-    ) = recover_durable_tail_for_session_archive(store.as_ref(), &session_id)
+    ) = recover_durable_tail_for_session_archive(&scope, &session_id)
         .await
         .expect("the archive's recovery answers")
     else {
@@ -3343,22 +3403,14 @@ async fn an_archive_commits_the_kept_runs_tail_at_once_beside_a_queued_input_nam
         "the queued input stays queued"
     );
 
-    let machine =
-        MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
-            .expect("persistent machine");
-    let deadline = meerkat_core::time_compat::Instant::now() + std::time::Duration::from_secs(10);
-    let lease = machine
-        .prepare_session_archive_lease_before(&session_id, deadline)
-        .await
-        .expect("the archive's lease prepares")
-        .expect("a durable session leaves the archive a runtime to retire");
-    assert_eq!(
-        machine.resumable_run_id(&session_id).await,
-        None,
-        "no run is kept"
+    assert!(
+        !machine
+            .session_archive_lease_has_pending_terminals(scope.lease().unwrap())
+            .await
+            .expect("the lease adopts the durable terminal")
     );
     machine
-        .retire_session_with_archive_lease_before(lease, deadline)
+        .retire_session_with_archive_lease_before(scope.take_lease().unwrap(), deadline)
         .await
         .expect("the archive's runtime retire commits");
     let rows = store.load_input_states_strict(&runtime_id).await.unwrap();
@@ -3842,7 +3894,7 @@ async fn operator_resolves_a_held_tail_through_the_store_traits() {
         "ordinary recovery holds a tail with a dangling call"
     );
 
-    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, false)
+    let HeldTailResolution::Ambiguous(plan) = resolve_held_durable_tail(&store, &session_id, None)
         .await
         .expect("the dry run reads the held tail")
     else {
@@ -3864,8 +3916,17 @@ async fn operator_resolves_a_held_tail_through_the_store_traits() {
         "the dry run writes nothing"
     );
 
+    let HeldTailResolution::Ambiguous(rejected) =
+        resolve_held_durable_tail(&store, &session_id, Some("wrong-review"))
+            .await
+            .unwrap()
+    else {
+        panic!("an unrelated plan token must be refused");
+    };
+    assert_eq!(rejected.verdict, HeldTailRepairVerdict::Refused);
+
     let HeldTailResolution::Ambiguous(applied) =
-        resolve_held_durable_tail(&store, &session_id, true)
+        resolve_held_durable_tail(&store, &session_id, Some(&plan.plan_token))
             .await
             .expect("the repair applies")
     else {
@@ -3913,7 +3974,7 @@ async fn operator_resolves_a_held_tail_through_the_store_traits() {
         DurableTailRecoveryOutcome::AlreadyAligned { .. }
     ));
     assert_eq!(
-        resolve_held_durable_tail(&store, &session_id, false)
+        resolve_held_durable_tail(&store, &session_id, None)
             .await
             .unwrap(),
         HeldTailResolution::NoTail
@@ -4016,7 +4077,7 @@ async fn operator_resolves_a_held_tail_over_a_runtime_a_host_left_stopped() {
         .unwrap();
 
     let HeldTailResolution::Ambiguous(plan) =
-        resolve_held_durable_tail(store.as_ref(), &session_id, false)
+        resolve_held_durable_tail(store.as_ref(), &session_id, None)
             .await
             .expect("the dry run reads the held tail")
     else {
@@ -4042,7 +4103,7 @@ async fn operator_resolves_a_held_tail_over_a_runtime_a_host_left_stopped() {
     );
 
     let HeldTailResolution::Ambiguous(applied) =
-        resolve_held_durable_tail(store.as_ref(), &session_id, true)
+        resolve_held_durable_tail(store.as_ref(), &session_id, Some(&plan.plan_token))
             .await
             .expect("the repair applies")
     else {
@@ -4135,13 +4196,19 @@ async fn operator_leaves_a_tail_that_is_not_held() {
         .unwrap();
 
     assert_eq!(
-        resolve_held_durable_tail(&store, &session_id, true)
+        resolve_held_durable_tail(&store, &session_id, None)
             .await
             .unwrap(),
         HeldTailResolution::NotHeld {
             class: DurableTailRecoveryClass::InterruptedRepairableCandidate
         }
     );
+    assert!(matches!(
+        resolve_held_durable_tail(&store, &session_id, Some("obsolete-plan"))
+            .await
+            .unwrap(),
+        HeldTailResolution::HeldOtherwise { .. }
+    ));
     assert!(
         store
             .load_whole_blob_provisional_tail(&runtime_id)
@@ -4229,7 +4296,7 @@ async fn operator_reports_a_tail_ordinary_recovery_holds_for_its_inputs() {
         "ordinary recovery holds an interrupted tail beside an unbound content row"
     );
     let HeldTailResolution::HeldOtherwise { reason } =
-        resolve_held_durable_tail(&store, &session_id, true)
+        resolve_held_durable_tail(&store, &session_id, Some("stale"))
             .await
             .expect("the operator reads the held tail")
     else {
@@ -4307,7 +4374,7 @@ async fn operator_refuses_a_quarantined_tail() {
         .unwrap();
 
     assert!(
-        resolve_held_durable_tail(&store, &session_id, true)
+        resolve_held_durable_tail(&store, &session_id, Some("stale"))
             .await
             .is_err(),
         "unverifiable evidence is an error, never a repair"
@@ -4437,10 +4504,8 @@ async fn whole_blob_recovery_uses_latest_same_run_candidate_sequence() {
 /// runtime authority, exact physical rows/head CAS, the 0.8.10 receipt
 /// migration, lifecycle/input fences, and the recovered boundary.
 ///
-/// This also pins the duplicate-turn regression fixed in
-/// `observe_candidate_run_inputs`: encountering one genuinely unbound
-/// content row must not discard other rows that exact run-binding evidence
-/// proved were consumed by the adopted tail.
+/// Encountering one genuinely unbound content row must not discard other
+/// rows the adopted tail consumed under an exact run binding.
 #[cfg(feature = "sqlite-store")]
 #[tokio::test]
 async fn head_canonical_recovery_uses_only_store_owned_source_and_migrates_floor_receipt() {
@@ -6427,7 +6492,7 @@ async fn an_operator_repair_beside_a_disagreeing_cursor_consumes_the_runs_inputs
         "a tail whose cursor disagrees with it is held"
     );
     let HeldTailResolution::Ambiguous(plan) =
-        resolve_held_durable_tail(tails.store(), &session_id, false)
+        resolve_held_durable_tail(tails.store(), &session_id, None)
             .await
             .expect("the dry run reads the held tail")
     else {
@@ -6440,7 +6505,7 @@ async fn an_operator_repair_beside_a_disagreeing_cursor_consumes_the_runs_inputs
         "the repair consumes both inputs that name the run"
     );
     let HeldTailResolution::Ambiguous(applied) =
-        resolve_held_durable_tail(tails.store(), &session_id, true)
+        resolve_held_durable_tail(tails.store(), &session_id, Some(&plan.plan_token))
             .await
             .expect("the repair applies")
     else {

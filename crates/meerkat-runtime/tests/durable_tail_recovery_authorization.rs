@@ -2242,6 +2242,8 @@ fn authorize_operator(
             last_committed_sequence,
             prior_commit,
             input_evidence,
+            plan_token: "review".into(),
+            reviewed_plan_token: Some("review".into()),
         },
     )
     .expect("AuthorizeOperatorDurableTailRepair must be total over machine phases");

@@ -3165,6 +3165,8 @@ enum LiveRecord {
 /// row drives and reads it.
 struct RecordSeam {
     live: std::sync::Mutex<LiveRecord>,
+    /// Fault injection for a particular member, including a fork before seating.
+    reported: std::sync::Mutex<Option<(String, u64)>>,
     /// Every record waits for the gate, whatever its session.
     hold_all: std::sync::atomic::AtomicBool,
     gate: tokio::sync::watch::Sender<bool>,
@@ -3176,11 +3178,17 @@ impl RecordSeam {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             live: std::sync::Mutex::new(LiveRecord::Forward),
+            reported: std::sync::Mutex::new(None),
             hold_all: std::sync::atomic::AtomicBool::new(false),
             gate: tokio::sync::watch::channel(false).0,
             calls: std::sync::atomic::AtomicUsize::new(0),
             held: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    fn report_generation(&self, identity: &AgentIdentity, generation: Option<u64>) {
+        *self.reported.lock().expect("record receipt") =
+            generation.map(|generation| (identity.to_string(), generation));
     }
 
     fn set_live(&self, live: LiveRecord) {
@@ -3583,6 +3591,19 @@ impl MobSessionService for NonForwardingDecorator {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             self.records.pass_gate().await;
+        }
+        if let Some((identity, generation)) = self
+            .records
+            .reported
+            .lock()
+            .expect("record receipt")
+            .as_ref()
+            && identity == &delivery.record().agent_identity
+        {
+            return Ok(meerkat_core::InstructionRecordReceipt {
+                disposition: meerkat_core::InstructionRecordDisposition::AlreadyRecorded,
+                target_generation: *generation,
+            });
         }
         let live =
             <Service as MobSessionService>::live_session_actor_registered(&self.inner, &session_id)

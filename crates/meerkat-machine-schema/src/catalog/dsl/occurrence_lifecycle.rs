@@ -97,6 +97,10 @@ machine! {
             // so this member is its typed reason. A state stored before the
             // member recovers as false.
             condition_not_met: bool,
+            // Bind before exposing a resident delivery. A missing binding on
+            // an earlier, unproven dispatch is not permission to choose anew.
+            resident_session_id: Option<SessionId>,
+            resident_binding_open: bool,
         }
 
         init(Pending) {
@@ -146,6 +150,8 @@ machine! {
             superseded_by_occurrence = None,
             missed_due_times = None,
             condition_not_met = false,
+            resident_session_id = None,
+            resident_binding_open = false,
         }
 
         terminal [Completed, Skipped, Misfired, Superseded, DeliveryFailed]
@@ -266,12 +272,14 @@ machine! {
             // `redelivery` is the redelivery the claim named in its effects:
             // AfterAdmission (ReclaimedAfterAdmission), AfterUnprovenDispatch
             // (ReclaimedAfterUnprovenDispatch), or Ordinary. A redelivery
-            // starts no new run.
+            // starts no new run. The target snapshot identifies a resident
+            // identity even on a row written before session pinning.
             ResolveTargetProbe {
                 outcome: Enum<OccurrenceTargetProbeOutcome>,
                 redelivery: Enum<ClaimRedelivery>,
                 detail: Option<String>,
-                at_utc_ms: u64
+                at_utc_ms: u64,
+                resident_identity: bool
             },
             ResolveDueMisfire { detail: Option<String>, at_utc_ms: u64 },
             Supersede { superseded_by_revision: u64, at_utc_ms: u64 },
@@ -392,6 +400,20 @@ machine! {
                 detail: Option<String>,
                 at_utc_ms: u64
             },
+            // A delivery returned deferred. The driver reports the mode
+            // from this claim's effects and the store's clock, including
+            // the time of the renewal that proved this attempt current.
+            ClassifyDeferredRedrive {
+                claim_token: ClaimToken,
+                redelivery: Enum<ClaimRedelivery>,
+                now_utc_ms: u64
+            },
+            ResolveResidentSession {
+                claim_token: ClaimToken,
+                session_id: Option<SessionId>,
+                existing_only: bool,
+                now_utc_ms: u64
+            },
         }
 
         effect OccurrenceLifecycleEffect {
@@ -479,6 +501,9 @@ machine! {
             // driver asks the target whether it admitted the delivery, and
             // never delivers it fresh.
             ReclaimedAfterUnprovenDispatch,
+            // A repeat keeps the original claim, identity and delivery mode.
+            DeferredRedriveClassified { allowed: bool },
+            ResidentSessionResolved { session_id: Option<SessionId>, observe_only: bool },
         }
 
         helper is_live_claim_phase(phase: OccurrenceLifecycleState) -> bool {
@@ -587,6 +612,8 @@ machine! {
         // Lease renewal acknowledgement: the renewing driver observes it via
         // the store seam's returned effects; no receipt is minted for it.
         disposition LeaseRenewed => local seam NoOwnerRealization,
+        disposition DeferredRedriveClassified => local seam NoOwnerRealization,
+        disposition ResidentSessionResolved => local seam NoOwnerRealization,
         disposition TransitionFailureClassified => local seam SurfaceResultAlignment,
         // Late-arrival record: the driver mirrors it to align its receipt /
         // waiter-resolution behavior with the machine's verdict (the arrival
@@ -793,6 +820,8 @@ machine! {
                 (
                     trigger == OccurrenceLifecycleInputVariant::DispatchAccepted
                     || trigger == OccurrenceLifecycleInputVariant::AwaitCompletion
+                    || trigger == OccurrenceLifecycleInputVariant::ClassifyDeferredRedrive
+                    || trigger == OccurrenceLifecycleInputVariant::ResolveResidentSession
                 )
                 && (
                     refusal_kind == OccurrenceTransitionFailureRefusalKind::GuardRejected
@@ -1364,6 +1393,15 @@ machine! {
         transition SyncTargetSnapshotPending {
             on input SyncTargetSnapshot { target_binding_key, target_materialized_session_id }
             guard { self.lifecycle_phase == Phase::Pending }
+            // Reclaim can return an admitted fire here. Its session
+            // remains pinned even if another fire set the schedule default.
+            guard "preserves_recorded_session" {
+                self.target_materialized_session_id == None
+                || (
+                    self.target_materialized_session_id == target_materialized_session_id
+                    && self.target_binding_key == target_binding_key
+                )
+            }
             update {
                 self.target_binding_key = target_binding_key;
                 self.target_materialized_session_id = target_materialized_session_id;
@@ -1374,6 +1412,15 @@ machine! {
         transition SyncTargetSnapshotClaimed {
             on input SyncTargetSnapshot { target_binding_key, target_materialized_session_id }
             guard { self.lifecycle_phase == Phase::Claimed }
+            // Reclaim can return an admitted fire here. Its session
+            // remains pinned even if another fire set the schedule default.
+            guard "preserves_recorded_session" {
+                self.target_materialized_session_id == None
+                || (
+                    self.target_materialized_session_id == target_materialized_session_id
+                    && self.target_binding_key == target_binding_key
+                )
+            }
             update {
                 self.target_binding_key = target_binding_key;
                 self.target_materialized_session_id = target_materialized_session_id;
@@ -1628,6 +1675,7 @@ machine! {
                 && admission_evidence != AdmissionEvidence::Accepted
             }
             update {
+                self.resident_binding_open = admission_evidence == AdmissionEvidence::Unrecorded && self.resident_session_id == None;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
                 self.claimed_at_utc_ms = Some(at_utc_ms);
@@ -1668,6 +1716,7 @@ machine! {
                 && (at_utc_ms <= self.misfire_deadline_utc_ms || self.attempt_count < 5)
             }
             update {
+                self.resident_binding_open = false;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
                 self.claimed_at_utc_ms = Some(at_utc_ms);
@@ -1711,6 +1760,7 @@ machine! {
                 && self.attempt_count < 5
             }
             update {
+                self.resident_binding_open = false;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
                 self.claimed_at_utc_ms = Some(at_utc_ms);
@@ -1754,6 +1804,16 @@ machine! {
             }
             to Dispatching
             emit DispatchStarted
+        }
+
+        // A schedule change can supersede an in-flight request before
+        // the target returns its admission. Preserve the sweep's receipt.
+        // The waiter still observes the result as a late completion.
+        transition DispatchAcceptedAfterSupersession {
+            on input DispatchAccepted { admission_outcome, at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Superseded }
+            update {}
+            to Superseded
         }
 
         transition DispatchAcceptedFromDispatching {
@@ -2098,14 +2158,14 @@ machine! {
         // skipped terminality, or misfired terminality.
 
         transition TargetProbeReadyClaimed {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "ready" { outcome == OccurrenceTargetProbeOutcome::Ready }
             to Claimed
         }
 
         transition TargetProbeBusyAllowedByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "allow_concurrent" { self.overlap_policy == OverlapPolicy::AllowConcurrent }
@@ -2117,20 +2177,28 @@ machine! {
         // only find the earlier admission, whose input can be what keeps the
         // target busy. The overlap policy does not end it.
         transition TargetProbeBusyExistingRedelivery {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
-            guard "existing_redelivery" { redelivery != ClaimRedelivery::Ordinary }
+            guard "existing_redelivery" {
+                redelivery != ClaimRedelivery::Ordinary
+                || self.resident_session_id != None
+                || (resident_identity && self.resident_binding_open == false)
+            }
             to Claimed
         }
 
         transition TargetProbeBusySkipByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
-            guard "ordinary_claim" { redelivery == ClaimRedelivery::Ordinary }
+            guard "ordinary_claim" {
+                redelivery == ClaimRedelivery::Ordinary
+                && self.resident_session_id == None
+                && (resident_identity == false || self.resident_binding_open)
+            }
             update {
                 self.failure_detail = detail;
                 self.failure_class = Some(OccurrenceFailureClass::TargetBusy);
@@ -2148,10 +2216,29 @@ machine! {
             emit Skipped
         }
 
-        transition TargetProbeMissingSkipByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms }
+        // The current projection cannot speak for a prior resident
+        // dispatch. This includes pre-pin rows: receipt evidence closes
+        // the binding permit even when the earlier session is unknown.
+        // Let dispatch observe the ledger or defer if custody is unknown.
+        transition TargetProbeMissingBoundResident {
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
+            guard "resident_recovery" {
+                self.resident_session_id != None
+                || (resident_identity && self.resident_binding_open == false)
+            }
+            to Claimed
+        }
+
+        transition TargetProbeMissingSkipByPolicy {
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            guard { self.lifecycle_phase == Phase::Claimed }
+            guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
+            guard "no_resident_recovery" {
+                self.resident_session_id == None
+                && (resident_identity == false || self.resident_binding_open)
+            }
             guard "skip_missing_target" { self.missing_target_policy == MissingTargetPolicy::Skip }
             update {
                 self.failure_detail = detail;
@@ -2171,9 +2258,13 @@ machine! {
         }
 
         transition TargetProbeMissingMisfireByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
+            guard "no_resident_recovery" {
+                self.resident_session_id == None
+                && (resident_identity == false || self.resident_binding_open)
+            }
             guard "mark_misfired_missing_target" { self.missing_target_policy == MissingTargetPolicy::MarkMisfired }
             update {
                 self.failure_detail = detail;
@@ -2334,6 +2425,20 @@ machine! {
             }
             to Misfired
             emit Misfired
+        }
+
+        // A sweep can win while the target checks an earlier dispatch.
+        // A negative reply has no delivery outcome to record and cannot
+        // replace the sweep's terminal receipt with a misfire.
+        transition UnprovenLateNotAdmittedAfterSupersession {
+            on input ResolveUnprovenLateNotAdmitted { admission_evidence, detail, at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Superseded
+                && admission_evidence == AdmissionEvidence::Started
+                && self.misfire_deadline_utc_ms < at_utc_ms
+            }
+            update {}
+            to Superseded
         }
 
         // --- Supersede ---
@@ -2533,6 +2638,82 @@ machine! {
             }
             to AwaitingCompletion
             emit LeaseRenewed
+        }
+
+        // The first resident delivery must commit this selection under the
+        // dispatch claim before calling the session. A legacy dispatch with
+        // no binding has no proof that today's session is its original one.
+        transition BindResidentSession {
+            on input ResolveResidentSession { claim_token, session_id, existing_only, now_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Dispatching
+                && self.claim_token == Some(claim_token)
+                && self.lease_expires_at_utc_ms != None
+                && now_utc_ms < self.lease_expires_at_utc_ms.get("value")
+                && self.resident_session_id == None
+                && self.resident_binding_open
+                && existing_only == false
+                && session_id != None
+            }
+            update {
+                self.resident_session_id = session_id;
+                self.resident_binding_open = false;
+            }
+            to Dispatching
+            emit ResidentSessionResolved { session_id: session_id, observe_only: false }
+        }
+
+        // A replacement or an unavailable projection permits only a read
+        // of the original session's admission. Never submit to a successor.
+        transition ResolveBoundResidentSession {
+            on input ResolveResidentSession { claim_token, session_id, existing_only, now_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Dispatching
+                && self.claim_token == Some(claim_token)
+                && self.lease_expires_at_utc_ms != None
+                && now_utc_ms < self.lease_expires_at_utc_ms.get("value")
+                && self.resident_session_id != None
+            }
+            to Dispatching
+            emit ResidentSessionResolved {
+                session_id: self.resident_session_id,
+                observe_only: self.resident_session_id != session_id
+            }
+        }
+
+        // A deferred dispatch may repeat only under its live claim through
+        // the deadline millisecond. An unproven late claim gets one lookup
+        // even if the clock subsequently moves back. Neither answer records
+        // admission or spends another attempt. A refusal leaves recovery to
+        // lease expiry and the existing receipt-based reclaim rules.
+        transition DeferredRedriveAllowed {
+            on input ClassifyDeferredRedrive { claim_token, redelivery, now_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Dispatching
+                && self.claim_token == Some(claim_token)
+                && self.lease_expires_at_utc_ms != None
+                && now_utc_ms < self.lease_expires_at_utc_ms.get("value")
+                && now_utc_ms <= self.misfire_deadline_utc_ms
+                && redelivery != ClaimRedelivery::AfterUnprovenDispatch
+            }
+            to Dispatching
+            emit DeferredRedriveClassified { allowed: true }
+        }
+
+        transition DeferredRedriveStopped {
+            on input ClassifyDeferredRedrive { claim_token, redelivery, now_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Dispatching
+                && (
+                    self.claim_token != Some(claim_token)
+                    || self.lease_expires_at_utc_ms == None
+                    || self.lease_expires_at_utc_ms.get("value") <= now_utc_ms
+                    || self.misfire_deadline_utc_ms < now_utc_ms
+                    || redelivery == ClaimRedelivery::AfterUnprovenDispatch
+                )
+            }
+            to Dispatching
+            emit DeferredRedriveClassified { allowed: false }
         }
 
         // --- Lease expired (one per source phase, returns to Pending) ---

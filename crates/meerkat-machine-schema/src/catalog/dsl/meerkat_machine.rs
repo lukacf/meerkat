@@ -126,6 +126,28 @@ pub enum DurableRecoveryInputEvidence {
     AllBoundOrInert,
 }
 
+/// An operator may only write on a repair route. A probe is read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorTailRoute {
+    #[default]
+    OrdinaryProbe,
+    Ambiguous,
+    InspectStranded,
+}
+
+/// Row plan for an operator's stranded-input repair. A receipt lookup
+/// asks for the row's exact run before it can be requeued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorTailRowAction {
+    #[default]
+    Hold,
+    Consume,
+    Retain,
+    InspectReceipts,
+    Requeue,
+    Unbound,
+}
+
 /// Typed comparison of the HIGHEST durably committed boundary receipt for the
 /// candidate run against the candidate transcript itself (message count, and
 /// the receipt digest when one was recorded). This is the only observation
@@ -8077,6 +8099,8 @@ macro_rules! meerkat_catalog_machine_dsl {
                 last_committed_sequence: u64,
                 prior_commit: Enum<DurableRecoveryPriorCommit>,
                 input_evidence: Enum<DurableRecoveryInputEvidence>,
+                plan_token: String,
+                reviewed_plan_token: Option<String>,
             },
             // An empty resume (the resume batch ended with no pending
             // boundary) asks whether the registration retires: only a
@@ -8432,6 +8456,82 @@ macro_rules! meerkat_catalog_machine_dsl {
                 has_correlation: bool,
                 continuation_kind: Enum<AdmissionContinuationKind>,
             },
+            RouteOperatorTailRepair {
+                candidate_id: String,
+                candidate_run_id: RunId,
+                class: Enum<DurableTailRecoveryClass>,
+                row_digests: Map<String, String>,
+                row_phases: Map<String, Enum<RecoveredInputObservedPhase>>,
+                row_runs: Map<String, RunId>,
+                content_ids: Set<String>,
+                cursor_present: bool,
+                cursor_ids: Set<String>,
+                ended_present: bool,
+                ended_ids: Set<String>,
+                receipt_ids: Set<String>,
+                actions: Map<String, Enum<OperatorTailRowAction>>,
+                revision: Option<u64>,
+                set_token: Option<String>,
+                probes: Map<RunId, bool>,
+            },
+            ClassifyOperatorTailRow {
+                candidate_id: String,
+                candidate_run_id: RunId,
+                input_id: String,
+                row_digest: String,
+                phase: Enum<RecoveredInputObservedPhase>,
+                row_run: Option<RunId>,
+                stranded: bool,
+                cursor_present: bool,
+                cursor_bound: bool,
+                ended_present: bool,
+                ended_bound: bool,
+                receipt_bound: bool,
+                redeliverable: bool,
+                inspected_run: Option<RunId>,
+                receipts_empty: bool,
+            },
+            AuthorizeArchiveTailRecovery {
+                session_id: SessionId,
+                candidate_id: String,
+                candidate_run_id: RunId,
+                class: Enum<DurableTailRecoveryClass>,
+                observed_lifecycle: Enum<DurableRecoveryObservedLifecycle>,
+                observed_current_run: Enum<DurableRecoveryObservedRun>,
+                last_committed_sequence: u64,
+                prior_commit: Enum<DurableRecoveryPriorCommit>,
+                input_evidence: Enum<DurableRecoveryInputEvidence>,
+                lease_session: Option<SessionId>,
+                absence_revalidated: bool,
+                observed_state: Option<Enum<RuntimeLifecycleObservedState>>,
+            },
+            AuthorizeStrandedTailRepair {
+                session_id: SessionId,
+                candidate_id: String,
+                candidate_run_id: RunId,
+                class: Enum<DurableTailRecoveryClass>,
+                observed_lifecycle: Enum<DurableRecoveryObservedLifecycle>,
+                observed_current_run: Enum<DurableRecoveryObservedRun>,
+                last_committed_sequence: u64,
+                prior_commit: Enum<DurableRecoveryPriorCommit>,
+                row_digests: Map<String, String>,
+                row_phases: Map<String, Enum<RecoveredInputObservedPhase>>,
+                row_runs: Map<String, RunId>,
+                content_ids: Set<String>,
+                cursor_present: bool,
+                cursor_ids: Set<String>,
+                ended_present: bool,
+                ended_ids: Set<String>,
+                receipt_ids: Set<String>,
+                actions: Map<String, Enum<OperatorTailRowAction>>,
+                revision: Option<u64>,
+                set_token: Option<String>,
+                probes: Map<RunId, bool>,
+                plan_token: String,
+                reviewed_plan_token: Option<String>,
+            },
+            // Only a current turn can supply the run to a scoped grant.
+            CheckToolGrantRun { run_id: RunId, dispatch: bool },
         }
 
         surface_only [
@@ -9908,6 +10008,28 @@ macro_rules! meerkat_catalog_machine_dsl {
             TurnBoundaryCompletionPlanned { run_id: RunId, run_hooks: bool },
             TurnExtractionEntered { run_id: RunId },
             BuildReleaseIngressClassified { existing_only: bool },
+            OperatorTailPreview { candidate_id: String, plan_token: String },
+            OperatorTailRouted {
+                row_digests: Map<String, String>,
+                actions: Map<String, Enum<OperatorTailRowAction>>,
+                revision: Option<u64>,
+                set_token: Option<String>,
+                input_evidence: Enum<DurableRecoveryInputEvidence>,
+                candidate_id: String,
+                route: Enum<OperatorTailRoute>,
+            },
+            SessionArchiveTailCommitAuthorized {
+                candidate_id: String,
+                disposition: Enum<DurableTailRecoveryDisposition>,
+                boundary_sequence: u64,
+                reassert_state: Enum<RuntimeLifecycleObservedState>,
+            },
+            OperatorTailRowClassified {
+                candidate_id: String,
+                input_id: String,
+                row_digest: String,
+                action: Enum<OperatorTailRowAction>,
+            },
         }
 
         // =====================================================================
@@ -10227,6 +10349,10 @@ macro_rules! meerkat_catalog_machine_dsl {
         disposition LiveHeldProviderTurnAbandoned => local seam OwnerRealizationOnly,
         disposition TurnBoundaryCompletionPlanned => local seam SurfaceResultAlignment,
         disposition BuildReleaseIngressClassified => local seam SurfaceResultAlignment,
+        disposition OperatorTailPreview => local seam NoOwnerRealization,
+        disposition OperatorTailRouted => local seam NoOwnerRealization,
+        disposition SessionArchiveTailCommitAuthorized => local seam NoOwnerRealization,
+        disposition OperatorTailRowClassified => local seam NoOwnerRealization,
         disposition TurnExtractionEntered => local seam SurfaceResultAlignment,
 
         // =====================================================================
@@ -10234,6 +10360,194 @@ macro_rules! meerkat_catalog_machine_dsl {
         // =====================================================================
 
         // Shared by strict requests, dispatch and receipt of a queued request.
+        // The ordinary and operator witnesses are checked against every row
+        // in a single versioned census. A cursor, even an empty one, takes
+        // precedence over the caller's ended inputs and over a later binding.
+        helper tail_row_action(
+            stranded: bool,
+            candidate_run_id: RunId,
+            phase: Enum<RecoveredInputObservedPhase>,
+            row_run: Option<RunId>,
+            cursor_present: bool, cursor_bound: bool,
+            ended_present: bool, ended_bound: bool,
+            receipt_bound: bool, redeliverable: bool,
+            receipt_empty: Option<bool>
+        ) -> Enum<OperatorTailRowAction> {
+            if stranded {
+                if cursor_present && !ended_present && cursor_bound {
+                    OperatorTailRowAction::Consume
+                } else {
+                    if !cursor_present || ended_present
+                        || receipt_bound || row_run == Some(candidate_run_id) {
+                        OperatorTailRowAction::Hold
+                    } else {
+                        if !redeliverable || row_run == None {
+                            OperatorTailRowAction::Retain
+                        } else {
+                            if phase != RecoveredInputObservedPhase::Staged
+                                && phase != RecoveredInputObservedPhase::Queued {
+                                OperatorTailRowAction::Hold
+                            } else {
+                                if receipt_empty == None {
+                                    OperatorTailRowAction::InspectReceipts
+                                } else {
+                                    if receipt_empty == Some(true) {
+                                        OperatorTailRowAction::Requeue
+                                    } else {
+                                        OperatorTailRowAction::Hold
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if receipt_bound || (cursor_present && cursor_bound)
+                    || (!cursor_present && ended_present && ended_bound)
+                    || (!cursor_present && !ended_present && row_run == Some(candidate_run_id)) {
+                    OperatorTailRowAction::Consume
+                } else {
+                    if redeliverable && ((!cursor_present && !ended_present)
+                        || (row_run != None && row_run != Some(candidate_run_id))) {
+                        OperatorTailRowAction::Unbound
+                    } else {
+                        OperatorTailRowAction::Retain
+                    }
+                }
+            }
+        }
+
+        helper exact_tail_actions(
+            stranded: bool, candidate_run_id: RunId,
+            row_digests: Map<String, String>,
+            row_phases: Map<String, Enum<RecoveredInputObservedPhase>>,
+            row_runs: Map<String, RunId>,
+            content_ids: Set<String>,
+            cursor_present: bool, cursor_ids: Set<String>,
+            ended_present: bool, ended_ids: Set<String>,
+            receipt_ids: Set<String>,
+            actions: Map<String, Enum<OperatorTailRowAction>>,
+            probes: Map<RunId, bool>
+        ) -> bool {
+            row_phases.keys() == row_digests.keys()
+            && actions.keys() == row_digests.keys()
+            && for_all(id in row_runs.keys(), row_digests.contains_key(id))
+            && for_all(id in content_ids, row_digests.contains_key(id))
+            && for_all(id in row_digests.keys(),
+                actions.get_copied(id) == Some(tail_row_action(
+                    stranded, candidate_run_id, row_phases.get_copied(id).get("value"),
+                    row_runs.get_cloned(id), cursor_present, cursor_ids.contains(id),
+                    ended_present, ended_ids.contains(id), receipt_ids.contains(id),
+                    content_ids.contains(id), if row_runs.contains_key(id) {
+                        probes.get_copied(row_runs.get_cloned(id).get("value"))
+                    } else {
+                        None
+                    }
+                )))
+        }
+
+        helper stranded_tail_exact(
+            class: Enum<DurableTailRecoveryClass>, candidate_run_id: RunId,
+            row_digests: Map<String, String>,
+            row_phases: Map<String, Enum<RecoveredInputObservedPhase>>,
+            row_runs: Map<String, RunId>,
+            content_ids: Set<String>,
+            cursor_present: bool, cursor_ids: Set<String>,
+            ended_present: bool, ended_ids: Set<String>,
+            receipt_ids: Set<String>,
+            actions: Map<String, Enum<OperatorTailRowAction>>,
+            revision: Option<u64>, set_token: Option<String>, probes: Map<RunId, bool>
+        ) -> bool {
+            class == DurableTailRecoveryClass::InterruptedRepairableCandidate
+            && revision != None && set_token != None && cursor_present && !ended_present
+            && exact_tail_actions(true, candidate_run_id, row_digests, row_phases, row_runs,
+                content_ids, cursor_present, cursor_ids, ended_present, ended_ids,
+                receipt_ids, actions, probes)
+            && exists(id in actions.keys(), actions.get_copied(id) == Some(OperatorTailRowAction::Requeue))
+            && for_all(id in actions.keys(),
+                actions.get_copied(id) == Some(OperatorTailRowAction::Consume)
+                || actions.get_copied(id) == Some(OperatorTailRowAction::Retain)
+                || actions.get_copied(id) == Some(OperatorTailRowAction::Requeue))
+            && for_all(run in probes.keys(),
+                exists(id in actions.keys(), row_runs.get_cloned(id) == Some(run)
+                    && actions.get_copied(id) == Some(OperatorTailRowAction::Requeue)))
+        }
+
+        helper tail_input_evidence(
+            revision: Option<u64>, set_token: Option<String>,
+            actions: Map<String, Enum<OperatorTailRowAction>>
+        ) -> Enum<DurableRecoveryInputEvidence> {
+            if revision == None || set_token == None {
+                DurableRecoveryInputEvidence::Unfenceable
+            } else {
+                if exists(id in actions.keys(),
+                    actions.get_copied(id) == Some(OperatorTailRowAction::Unbound)) {
+                    DurableRecoveryInputEvidence::UnboundContentInput
+                } else {
+                    DurableRecoveryInputEvidence::AllBoundOrInert
+                }
+            }
+        }
+
+        // Archive is an explicit recovery purpose. Keep the physical phase
+        // independent of that purpose, including a stopped executor. Only a
+        // matching lease can speak for a stopped registration.
+        helper archive_tail_admissible(
+            registered: Option<SessionId>, session_id: SessionId,
+            lease_session: Option<SessionId>, absence_revalidated: bool,
+            current_run: Option<RunId>, terminal_run: Option<RunId>, candidate_run_id: RunId,
+            observed_lifecycle: Enum<DurableRecoveryObservedLifecycle>,
+            observed_state: Option<Enum<RuntimeLifecycleObservedState>>,
+            observed_current_run: Enum<DurableRecoveryObservedRun>,
+            prior_commit: Enum<DurableRecoveryPriorCommit>
+        ) -> bool {
+            registered == Some(session_id) && current_run == None
+            && terminal_run != Some(candidate_run_id)
+            && ((lease_session == Some(session_id) && !absence_revalidated)
+                || (lease_session == None && absence_revalidated))
+            && ((observed_lifecycle == DurableRecoveryObservedLifecycle::MissingRow
+                    && observed_state == None)
+                || (observed_lifecycle == DurableRecoveryObservedLifecycle::Idle
+                    && observed_state == Some(RuntimeLifecycleObservedState::Idle))
+                || (observed_lifecycle == DurableRecoveryObservedLifecycle::Retired
+                    && observed_state == Some(RuntimeLifecycleObservedState::Retired))
+                || (observed_lifecycle == DurableRecoveryObservedLifecycle::NonQuiescent
+                    && observed_state == Some(RuntimeLifecycleObservedState::Stopped)
+                    && lease_session == Some(session_id)))
+            && observed_current_run == DurableRecoveryObservedRun::NoRun
+            && (prior_commit == DurableRecoveryPriorCommit::NoPriorCommit
+                || prior_commit == DurableRecoveryPriorCommit::PrecedesCandidate)
+        }
+
+        helper archive_tail_held(
+            class: Enum<DurableTailRecoveryClass>, input_evidence: Enum<DurableRecoveryInputEvidence>
+        ) -> bool {
+            class == DurableTailRecoveryClass::Ambiguous
+            || input_evidence == DurableRecoveryInputEvidence::Unfenceable
+            || (input_evidence == DurableRecoveryInputEvidence::UnboundContentInput
+                && class != DurableTailRecoveryClass::CompletedCandidate)
+        }
+
+        helper tail_review_admissible(
+            registered: Option<SessionId>, session_id: SessionId,
+            current_run: Option<RunId>, terminal_run: Option<RunId>, candidate_run_id: RunId,
+            observed_lifecycle: Enum<DurableRecoveryObservedLifecycle>,
+            observed_current_run: Enum<DurableRecoveryObservedRun>,
+            prior_commit: Enum<DurableRecoveryPriorCommit>,
+            plan_token: String, reviewed_plan_token: Option<String>
+        ) -> bool {
+            registered == Some(session_id) && current_run == None
+            && terminal_run != Some(candidate_run_id)
+            && (observed_lifecycle == DurableRecoveryObservedLifecycle::MissingRow
+                || observed_lifecycle == DurableRecoveryObservedLifecycle::Idle
+                || observed_lifecycle == DurableRecoveryObservedLifecycle::Retired)
+            && observed_current_run == DurableRecoveryObservedRun::NoRun
+            && (prior_commit == DurableRecoveryPriorCommit::NoPriorCommit
+                || prior_commit == DurableRecoveryPriorCommit::PrecedesCandidate)
+            && plan_token != ""
+            && (reviewed_plan_token == None || reviewed_plan_token == Some(plan_token))
+        }
+
         helper turn_cancellable(phase: TurnPhase) -> bool {
             phase != TurnPhase::Ready
             && phase != TurnPhase::Completed
@@ -12890,38 +13204,277 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
-        // Operator resolution of a held tail (`resolve-held-tail`), on the
-        // drive's own fresh authority. Only an ambiguous candidate qualifies,
-        // and only under the admissible core of an ordinary commit: no live or
-        // terminalized run, a quiescent persisted lifecycle with no current
-        // run, no prior commit that covers or contradicts the candidate, and
-        // inputs durable identity can attribute. Everything else is refused.
-        // The commit keeps every durable row: no disposition discards a tail.
+        // One exact census. A malformed attribution witness enables no route.
+        transition RouteOperatorTailRepair {
+            per_phase [Idle]
+            on input RouteOperatorTailRepair {
+                candidate_id, candidate_run_id, class,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes
+            }
+            guard "exact_ordinary_actions" {
+                probes.len() == 0
+                && exact_tail_actions(false, candidate_run_id, row_digests, row_phases,
+                    row_runs, content_ids, cursor_present, cursor_ids, ended_present,
+                    ended_ids, receipt_ids, actions, probes)
+            }
+            update {}
+            to Idle
+            emit OperatorTailRouted {
+                candidate_id: candidate_id,
+                row_digests: row_digests,
+                actions: actions,
+                revision: revision,
+                set_token: set_token,
+                input_evidence: tail_input_evidence(revision, set_token, actions),
+                route: if class == DurableTailRecoveryClass::Ambiguous {
+                    OperatorTailRoute::Ambiguous
+                } else {
+                    if class == DurableTailRecoveryClass::InterruptedRepairableCandidate
+                        && cursor_present && !ended_present
+                        && tail_input_evidence(revision, set_token, actions)
+                            == DurableRecoveryInputEvidence::UnboundContentInput {
+                        OperatorTailRoute::InspectStranded
+                    } else {
+                        OperatorTailRoute::OrdinaryProbe
+                    }
+                }
+            }
+        }
+
+        transition ClassifyOperatorTailRow {
+            per_phase [Idle]
+            on input ClassifyOperatorTailRow {
+                candidate_id, candidate_run_id, input_id, row_digest, phase, row_run,
+                stranded, cursor_present, cursor_bound, ended_present, ended_bound,
+                receipt_bound, redeliverable, inspected_run, receipts_empty
+            }
+            update {}
+            to Idle
+            emit OperatorTailRowClassified {
+                candidate_id: candidate_id,
+                input_id: input_id,
+                row_digest: row_digest,
+                action: tail_row_action(
+                    stranded, candidate_run_id, phase, row_run,
+                    cursor_present, cursor_bound, ended_present, ended_bound, receipt_bound,
+                    redeliverable, if inspected_run == None {
+                        None
+                    } else {
+                        Some(inspected_run == row_run && receipts_empty)
+                    })
+            }
+        }
+
+        transition AuthorizeArchiveTailRecoveryRefuse {
+            per_phase [Idle]
+            on input AuthorizeArchiveTailRecovery {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit, input_evidence,
+                lease_session, absence_revalidated, observed_state
+            }
+            guard "inadmissible" {
+                !archive_tail_admissible(self.session_id, session_id, lease_session, absence_revalidated,
+                    self.current_run_id, self.turn_terminal_run_id, candidate_run_id,
+                    observed_lifecycle, observed_state, observed_current_run, prior_commit)
+            }
+            update {}
+            to Idle
+            emit DurableTailRecoveryAuthorized {
+                candidate_id: candidate_id,
+                disposition: DurableTailRecoveryDisposition::RefuseRecovery
+            }
+        }
+
+        transition AuthorizeArchiveTailRecoveryHold {
+            per_phase [Idle]
+            on input AuthorizeArchiveTailRecovery {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit, input_evidence,
+                lease_session, absence_revalidated, observed_state
+            }
+            guard "admissible" {
+                archive_tail_admissible(self.session_id, session_id, lease_session, absence_revalidated,
+                    self.current_run_id, self.turn_terminal_run_id, candidate_run_id,
+                    observed_lifecycle, observed_state, observed_current_run, prior_commit)
+            }
+            guard "input_evidence" { archive_tail_held(class, input_evidence) }
+            update {}
+            to Idle
+            emit DurableTailRecoveryAuthorized {
+                candidate_id: candidate_id,
+                disposition: DurableTailRecoveryDisposition::HoldIntact
+            }
+        }
+
+        transition AuthorizeArchiveTailRecoveryCommit {
+            per_phase [Idle]
+            on input AuthorizeArchiveTailRecovery {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit, input_evidence,
+                lease_session, absence_revalidated, observed_state
+            }
+            guard "admissible" {
+                archive_tail_admissible(self.session_id, session_id, lease_session, absence_revalidated,
+                    self.current_run_id, self.turn_terminal_run_id, candidate_run_id,
+                    observed_lifecycle, observed_state, observed_current_run, prior_commit)
+            }
+            guard "input_evidence" { !archive_tail_held(class, input_evidence) }
+            update {
+                self.recovered_boundary_sequence = last_committed_sequence + 1;
+                self.turn_terminal_run_id = Some(candidate_run_id);
+            }
+            to Idle
+            emit SessionArchiveTailCommitAuthorized {
+                candidate_id: candidate_id,
+                disposition: if class == DurableTailRecoveryClass::CompletedCandidate {
+                    if input_evidence == DurableRecoveryInputEvidence::UnboundContentInput {
+                        DurableTailRecoveryDisposition::CommitCompletedRetainInputs
+                    } else {
+                        DurableTailRecoveryDisposition::CommitCompleted
+                    }
+                } else {
+                    DurableTailRecoveryDisposition::RepairAndCommitInterrupted
+                },
+                boundary_sequence: self.recovered_boundary_sequence,
+                reassert_state: if observed_state == Some(RuntimeLifecycleObservedState::Stopped) {
+                    RuntimeLifecycleObservedState::Stopped
+                } else {
+                    if observed_state == Some(RuntimeLifecycleObservedState::Retired) {
+                        RuntimeLifecycleObservedState::Retired
+                    } else {
+                        RuntimeLifecycleObservedState::Idle
+                    }
+                }
+            }
+        }
+
+        transition AuthorizeStrandedTailRepairHold {
+            per_phase [Idle]
+            on input AuthorizeStrandedTailRepair {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes,
+                plan_token, reviewed_plan_token
+            }
+            guard "exact_manifest" {
+                !stranded_tail_exact(class, candidate_run_id,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes)
+            }
+            update {}
+            to Idle
+            emit DurableTailRecoveryAuthorized {
+                candidate_id: candidate_id,
+                disposition: DurableTailRecoveryDisposition::HoldIntact
+            }
+        }
+
+        transition AuthorizeStrandedTailRepairRefuse {
+            per_phase [Idle]
+            on input AuthorizeStrandedTailRepair {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes,
+                plan_token, reviewed_plan_token
+            }
+            guard "exact_manifest" {
+                stranded_tail_exact(class, candidate_run_id,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes)
+            }
+            guard "admissible_review" {
+                !(tail_review_admissible(
+                    self.session_id, session_id, self.current_run_id, self.turn_terminal_run_id,
+                    candidate_run_id, observed_lifecycle, observed_current_run, prior_commit,
+                    plan_token, reviewed_plan_token))
+            }
+            update {}
+            to Idle
+            emit DurableTailRecoveryAuthorized {
+                candidate_id: candidate_id,
+                disposition: DurableTailRecoveryDisposition::RefuseRecovery
+            }
+        }
+
+        transition AuthorizeStrandedTailRepairPreview {
+            per_phase [Idle]
+            on input AuthorizeStrandedTailRepair {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes,
+                plan_token, reviewed_plan_token
+            }
+            guard "exact_manifest" {
+                stranded_tail_exact(class, candidate_run_id,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes)
+            }
+            guard "admissible_review" {
+                tail_review_admissible(
+                    self.session_id, session_id, self.current_run_id, self.turn_terminal_run_id,
+                    candidate_run_id, observed_lifecycle, observed_current_run, prior_commit,
+                    plan_token, reviewed_plan_token)
+            }
+            guard "review" { reviewed_plan_token == None }
+            update {}
+            to Idle
+            emit OperatorTailPreview { candidate_id: candidate_id, plan_token: plan_token }
+        }
+
+        transition AuthorizeStrandedTailRepair {
+            per_phase [Idle]
+            on input AuthorizeStrandedTailRepair {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes,
+                plan_token, reviewed_plan_token
+            }
+            guard "exact_manifest" {
+                stranded_tail_exact(class, candidate_run_id,
+                row_digests, row_phases, row_runs, content_ids, cursor_present, cursor_ids,
+                ended_present, ended_ids, receipt_ids, actions, revision, set_token, probes)
+            }
+            guard "admissible_review" {
+                tail_review_admissible(
+                    self.session_id, session_id, self.current_run_id, self.turn_terminal_run_id,
+                    candidate_run_id, observed_lifecycle, observed_current_run, prior_commit,
+                    plan_token, reviewed_plan_token)
+            }
+            guard "review" { reviewed_plan_token != None }
+            update {
+                self.recovered_boundary_sequence = last_committed_sequence + 1;
+                self.turn_terminal_run_id = Some(candidate_run_id);
+            }
+            to Idle
+            emit DurableTailRecoveryCommitAuthorized {
+                candidate_id: candidate_id,
+                disposition: DurableTailRecoveryDisposition::RepairAndCommitInterrupted,
+                boundary_sequence: self.recovered_boundary_sequence
+            }
+        }
+
         transition AuthorizeOperatorDurableTailRepair {
             per_phase [Idle, Retired]
             on input AuthorizeOperatorDurableTailRepair {
-                session_id,
-                candidate_id,
-                candidate_run_id,
-                class,
-                observed_lifecycle,
-                observed_current_run,
-                last_committed_sequence,
-                prior_commit,
-                input_evidence
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                input_evidence,
+                plan_token, reviewed_plan_token
             }
-            guard "operator_repair_admissible" {
-                class == DurableTailRecoveryClass::Ambiguous
-                    && self.current_run_id == None
-                    && self.turn_terminal_run_id != Some(candidate_run_id)
-                    && (observed_lifecycle == DurableRecoveryObservedLifecycle::MissingRow
-                        || observed_lifecycle == DurableRecoveryObservedLifecycle::Idle
-                        || observed_lifecycle == DurableRecoveryObservedLifecycle::Retired)
-                    && observed_current_run == DurableRecoveryObservedRun::NoRun
-                    && (prior_commit == DurableRecoveryPriorCommit::NoPriorCommit
-                        || prior_commit == DurableRecoveryPriorCommit::PrecedesCandidate)
+            guard "admissible_review" {
+                tail_review_admissible(
+                    self.session_id, session_id, self.current_run_id, self.turn_terminal_run_id,
+                    candidate_run_id, observed_lifecycle, observed_current_run, prior_commit,
+                    plan_token, reviewed_plan_token)
+                    && class == DurableTailRecoveryClass::Ambiguous
                     && input_evidence == DurableRecoveryInputEvidence::AllBoundOrInert
             }
+            guard "review" { reviewed_plan_token != None }
             update {
                 self.recovered_boundary_sequence = last_committed_sequence + 1;
                 self.turn_terminal_run_id = Some(candidate_run_id);
@@ -12934,29 +13487,42 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        transition AuthorizeOperatorDurableTailRepairPreview {
+            per_phase [Idle, Retired]
+            on input AuthorizeOperatorDurableTailRepair {
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                input_evidence,
+                plan_token, reviewed_plan_token
+            }
+            guard "admissible_review" {
+                tail_review_admissible(
+                    self.session_id, session_id, self.current_run_id, self.turn_terminal_run_id,
+                    candidate_run_id, observed_lifecycle, observed_current_run, prior_commit,
+                    plan_token, reviewed_plan_token)
+                    && class == DurableTailRecoveryClass::Ambiguous
+                    && input_evidence == DurableRecoveryInputEvidence::AllBoundOrInert
+            }
+            guard "review" { reviewed_plan_token == None }
+            update {}
+            to Idle
+            emit OperatorTailPreview { candidate_id: candidate_id, plan_token: plan_token }
+        }
+
         transition AuthorizeOperatorDurableTailRepairRefuse {
             per_phase [Idle, Retired]
             on input AuthorizeOperatorDurableTailRepair {
-                session_id,
-                candidate_id,
-                candidate_run_id,
-                class,
-                observed_lifecycle,
-                observed_current_run,
-                last_committed_sequence,
-                prior_commit,
-                input_evidence
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                input_evidence,
+                plan_token, reviewed_plan_token
             }
-            guard "operator_repair_not_admissible" {
-                !(class == DurableTailRecoveryClass::Ambiguous
-                    && self.current_run_id == None
-                    && self.turn_terminal_run_id != Some(candidate_run_id)
-                    && (observed_lifecycle == DurableRecoveryObservedLifecycle::MissingRow
-                        || observed_lifecycle == DurableRecoveryObservedLifecycle::Idle
-                        || observed_lifecycle == DurableRecoveryObservedLifecycle::Retired)
-                    && observed_current_run == DurableRecoveryObservedRun::NoRun
-                    && (prior_commit == DurableRecoveryPriorCommit::NoPriorCommit
-                        || prior_commit == DurableRecoveryPriorCommit::PrecedesCandidate)
+            guard "admissible_review" {
+                !(tail_review_admissible(
+                    self.session_id, session_id, self.current_run_id, self.turn_terminal_run_id,
+                    candidate_run_id, observed_lifecycle, observed_current_run, prior_commit,
+                    plan_token, reviewed_plan_token)
+                    && class == DurableTailRecoveryClass::Ambiguous
                     && input_evidence == DurableRecoveryInputEvidence::AllBoundOrInert)
             }
             update {}
@@ -12970,15 +13536,10 @@ macro_rules! meerkat_catalog_machine_dsl {
         transition AuthorizeOperatorDurableTailRepairRefuseNonQuiescent {
             per_phase [Initializing, Attached, Running, Stopped, Destroyed]
             on input AuthorizeOperatorDurableTailRepair {
-                session_id,
-                candidate_id,
-                candidate_run_id,
-                class,
-                observed_lifecycle,
-                observed_current_run,
-                last_committed_sequence,
-                prior_commit,
-                input_evidence
+                session_id, candidate_id, candidate_run_id, class, observed_lifecycle,
+                observed_current_run, last_committed_sequence, prior_commit,
+                input_evidence,
+                plan_token, reviewed_plan_token
             }
             update {}
             to Idle
@@ -48632,6 +49193,19 @@ macro_rules! meerkat_catalog_machine_dsl {
             to Running
             emit TurnBoundaryApplied { run_id: run_id, boundary_sequence: self.boundary_count }
             emit TurnRunCancelled { run_id: run_id, reason: TurnCancellationReason::Observed }
+        }
+        // A run mismatch at the grant owner ends the earlier grant. A
+        // delayed call cannot provide that evidence after its turn ends.
+        transition CheckToolGrantRun {
+            on input CheckToolGrantRun { run_id, dispatch }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_owns_grant_use" {
+                (dispatch && self.turn_phase == TurnPhase::WaitingForOps)
+                || (dispatch == false && self.turn_phase == TurnPhase::CallingLlm)
+            }
+            update {}
+            to Running
         }
     }
         }

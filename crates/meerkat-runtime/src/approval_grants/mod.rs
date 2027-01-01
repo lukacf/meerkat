@@ -52,8 +52,8 @@ mod tests;
 mod tools;
 
 pub use body::{
-    GrantChildRequest, GrantChildRequestError, OfferedOperation, approval_branch_principal,
-    approval_grant_id, approved_work_id, branch_controller_grant_id,
+    ApprovalBranchKey, GrantChildRequest, GrantChildRequestError, OfferedOperation,
+    approval_branch_principal, approval_grant_id, approved_work_id, branch_controller_grant_id,
 };
 pub use currentness::DecisionApprovalUseCurrentness;
 pub use executor::GrantDecisionExecutor;

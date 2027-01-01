@@ -47,9 +47,107 @@ impl std::fmt::Debug for MobContinuationResolver {
     }
 }
 
+enum MemberLookup {
+    Serve,
+    Observe,
+}
+
 impl MobContinuationResolver {
     pub fn new(mobs: Arc<dyn MobHandleLookup>) -> Self {
         Self { mobs }
+    }
+
+    /// Serving and read-only delivery checks share the exact same mob
+    /// incarnation, roster identity, generation and bridge session lookup.
+    async fn member_session(
+        &self,
+        member: &meerkat_runtime::MemberDeliveryAddress,
+        lookup: MemberLookup,
+    ) -> Result<AddressResolution, String> {
+        let Some(handle) = self
+            .mobs
+            .mob_handle(&MobId::from(member.mob_id.as_str()))
+            .await
+        else {
+            // A mob this host does not manage now may be registered later (a
+            // host restores mob handles after building its mob state), so
+            // its members' rows wait rather than strand.
+            return Ok(AddressResolution::NotServed);
+        };
+        match handle
+            .serves_member_address_incarnation(member.incarnation)
+            .await
+        {
+            Ok(true) => {}
+            // The addressed member belonged to an earlier mob under this id,
+            // destroyed since: it never serves again.
+            Ok(false) => return Ok(AddressResolution::Retired),
+            // Whether this mob serves an address from before 0.9.4 cannot
+            // be read now: its rows wait.
+            Err(error) => {
+                return match lookup {
+                    MemberLookup::Serve => Ok(AddressResolution::NotServed),
+                    MemberLookup::Observe => Err(error.to_string()),
+                };
+            }
+        }
+        let roster = handle.roster().await;
+        let Some(entry) = roster.get_by_identity(&AgentIdentity::from(member.identity.as_str()))
+        else {
+            return Ok(AddressResolution::Retired);
+        };
+        if entry.generation.get() != member.generation {
+            // The identity was respawned: the addressed incarnation is gone.
+            return Ok(AddressResolution::Retired);
+        }
+        if matches!(lookup, MemberLookup::Observe) {
+            // Only the published terminal phases prove retirement. Nothing
+            // here revives the member or attaches a session executor.
+            return Ok(match handle.status_observation_snapshot() {
+                crate::MobState::Completed | crate::MobState::Destroyed => {
+                    AddressResolution::Retired
+                }
+                crate::MobState::Creating | crate::MobState::Stopped => {
+                    AddressResolution::NotServed
+                }
+                crate::MobState::Running => entry
+                    .bridge_session_id()
+                    .cloned()
+                    .map_or(AddressResolution::NotServed, AddressResolution::Session),
+            });
+        }
+        let Some(session_id) = entry.bridge_session_id().cloned() else {
+            return Ok(AddressResolution::NotServed);
+        };
+        // Serving means live: the delivery wakes the member through
+        // MobMachine (`WakeMember`, cause HostDelivery), dormant or with an
+        // executor the runtime retired, once per resolution. A wake that
+        // cannot happen now leaves the address unserved (its rows wait for
+        // the next resolution); a member or mob that is gone for good
+        // retires it.
+        let identity = AgentIdentity::from(member.identity.as_str());
+        match handle.wake_member_for_delivery(&identity).await {
+            Ok(()) => Ok(AddressResolution::Session(session_id)),
+            Err(
+                crate::MobError::MemberNotFound(_)
+                | crate::MobError::InvalidTransition {
+                    from: crate::MobState::Completed | crate::MobState::Destroyed,
+                    ..
+                },
+            ) => Ok(AddressResolution::Retired),
+            // A mob that is not running refuses every wake; only one that
+            // completed or was destroyed never serves the address again.
+            Err(crate::MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::MobNotRunning,
+                ..
+            }) => match handle.status().await {
+                Ok(crate::MobState::Completed | crate::MobState::Destroyed) => {
+                    Ok(AddressResolution::Retired)
+                }
+                _ => Ok(AddressResolution::NotServed),
+            },
+            Err(_) => Ok(AddressResolution::NotServed),
+        }
     }
 }
 
@@ -91,69 +189,20 @@ impl ContinuationAddressResolver for MobContinuationResolver {
                 .resolve_address(address)
                 .await;
         };
-        let Some(handle) = self
-            .mobs
-            .mob_handle(&MobId::from(member.mob_id.as_str()))
-            .await
+        self.member_session(&member, MemberLookup::Serve).await
+    }
+
+    async fn observe_member_session(
+        &self,
+        address: &LogicalRuntimeId,
+    ) -> Result<AddressResolution, String> {
+        let Some(member) = address
+            .member_address()
+            .map_err(|error| error.to_string())?
         else {
-            // A mob this host does not manage now may be registered later (a
-            // host restores mob handles after building its mob state), so
-            // its members' rows wait rather than strand.
             return Ok(AddressResolution::NotServed);
         };
-        match handle
-            .serves_member_address_incarnation(member.incarnation)
-            .await
-        {
-            Ok(true) => {}
-            // The addressed member belonged to an earlier mob under this id,
-            // destroyed since: it never serves again.
-            Ok(false) => return Ok(AddressResolution::Retired),
-            // Whether this mob serves an address from before 0.9.4 cannot
-            // be read now: its rows wait.
-            Err(_) => return Ok(AddressResolution::NotServed),
-        }
-        let roster = handle.roster().await;
-        let Some(entry) = roster.get_by_identity(&AgentIdentity::from(member.identity.as_str()))
-        else {
-            return Ok(AddressResolution::Retired);
-        };
-        if entry.generation.get() != member.generation {
-            // The identity was respawned: the addressed incarnation is gone.
-            return Ok(AddressResolution::Retired);
-        }
-        let Some(session_id) = entry.bridge_session_id().cloned() else {
-            return Ok(AddressResolution::NotServed);
-        };
-        // Serving means live: the delivery wakes the member through
-        // MobMachine (`WakeMember`, cause HostDelivery), dormant or with an
-        // executor the runtime retired, once per resolution. A wake that
-        // cannot happen now leaves the address unserved (its rows wait for
-        // the next resolution); a member or mob that is gone for good
-        // retires it.
-        let identity = AgentIdentity::from(member.identity.as_str());
-        match handle.wake_member_for_delivery(&identity).await {
-            Ok(()) => Ok(AddressResolution::Session(session_id)),
-            Err(
-                crate::MobError::MemberNotFound(_)
-                | crate::MobError::InvalidTransition {
-                    from: crate::MobState::Completed | crate::MobState::Destroyed,
-                    ..
-                },
-            ) => Ok(AddressResolution::Retired),
-            // A mob that is not running refuses every wake; only one that
-            // completed or was destroyed never serves the address again.
-            Err(crate::MobError::MemberWakeRefused {
-                refusal: crate::MemberWakeRefusal::MobNotRunning,
-                ..
-            }) => match handle.status().await {
-                Ok(crate::MobState::Completed | crate::MobState::Destroyed) => {
-                    Ok(AddressResolution::Retired)
-                }
-                _ => Ok(AddressResolution::NotServed),
-            },
-            Err(_) => Ok(AddressResolution::NotServed),
-        }
+        self.member_session(&member, MemberLookup::Observe).await
     }
 
     /// The member whose current session is `session_id`, by roster: its
@@ -199,37 +248,14 @@ impl ContinuationAddressResolver for MobContinuationResolver {
                 .observe_address(address)
                 .await;
         };
-        let Some(handle) = self
-            .mobs
-            .mob_handle(&MobId::from(member.mob_id.as_str()))
-            .await
-        else {
-            return Ok(AddressObservation::MayServe);
-        };
-        if !handle
-            .serves_member_address_incarnation(member.incarnation)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(AddressObservation::Retired);
-        }
-        let roster = handle.roster().await;
-        let Some(entry) = roster.get_by_identity(&AgentIdentity::from(member.identity.as_str()))
-        else {
-            return Ok(AddressObservation::Retired);
-        };
-        if entry.generation.get() != member.generation {
-            return Ok(AddressObservation::Retired);
-        }
-        // The phase alone decides. A mob whose actor has stopped (it
-        // fail-stopped, or its task ended) keeps its last live phase and its
-        // members' addresses stay `MayServe`: `Retired` means the records
-        // prove the incarnation never serves again, and recovery resumes this
-        // one, so a continuation bound to it stays pending for it.
-        Ok(match handle.status_observation_snapshot() {
-            crate::MobState::Completed | crate::MobState::Destroyed => AddressObservation::Retired,
-            _ => AddressObservation::MayServe,
-        })
+        Ok(
+            match self.member_session(&member, MemberLookup::Observe).await? {
+                AddressResolution::Retired => AddressObservation::Retired,
+                AddressResolution::Session(_) | AddressResolution::NotServed => {
+                    AddressObservation::MayServe
+                }
+            },
+        )
     }
 
     /// External work a caller committed to a member (a keyed member send)

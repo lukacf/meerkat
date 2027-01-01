@@ -176,6 +176,28 @@ pub enum DurableRecoveryInputEvidence {
     AllBoundOrInert,
 }
 
+/// An operator may only write on a repair route. A probe is read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorTailRoute {
+    #[default]
+    OrdinaryProbe,
+    Ambiguous,
+    InspectStranded,
+}
+
+/// Row plan for an operator's stranded-input repair. A receipt lookup
+/// asks for the row's exact run before it can be requeued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum OperatorTailRowAction {
+    #[default]
+    Hold,
+    Consume,
+    Retain,
+    InspectReceipts,
+    Requeue,
+    Unbound,
+}
+
 impl<T: Into<String>> From<T> for RunId {
     fn from(s: T) -> Self {
         Self(s.into())

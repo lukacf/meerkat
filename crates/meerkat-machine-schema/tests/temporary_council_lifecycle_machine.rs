@@ -87,20 +87,34 @@ fn seal_interrupted(authority: &Authority) -> Input {
     }
 }
 
-fn cleanup_settled(authority: &Authority) -> Input {
-    let (claim_id, claim_epoch) = held(authority);
-    Input::RecordCleanupSettled {
+// A hosted seat and an acquired, unattached capability. These facts are
+// independent of the generated owner's choice of settlement or debt.
+fn cleanup_attempt((claim_id, claim_epoch): (String, u64), destroyed: bool) -> Input {
+    Input::RecordCleanup {
         claim_id,
         claim_epoch,
+        acquired: ["0".into(), "1".into()].into(),
+        seated: ["0".into()].into(),
+        references: ["0".into(), "1".into()].into(),
+        hosted: ["0".into()].into(),
+        host_releases: ["0".into()].into(),
+        released: ["0".into()].into(),
+        revoked: ["1".into()].into(),
+        entry_count: 2,
+        duplicate_slots: false,
+        destroyed,
+        has_debt: false,
+        budget_exhausted: false,
+        creation_pending: false,
     }
 }
 
+fn cleanup_settled(authority: &Authority) -> Input {
+    cleanup_attempt(held(authority), true)
+}
+
 fn cleanup_debt(authority: &Authority) -> Input {
-    let (claim_id, claim_epoch) = held(authority);
-    Input::RecordCleanupDebt {
-        claim_id,
-        claim_epoch,
-    }
+    cleanup_attempt(held(authority), false)
 }
 
 fn effects(transition: &Transition) -> Vec<Effect> {
@@ -437,6 +451,84 @@ fn a_crash_in_any_unsealed_bound_phase_seals_exactly_one_interrupted_terminal() 
 // ===========================================================================
 // Cleanup convergence
 // ===========================================================================
+
+#[test]
+fn cleanup_requires_exact_slot_and_destruction_evidence() {
+    let mut authority = authority_in(Phase::Concluded);
+    let complete = cleanup_settled(&authority);
+    for missing in [
+        "destroy",
+        "creation",
+        "debt",
+        "budget",
+        "custody",
+        "host",
+        "other-host",
+        "release",
+        "revoke",
+        "exchange",
+        "extra",
+        "repeated",
+        "duplicate-slot",
+    ] {
+        let mut input = complete.clone();
+        let Input::RecordCleanup {
+            references,
+            host_releases,
+            released,
+            revoked,
+            entry_count,
+            duplicate_slots,
+            destroyed,
+            creation_pending,
+            has_debt,
+            budget_exhausted,
+            ..
+        } = &mut input
+        else {
+            unreachable!()
+        };
+        match missing {
+            "destroy" => *destroyed = false,
+            "creation" => *creation_pending = true,
+            "debt" => *has_debt = true,
+            "budget" => *budget_exhausted = true,
+            "custody" => {
+                references.remove("1");
+            }
+            "host" => host_releases.clear(),
+            "other-host" => *host_releases = ["1".into()].into(),
+            "release" => {
+                released.clear();
+                *entry_count = 1;
+            }
+            "revoke" => {
+                revoked.clear();
+                *entry_count = 1;
+            }
+            "exchange" => std::mem::swap(released, revoked),
+            "extra" => {
+                revoked.insert("2".into());
+                *entry_count = 3;
+            }
+            "repeated" => *entry_count = 3,
+            "duplicate-slot" => *duplicate_slots = true,
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                only_effect(&apply(&mut authority, input)),
+                Effect::CleanupDebtRecorded { .. }
+            ),
+            "cleanup advanced with invalid evidence: {missing}"
+        );
+        assert_eq!(authority.state().lifecycle_phase, Phase::CleanupDebt);
+    }
+    assert!(matches!(
+        only_effect(&apply(&mut authority, complete)),
+        Effect::CleanupSettled { .. }
+    ));
+}
 
 #[test]
 fn cleanup_debt_is_retained_across_attempts_and_converges_to_settled() {
@@ -780,16 +872,16 @@ fn every_command_class_in_every_phase_is_total_and_only_mutates_where_intended()
             }
         }),
         ("RecordCleanupSettledStale", |_| {
-            Input::RecordCleanupSettled {
-                claim_id: String::new(),
-                claim_epoch: 0,
-            }
+            cleanup_attempt((String::new(), 0), true)
         }),
-        ("RecordCleanupDebtStale", |_| Input::RecordCleanupDebt {
-            claim_id: String::new(),
-            claim_epoch: 0,
+        ("RecordCleanupDebtStale", |_| {
+            cleanup_attempt((String::new(), 0), false)
         }),
         ("ClassifyRecovery", |_| Input::ClassifyRecovery {}),
+        ("ClassifyCleanupTarget", |_| Input::ClassifyCleanupTarget {
+            created_incarnation: "created".to_string(),
+            observed_incarnation: "created".to_string(),
+        }),
     ];
 
     // The EXACT target phase of every pair that is allowed to advance. Every
@@ -1036,5 +1128,35 @@ fn machine_state_round_trips_through_its_canonical_representation() {
         let encoded = serde_json::to_string(authority.state()).expect("encode");
         let decoded: State = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(&decoded, authority.state(), "round trip for {phase:?}");
+    }
+}
+
+#[test]
+fn only_an_outstanding_cleanup_with_a_matching_creation_receipt_owns_the_target() {
+    for phase in ALL_PHASES {
+        let mut authority = authority_in(phase);
+        let before = authority.state().clone();
+        for (created, observed, exact) in [
+            ("created", "created", true),
+            ("created", "successor", false),
+            ("", "successor", false),
+            ("", "", false),
+        ] {
+            let verdict = apply(
+                &mut authority,
+                Input::ClassifyCleanupTarget {
+                    created_incarnation: created.to_owned(),
+                    observed_incarnation: observed.to_owned(),
+                },
+            );
+            assert_eq!(
+                only_effect(&verdict),
+                Effect::CleanupTargetClassified {
+                    owned: exact && matches!(phase, Phase::Concluded | Phase::CleanupDebt),
+                },
+                "{phase:?}, created {created:?}, observed {observed:?}",
+            );
+            assert_eq!(authority.state(), &before);
+        }
     }
 }

@@ -19,8 +19,9 @@ use crate::operator_instruction::{
     RecordedMemberInstructionTarget,
 };
 use crate::runtime::operator_instruction_delivery::{
-    MemberInstructionDeliveryOutcome, MemberInstructionPreparation, fork_lineage_root,
-    matched_members, member_instruction_record, member_lineage_root, member_profile,
+    MemberInstructionAttempt, MemberInstructionDeliveryOutcome, MemberInstructionFeedback,
+    MemberInstructionPreparation, fork_lineage_root, matched_members, member_instruction_record,
+    member_lineage_root, member_profile,
 };
 use crate::runtime::placed_member_instruction::{
     placed_member_host, placed_member_instruction_route, release_placed_member_instruction_target,
@@ -623,10 +624,60 @@ impl MobActor {
             agent_identity,
             &session_id,
         )?;
+        // Capture this incarnation before the write leaves the actor.
+        // Neither a successor nor a promoted host can supply a missing fact.
+        let id = mob_dsl::AgentIdentity::from_domain(agent_identity);
+        let missing = || {
+            MobError::Internal(format!(
+                "MobMachine prepared a delivery without runtime material for {agent_identity}"
+            ))
+        };
+        let attempt = Box::new(MemberInstructionAttempt {
+            nonce: uuid::Uuid::now_v7().to_string(),
+            // A newer write may have selected only a different member.
+            // The obligation can therefore predate the prepared snapshot.
+            owed_generation: state
+                .member_instruction_owed
+                .get(&id)
+                .copied()
+                .ok_or_else(missing)?,
+            mob_id: mob_dsl::MobId::from_domain(&self.definition.id),
+            agent_runtime_id: state
+                .identity_to_runtime
+                .get(&id)
+                .cloned()
+                .ok_or_else(missing)?,
+            member_generation: state
+                .identity_runtime_generations
+                .get(&id)
+                .copied()
+                .ok_or_else(missing)?,
+            fence_token: state
+                .identity_runtime_fence_tokens
+                .get(&id)
+                .copied()
+                .ok_or_else(missing)?,
+            host_id: state.member_placement.get(&id).cloned(),
+            binding_generation: state
+                .current_placed_spawn_host_binding_generations
+                .get(&id)
+                .copied(),
+        });
+        self.apply_dsl_signal(
+            mob_dsl::MobMachineSignal::BindMemberInstructionAttempt {
+                agent_identity: id,
+                attempt: attempt.nonce.clone(),
+            },
+            "bind_member_instruction_attempt",
+        )?;
         let delivery = MemberInstructionDelivery::authorized(session_id, record);
         Ok(match route {
-            Some(route) => MemberInstructionPreparation::DeliverPlaced { delivery, route },
-            None => MemberInstructionPreparation::Deliver(delivery),
+            Some(route) => MemberInstructionPreparation::DeliverPlaced {
+                delivery,
+                route,
+                attempt,
+            },
+            None => MemberInstructionPreparation::Deliver(delivery, attempt),
         })
     }
 
@@ -637,34 +688,72 @@ impl MobActor {
     /// obligations the machine closed.
     pub(super) async fn settle_member_instruction_deliveries(
         &mut self,
-        outcomes: Vec<MemberInstructionDeliveryOutcome>,
+        outcomes: Vec<MemberInstructionFeedback>,
     ) -> Result<(), MobError> {
         let mut authority = self.dsl_authority.prepare_authority();
         let mut effects = Vec::new();
         let mut recorded = Vec::new();
-        for outcome in outcomes {
-            let signal = match outcome {
+        for (attempt, outcome) in outcomes {
+            let (agent_identity, session_id, generation, block) = match outcome {
                 MemberInstructionDeliveryOutcome::Recorded {
                     agent_identity,
                     session_id,
                     generation,
-                } => mob_dsl::MobMachineSignal::RecordMemberInstructionTarget {
-                    agent_identity: mob_dsl::AgentIdentity::from_domain(&agent_identity),
-                    session_id: mob_dsl::SessionId::from_domain(&session_id),
-                    generation,
-                },
+                } => (agent_identity, session_id, generation, None),
                 MemberInstructionDeliveryOutcome::Blocked {
                     agent_identity,
                     session_id,
                     generation,
                     block,
-                } => mob_dsl::MobMachineSignal::RefuseMemberInstructionTarget {
-                    agent_identity: mob_dsl::AgentIdentity::from_domain(&agent_identity),
-                    session_id: mob_dsl::SessionId::from_domain(&session_id),
+                } => (agent_identity, session_id, generation, Some(block)),
+            };
+            // Consume the attempt and apply its answer in one prepared
+            // transaction. A stale answer cannot close or block a fresh debt.
+            let admission = authority
+                .apply_signal(
+                    mob_dsl::MobMachineSignal::AuthorizeMemberInstructionFeedback {
+                        agent_identity: mob_dsl::AgentIdentity::from_domain(&agent_identity),
+                        session_id: mob_dsl::SessionId::from_domain(&session_id),
+                        generation,
+                        attempt: attempt.nonce,
+                        mob_id: attempt.mob_id,
+                        authority_mob_id: mob_dsl::MobId::from_domain(&self.definition.id),
+                        agent_runtime_id: attempt.agent_runtime_id,
+                        member_generation: attempt.member_generation,
+                        fence_token: attempt.fence_token,
+                        host_id: attempt.host_id,
+                        binding_generation: attempt.binding_generation,
+                    },
+                )
+                .map_err(|error| {
+                    MobError::Internal(format!(
+                        "MobMachine refused instruction attempt feedback: {error}"
+                    ))
+                })?;
+            let [
+                mob_dsl::MobMachineEffect::MemberInstructionFeedbackAuthorized {
+                    agent_identity,
+                    session_id,
                     generation,
+                },
+            ] = admission.effects()
+            else {
+                continue;
+            };
+            let signal = match block {
+                None => mob_dsl::MobMachineSignal::RecordMemberInstructionTarget {
+                    agent_identity: agent_identity.clone(),
+                    session_id: session_id.clone(),
+                    generation: *generation,
+                },
+                Some(block) => mob_dsl::MobMachineSignal::RefuseMemberInstructionTarget {
+                    agent_identity: agent_identity.clone(),
+                    session_id: session_id.clone(),
+                    generation: *generation,
                     block,
                 },
             };
+            effects.extend(admission.into_effects());
             let transition = authority.apply_signal(signal).map_err(|error| {
                 MobError::Internal(format!(
                     "MobMachine refused operator instruction delivery feedback: {error}"

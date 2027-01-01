@@ -63,6 +63,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `InputInvalid`(reason: WorkDeclaredRowsLifecycleInvalid)
 
 ## Helpers
+- `work_row_read`(speaks: Bool, seated: Bool, same_seat: Bool, other_incarnation: Bool, ended: Bool, end_unknown: Bool, place: WorkImagePlace) -> `WorkRowRead`
+- `work_grants_conflict`(restricted: Bool, other_restricted: Bool, same_name: Bool, same_holder: Bool, same_work: Bool, overlap: Bool) -> `Bool`
+- `work_grant_read`(seat: WorkRowRead, conflict: Bool, deadline_reached: Bool) -> `WorkRowRead`
+- `work_row_choice`(kind: WorkDeclaredRowKind, prior_unknown: Bool, reading: WorkRowRead) -> `WorkRowChoice`
+- `work_used_generation`(reading: WorkRowRead, observed: u64, requested: u64) -> `Bool`
 - `slot_holds_authority`(slot_rows: Map<String, String>, authorities: Map<String, String>, slot: String, authority: String) -> `Bool`
 - `slot_row_is_used`(slot_rows: Map<String, String>, used: Set<String>, slot: String) -> `Bool`
 - `slot_row_is_owed`(slot_rows: Map<String, String>, owed: Set<String>, slot: String) -> `Bool`

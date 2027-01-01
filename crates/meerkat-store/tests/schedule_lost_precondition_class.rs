@@ -118,19 +118,24 @@ fn assert_lost_precondition<T: std::fmt::Debug>(call: &str, result: Result<T, Sc
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    BeforeReceipt,
+    BeforeAwait,
+}
+
 /// What another writer does to the schedule, and where in the driver's tick
 /// it lands.
 enum Overtake {
-    /// The schedule is deleted after the delivery was dispatched and before
-    /// the driver commits the await-completion transition: the deletion's
-    /// sweep supersedes the dispatching occurrence, so the await commit's
-    /// precondition no longer holds.
-    DeleteBeforeTheAwaitWrite(ScheduleId),
+    /// The sweep beats either the admission receipt or the await transition.
+    DeleteDuringHandoff(ScheduleId, Handoff),
     /// The schedule's planning horizon is widened, and planned, after the
     /// tick read its refill candidates and before its refill commits: the
     /// refill's schedule write is made from a schedule that was since
     /// written.
     WidenTheHorizonAfterTheRefillRead(ScheduleId),
+    /// The driver reached its terminal write while the row was live.
+    DeleteBeforeTerminalWrite(ScheduleId),
 }
 
 /// The inner store with one writer that overtakes the driver once, at the
@@ -139,6 +144,8 @@ struct OvertakingStore {
     inner: Store,
     armed: Mutex<Option<Overtake>>,
     overtook: AtomicBool,
+    recorded_late: AtomicBool,
+    swept: Mutex<Option<(Occurrence, Vec<DeliveryReceipt>)>>,
 }
 
 impl OvertakingStore {
@@ -147,6 +154,8 @@ impl OvertakingStore {
             inner,
             armed: Mutex::new(None),
             overtook: AtomicBool::new(false),
+            recorded_late: AtomicBool::new(false),
+            swept: Mutex::new(None),
         })
     }
 
@@ -156,6 +165,19 @@ impl OvertakingStore {
 
     fn overtook(&self) -> bool {
         self.overtook.load(Ordering::SeqCst)
+    }
+
+    async fn delete_during_handoff(&self, point: Handoff) {
+        let overtake = self.take_if(
+            |overtake| matches!(overtake, Overtake::DeleteDuringHandoff(_, at) if *at == point),
+        );
+        if let Some(Overtake::DeleteDuringHandoff(schedule_id, _)) = overtake {
+            let _deleted = ScheduleService::new(Arc::clone(&self.inner))
+                .delete(&schedule_id)
+                .await
+                .expect("the other writer deletes the schedule");
+            self.overtook.store(true, Ordering::SeqCst);
+        }
     }
 
     fn take_if(&self, wanted: impl Fn(&Overtake) -> bool) -> Option<Overtake> {
@@ -223,7 +245,7 @@ impl ScheduleStore for OvertakingStore {
                 .candidates
                 .iter()
                 .any(|candidate| &candidate.schedule.schedule_id == schedule_id),
-            Overtake::DeleteBeforeTheAwaitWrite(_) => false,
+            Overtake::DeleteDuringHandoff(..) | Overtake::DeleteBeforeTerminalWrite(_) => false,
         });
         if let Some(Overtake::WidenTheHorizonAfterTheRefillRead(schedule_id)) = overtake {
             let widened = ScheduleService::new(Arc::clone(&self.inner))
@@ -267,17 +289,6 @@ impl ScheduleStore for OvertakingStore {
         &self,
         write: meerkat_schedule::AuthorizedOccurrenceWrite,
     ) -> Result<meerkat_schedule::OccurrenceTransitionCommit, ScheduleStoreError> {
-        let awaiting = write.occurrence().phase == OccurrencePhase::AwaitingCompletion;
-        let overtake = self.take_if(|overtake| {
-            awaiting && matches!(overtake, Overtake::DeleteBeforeTheAwaitWrite(_))
-        });
-        if let Some(Overtake::DeleteBeforeTheAwaitWrite(schedule_id)) = overtake {
-            let _deleted = ScheduleService::new(Arc::clone(&self.inner))
-                .delete(&schedule_id)
-                .await
-                .expect("the other writer deletes the schedule");
-            self.overtook.store(true, Ordering::SeqCst);
-        }
         self.inner.commit_occurrence_write(write).await
     }
 
@@ -369,6 +380,9 @@ impl ScheduleStore for OvertakingStore {
         expected_claim_token: Option<Uuid>,
         transition: OccurrenceLifecycleInput,
     ) -> Result<Option<meerkat_schedule::OccurrenceTransitionCommit>, ScheduleStoreError> {
+        if matches!(transition, OccurrenceLifecycleInput::AwaitCompletion { .. }) {
+            self.delete_during_handoff(Handoff::BeforeAwait).await;
+        }
         self.inner
             .transition_occurrence_if_current(
                 occurrence_id,
@@ -387,7 +401,34 @@ impl ScheduleStore for OvertakingStore {
         transition: OccurrenceLifecycleInput,
         runtime_outcome: Option<RuntimeDeliveryOutcome>,
     ) -> Result<Option<meerkat_schedule::OccurrenceTransitionCommit>, ScheduleStoreError> {
-        self.inner
+        if matches!(
+            transition,
+            OccurrenceLifecycleInput::DispatchAccepted { .. }
+        ) {
+            self.delete_during_handoff(Handoff::BeforeReceipt).await;
+        }
+        if matches!(
+            &transition,
+            OccurrenceLifecycleInput::ResolveDeliveryFailure { .. }
+                | OccurrenceLifecycleInput::ResolveRuntimeCompletion { .. }
+        ) && let Some(Overtake::DeleteBeforeTerminalWrite(schedule_id)) =
+            self.take_if(|overtake| matches!(overtake, Overtake::DeleteBeforeTerminalWrite(_)))
+        {
+            ScheduleService::new(Arc::clone(&self.inner))
+                .delete(&schedule_id)
+                .await
+                .expect("delete immediately before the terminal write");
+            let swept = self
+                .inner
+                .get_occurrence(occurrence_id)
+                .await?
+                .expect("swept occurrence");
+            let receipts = self.inner.list_receipts(occurrence_id).await?;
+            *self.swept.lock().expect("sweep snapshot") = Some((swept, receipts));
+            self.overtook.store(true, Ordering::SeqCst);
+        }
+        let commit = self
+            .inner
             .transition_occurrence_with_receipt_if_current(
                 occurrence_id,
                 expected_attempt,
@@ -395,7 +436,21 @@ impl ScheduleStore for OvertakingStore {
                 transition,
                 runtime_outcome,
             )
-            .await
+            .await?;
+        if commit.as_ref().is_some_and(|commit| {
+            matches!(
+                commit.effects(),
+                [
+                    meerkat_schedule::OccurrenceLifecycleEffect::LateCompletionResolutionRecorded {
+                        resolution:
+                            meerkat_schedule::LateCompletionResolutionClass::DeliveryCompleted,
+                    }
+                ]
+            )
+        }) {
+            self.recorded_late.store(true, Ordering::SeqCst);
+        }
+        Ok(commit)
     }
 }
 
@@ -445,7 +500,7 @@ impl ScheduleTargetDelivery for AwaitedDelivery {
     }
 }
 
-fn driver_over(store: Store, delivery: Arc<AwaitedDelivery>) -> ScheduleDriver {
+fn driver_over(store: Store, delivery: Arc<dyn ScheduleTargetDelivery>) -> ScheduleDriver {
     ScheduleDriver::new(
         ScheduleService::new(Arc::clone(&store)),
         store,
@@ -459,13 +514,9 @@ fn driver_over(store: Store, delivery: Arc<AwaitedDelivery>) -> ScheduleDriver {
     )
 }
 
-/// The driver dispatches a delivery and then commits the occurrence's
-/// await-completion transition. Here another writer deletes the schedule
-/// between the two, and the deletion supersedes the dispatching occurrence:
-/// the await commit's precondition no longer holds. That is a benign stop.
-/// The tick does not fail, and the driver still awaits the delivery it
-/// dispatched (its completion is handed to the completion waiter).
-async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery(inner: Store) {
+/// Deletion can precede either handoff. The delivery is still awaited
+/// and the sweep remains the sole author of the supersession receipt.
+async fn await_after_delete(inner: Store, point: Handoff) {
     let created = ScheduleService::new(Arc::clone(&inner))
         .create(CreateScheduleRequest {
             name: Some("once".to_string()),
@@ -477,8 +528,9 @@ async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery
         .await
         .expect("create the schedule");
     let overtaking = OvertakingStore::new(Arc::clone(&inner));
-    overtaking.arm(Overtake::DeleteBeforeTheAwaitWrite(
+    overtaking.arm(Overtake::DeleteDuringHandoff(
         created.schedule_id.clone(),
+        point,
     ));
     let delivery = Arc::new(AwaitedDelivery::default());
     let completion_awaited = Arc::clone(&delivery.completion_awaited);
@@ -490,21 +542,18 @@ async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery
         overtaking.overtook(),
         "the schedule was deleted before the await commit: {tick:?}"
     );
-    // Two seconds for the waiter to take the completion, whatever the tick
-    // answered.
+    let tick = tick.expect("the superseded handoff is benign");
+    assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+    assert_eq!(tick.fault_count(), 0, "{tick:?}");
+    // Wait for the store's committed late effect before counting receipts.
     for _ in 0..200 {
-        if completion_awaited.load(Ordering::SeqCst) {
+        if overtaking.recorded_late.load(Ordering::SeqCst) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(
-        completion_awaited.load(Ordering::SeqCst),
-        "the driver awaits the delivery it dispatched (not awaited within two seconds); \
-         its tick answered {tick:?}"
-    );
-    let tick = tick.expect("an await commit that lost to the supersession is not the tick's error");
-    assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+    assert!(completion_awaited.load(Ordering::SeqCst));
+    assert!(overtaking.recorded_late.load(Ordering::SeqCst));
     let (_, occurrences) = held(&inner, &created.schedule_id).await;
     assert_eq!(
         occurrences
@@ -514,18 +563,48 @@ async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery
         [OccurrencePhase::Superseded],
         "the deletion superseded the dispatching occurrence"
     );
+    let receipts = inner
+        .list_receipts(&occurrences[0].occurrence_id)
+        .await
+        .expect("receipts");
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r.stage == DeliveryReceiptStage::Superseded)
+            .count(),
+        1
+    );
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r.stage == DeliveryReceiptStage::DispatchAccepted)
+            .count(),
+        usize::from(point == Handoff::BeforeAwait)
+    );
+}
+
+#[tokio::test]
+async fn memory_still_awaits_delivery_when_deletion_precedes_the_admission_receipt() {
+    let (store, _dir) = memory_store();
+    await_after_delete(store, Handoff::BeforeReceipt).await;
+}
+
+#[tokio::test]
+async fn sqlite_still_awaits_delivery_when_deletion_precedes_the_admission_receipt() {
+    let (store, _dir) = sqlite_store();
+    await_after_delete(store, Handoff::BeforeReceipt).await;
 }
 
 #[tokio::test]
 async fn memory_the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery() {
     let (store, _dir) = memory_store();
-    the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery(store).await;
+    await_after_delete(store, Handoff::BeforeAwait).await;
 }
 
 #[tokio::test]
 async fn sqlite_the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery() {
     let (store, _dir) = sqlite_store();
-    the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery(store).await;
+    await_after_delete(store, Handoff::BeforeAwait).await;
 }
 
 /// Each call that commits a schedule or an occurrence, given a write made
@@ -741,4 +820,236 @@ async fn memory_a_refill_another_writer_overtook_is_planned_again_in_the_same_ti
 async fn sqlite_a_refill_another_writer_overtook_is_planned_again_in_the_same_tick() {
     let (store, _dir) = sqlite_store();
     a_refill_another_writer_overtook_is_planned_again_in_the_same_tick(store).await;
+}
+
+mod terminal_write_race {
+    use super::*;
+    use meerkat_schedule::RuntimeCompletionOutcome;
+
+    #[derive(Clone, Copy)]
+    enum Failure {
+        BeforeAdmission,
+        AfterAdmission,
+    }
+
+    #[async_trait]
+    impl ScheduleTargetDelivery for Failure {
+        async fn deliver_occurrence(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            match self {
+                Self::BeforeAdmission => {
+                    Err(ScheduleDomainError::Internal("adapter offline".into()))
+                }
+                Self::AfterAdmission => {
+                    let mut dispatch = AwaitedDelivery::default()
+                        .deliver_occurrence(occurrence, identity)
+                        .await?;
+                    dispatch.completion = Box::pin(async {
+                        Ok(DeliveryTerminal::runtime_completion(
+                            RuntimeCompletionOutcome::Abandoned,
+                            Some("abandoned".into()),
+                            Some(RuntimeDeliveryOutcome::CompletionAbandoned {
+                                detail: "abandoned".into(),
+                            }),
+                        ))
+                    });
+                    Ok(dispatch)
+                }
+            }
+        }
+    }
+
+    async fn due_once(inner: &Store) -> ScheduleId {
+        ScheduleService::new(Arc::clone(inner))
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Once {
+                    due_at_utc: Utc::now() - Duration::seconds(1),
+                },
+                ..every_ten_seconds()
+            })
+            .await
+            .expect("create schedule")
+            .schedule_id
+    }
+
+    async fn delete_during_terminal_write(inner: Store, failure: Failure) {
+        let id = due_once(&inner).await;
+        let overtaking = OvertakingStore::new(Arc::clone(&inner));
+        overtaking.arm(Overtake::DeleteBeforeTerminalWrite(id.clone()));
+        let driver = driver_over(overtaking.clone(), Arc::new(failure));
+        // The pre-admission failure is synchronous, so a driver that mistakes
+        // the late effect for a missing terminal effect fails this tick.
+        let tick = driver
+            .tick_once()
+            .await
+            .expect("late resolution is a successful write");
+        assert_eq!(tick.claimed_occurrences, 1);
+        assert_eq!(tick.fault_count(), 0);
+        assert_eq!(tick.terminalized_occurrences, 0);
+        let (expected, detail) = match failure {
+            Failure::BeforeAdmission => ("delivery_failed", "adapter offline"),
+            Failure::AfterAdmission => ("runtime_rejected", "abandoned"),
+        };
+        // The admitted delivery resolves in the driver's completion waiter.
+        let (_, mut rows) = held(&inner, &id).await;
+        assert_eq!(rows.len(), 1);
+        let occurrence_id = rows.pop().expect("single occurrence").occurrence_id;
+        let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let row = inner
+                    .get_occurrence(&occurrence_id)
+                    .await
+                    .unwrap()
+                    .expect("occurrence");
+                let wire = serde_json::to_value(&row).expect("stored occurrence");
+                let machine = &wire["machine_state"];
+                if machine["late_completion_resolution"].is_string() {
+                    assert_eq!(machine["late_completion_resolution"], expected);
+                    assert!(
+                        machine["late_completion_detail"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(detail))
+                    );
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("late resolution became durable");
+        let schedule = inner
+            .get_schedule(&id)
+            .await
+            .unwrap()
+            .expect("deleted schedule");
+        assert!(overtaking.overtook());
+        let (swept, receipts) = overtaking
+            .swept
+            .lock()
+            .expect("snapshot")
+            .take()
+            .expect("sweep");
+        let occurrence_id = &row.occurrence_id;
+        assert_eq!(row.phase, OccurrencePhase::Superseded);
+        assert_eq!(row.superseded_by_revision, Some(schedule.revision));
+        assert!(schedule.superseded_ack_ids.contains(occurrence_id));
+        assert_eq!(row.last_receipt, swept.last_receipt);
+        assert_eq!(row.runtime_outcome, swept.runtime_outcome);
+        assert_eq!(
+            receipts
+                .iter()
+                .filter(|r| r.stage == DeliveryReceiptStage::Superseded)
+                .count(),
+            1
+        );
+        assert_eq!(inner.list_receipts(occurrence_id).await.unwrap(), receipts);
+
+        // The duplicate supersession is an effectless self-loop. A stale
+        // token and an illegal input must still be refused.
+        for input in [
+            OccurrenceLifecycleInput::Supersede {
+                superseded_by_revision: schedule.revision,
+                at_utc: Utc::now(),
+            },
+            OccurrenceLifecycleInput::ReleaseLeaseForPausedSchedule { at_utc: Utc::now() },
+        ] {
+            let repeat = inner
+                .transition_occurrence_with_receipt_if_current(
+                    occurrence_id,
+                    row.attempt_count,
+                    row.claim_token(),
+                    input,
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("matching claim");
+            assert!(repeat.effects().is_empty());
+            assert!(repeat.supersession_acks().is_empty());
+        }
+        assert!(
+            inner
+                .transition_occurrence_with_receipt_if_current(
+                    occurrence_id,
+                    row.attempt_count,
+                    Some(Uuid::new_v4()),
+                    OccurrenceLifecycleInput::Complete { at_utc: Utc::now() },
+                    None,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            inner
+                .transition_occurrence_with_receipt_if_current(
+                    occurrence_id,
+                    row.attempt_count,
+                    row.claim_token(),
+                    OccurrenceLifecycleInput::DispatchStarted {
+                        correlation_id: None,
+                        at_utc: Utc::now()
+                    },
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            inner.get_occurrence(occurrence_id).await.unwrap().as_ref(),
+            Some(&row)
+        );
+        assert_eq!(inner.list_receipts(occurrence_id).await.unwrap(), receipts);
+        driver
+            .release_executor_lease()
+            .await
+            .expect("release driver");
+    }
+
+    async fn genuine_failure(inner: Store) {
+        let id = due_once(&inner).await;
+        let driver = driver_over(Arc::clone(&inner), Arc::new(Failure::BeforeAdmission));
+        driver
+            .tick_once()
+            .await
+            .expect("delivery failure committed");
+        let (_, rows) = held(&inner, &id).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.phase, OccurrencePhase::DeliveryFailed);
+        let receipts = inner.list_receipts(&row.occurrence_id).await.unwrap();
+        let failures: Vec<_> = receipts
+            .iter()
+            .filter(|r| r.stage == DeliveryReceiptStage::DeliveryFailed)
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(row.last_receipt.as_ref(), Some(failures[0]));
+        assert!(
+            failures[0]
+                .detail
+                .as_deref()
+                .is_some_and(|s| s.contains("adapter offline"))
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_supersession_wins_during_terminal_write() {
+        let (inner, _dir) = memory_store();
+        for failure in [Failure::BeforeAdmission, Failure::AfterAdmission] {
+            delete_during_terminal_write(Arc::clone(&inner), failure).await;
+        }
+        genuine_failure(inner).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_supersession_wins_during_terminal_write() {
+        let (inner, _dir) = sqlite_store();
+        for failure in [Failure::BeforeAdmission, Failure::AfterAdmission] {
+            delete_during_terminal_write(Arc::clone(&inner), failure).await;
+        }
+        genuine_failure(inner).await;
+    }
 }

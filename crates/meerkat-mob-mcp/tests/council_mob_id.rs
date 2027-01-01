@@ -18,7 +18,7 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -31,7 +31,8 @@ use meerkat_mob::machines::temporary_council_lifecycle::{
 use meerkat_mob::store::{MobStoreError, TemporaryCouncilRecord, TemporaryCouncilStore};
 use meerkat_mob::temporary_council::{
     TEMPORARY_COUNCIL_MOB_ID_PREFIX, TemporaryCouncilCleanupDebt, TemporaryCouncilCleanupReceipt,
-    TemporaryCouncilExitReason, TemporaryCouncilId, TemporaryCouncilStoreDurability,
+    TemporaryCouncilExitReason, TemporaryCouncilId, TemporaryCouncilMobCustody,
+    TemporaryCouncilStoreDurability,
 };
 use meerkat_mob::{
     DiagnosticCode, MobBackendKind, MobBuilder, MobDefinition, MobError, MobId, MobRuntimeMode,
@@ -204,16 +205,17 @@ async fn assert_untouched_and_served(
     serves_a_turn(fixture, mob_id, "seated-afterwards").await;
 }
 
-/// A council store whose first commit that `fails` matches is refused, once:
-/// the write a process that died at that point never made.
-struct FailFirstCommit {
+/// Stop persistence at a particular write, including a coordinator's
+/// attempt to commit the same observation while ending a failed run.
+struct FailCommits {
     inner: Arc<dyn TemporaryCouncilStore>,
     fails: fn(&TemporaryCouncilRecord) -> bool,
-    fired: AtomicBool,
+    remaining: AtomicUsize,
+    scan_terminal: bool,
 }
 
 #[async_trait::async_trait]
-impl TemporaryCouncilStore for FailFirstCommit {
+impl TemporaryCouncilStore for FailCommits {
     fn durability(&self) -> TemporaryCouncilStoreDurability {
         self.inner.durability()
     }
@@ -236,7 +238,12 @@ impl TemporaryCouncilStore for FailFirstCommit {
         &self,
         record: &TemporaryCouncilRecord,
     ) -> Result<TemporaryCouncilRecord, MobStoreError> {
-        if (self.fails)(record) && !self.fired.swap(true, Ordering::SeqCst) {
+        if (self.fails)(record)
+            && self
+                .remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
             return Err(MobStoreError::WriteFailed(
                 "injected council custody write fault".to_string(),
             ));
@@ -247,21 +254,46 @@ impl TemporaryCouncilStore for FailFirstCommit {
     async fn list_all(&self) -> Result<Vec<TemporaryCouncilRecord>, MobStoreError> {
         self.inner.list_all().await
     }
+
+    async fn list_unfinished(&self) -> Result<Vec<TemporaryCouncilRecord>, MobStoreError> {
+        if self.scan_terminal {
+            // Model an index that still returns a council after settlement.
+            self.inner.list_all().await
+        } else {
+            self.inner.list_unfinished().await
+        }
+    }
 }
 
 /// A fixture whose durable council store refuses, once, the first commit
 /// `fails` matches.
 fn fixture_failing(fails: fn(&TemporaryCouncilRecord) -> bool) -> CouncilFixture {
+    fixture_failing_commits(fails, 1)
+}
+
+fn fixture_failing_commits(
+    fails: fn(&TemporaryCouncilRecord) -> bool,
+    count: usize,
+) -> CouncilFixture {
+    fixture_with_store(fails, count, false)
+}
+
+fn fixture_with_store(
+    fails: fn(&TemporaryCouncilRecord) -> bool,
+    count: usize,
+    scan_terminal: bool,
+) -> CouncilFixture {
     CouncilFixture::new_with(role_script, move |state, root| {
         let path = MobMcpState::persistent_forked_participant_store_path(root);
         let inner: Arc<dyn TemporaryCouncilStore> = Arc::new(
             meerkat_mob::store::SqliteTemporaryCouncilStore::open(&path)
                 .expect("open durable council custody"),
         );
-        state.with_temporary_council_store(Arc::new(FailFirstCommit {
+        state.with_temporary_council_store(Arc::new(FailCommits {
             inner,
             fails,
-            fired: AtomicBool::new(false),
+            remaining: AtomicUsize::new(count),
+            scan_terminal,
         }))
     })
 }
@@ -530,6 +562,70 @@ async fn a_council_creates_its_mob_under_the_form_settles_and_cleans_up() {
 // (b) A late cleanup acts only on the mob the council created
 // ===========================================================================
 
+/// The lifecycle is already terminal. Neither a stale recovery scan nor a
+/// same-id replay may invent missing evidence or reopen the run to obtain it.
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_council_readers_require_a_verified_cleanup_receipt() {
+    let fixture = fixture_with_store(|_| false, 0, true);
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("legacy-receipt");
+    let request = council_request(&fixture, &id);
+    let council = fixture.state.temporary_council();
+    let original = council.run(request.clone()).await.unwrap();
+    assert!(original.cleanup.settled());
+    assert_eq!(original.cleanup.released_participants, vec![0, 1]);
+    let calls = fixture.provider_calls();
+    let store = fixture.state.temporary_council_store_for_tests();
+    let mut partial = original.cleanup.clone();
+    assert_eq!(partial.released_participants.pop(), Some(1));
+    assert!(
+        partial.settled(),
+        "the legacy summary alone looks successful"
+    );
+    let mut wrong_attempt = original.cleanup.clone();
+    wrong_attempt.attempts += 1;
+    for (receipt, verified) in [
+        (None, false),
+        (Some(partial), false),
+        (Some(wrong_attempt), false),
+        (Some(original.cleanup.clone()), true),
+    ] {
+        let mut legacy = load(&fixture, &id).await;
+        legacy.cleanup = receipt;
+        let stored = store.commit(&legacy).await.expect("write legacy receipt");
+        assert!(!stored.is_unfinished());
+        let replay = council.run(request.clone()).await.expect("replay the seal");
+        assert!(replay.replayed);
+        assert_eq!(replay.result, original.result);
+        assert_eq!(replay.cleanup.settled(), verified);
+        if verified {
+            assert_eq!(replay.cleanup, original.cleanup);
+        } else {
+            assert!(!replay.cleanup.temporary_mob_destroyed);
+            assert!(replay.cleanup.released_participants.is_empty());
+            assert!(!replay.cleanup.debts.is_empty());
+        }
+        let reports = council.recover_unfinished().await.expect("stale scan");
+        let report = reports
+            .iter()
+            .find(|report| report.council_id == id)
+            .unwrap();
+        assert!(!report.sealed_interrupted_result);
+        assert_eq!(report.settled, verified);
+        assert_eq!(report.cleanup, replay.cleanup);
+        assert_eq!(load(&fixture, &id).await, stored, "no recovery write");
+        assert_eq!(fixture.provider_calls(), calls);
+        assert!(
+            fixture
+                .state
+                .handle_for(&id.temporary_mob_id())
+                .await
+                .is_err()
+        );
+    }
+    fixture.teardown().await;
+}
+
 /// The council destroyed its mob and died before its cleanup receipt was
 /// stored. A host then inserts a mob of its own under the same id, with
 /// members named like the council's seats. The cleanup that runs again
@@ -542,22 +638,25 @@ async fn a_late_cleanup_leaves_a_later_mob_under_the_councils_id_untouched() {
     let id = fixture.council_id("late-cleanup");
     let mob_id = id.temporary_mob_id();
 
-    let error = fixture
+    let outcome = fixture
         .state
         .temporary_council()
         .run(council_request(&fixture, &id))
         .await
-        .expect_err("the cleanup receipt was never stored");
-    assert!(
-        matches!(error, TemporaryCouncilError::Store { .. }),
-        "{error:?}"
+        .expect("the committed seal survives the missing cleanup receipt");
+    assert_eq!(
+        outcome.result.exit_reason,
+        TemporaryCouncilExitReason::Completed
     );
+    assert!(!outcome.cleanup.settled());
+    assert_eq!(outcome.cleanup.attempts, 0);
     assert!(
         fixture.state.handle_for(&mob_id).await.is_err(),
         "the council's own cleanup destroyed its mob"
     );
     let record = load(&fixture, &id).await;
-    assert!(record.result.is_some() && record.cleanup.is_none());
+    assert_eq!(record.result.as_ref(), Some(&outcome.result));
+    assert!(record.cleanup.is_none());
     assert!(record.is_unfinished(), "the council still owes its cleanup");
 
     let seated = ["analyst", "critic", "later-worker"];
@@ -565,11 +664,13 @@ async fn a_late_cleanup_leaves_a_later_mob_under_the_councils_id_untouched() {
 
     run_owed_cleanups(&fixture).await;
     let record = record_when(&fixture, &id, |record| !record.is_unfinished()).await;
+    assert_eq!(record.result.as_ref(), Some(&outcome.result));
     let cleanup = record.cleanup.expect("the late cleanup's receipt");
     assert!(cleanup.settled(), "{cleanup:?}");
-    assert!(
-        cleanup.released_participants.is_empty(),
-        "the late cleanup retired no member: {cleanup:?}"
+    assert_eq!(
+        cleanup.released_participants,
+        vec![0, 1],
+        "the original attachment releases survive the lost receipt"
     );
     assert_untouched_and_served(&fixture, &mob_id, later, &seated).await;
 
@@ -604,7 +705,7 @@ async fn an_earlier_releases_record_leaves_a_mob_whose_members_it_does_not_know(
         .temporary_council()
         .run(council_request(&fixture, &id))
         .await
-        .expect_err("the cleanup receipt was never stored");
+        .expect("the seal survives the missing cleanup receipt");
     as_an_earlier_release_wrote_it(&fixture, &id, |_| {}).await;
 
     let seated = ["analyst", "critic", "later-worker"];
@@ -617,9 +718,10 @@ async fn an_earlier_releases_record_leaves_a_mob_whose_members_it_does_not_know(
         !cleanup.settled() && !cleanup.temporary_mob_destroyed,
         "a mob the record cannot call its own keeps the debt: {cleanup:?}"
     );
-    assert!(
-        cleanup.released_participants.is_empty(),
-        "the cleanup retired no member: {cleanup:?}"
+    assert_eq!(
+        cleanup.released_participants,
+        vec![0, 1],
+        "the original attachment releases survive the lost receipt"
     );
     assert!(record.is_unfinished());
     assert_untouched_and_served(&fixture, &mob_id, later, &seated).await;
@@ -652,12 +754,24 @@ async fn an_earlier_releases_receipt_that_says_destroyed_spares_the_later_mob() 
         .temporary_council()
         .run(council_request(&fixture, &id))
         .await
-        .expect_err("the cleanup receipt was never stored");
+        .expect("the seal survives the missing cleanup receipt");
 
     // The record as the earlier release left it after its first cleanup:
     // the mob destroyed, both seats released, one obligation still owed,
     // under a coordinator that is gone.
     as_an_earlier_release_wrote_it(&fixture, &id, |record| {
+        let cleanup = TemporaryCouncilCleanupReceipt {
+            attempted_at: chrono::Utc::now(),
+            attempts: 1,
+            temporary_mob_destroyed: true,
+            released_participants: vec![0, 1],
+            revoked_participants: Vec::new(),
+            debts: vec![TemporaryCouncilCleanupDebt {
+                subject: "capability:owed".to_string(),
+                detail: "revocation failed".to_string(),
+            }],
+            budget_exhausted: false,
+        };
         let coordinator = "an-earlier-coordinator".to_string();
         let mut authority = TemporaryCouncilLifecycleMachineAuthority::new();
         for input in [
@@ -680,28 +794,14 @@ async fn an_earlier_releases_receipt_that_says_destroyed_spares_the_later_mob() 
                 claim_id: coordinator.clone(),
                 claim_epoch: 1,
             },
-            TemporaryCouncilLifecycleInput::RecordCleanupDebt {
-                claim_id: coordinator,
-                claim_epoch: 1,
-            },
+            record.cleanup_input(coordinator, 1, &cleanup),
         ] {
             TemporaryCouncilLifecycleMachineMutator::apply(&mut authority, input)
                 .expect("the council lifecycle admits the step");
         }
         record.machine_state = authority.state().clone();
         record.claim_lease_expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
-        record.cleanup = Some(TemporaryCouncilCleanupReceipt {
-            attempted_at: chrono::Utc::now(),
-            attempts: 1,
-            temporary_mob_destroyed: true,
-            released_participants: vec![0, 1],
-            revoked_participants: Vec::new(),
-            debts: vec![TemporaryCouncilCleanupDebt {
-                subject: "capability:owed".to_string(),
-                detail: "revocation failed".to_string(),
-            }],
-            budget_exhausted: false,
-        });
+        record.cleanup = Some(cleanup);
     })
     .await;
     assert!(load(&fixture, &id).await.is_unfinished());
@@ -718,11 +818,9 @@ async fn an_earlier_releases_receipt_that_says_destroyed_spares_the_later_mob() 
     fixture.teardown().await;
 }
 
-/// Control for the two rows above: an earlier release's record whose council
-/// died with its mob alive and its seats in it is still cleaned up. The mob
-/// found under the id holds exactly the sessions the record seated.
+/// Every seat matches, but the record has no creation receipt.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_earlier_releases_record_still_cleans_up_its_own_mob() {
+async fn matching_sessions_cannot_replace_a_creation_receipt() {
     let fixture = fixture_failing(the_sealed_result);
     fixture.seed_source_mob(&["researcher", "reviewer"]).await;
     let id = fixture.council_id("earlier-own");
@@ -742,15 +840,351 @@ async fn an_earlier_releases_record_still_cleans_up_its_own_mob() {
     as_an_earlier_release_wrote_it(&fixture, &id, |_| {}).await;
 
     run_owed_cleanups(&fixture).await;
-    let record = record_when(&fixture, &id, |record| !record.is_unfinished()).await;
+    let record = load(&fixture, &id).await;
+    assert!(record.is_unfinished());
     let cleanup = record.cleanup.expect("the recovery's receipt");
-    assert!(cleanup.settled(), "{cleanup:?}");
-    assert_eq!(cleanup.released_participants.len(), 2, "{cleanup:?}");
+    assert!(!cleanup.temporary_mob_destroyed && !cleanup.debts.is_empty());
+    assert!(cleanup.released_participants.is_empty());
+    assert_eq!(members(&fixture.state, &mob_id).await.len(), 2);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_create_receipt_never_authorizes_an_empty_mob_or_its_successor() {
+    let fixture = fixture_failing_commits(
+        |record| {
+            matches!(
+                record.temporary_mob_custody,
+                Some(TemporaryCouncilMobCustody::Created { .. })
+            )
+        },
+        2,
+    );
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("lost-creation");
+    let mob_id = id.temporary_mob_id();
+    let failure = fixture
+        .state
+        .temporary_council()
+        .run(council_request(&fixture, &id))
+        .await
+        .expect_err("the creation receipt and merge write were both lost");
+    assert!(matches!(failure, TemporaryCouncilError::Store { .. }));
+    assert_eq!(
+        load(&fixture, &id).await.temporary_mob_custody,
+        Some(TemporaryCouncilMobCustody::Creating)
+    );
+    run_owed_cleanups(&fixture).await;
+    let first = load(&fixture, &id).await;
+    assert!(first.is_unfinished());
+    assert!(first.recovery_verdict().unwrap().result_sealed);
+    assert!(!first.cleanup.as_ref().unwrap().temporary_mob_destroyed);
+    assert!(members(&fixture.state, &mob_id).await.is_empty());
+
+    fixture
+        .state
+        .mob_destroy(&mob_id)
+        .await
+        .expect("operator removes the first mob");
+    let later = host_inserts_a_mob(&fixture, &mob_id, &[]).await;
+    run_owed_cleanups(&fixture).await;
+    let retried = load(&fixture, &id).await;
+    assert!(retried.is_unfinished());
+    assert_eq!(retried.result, first.result);
+    assert!(!retried.cleanup.unwrap().temporary_mob_destroyed);
+    assert_untouched_and_served(&fixture, &mob_id, later, &[]).await;
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retained_destroy_checks_the_incarnation_even_after_the_actor_exits() {
+    let fixture = fixture_failing(the_sealed_result);
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("retained-destroy");
+    let mob_id = id.temporary_mob_id();
+    fixture
+        .state
+        .temporary_council()
+        .run(council_request(&fixture, &id))
+        .await
+        .expect_err("the result write failed before cleanup");
+    let incarnation = fixture
+        .state
+        .handle_for(&mob_id)
+        .await
+        .unwrap()
+        .incarnation();
+    let database = mob_database(&fixture, &mob_id);
+    let reader = MobStorage::persistent(&database).expect("hold a public reader");
+    fixture
+        .state
+        .mob_destroy_incarnation(&mob_id, incarnation)
+        .await
+        .expect_err("storage cleanup stays owed while the public reader lives");
+    drop(reader);
+    fixture
+        .state
+        .mob_destroy_incarnation(&mob_id, MobIncarnationId::mint())
+        .await
+        .expect_err("another incarnation has no right to continue the destroy");
+    assert!(database.is_file());
+    as_an_earlier_release_wrote_it(&fixture, &id, |_| {}).await;
+    run_owed_cleanups(&fixture).await;
+    let record = load(&fixture, &id).await;
+    assert!(record.is_unfinished());
+    assert!(!record.cleanup.unwrap().temporary_mob_destroyed);
     assert!(
-        fixture.state.handle_for(&mob_id).await.is_err(),
-        "the council's own mob is destroyed"
+        database.is_file(),
+        "the unnamed council did not continue the destroy"
+    );
+    fixture
+        .state
+        .mob_destroy_incarnation(&mob_id, incarnation)
+        .await
+        .expect("the original caller with the exact receipt finishes");
+    assert!(!database.exists());
+    run_owed_cleanups(&fixture).await;
+    assert!(!load(&fixture, &id).await.is_unfinished());
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflicting_request_id_never_revokes_the_prior_fork() {
+    use meerkat_mob::forked_participant::{
+        ForkedParticipantOperationScope, ForkedParticipantReusePolicy,
+    };
+    let fixture = CouncilFixture::new(role_script);
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("conflict");
+    let request_id = id.capability_request_id(0).unwrap();
+    let source = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .unwrap();
+    // The same reservation name belongs to a different source. The real
+    // owner must reject the council's request for researcher under that id.
+    let prior = source
+        .create_forked_participant(
+            meerkat_mob::MobControlPrincipal::Owner,
+            identity("reviewer"),
+            request_id.clone(),
+            None,
+            ForkedParticipantOperationScope::InvokeAndObserve,
+            ForkedParticipantReusePolicy::OneShot,
+            Duration::from_mins(10),
+        )
+        .await
+        .unwrap();
+    drop(source);
+    let store = fixture.state.forked_participant_store_for_tests();
+    let before = store.load_exact(&prior).await.unwrap();
+    let outcome = fixture
+        .state
+        .temporary_council()
+        .run(council_request(&fixture, &id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome.result.exit_reason,
+        TemporaryCouncilExitReason::ParticipantSeatingFailed {
+            participant_order: 0,
+            ..
+        }
+    ));
+    for retry in [false, true] {
+        if retry {
+            run_owed_cleanups(&fixture).await;
+        }
+        let record = load(&fixture, &id).await;
+        assert!(record.is_unfinished());
+        let slot = record.participant(0).unwrap();
+        assert!(slot.capability_ref.is_none() && slot.acquired_but_unattached());
+        let cleanup = record.cleanup.unwrap();
+        assert!(cleanup.revoked_participants.is_empty());
+        assert!(
+            cleanup
+                .debts
+                .iter()
+                .any(|d| d.subject == format!("capability:{request_id}"))
+        );
+        assert_eq!(
+            store.load_exact(&prior).await.unwrap().machine_state,
+            before.machine_state
+        );
+    }
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_mob_incarnation_does_not_prove_seated_forks_were_released() {
+    let fixture = fixture_failing(the_sealed_result);
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("seated-debt");
+    let mob_id = id.temporary_mob_id();
+    fixture
+        .state
+        .temporary_council()
+        .run(council_request(&fixture, &id))
+        .await
+        .expect_err("interrupt before cleanup");
+    // Model recovery observing a different incarnation, while keeping the
+    // original real attachments alive at their source owner.
+    let different = fixture
+        .state
+        .handle_for(&fixture.source_mob_id())
+        .await
+        .unwrap()
+        .incarnation();
+    let mut record = load(&fixture, &id).await;
+    assert_ne!(
+        record.temporary_mob_custody,
+        Some(TemporaryCouncilMobCustody::Created {
+            incarnation: different
+        })
+    );
+    record.temporary_mob_custody = Some(TemporaryCouncilMobCustody::Created {
+        incarnation: different,
+    });
+    fixture
+        .state
+        .temporary_council_store_for_tests()
+        .commit(&record)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        run_owed_cleanups(&fixture).await;
+        let current = load(&fixture, &id).await;
+        assert!(current.is_unfinished());
+        let cleanup = current.cleanup.unwrap();
+        assert!(cleanup.temporary_mob_destroyed && cleanup.released_participants.is_empty());
+        assert_eq!(current.participants.len(), 2);
+        for slot in current.participants {
+            assert!(slot.seated);
+            assert!(
+                cleanup
+                    .debts
+                    .iter()
+                    .any(|d| d.subject == format!("participant:{}", slot.order))
+            );
+            let fork = fixture
+                .state
+                .forked_participant_store_for_tests()
+                .load_exact(slot.capability_ref.as_ref().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                fork.machine_state.active_attachment_id.as_deref(),
+                Some(slot.attachment_id.as_str())
+            );
+        }
+    }
+    // The owner releases through actual teardown. A later sweep now finds
+    // the exact replay evidence without a live temporary mob.
+    let sealed = load(&fixture, &id).await.result.unwrap();
+    fixture.state.mob_destroy(&mob_id).await.unwrap();
+    run_owed_cleanups(&fixture).await;
+    let settled = load(&fixture, &id).await;
+    assert!(!settled.is_unfinished());
+    assert_eq!(settled.result, Some(sealed));
+    assert_eq!(settled.cleanup.unwrap().released_participants, vec![0, 1]);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_fork_does_not_prove_a_different_attachment_was_released() {
+    let fixture = fixture_failing(the_cleanup_receipt);
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("wrong-seat");
+    fixture
+        .state
+        .temporary_council()
+        .run(council_request(&fixture, &id))
+        .await
+        .unwrap();
+    let store = fixture.state.temporary_council_store_for_tests();
+    let mut record = load(&fixture, &id).await;
+    let exact = record.participants[0].attachment_id.clone();
+    record.participants[0].attachment_id = id.attachment_id(1).unwrap();
+    store.commit(&record).await.unwrap();
+    run_owed_cleanups(&fixture).await;
+    let mut owed = load(&fixture, &id).await;
+    assert!(owed.is_unfinished());
+    let receipt = owed.cleanup.as_ref().unwrap();
+    assert_eq!(receipt.released_participants, vec![1]);
+    assert!(
+        receipt
+            .debts
+            .iter()
+            .any(|debt| debt.subject == "participant:0")
+    );
+    owed.participants[0].attachment_id = exact;
+    store.commit(&owed).await.unwrap();
+    run_owed_cleanups(&fixture).await;
+    let confirmed = load(&fixture, &id).await;
+    assert!(!confirmed.is_unfinished());
+    assert_eq!(confirmed.cleanup.unwrap().released_participants, vec![0, 1]);
+    fixture.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_seat_write_keeps_revocation_owed_until_the_exact_release() {
+    let fixture = fixture_failing_commits(|record| record.participants.iter().any(|p| p.seated), 2);
+    fixture.seed_source_mob(&["researcher", "reviewer"]).await;
+    let id = fixture.council_id("lost-seat");
+    let mob_id = id.temporary_mob_id();
+    fixture
+        .state
+        .temporary_council()
+        .run(council_request(&fixture, &id))
+        .await
+        .expect_err("the seat and merge writes were lost after a real attach");
+    let record = load(&fixture, &id).await;
+    let slot = record.participant(0).unwrap();
+    assert!(!slot.seated && slot.acquired_but_unattached());
+    assert_eq!(
+        members(&fixture.state, &mob_id).await,
+        BTreeSet::from(["analyst".to_string()])
     );
 
+    // Withhold the creation receipt. This keeps the target alive while
+    // the source owner sees an initial revoke and a duplicate.
+    as_an_earlier_release_wrote_it(&fixture, &id, |_| {}).await;
+    for _ in 0..2 {
+        run_owed_cleanups(&fixture).await;
+        let current = load(&fixture, &id).await;
+        assert!(current.is_unfinished());
+        let cleanup = current.cleanup.unwrap();
+        assert!(cleanup.revoked_participants.is_empty());
+        assert!(
+            cleanup
+                .debts
+                .iter()
+                .any(|d| d.subject == format!("capability:{}", slot.capability_request_id))
+        );
+        let capability = fixture
+            .state
+            .forked_participant_store_for_tests()
+            .load_by_request_id(&slot.capability_request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            capability.machine_state.active_attachment_id.as_deref(),
+            Some(slot.attachment_id.as_str())
+        );
+    }
+    let sealed = load(&fixture, &id).await.result.unwrap();
+    fixture
+        .state
+        .mob_destroy(&mob_id)
+        .await
+        .expect("the actor releases the exact attachment");
+    run_owed_cleanups(&fixture).await;
+    let current = load(&fixture, &id).await;
+    assert!(!current.is_unfinished());
+    assert_eq!(current.result, Some(sealed));
+    assert_eq!(current.cleanup.unwrap().revoked_participants, vec![0]);
     fixture.teardown().await;
 }
 

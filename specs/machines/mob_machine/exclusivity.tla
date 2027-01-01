@@ -360,8 +360,6 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RevokeOperatorInstruction " \o 
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverOperatorInstruction " \o IF ((0..2) # {} /\ (InstructionEffectValues) # {} /\ (InstructionTargetKindValues) # {} /\ (OptionAgentIdentityValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverOperatorInstructionGenerationHighwater " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:PrepareMemberInstructionDelivery " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BindMemberInstructionAttempt " \o IF ((AgentIdentityValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AuthorizeMemberInstructionFeedback " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionHostIdValues) # {} /\ (OptionU64Values) # {} /\ (SessionIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecordMemberInstructionTarget " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (SessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RefuseMemberInstructionTarget " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (MemberInstructionBlockValues) # {} /\ (SessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:ResolveMemberInstructionRelease " \o IF ((AgentIdentityValues) # {} /\ (MemberSessionDisposalValues) # {} /\ (SessionIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -377,6 +375,8 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberOperationOwnerEnde
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberReleasedFromOperationOwner " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberOperationOwnerEndNotApplied " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberSeatBegan " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BindMemberInstructionAttempt " \o IF ((AgentIdentityValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AuthorizeMemberInstructionFeedback " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionHostIdValues) # {} /\ (OptionU64Values) # {} /\ (SessionIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>

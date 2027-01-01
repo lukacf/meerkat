@@ -6501,15 +6501,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `FlowFrameTerminalStatusUnavailable`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `ObserveScheduledFlow`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `RedriveScheduledFlow`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `DeferScheduledFlow`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `FlowRunPublicResultClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -6963,9 +6954,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `MemberInstructionDeliveryDeferred`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
-- `MemberInstructionFeedbackAuthorized`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
 - `MemberInstructionTargetRecorded`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -7072,6 +7060,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: `placed-spawn-member-work-orders`
 - `MemberBuildDeliveryClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveScheduledFlow`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RedriveScheduledFlow`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferScheduledFlow`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `MemberInstructionFeedbackAuthorized`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

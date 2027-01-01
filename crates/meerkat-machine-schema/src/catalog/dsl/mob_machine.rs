@@ -2869,15 +2869,6 @@ macro_rules! mob_catalog_machine_dsl {
             // retry changes). The replay of a journaled record reports it
             // again.
             PrepareMemberInstructionDelivery { agent_identity: AgentIdentity },
-            // A live answer must pass this gate before the record/refusal
-            // transition. Ordered journal replay has no outstanding request.
-            BindMemberInstructionAttempt { agent_identity: AgentIdentity, attempt: String },
-            AuthorizeMemberInstructionFeedback {
-                agent_identity: AgentIdentity, attempt: String, session_id: SessionId,
-                generation: u64, mob_id: MobId, authority_mob_id: MobId,
-                agent_runtime_id: AgentRuntimeId, member_generation: Generation,
-                fence_token: FenceToken, host_id: Option<HostId>, binding_generation: Option<u64>
-            },
             RecordMemberInstructionTarget { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             RefuseMemberInstructionTarget { agent_identity: AgentIdentity, session_id: SessionId, generation: u64, block: Enum<MemberInstructionBlock> },
             // A retiring member's session disposal, before its seat clears:
@@ -2933,6 +2924,16 @@ macro_rules! mob_catalog_machine_dsl {
             // rotation's successor): neither fact of the seat before it
             // holds. Declared after the signal above.
             RecoverMemberSeatBegan { agent_identity: AgentIdentity },
+            // Append after the variants published in 0.9.42.
+            // A live answer must pass this gate before the record/refusal
+            // transition. Ordered journal replay has no outstanding request.
+            BindMemberInstructionAttempt { agent_identity: AgentIdentity, attempt: String },
+            AuthorizeMemberInstructionFeedback {
+                agent_identity: AgentIdentity, attempt: String, session_id: SessionId,
+                generation: u64, mob_id: MobId, authority_mob_id: MobId,
+                agent_runtime_id: AgentRuntimeId, member_generation: Generation,
+                fence_token: FenceToken, host_id: Option<HostId>, binding_generation: Option<u64>
+            },
         }
 
         effect MobMachineEffect {
@@ -2969,9 +2970,6 @@ macro_rules! mob_catalog_machine_dsl {
             FlowStepNonTerminal { run_id: RunId, step_id: StepId },
             FlowFrameTerminalStatusClassified { frame_id: FrameId, terminal_status: Enum<FrameStatus> },
             FlowFrameTerminalStatusUnavailable { frame_id: FrameId },
-            ObserveScheduledFlow { run_id: RunId },
-            RedriveScheduledFlow { run_id: RunId },
-            DeferScheduledFlow { run_id: RunId },
             FlowRunPublicResultClassified { run_id: RunId, result: Enum<FlowRunPublicResultClassKind> },
             EscalateSupervisor,
             NotifyCoordinator,
@@ -3373,7 +3371,6 @@ macro_rules! mob_catalog_machine_dsl {
             OperatorInstructionRefused { slot: String, refusal: Enum<OperatorInstructionRefusal>, current_revision: Option<u64> },
             MemberInstructionDeliveryPrepared { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             MemberInstructionDeliveryDeferred { agent_identity: AgentIdentity, reason: Enum<MemberInstructionDeferReason> },
-            MemberInstructionFeedbackAuthorized { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             MemberInstructionTargetRecorded { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             MemberInstructionTargetBlocked { agent_identity: AgentIdentity, generation: u64, block: Enum<MemberInstructionBlock> },
             MemberInstructionReleaseAuthorized { agent_identity: AgentIdentity, session_id: SessionId },
@@ -3516,6 +3513,11 @@ macro_rules! mob_catalog_machine_dsl {
             // Declared after the effect above.
             SpawnMemberWorkOrdersNotDeclared { agent_identity: AgentIdentity, host_id: HostId },
             MemberBuildDeliveryClassified { agent_identity: AgentIdentity, release_pending: bool },
+            // Append after the variants published in 0.9.42.
+            ObserveScheduledFlow { run_id: RunId },
+            RedriveScheduledFlow { run_id: RunId },
+            DeferScheduledFlow { run_id: RunId },
+            MemberInstructionFeedbackAuthorized { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
         }
 
         // A read of the published state, shared by work orders and the

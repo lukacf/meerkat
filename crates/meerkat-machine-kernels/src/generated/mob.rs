@@ -14544,25 +14544,6 @@ pub mod signals {
         pub agent_identity: AgentIdentity,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct BindMemberInstructionAttempt {
-        pub agent_identity: AgentIdentity,
-        pub attempt: String,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct AuthorizeMemberInstructionFeedback {
-        pub agent_identity: AgentIdentity,
-        pub attempt: String,
-        pub session_id: SessionId,
-        pub generation: u64,
-        pub mob_id: MobId,
-        pub authority_mob_id: MobId,
-        pub agent_runtime_id: AgentRuntimeId,
-        pub member_generation: Generation,
-        pub fence_token: FenceToken,
-        pub host_id: Option<HostId>,
-        pub binding_generation: Option<u64>,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordMemberInstructionTarget {
         pub agent_identity: AgentIdentity,
         pub session_id: SessionId,
@@ -14630,6 +14611,25 @@ pub mod signals {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecoverMemberSeatBegan {
         pub agent_identity: AgentIdentity,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BindMemberInstructionAttempt {
+        pub agent_identity: AgentIdentity,
+        pub attempt: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AuthorizeMemberInstructionFeedback {
+        pub agent_identity: AgentIdentity,
+        pub attempt: String,
+        pub session_id: SessionId,
+        pub generation: u64,
+        pub mob_id: MobId,
+        pub authority_mob_id: MobId,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub member_generation: Generation,
+        pub fence_token: FenceToken,
+        pub host_id: Option<HostId>,
+        pub binding_generation: Option<u64>,
     }
 }
 
@@ -14735,8 +14735,6 @@ pub enum Signal {
         signals::RecoverOperatorInstructionGenerationHighwater,
     ),
     PrepareMemberInstructionDelivery(signals::PrepareMemberInstructionDelivery),
-    BindMemberInstructionAttempt(signals::BindMemberInstructionAttempt),
-    AuthorizeMemberInstructionFeedback(signals::AuthorizeMemberInstructionFeedback),
     RecordMemberInstructionTarget(signals::RecordMemberInstructionTarget),
     RefuseMemberInstructionTarget(signals::RefuseMemberInstructionTarget),
     ResolveMemberInstructionRelease(signals::ResolveMemberInstructionRelease),
@@ -14752,6 +14750,8 @@ pub enum Signal {
     RecoverMemberReleasedFromOperationOwner(signals::RecoverMemberReleasedFromOperationOwner),
     RecoverMemberOperationOwnerEndNotApplied(signals::RecoverMemberOperationOwnerEndNotApplied),
     RecoverMemberSeatBegan(signals::RecoverMemberSeatBegan),
+    BindMemberInstructionAttempt(signals::BindMemberInstructionAttempt),
+    AuthorizeMemberInstructionFeedback(signals::AuthorizeMemberInstructionFeedback),
 }
 impl Signal {
     pub fn kind(&self) -> SignalKind {
@@ -14892,10 +14892,6 @@ impl Signal {
             Self::PrepareMemberInstructionDelivery(_) => {
                 SignalKind::PrepareMemberInstructionDelivery
             }
-            Self::BindMemberInstructionAttempt(_) => SignalKind::BindMemberInstructionAttempt,
-            Self::AuthorizeMemberInstructionFeedback(_) => {
-                SignalKind::AuthorizeMemberInstructionFeedback
-            }
             Self::RecordMemberInstructionTarget(_) => SignalKind::RecordMemberInstructionTarget,
             Self::RefuseMemberInstructionTarget(_) => SignalKind::RefuseMemberInstructionTarget,
             Self::ResolveMemberInstructionRelease(_) => SignalKind::ResolveMemberInstructionRelease,
@@ -14919,6 +14915,10 @@ impl Signal {
                 SignalKind::RecoverMemberOperationOwnerEndNotApplied
             }
             Self::RecoverMemberSeatBegan(_) => SignalKind::RecoverMemberSeatBegan,
+            Self::BindMemberInstructionAttempt(_) => SignalKind::BindMemberInstructionAttempt,
+            Self::AuthorizeMemberInstructionFeedback(_) => {
+                SignalKind::AuthorizeMemberInstructionFeedback
+            }
         }
     }
 }
@@ -15020,8 +15020,6 @@ pub enum SignalKind {
     RecoverOperatorInstruction,
     RecoverOperatorInstructionGenerationHighwater,
     PrepareMemberInstructionDelivery,
-    BindMemberInstructionAttempt,
-    AuthorizeMemberInstructionFeedback,
     RecordMemberInstructionTarget,
     RefuseMemberInstructionTarget,
     ResolveMemberInstructionRelease,
@@ -15037,6 +15035,8 @@ pub enum SignalKind {
     RecoverMemberReleasedFromOperationOwner,
     RecoverMemberOperationOwnerEndNotApplied,
     RecoverMemberSeatBegan,
+    BindMemberInstructionAttempt,
+    AuthorizeMemberInstructionFeedback,
 }
 
 pub mod effects {
@@ -15211,18 +15211,6 @@ pub mod effects {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct FlowFrameTerminalStatusUnavailable {
         pub frame_id: FrameId,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct ObserveScheduledFlow {
-        pub run_id: RunId,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct RedriveScheduledFlow {
-        pub run_id: RunId,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct DeferScheduledFlow {
-        pub run_id: RunId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct FlowRunPublicResultClassified {
@@ -16073,12 +16061,6 @@ pub mod effects {
         pub reason: MemberInstructionDeferReason,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct MemberInstructionFeedbackAuthorized {
-        pub agent_identity: AgentIdentity,
-        pub session_id: SessionId,
-        pub generation: u64,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct MemberInstructionTargetRecorded {
         pub agent_identity: AgentIdentity,
         pub session_id: SessionId,
@@ -16258,6 +16240,24 @@ pub mod effects {
         pub agent_identity: AgentIdentity,
         pub release_pending: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveScheduledFlow {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RedriveScheduledFlow {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeferScheduledFlow {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberInstructionFeedbackAuthorized {
+        pub agent_identity: AgentIdentity,
+        pub session_id: SessionId,
+        pub generation: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16292,9 +16292,6 @@ pub enum Effect {
     FlowStepNonTerminal(effects::FlowStepNonTerminal),
     FlowFrameTerminalStatusClassified(effects::FlowFrameTerminalStatusClassified),
     FlowFrameTerminalStatusUnavailable(effects::FlowFrameTerminalStatusUnavailable),
-    ObserveScheduledFlow(effects::ObserveScheduledFlow),
-    RedriveScheduledFlow(effects::RedriveScheduledFlow),
-    DeferScheduledFlow(effects::DeferScheduledFlow),
     FlowRunPublicResultClassified(effects::FlowRunPublicResultClassified),
     EscalateSupervisor(effects::EscalateSupervisor),
     NotifyCoordinator(effects::NotifyCoordinator),
@@ -16450,7 +16447,6 @@ pub enum Effect {
     OperatorInstructionRefused(effects::OperatorInstructionRefused),
     MemberInstructionDeliveryPrepared(effects::MemberInstructionDeliveryPrepared),
     MemberInstructionDeliveryDeferred(effects::MemberInstructionDeliveryDeferred),
-    MemberInstructionFeedbackAuthorized(effects::MemberInstructionFeedbackAuthorized),
     MemberInstructionTargetRecorded(effects::MemberInstructionTargetRecorded),
     MemberInstructionTargetBlocked(effects::MemberInstructionTargetBlocked),
     MemberInstructionReleaseAuthorized(effects::MemberInstructionReleaseAuthorized),
@@ -16491,6 +16487,10 @@ pub enum Effect {
     ExplicitResumeMemberOperationOwnerEnded(effects::ExplicitResumeMemberOperationOwnerEnded),
     SpawnMemberWorkOrdersNotDeclared(effects::SpawnMemberWorkOrdersNotDeclared),
     MemberBuildDeliveryClassified(effects::MemberBuildDeliveryClassified),
+    ObserveScheduledFlow(effects::ObserveScheduledFlow),
+    RedriveScheduledFlow(effects::RedriveScheduledFlow),
+    DeferScheduledFlow(effects::DeferScheduledFlow),
+    MemberInstructionFeedbackAuthorized(effects::MemberInstructionFeedbackAuthorized),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16524,9 +16524,6 @@ pub enum EffectKind {
     FlowStepNonTerminal,
     FlowFrameTerminalStatusClassified,
     FlowFrameTerminalStatusUnavailable,
-    ObserveScheduledFlow,
-    RedriveScheduledFlow,
-    DeferScheduledFlow,
     FlowRunPublicResultClassified,
     EscalateSupervisor,
     NotifyCoordinator,
@@ -16678,7 +16675,6 @@ pub enum EffectKind {
     OperatorInstructionRefused,
     MemberInstructionDeliveryPrepared,
     MemberInstructionDeliveryDeferred,
-    MemberInstructionFeedbackAuthorized,
     MemberInstructionTargetRecorded,
     MemberInstructionTargetBlocked,
     MemberInstructionReleaseAuthorized,
@@ -16715,6 +16711,10 @@ pub enum EffectKind {
     ExplicitResumeMemberOperationOwnerEnded,
     SpawnMemberWorkOrdersNotDeclared,
     MemberBuildDeliveryClassified,
+    ObserveScheduledFlow,
+    RedriveScheduledFlow,
+    DeferScheduledFlow,
+    MemberInstructionFeedbackAuthorized,
 }
 
 pub mod command_capabilities {
@@ -16870,9 +16870,6 @@ pub enum TransitionId {
     ClassifyFlowFrameTerminalStatusUnavailableRunning,
     ClassifyFlowFrameTerminalStatusUnavailableStopped,
     ClassifyFlowFrameTerminalStatusUnavailableCompleted,
-    ObserveExistingScheduledFlowRunning,
-    RedriveReplayableScheduledFlowRunning,
-    DeferUncertainScheduledFlowRunning,
     ClassifyFlowRunPublicResultSuccessRunning,
     ClassifyFlowRunPublicResultFailureRunning,
     ClassifyMemberWaitRuntimeMaterialPresentRunning,
@@ -18417,16 +18414,6 @@ pub enum TransitionId {
     ResolveExternalEdgeRealizationStaleStopped,
     ResolveExternalEdgeRealizationStaleCompleted,
     ResolveExternalEdgeRealizationStaleDestroyed,
-    BindMemberInstructionAttemptRunning,
-    BindMemberInstructionAttemptStopped,
-    AuthorizeMemberInstructionFeedbackCurrentRunning,
-    AuthorizeMemberInstructionFeedbackCurrentStopped,
-    AuthorizeMemberInstructionFeedbackCurrentCompleted,
-    AuthorizeMemberInstructionFeedbackCurrentDestroyed,
-    AuthorizeMemberInstructionFeedbackStaleRunning,
-    AuthorizeMemberInstructionFeedbackStaleStopped,
-    AuthorizeMemberInstructionFeedbackStaleCompleted,
-    AuthorizeMemberInstructionFeedbackStaleDestroyed,
     RecordMemberCustodyUnrestoredSeatedRunning,
     RecordMemberCustodyUnrestoredSeatedStopped,
     RecordMemberCustodyUnrestoredSeatedCompleted,
@@ -18983,6 +18970,19 @@ pub enum TransitionId {
     ClassifyMemberBuildDeliveryInactiveStopped,
     ClassifyMemberBuildDeliveryInactiveCompleted,
     ClassifyMemberBuildDeliveryInactiveDestroyed,
+    ObserveExistingScheduledFlowRunning,
+    RedriveReplayableScheduledFlowRunning,
+    DeferUncertainScheduledFlowRunning,
+    BindMemberInstructionAttemptRunning,
+    BindMemberInstructionAttemptStopped,
+    AuthorizeMemberInstructionFeedbackCurrentRunning,
+    AuthorizeMemberInstructionFeedbackCurrentStopped,
+    AuthorizeMemberInstructionFeedbackCurrentCompleted,
+    AuthorizeMemberInstructionFeedbackCurrentDestroyed,
+    AuthorizeMemberInstructionFeedbackStaleRunning,
+    AuthorizeMemberInstructionFeedbackStaleStopped,
+    AuthorizeMemberInstructionFeedbackStaleCompleted,
+    AuthorizeMemberInstructionFeedbackStaleDestroyed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -98262,6 +98262,8 @@ struct MobRuntimeParitySnapshotSummary {
     operator_instruction_target_member: BTreeMap<String, String>,
     operator_instruction_generation: u64,
     member_instruction_owed: BTreeMap<String, u64>,
+    member_instruction_attempts: BTreeMap<String, String>,
+    member_instruction_prepared_generations: BTreeMap<String, u64>,
     member_instruction_recorded: BTreeMap<String, u64>,
     member_instruction_blocked: BTreeMap<String, String>,
     // The identity life marker: the mob's resets, and each identity's ends
@@ -100141,6 +100143,16 @@ async fn mob_runtime_parity_snapshot_summary(
         .iter()
         .map(|(identity, generation)| (format!("{identity:?}"), *generation))
         .collect::<BTreeMap<_, _>>();
+    let member_instruction_attempts = formal_state
+        .member_instruction_attempts
+        .iter()
+        .map(|(identity, attempt)| (format!("{identity:?}"), attempt.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let member_instruction_prepared_generations = formal_state
+        .member_instruction_prepared_generations
+        .iter()
+        .map(|(identity, generation)| (format!("{identity:?}"), *generation))
+        .collect::<BTreeMap<_, _>>();
     let member_instruction_recorded = formal_state
         .member_instruction_recorded
         .iter()
@@ -100275,6 +100287,8 @@ async fn mob_runtime_parity_snapshot_summary(
         operator_instruction_target_member,
         operator_instruction_generation,
         member_instruction_owed,
+        member_instruction_attempts,
+        member_instruction_prepared_generations,
         member_instruction_recorded,
         member_instruction_blocked,
         identity_life_resets,
@@ -100917,6 +100931,16 @@ fn mob_runtime_parity_field_value(
         )),
         "member_instruction_owed" => Some(MobRuntimeParityExprValue::Map(
             snapshot.member_instruction_owed.clone(),
+        )),
+        "member_instruction_attempts" => Some(MobRuntimeParityExprValue::Map(
+            snapshot
+                .member_instruction_attempts
+                .keys()
+                .map(|key| (key.clone(), 0))
+                .collect(),
+        )),
+        "member_instruction_prepared_generations" => Some(MobRuntimeParityExprValue::Map(
+            snapshot.member_instruction_prepared_generations.clone(),
         )),
         "member_instruction_recorded" => Some(MobRuntimeParityExprValue::Map(
             snapshot.member_instruction_recorded.clone(),

@@ -742,8 +742,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverOperatorInstruction`(slot: String, revision: u64, effect: InstructionEffect, digest: String, body_bytes: u64, target_kind: InstructionTargetKind, target_profile: String, target_member: Option<AgentIdentity>, generation: u64)
 - `RecoverOperatorInstructionGenerationHighwater`(generation: u64)
 - `PrepareMemberInstructionDelivery`(agent_identity: AgentIdentity)
-- `BindMemberInstructionAttempt`(agent_identity: AgentIdentity, attempt: String)
-- `AuthorizeMemberInstructionFeedback`(agent_identity: AgentIdentity, attempt: String, session_id: SessionId, generation: u64, mob_id: MobId, authority_mob_id: MobId, agent_runtime_id: AgentRuntimeId, member_generation: Generation, fence_token: FenceToken, host_id: Option<HostId>, binding_generation: Option<u64>)
 - `RecordMemberInstructionTarget`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `RefuseMemberInstructionTarget`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64, block: MemberInstructionBlock)
 - `ResolveMemberInstructionRelease`(agent_identity: AgentIdentity, session_id: SessionId, disposal: MemberSessionDisposal)
@@ -759,6 +757,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverMemberReleasedFromOperationOwner`(agent_identity: AgentIdentity)
 - `RecoverMemberOperationOwnerEndNotApplied`(agent_identity: AgentIdentity)
 - `RecoverMemberSeatBegan`(agent_identity: AgentIdentity)
+- `BindMemberInstructionAttempt`(agent_identity: AgentIdentity, attempt: String)
+- `AuthorizeMemberInstructionFeedback`(agent_identity: AgentIdentity, attempt: String, session_id: SessionId, generation: u64, mob_id: MobId, authority_mob_id: MobId, agent_runtime_id: AgentRuntimeId, member_generation: Generation, fence_token: FenceToken, host_id: Option<HostId>, binding_generation: Option<u64>)
 
 ## Effects
 - `HoldMemberRunStarts`
@@ -791,9 +791,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `FlowStepNonTerminal`(run_id: RunId, step_id: StepId)
 - `FlowFrameTerminalStatusClassified`(frame_id: FrameId, terminal_status: FrameStatus)
 - `FlowFrameTerminalStatusUnavailable`(frame_id: FrameId)
-- `ObserveScheduledFlow`(run_id: RunId)
-- `RedriveScheduledFlow`(run_id: RunId)
-- `DeferScheduledFlow`(run_id: RunId)
 - `FlowRunPublicResultClassified`(run_id: RunId, result: FlowRunPublicResultClassKind)
 - `EscalateSupervisor`
 - `NotifyCoordinator`
@@ -945,7 +942,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OperatorInstructionRefused`(slot: String, refusal: OperatorInstructionRefusal, current_revision: Option<u64>)
 - `MemberInstructionDeliveryPrepared`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `MemberInstructionDeliveryDeferred`(agent_identity: AgentIdentity, reason: MemberInstructionDeferReason)
-- `MemberInstructionFeedbackAuthorized`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `MemberInstructionTargetRecorded`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `MemberInstructionTargetBlocked`(agent_identity: AgentIdentity, generation: u64, block: MemberInstructionBlock)
 - `MemberInstructionReleaseAuthorized`(agent_identity: AgentIdentity, session_id: SessionId)
@@ -982,6 +978,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ExplicitResumeMemberOperationOwnerEnded`(agent_identity: AgentIdentity)
 - `SpawnMemberWorkOrdersNotDeclared`(agent_identity: AgentIdentity, host_id: HostId)
 - `MemberBuildDeliveryClassified`(agent_identity: AgentIdentity, release_pending: Bool)
+- `ObserveScheduledFlow`(run_id: RunId)
+- `RedriveScheduledFlow`(run_id: RunId)
+- `DeferScheduledFlow`(run_id: RunId)
+- `MemberInstructionFeedbackAuthorized`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 
 ## Helpers
 - `work_member_stands`(destroying: Bool, destroyed: Bool, placements: Map<AgentIdentity, HostId>, remote_orders: Set<AgentIdentity>, sessions: Map<AgentIdentity, SessionId>, bindings: Map<AgentIdentity, AgentRuntimeId>, generations: Map<AgentIdentity, Generation>, failures: Map<AgentIdentity, String>, markers: Map<AgentRuntimeId, MobMemberState>, detaching: Set<AgentRuntimeId>, live: Set<AgentRuntimeId>, member: AgentIdentity, runtime: AgentRuntimeId, generation: Generation) -> `Bool`

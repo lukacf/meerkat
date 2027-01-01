@@ -1409,6 +1409,14 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // wins variants.
             "ConditionMetFromClaimed",
             "ConditionNotMetSkipsFromClaimed",
+            // Keep every 0.9.42 discriminant while dispatch follows catalog order.
+            "DispatchAcceptedAfterSupersession",
+            "TargetProbeMissingBoundResident",
+            "UnprovenLateNotAdmittedAfterSupersession",
+            "BindResidentSession",
+            "ResolveBoundResidentSession",
+            "DeferredRedriveAllowed",
+            "DeferredRedriveStopped",
         ],
     ),
     // The member residency twins (archive-only retirements, a Dormant
@@ -2083,6 +2091,20 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "ClassifyMemberBuildDeliveryInactiveStopped",
             "ClassifyMemberBuildDeliveryInactiveCompleted",
             "ClassifyMemberBuildDeliveryInactiveDestroyed",
+            // Keep every 0.9.42 discriminant while dispatch follows catalog order.
+            "ObserveExistingScheduledFlowRunning",
+            "RedriveReplayableScheduledFlowRunning",
+            "DeferUncertainScheduledFlowRunning",
+            "BindMemberInstructionAttemptRunning",
+            "BindMemberInstructionAttemptStopped",
+            "AuthorizeMemberInstructionFeedbackCurrentRunning",
+            "AuthorizeMemberInstructionFeedbackCurrentStopped",
+            "AuthorizeMemberInstructionFeedbackCurrentCompleted",
+            "AuthorizeMemberInstructionFeedbackCurrentDestroyed",
+            "AuthorizeMemberInstructionFeedbackStaleRunning",
+            "AuthorizeMemberInstructionFeedbackStaleStopped",
+            "AuthorizeMemberInstructionFeedbackStaleCompleted",
+            "AuthorizeMemberInstructionFeedbackStaleDestroyed",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

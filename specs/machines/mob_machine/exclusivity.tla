@@ -16,7 +16,6 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CancelFlow " \o IF ((RunIdValues
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyFlowRunTerminality " \o IF ((FlowRunStatusValues) # {} /\ (RunIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyFlowStepTerminality " \o IF ((RunIdValues) # {} /\ (StepIdValues) # {} /\ (StepRunStatusValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyFlowFrameTerminalStatus " \o IF ((FrameIdValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyScheduledFlowRecovery " \o IF ((BOOLEAN) # {} /\ (OptionFlowRunStatusValues) # {} /\ (RunIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyFlowRunPublicResult " \o IF ((FlowRunStatusValues) # {} /\ (RunIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginSpawnExec " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (BOOLEAN) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (OptionHostIdValues) # {} /\ (OptionPlacedSpawnIdValues) # {} /\ (OptionSessionIdValues) # {} /\ (OptionStringValues) # {} /\ (SpawnPolicyRuntimeModeValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CommitSpawnMembership " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (BOOLEAN) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (OptionMemberPeerEndpointValues) # {} /\ (OptionPlacedSpawnIdValues) # {} /\ (OptionSessionIdValues) # {} /\ (OptionStringValues) # {} /\ (SpawnPolicyRuntimeModeValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
@@ -264,6 +263,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordExplicitResumeMemberOperat
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginPlacedMemberRetirementQuiesce " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolvePlacedMemberRetirementQuiesce " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (PlacedRetirementQuiesceValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyMemberBuildDelivery " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyScheduledFlowRecovery " \o IF ((BOOLEAN) # {} /\ (OptionFlowRunStatusValues) # {} /\ (RunIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:ObserveRuntimeReady " \o IF ((AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (OptionRuntimeEpochIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RetireMember " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AdmitDestroyMemberRetire " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -360,8 +360,6 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RevokeOperatorInstruction " \o 
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverOperatorInstruction " \o IF ((0..2) # {} /\ (InstructionEffectValues) # {} /\ (InstructionTargetKindValues) # {} /\ (OptionAgentIdentityValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverOperatorInstructionGenerationHighwater " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:PrepareMemberInstructionDelivery " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BindMemberInstructionAttempt " \o IF ((AgentIdentityValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AuthorizeMemberInstructionFeedback " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionHostIdValues) # {} /\ (OptionU64Values) # {} /\ (SessionIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecordMemberInstructionTarget " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (SessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RefuseMemberInstructionTarget " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (MemberInstructionBlockValues) # {} /\ (SessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:ResolveMemberInstructionRelease " \o IF ((AgentIdentityValues) # {} /\ (MemberSessionDisposalValues) # {} /\ (SessionIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -377,6 +375,8 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberOperationOwnerEnde
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberReleasedFromOperationOwner " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberOperationOwnerEndNotApplied " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RecoverMemberSeatBegan " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BindMemberInstructionAttempt " \o IF ((AgentIdentityValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AuthorizeMemberInstructionFeedback " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionHostIdValues) # {} /\ (OptionU64Values) # {} /\ (SessionIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>

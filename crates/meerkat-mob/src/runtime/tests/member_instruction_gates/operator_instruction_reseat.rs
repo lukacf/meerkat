@@ -620,13 +620,34 @@ async fn a_record_the_store_cannot_take_stays_owed_and_the_next_wake_writes_it()
         .first_request_of_a_turn("the first task after the seat")
         .await;
     assert_eq!(entries_with(&request, STANDING), 0);
-    let after_wake = fixture.delivery_of(&fixture.identity).await;
+    // A live retry binds a fresh attempt before the store answers. Its
+    // predecessor's diagnostic must disappear during that interval. Check
+    // the debt immediately and allow only that same debt to await a reply.
+    let awaiting_store = |state: &MemberInstructionDeliveryState| {
+        matches!(
+            state,
+            MemberInstructionDeliveryState::Owed {
+                generation: 1,
+                last_failure: None,
+            }
+        )
+    };
+    let mut after_wake = fixture.delivery_of(&fixture.identity).await;
+    if after_wake.as_ref().is_some_and(awaiting_store) {
+        after_wake = Some(
+            fixture
+                .wait_for_delivery("the current store attempt answers", WAIT, |state| {
+                    !awaiting_store(state)
+                })
+                .await,
+        );
+    }
     assert!(
         matches!(
             &after_wake,
             Some(MemberInstructionDeliveryState::Owed {
+                generation: 1,
                 last_failure: Some(failure),
-                ..
             }) if failure.contains("the session store is unavailable")
         ),
         "a store error leaves the member owed with the failure, not blocked: {after_wake:?}"

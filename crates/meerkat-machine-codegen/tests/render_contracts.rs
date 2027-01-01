@@ -3313,3 +3313,101 @@ fn no_generated_kernel_constructs_a_transition_id() {
         );
     }
 }
+
+/// Dispatch may interleave new transitions, but persisted discriminants
+/// must retain their 0.9.42 positions. Later additions may follow these.
+#[test]
+fn scheduled_recovery_appends_to_the_published_mob_and_occurrence_enums() {
+    let rendered = render_machine_kernel_module(&mob_machine());
+    let variants = transition_id_variants(&rendered);
+    assert_eq!(
+        &variants[2109..2123],
+        &[
+            "ClassifyMemberBuildDeliveryInactiveDestroyed",
+            "ObserveExistingScheduledFlowRunning",
+            "RedriveReplayableScheduledFlowRunning",
+            "DeferUncertainScheduledFlowRunning",
+            "BindMemberInstructionAttemptRunning",
+            "BindMemberInstructionAttemptStopped",
+            "AuthorizeMemberInstructionFeedbackCurrentRunning",
+            "AuthorizeMemberInstructionFeedbackCurrentStopped",
+            "AuthorizeMemberInstructionFeedbackCurrentCompleted",
+            "AuthorizeMemberInstructionFeedbackCurrentDestroyed",
+            "AuthorizeMemberInstructionFeedbackStaleRunning",
+            "AuthorizeMemberInstructionFeedbackStaleStopped",
+            "AuthorizeMemberInstructionFeedbackStaleCompleted",
+            "AuthorizeMemberInstructionFeedbackStaleDestroyed",
+        ]
+    );
+    for name in ["Input", "InputKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[271..273],
+            &[
+                "ClassifyMemberBuildDelivery",
+                "ClassifyScheduledFlowRecovery",
+            ]
+        );
+    }
+    for name in ["Signal", "SignalKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[110..113],
+            &[
+                "RecoverMemberSeatBegan",
+                "BindMemberInstructionAttempt",
+                "AuthorizeMemberInstructionFeedback",
+            ]
+        );
+    }
+    for name in ["Effect", "EffectKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[216..221],
+            &[
+                "MemberBuildDeliveryClassified",
+                "ObserveScheduledFlow",
+                "RedriveScheduledFlow",
+                "DeferScheduledFlow",
+                "MemberInstructionFeedbackAuthorized",
+            ]
+        );
+    }
+    let rendered = render_machine_kernel_module(&occurrence_lifecycle());
+    let variants = transition_id_variants(&rendered);
+    assert_eq!(
+        &variants[221..229],
+        &[
+            "ConditionNotMetSkipsFromClaimed",
+            "DispatchAcceptedAfterSupersession",
+            "TargetProbeMissingBoundResident",
+            "UnprovenLateNotAdmittedAfterSupersession",
+            "BindResidentSession",
+            "ResolveBoundResidentSession",
+            "DeferredRedriveAllowed",
+            "DeferredRedriveStopped",
+        ]
+    );
+    for name in ["Input", "InputKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[29..32],
+            &[
+                "ResolveCondition",
+                "ClassifyDeferredRedrive",
+                "ResolveResidentSession",
+            ]
+        );
+    }
+    for name in ["Effect", "EffectKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[24..27],
+            &[
+                "ReclaimedAfterUnprovenDispatch",
+                "DeferredRedriveClassified",
+                "ResidentSessionResolved",
+            ]
+        );
+    }
+}

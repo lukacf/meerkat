@@ -810,7 +810,7 @@ class ReceiptCheck(Fixture):
         # The file the check compares the scans' coverage exceptions with is committed beside it.
         self.assertTrue((release / EXCEPTIONS_NAME).is_file())
 
-    def test_committed_companion_policy_has_both_complete_platforms(self):
+    def test_committed_companion_policy_covers_all_five_platforms(self):
         # Exercise the production reader in a temporary commit, independently of
         # whether the source checkout is clean, staged or an exported archive.
         tool = self.checkout(pins=None)
@@ -819,7 +819,7 @@ class ReceiptCheck(Fixture):
         shutil.copyfile(HERE.parent / "release" / "colony" / PINS_NAME, policy)
         commit(tool.parent.parent)
         reader = load("companion_policy", tool).Checkout(companion=True)
-        for target in (TARGET, OTHER_TARGET):
+        for target in (TARGET, OTHER_TARGET, *ADDITIONAL_COMPANIONS):
             pins, digest, _ = reader.pins(target)
             self.assertEqual(digest, sha256(policy.read_bytes()))
             self.assertNotEqual(pins["detector_pinned_sha256"], pins["detector_current_sha256"])

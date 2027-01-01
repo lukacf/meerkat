@@ -4472,13 +4472,8 @@ jobs:
           cache-targets: "false"
           cache-on-failure: true
 
-      - name: Build the Web SDK wasm
-        if: ${{ needs.changes.outputs.example_web_wasm == 'true' }}
-        working-directory: sdks/web
-        # Built once; all three suites read sdks/web/wasm (033 through its
-        # sync:runtime copy).
-        run: npm run build:wasm
-
+      # Check the locked example dependencies and browser before compiling
+      # the runtime. Only the suites below need the generated wasm.
       - name: Install example dependencies
         if: ${{ needs.changes.outputs.example_web_wasm == 'true' }}
         run: |
@@ -4490,7 +4485,37 @@ jobs:
         if: ${{ needs.changes.outputs.example_web_wasm == 'true' }}
         # The three examples lock the same Playwright release.
         working-directory: examples/033-the-office-demo-sh/web
-        run: npx playwright install --with-deps chromium
+        # The SDK, 031 and 032 launch the headless shell. 033 launches
+        # full Chromium. Reuse system libraries only if both start.
+        run: |
+          if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+            ./node_modules/.bin/playwright install chromium
+            check_chromium() {
+              node --input-type=module -e '
+                import { chromium } from "playwright";
+                for (const options of [{}, { executablePath: chromium.executablePath() }]) {
+                  const browser = await chromium.launch(options);
+                  await browser.close();
+                }
+              '
+            }
+            if check_chromium; then
+              echo "Pinned Chromium and headless shell launched with existing system libraries"
+              exit 0
+            fi
+          fi
+          ./node_modules/.bin/playwright install --with-deps chromium
+          # A successful package install does not prove the browser can start.
+          if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+            check_chromium
+          fi
+
+      - name: Build the Web SDK wasm
+        if: ${{ needs.changes.outputs.example_web_wasm == 'true' }}
+        working-directory: sdks/web
+        # Built once; all three suites read sdks/web/wasm (033 through its
+        # sync:runtime copy).
+        run: npm run build:wasm
 
       - name: Direct WASM runtime browser contracts
         if: ${{ needs.changes.outputs.example_web_wasm == 'true' }}
@@ -5628,6 +5653,37 @@ jobs:
                       for name in guard_jobs[lane_id]:
                           exempt[name] = reasons
 
+          # Only Core push gates record product evidence. Reuse a complete
+          # listing from this attempt while every other job is terminal.
+          # Otherwise the record step performs its own paginated read.
+          product_jobs = []
+
+
+          def remember_products(pages, jobs):
+              if gate_name != "CI gate" or os.environ.get("GITHUB_EVENT_NAME") != "push":
+                  return
+              if not os.environ.get("GITHUB_SHA") or not jobs or any(page.get("total_count") != len(jobs) for page in pages):
+                  return
+              if any(
+                  str(job.get("run_id")) != run_id or job.get("run_attempt") != attempt
+                  or job.get("head_sha") != os.environ.get("GITHUB_SHA")
+                  or not job.get("id") or not job.get("name")
+                  for job in jobs
+              ):
+                  return
+              if any(len({job[key] for job in jobs}) != len(jobs) for key in ("id", "name")):
+                  return
+              active = [job["name"] for job in jobs if job.get("status") != "completed" or not job.get("conclusion")]
+              if active != [gate_name] or not any(
+                  j["name"] == gate_name and j.get("status") == "in_progress" and j.get("conclusion") is None
+                  for j in jobs
+              ):
+                  return
+              data = json.dumps([{"name": j["name"], "conclusion": j.get("conclusion")} for j in jobs], separators=(",", ":"))
+              if len(data) <= 65536:
+                  product_jobs.append(data)
+
+
           def collect_lanes():
               # Start of every attempt so far; a carried-over job belongs to the
               # latest attempt that had started when the job started.
@@ -5640,13 +5696,10 @@ jobs:
 
               def attempt_jobs(n):
                   if n not in listings:
-                      listings[n] = [
-                          job
-                          for page in api(
-                              f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
-                          )
-                          for job in page["jobs"]
-                      ]
+                      pages = api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30")
+                      listings[n] = [job for page in pages for job in page["jobs"]]
+                      if n == attempt:
+                          remember_products(pages, listings[n])
                   return listings[n]
 
               def ran_in(started):
@@ -6010,6 +6063,9 @@ jobs:
               failed = True
           if failed:
               sys.exit(1)
+          if output and product_jobs:
+              with open(output, "a", encoding="utf-8") as handle:
+                  print("product_jobs=" + product_jobs[0], file=handle)
           PY
 
       # The exact-tree attestation of a push to main or to a release/**
@@ -6036,6 +6092,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PRODUCT_JOBS: ${{ steps.budget.outputs.product_jobs }}
           ROW_PRODUCTS: ${{ needs.changes.outputs.row_products }}
           FAILED_LANES: ${{ steps.lanes.outputs.failed_lanes }}
           PLAN_ERRORS: ${{ steps.lanes.outputs.plan_errors }}
@@ -6043,7 +6100,13 @@ jobs:
           API_RETRY_DELAYS: 5 10 20
         run: |
           set -euo pipefail
-          node scripts/ci-product-evidence.mjs record --output "${RUNNER_TEMP}/product-evidence.json"
+          args=()
+          if [[ -n "${PRODUCT_JOBS:-}" ]]; then
+            listing="$(mktemp "${RUNNER_TEMP}/product-jobs.XXXXXXXX")"
+            printf '%s\n' "$PRODUCT_JOBS" > "$listing"
+            args+=(--jobs "$listing")
+          fi
+          node scripts/ci-product-evidence.mjs record --output "${RUNNER_TEMP}/product-evidence.json" "${args[@]}"
           echo "path=${RUNNER_TEMP}/product-evidence.json" >> "${GITHUB_OUTPUT}"
 
       - name: Build exact-tree CI attestation

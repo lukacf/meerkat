@@ -830,9 +830,9 @@ process.stdout.write(JSON.stringify(fixture[path]));
   // exact-profile lane ran. `jobs` is the last attempt's job listing; an
   // earlier attempt's listing (`listings[n]`) defaults to the jobs of
   // `jobs` that started in that attempt, as given.
-  const runBudgetAt = (attemptStarts, jobs, extraEnv = {}, listings = {}) => {
+  const runBudgetAt = (attemptStarts, jobs, extraEnv = {}, listings = {}, currentPages) => {
     const run = `/repos/${REPOSITORY}/actions/runs/${RUN_ID}`;
-    const pages = { [`${run}/attempts/${attemptStarts.length}/jobs?per_page=30`]: [{ jobs }] };
+    const pages = { [`${run}/attempts/${attemptStarts.length}/jobs?per_page=30`]: currentPages ?? [{ jobs }] };
     attemptStarts.forEach((start, index) => {
       pages[`${run}/attempts/${index + 1}`] = [{ run_started_at: start }];
       if (index + 1 === attemptStarts.length) return;
@@ -855,10 +855,77 @@ process.stdout.write(JSON.stringify(fixture[path]));
       encoding: "utf8",
     });
     const outputs = Object.fromEntries(
-      readFileSync(outputFile, "utf8").split("\n").filter(Boolean).map((line) => line.split("=")),
+      readFileSync(outputFile, "utf8").split("\n").filter(Boolean).map((line) => {
+        const at = line.indexOf("=");
+        return [line.slice(0, at), line.slice(at + 1)];
+      }),
     );
     return { ...result, outputs };
   };
+  // A carried job can precede this attempt. Only the current listing may
+  // feed the recorder, even if the budget fetches an older page last.
+  {
+    const env = { GITHUB_SHA: BUMP, GITHUB_EVENT_NAME: "push", ENFORCE_BUDGET: "false" };
+    const listing = [
+      job(budgetEnv.CLASSIFICATION_JOB_NAME, 0, 1, 6),
+      { ...job("Unselected row (mode=a)", 20, 20, 20), conclusion: "skipped" },
+      { ...job("Example web suites", 21, 22, 25), conclusion: "failure" },
+      { ...job(budgetEnv.GATE_JOB_NAME, 25, 26, 26), status: "in_progress", conclusion: null, completed_at: null },
+    ].map((row, index) => ({
+      id: index + 1, run_id: RUN_ID, run_attempt: 2, head_sha: BUMP, status: "completed", ...row,
+    }));
+    const trial = (change = {}, overrides = {}, total = listing.length) => {
+      const rows = listing.map((row, index) => index === 1 ? { ...row, ...change } : row);
+      const result = runBudgetAt([at(0), at(20)], rows, { ...env, ...overrides }, {}, [
+        { total_count: total, jobs: rows.slice(0, 2) },
+        { total_count: rows.length, jobs: rows.slice(2) },
+      ]);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      return result.outputs.product_jobs;
+    };
+    const cached = trial();
+    const expected = listing.map(({ name, conclusion }) => ({ name, conclusion }));
+    assert.deepEqual(JSON.parse(cached), expected);
+    for (const change of [
+      { run_attempt: 1 }, { run_id: RUN_ID + 1 }, { head_sha: BUMP_PARENT },
+      { name: listing[0].name }, { id: listing[0].id }, { id: null },
+      { status: "queued", conclusion: null }, { name: "x".repeat(65536) },
+    ]) assert.equal(trial(change), undefined);
+    assert.equal(trial({}, {}, 5), undefined);
+    assert.equal(trial({}, { GITHUB_EVENT_NAME: "pull_request", ENFORCE_BUDGET: "true" }), undefined);
+
+    // Exercise the real record command with and without the step output.
+    // The fallback reads exactly one listing, the cache hit reads none.
+    const step = extractStepRun(workflow, "Record each job's product");
+    assert.ok(workflow.includes("PRODUCT_JOBS: ${{ steps.budget.outputs.product_jobs }}"));
+    const bin = join(scratch, "product-bin");
+    mkdirSync(bin);
+    const gh = join(bin, "gh");
+    const calls = join(bin, "calls");
+    writeFileSync(gh, '#!/bin/sh\necho "$@" >> "$CALLS"\ncat "$LISTING"\n');
+    chmodSync(gh, 0o755);
+    const fixture = join(bin, "jobs");
+    writeFileSync(fixture, expected.map((row) => JSON.stringify(row)).join("\n"));
+    const record = (value) => {
+      const dir = mkdtempSync(join(scratch, "record-"));
+      const result = spawnSync("bash", ["-c", step], {
+        cwd: root, encoding: "utf8",
+        env: {
+          PATH: bin + ":" + process.env.PATH, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, "output"),
+          GITHUB_REPOSITORY: REPOSITORY, GITHUB_RUN_ID: String(RUN_ID), GITHUB_RUN_ATTEMPT: "2",
+          PRODUCT_JOBS: value, ROW_PRODUCTS: "{}", PLAN_ERRORS: "0", FAILED_LANES: '["example_web"]',
+          CALLS: calls, LISTING: fixture,
+        },
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      return JSON.parse(readFileSync(join(dir, "product-evidence.json"), "utf8"));
+    };
+    const reused = record(cached);
+    assert.ok(!existsSync(calls));
+    assert.deepEqual(reused.jobs.map(({ name, conclusion }) => ({ name, conclusion })), expected.slice(0, -1));
+    assert.deepEqual(record(""), reused);
+    assert.equal(readFileSync(calls, "utf8").trim().split("\n").length, 1);
+  }
   // A skipped stagger contributes no runtime or queue to a PR. Keep
   // classification and the short job's own runner wait in the path.
   const direct = runBudget([0], [

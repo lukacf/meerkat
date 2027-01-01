@@ -2887,6 +2887,26 @@ if (section()) {
       ["Checkout", "Setup Node", "Install the Web SDK", "Web SDK type and unit tests"],
       "only the checkout, Node and the Web SDK's type and unit tests run without the wasm",
     );
+    // Preserve the cheap checks on every selected job. On a full run,
+    // discover browser setup failures before paying for the wasm build.
+    let previous = -1;
+    for (const name of [
+      "Web SDK type and unit tests",
+      "Install example dependencies",
+      "Install Playwright Chromium",
+      "Build the Web SDK wasm",
+      "Direct WASM runtime browser contracts",
+      "WASM package lifecycle and natural process shutdown",
+      "031 wasm mini diplomacy suite",
+      "032 wasm WebCM agent suite",
+      "033 office demo suites",
+    ]) {
+      const matches = steps.filter((step) => step.name === name);
+      assert.equal(matches.length, 1, `expected one example-web step: ${name}`);
+      const position = steps.indexOf(matches[0]);
+      assert.ok(position > previous, `example-web step out of order: ${name}`);
+      previous = position;
+    }
     const unitTests = steps.find((step) => step.name === "Web SDK type and unit tests");
     assert.ok(unitTests.lines.includes("        run: npm test"), "the Web SDK's type and unit tests run npm test");
     assert.ok(

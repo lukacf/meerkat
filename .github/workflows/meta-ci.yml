@@ -3056,7 +3056,30 @@ jobs:
           shared-key: ci-registry
           cache-targets: "false"
       - run: npm --prefix flow-editor ci --silent --no-fund --no-audit
-      - run: npm --prefix flow-editor exec -- playwright install --with-deps chromium
+      # A self-hosted runner may already have the system libraries. Check
+      # the locked headless shell before depending on a package mirror.
+      - name: Install Playwright Chromium
+        working-directory: meta/flow-editor
+        run: |
+          if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+            ./node_modules/.bin/playwright install --only-shell chromium
+            check_chromium() {
+              node --input-type=module -e '
+                import { chromium } from "playwright";
+                const browser = await chromium.launch();
+                await browser.close();
+              '
+            }
+            if check_chromium; then
+              echo "Pinned Chromium headless shell launched with existing system libraries"
+              exit 0
+            fi
+          fi
+          ./node_modules/.bin/playwright install --with-deps chromium
+          # A successful package install does not prove the browser can start.
+          if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+            check_chromium
+          fi
       - name: Build the flow editor host
         working-directory: .
         timeout-minutes: 145
@@ -3437,6 +3460,37 @@ jobs:
                       for name in guard_jobs[lane_id]:
                           exempt[name] = reasons
 
+          # Only Core push gates record product evidence. Reuse a complete
+          # listing from this attempt while every other job is terminal.
+          # Otherwise the record step performs its own paginated read.
+          product_jobs = []
+
+
+          def remember_products(pages, jobs):
+              if gate_name != "CI gate" or os.environ.get("GITHUB_EVENT_NAME") != "push":
+                  return
+              if not os.environ.get("GITHUB_SHA") or not jobs or any(page.get("total_count") != len(jobs) for page in pages):
+                  return
+              if any(
+                  str(job.get("run_id")) != run_id or job.get("run_attempt") != attempt
+                  or job.get("head_sha") != os.environ.get("GITHUB_SHA")
+                  or not job.get("id") or not job.get("name")
+                  for job in jobs
+              ):
+                  return
+              if any(len({job[key] for job in jobs}) != len(jobs) for key in ("id", "name")):
+                  return
+              active = [job["name"] for job in jobs if job.get("status") != "completed" or not job.get("conclusion")]
+              if active != [gate_name] or not any(
+                  j["name"] == gate_name and j.get("status") == "in_progress" and j.get("conclusion") is None
+                  for j in jobs
+              ):
+                  return
+              data = json.dumps([{"name": j["name"], "conclusion": j.get("conclusion")} for j in jobs], separators=(",", ":"))
+              if len(data) <= 65536:
+                  product_jobs.append(data)
+
+
           def collect_lanes():
               # Start of every attempt so far; a carried-over job belongs to the
               # latest attempt that had started when the job started.
@@ -3449,13 +3503,10 @@ jobs:
 
               def attempt_jobs(n):
                   if n not in listings:
-                      listings[n] = [
-                          job
-                          for page in api(
-                              f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30"
-                          )
-                          for job in page["jobs"]
-                      ]
+                      pages = api(f"/repos/{repo}/actions/runs/{run_id}/attempts/{n}/jobs?per_page=30")
+                      listings[n] = [job for page in pages for job in page["jobs"]]
+                      if n == attempt:
+                          remember_products(pages, listings[n])
                   return listings[n]
 
               def ran_in(started):
@@ -3819,4 +3870,7 @@ jobs:
               failed = True
           if failed:
               sys.exit(1)
+          if output and product_jobs:
+              with open(output, "a", encoding="utf-8") as handle:
+                  print("product_jobs=" + product_jobs[0], file=handle)
           PY

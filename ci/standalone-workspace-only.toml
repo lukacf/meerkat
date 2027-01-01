@@ -1066,6 +1066,7 @@ tests = [
     "adapter::tests::adapter_bind_external_surface_handle_failure_poisons_existing_owner",
     "adapter::tests::adapter_bind_seeds_pre_bind_pending_servers_into_dsl",
     "adapter::tests::adapter_fails_closed_instead_of_authorizing_cached_contract_under_router_contention",
+    "adapter::tests::adapter_keeps_queued_notices_after_the_last_pending_name_leaves",
     "adapter::tests::adapter_late_bind_rederives_pre_bind_facts_instead_of_poisoning",
     "adapter::tests::an_active_governed_server_keeps_its_requirement_until_its_removal_finalizes",
     "adapter::tests::an_allowed_entry_is_asked_exactly_once",

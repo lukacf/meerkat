@@ -1,10 +1,14 @@
 ---
 title: "TypeScript SDK"
-description: "TypeScript SDK for Meta with type-safe contracts, parity tests, and ESM/CommonJS support."
+description: "Send a message from Node.js and wait for the reply in TypeScript."
 icon: "js"
 ---
 
-The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
+The example below asks an assistant a question, prints its answer and
+shuts down the gateway. It uses a model and may incur charges.
+
+To test your installation without a model key, run the
+[local status check](/quickstart#bootstrap-a-runtime) first.
 
 ## Installation
 
@@ -12,25 +16,15 @@ The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON
 npm install @rkat/meta-sdk
 ```
 
-<Note>
-  The npm package is client-only and does not contain `rpc_gateway`. Download
-  `meta-rpc-gateway-<version>-<target>.tar.gz` for Unix or macOS, or
-  `meta-rpc-gateway-<version>-<target>.zip` for Windows, and extract its
-  `rpc_gateway` binary (`rpc_gateway.exe` on Windows). Alternatively, follow the
-  [source-build instructions](/quickstart#prepare-a-matching-sdk-and-gateway). Pass that binary's path to
-  `.gateway(...)`. Linux x86_64 and aarch64 and macOS arm64 archives are
-  published with the release and listed in `index.json` and `checksums.sha256`;
-  macOS x86_64 and Windows archives may arrive later, listed in
-  `index-trailing.json` and `checksums-trailing.sha256`.
-</Note>
+The SDK needs a separate executable. [Download and verify the matching gateway](/quickstart#use-a-release)
+or [build it from source](/quickstart#build-from-source-instead). Pass the
+absolute path to `rpc_gateway` (`rpc_gateway.exe` on Windows) to `.gateway(...)`.
 
 ## Quick start
 
-In a fresh project directory, install the SDK and make the project an ES
-module (the program below uses top-level `await`):
+In the project where you installed the SDK, enable ES modules for top-level `await`:
 
 ```bash
-npm install @rkat/meta-sdk
 npm pkg set type=module
 ```
 

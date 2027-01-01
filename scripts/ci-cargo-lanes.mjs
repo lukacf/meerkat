@@ -63,7 +63,8 @@
 // passes it) a pull request whose diff is known and holds neither file of
 // RELEASE_CANDIDATE_PATHS is planned as a change of nothing: no lane, the
 // reason says so, and `candidate` is false. The jobs that run on every event
-// still run, so the CI gate reports on every pull request (it is not a
+// still run. Generation ratchets uses the original diff for advisory checks
+// only. The CI gate reports on every pull request (it is not a
 // required check: the required context is `Builder check`). A candidate's
 // pull request, a pull request whose diff is unknown and every other event
 // are planned as without the flag.
@@ -1924,6 +1925,38 @@ function runClassifier(script, paths) {
   );
 }
 
+// These warnings belong to the existing ratchets job. Never feed them into
+// the release flags: a poster edit must not select TLC or a Rust build.
+function ordinaryPrWarnings(paths) {
+  function affected(script) {
+    try {
+      return runClassifier(script, paths);
+    } catch {
+      // A missing or broken classifier must not fail an ordinary PR's plan.
+      // Run the advisory check. Required lanes still use runClassifier directly.
+      console.error(`::warning::Could not classify with ${script}. Selecting its advisory check.`);
+      return true;
+    }
+  }
+  return {
+    sdk:
+      affected("scripts/generated-contract-ratchet-changed") ||
+      paths.includes("scripts/verify-sdk-codegen-freshness") ||
+      paths.includes("scripts/test_sdk_codegen_duplicate_names.py"),
+    // Keep the trait sources and the scanned directory aligned with
+    // TRAIT_SPECS and SRC in the verifier. Dependencies can enable methods
+    // through feature unification, even from another crate's manifest.
+    decorators: paths.some((p) =>
+      p === "crates/meerkat-core/src/service/mod.rs" ||
+      p === "crates/meerkat-mob/src/runtime/session_service.rs" ||
+      p === "crates/meerkat-runtime/src/store/mod.rs" ||
+      p === "meta/scripts/verify-session-service-decorators.py" ||
+      (p.startsWith("meta/crates/meerkat-meta/src/") && p.endsWith(".rs")) ||
+      p === "Cargo.toml" || p.endsWith("/Cargo.toml") || p === "Cargo.lock"),
+    posters: affected("scripts/machine-posters-changed") || affected("scripts/machine-authority-changed"),
+  };
+}
+
 // The `.rs` files under `dir`, in no particular order: `target`,
 // `node_modules` and dot entries are skipped, and a directory that cannot be
 // listed holds none.
@@ -3174,6 +3207,7 @@ function plan(args) {
     // candidate's (false: no lane is planned for it); null when no pull
     // request is judged.
     candidate: args.candidateOnly && args.event === "pull_request" ? !ordinaryPullRequest : null,
+    pr_warnings: ordinaryPullRequest ? ordinaryPrWarnings(diffPaths) : null,
     diff: pathReason,
     changed_paths: changed ?? [],
     rust_changed: false,
@@ -4454,6 +4488,9 @@ function githubOutput(result) {
   scalar("rust_changed", String(result.rust_changed));
   scalar("mode", result.mode);
   scalar("reason", result.reason.replaceAll("\n", " "));
+  for (const key of ["sdk", "decorators", "posters"]) {
+    scalar("warn_" + key, String(result.pr_warnings?.[key] ?? false));
+  }
   scalar("generated_contract", String(result.generated_contract));
   scalar("machine_authority", String(result.machine_authority));
   scalar("machine_posters", String(result.machine_posters));

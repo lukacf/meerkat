@@ -2195,6 +2195,18 @@ function runCheck(argv) {
     return 1;
   }
 
+  if (checkFreshness("--check") !== 0) {
+    return 1;
+  }
+  console.log(
+    `machine-poster --check: poster content (phase boxes, group anchors, triggers) ` +
+      `matches the canonical machine alphabet for all ${MACHINE_SPECS.length} postered machines, ` +
+      `and the checked-in HTML byte-matches a fresh render.`,
+  );
+  return coverageStatus;
+}
+
+function checkFreshness(mode) {
   // FRESHNESS: the checked-in HTML must byte-equal a fresh render. The
   // generator output is deterministic (no wall-clock stamp), so a diff here
   // means the posters predate the current TLA/contract/catalog artifacts.
@@ -2226,7 +2238,7 @@ function runCheck(argv) {
   }
   if (stale.length > 0) {
     console.error(
-      "machine-poster --check: FRESHNESS drift detected; the checked-in posters do not " +
+      `machine-poster ${mode}: FRESHNESS drift detected; the checked-in posters do not ` +
         "match a fresh render of the current artifacts. Regenerate with " +
         "`node scripts/machine-posters/generate-machine-posters.mjs`:",
     );
@@ -2235,18 +2247,19 @@ function runCheck(argv) {
     }
     return 1;
   }
-
-  console.log(
-    `machine-poster --check: poster content (phase boxes, group anchors, triggers) ` +
-      `matches the canonical machine alphabet for all ${MACHINE_SPECS.length} postered machines, ` +
-      `and the checked-in HTML byte-matches a fresh render.`,
-  );
-  return coverageStatus;
+  return 0;
 }
 
 function main() {
   if (process.argv.includes("--check")) {
     process.exit(runCheck(process.argv.slice(2)));
+  }
+  if (process.argv.includes("--check-freshness")) {
+    const status = checkFreshness("--check-freshness");
+    if (status === 0) {
+      console.log("machine-poster --check-freshness: checked-in HTML byte-matches a fresh render.");
+    }
+    process.exit(status);
   }
 
   fs.mkdirSync(outputDir, { recursive: true });

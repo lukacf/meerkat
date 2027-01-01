@@ -2038,11 +2038,37 @@ if (section()) {
   ]) {
     assert.equal(scalar(flag), "false", `an ordinary pull request runs no ${flag}`);
   }
+  // Warnings read the original diff while the build plan stays empty.
+  const none = { sdk: false, decorators: false, posters: false };
+  for (const [path, selected] of [
+    ["meta/installer/release/forge-release-inputs.json", {}],
+    ["tools/sdk-codegen/generate.py", { sdk: true }],
+    ["crates/meerkat-runtime/src/store/mod.rs", { decorators: true }],
+    ["crates/meerkat-mob-mcp/Cargo.toml", { decorators: true }],
+    ["meta/crates/meerkat-meta/src/console_voice/body_read_counting_store.rs", { decorators: true }],
+    ["specs/machines/mob_machine/model.tla", { posters: true }],
+    ["docs/internal/machine-posters/deleted.html", { posters: true }],
+  ]) {
+    const plan = planFor([path], candidateArgs);
+    assert.deepEqual(plan.pr_warnings, { ...none, ...selected }, path);
+    assert.equal(plan.mode, "none");
+    assert.equal(plan.machine_authority || plan.machine_posters || plan.generated_contract, false);
+  }
+  const warnings = run(["--format", "github", ...candidateArgs, "--",
+    "crates/meerkat-mob-mcp/src/agent_tools.rs",
+    "crates/meerkat-runtime/src/store/mod.rs",
+    "scripts/machine-posters/generate-machine-posters.mjs",
+  ]);
+  assert.equal(warnings.status, 0, warnings.stderr);
+  for (const key of Object.keys(none)) {
+    assert.match(warnings.stdout, new RegExp(`^warn_${key}=true$`, "m"));
+  }
   // Each candidate file makes the pull request a candidate, planned as
   // without the flag.
   for (const path of RELEASE_CANDIDATE_PATHS) {
     const candidate = planFor([source, path], candidateArgs);
     const plain = planFor([source, path], ["--event", "pull_request"]);
+    assert.equal(candidate.pr_warnings, null);
     assert.equal(candidate.candidate, true, `${path} declares a candidate`);
     assert.equal(plain.candidate, null, "without the flag no pull request is judged");
     assert.deepEqual({ ...candidate, candidate: null }, plain, `${path}: a candidate's pull request is planned as without the flag`);
@@ -2055,9 +2081,11 @@ if (section()) {
   // unknown.
   const push = planFor([source], ["--event", "push", "--candidate-only"]);
   assert.equal(push.candidate, null);
+  assert.equal(push.pr_warnings, null);
   assert.deepEqual(push, planFor([source], ["--event", "push"]), "a push is planned as without the flag");
   const unknown = run(["--format", "json", ...candidateArgs]);
   assert.equal(unknown.status, 0, unknown.stderr);
+  assert.equal(JSON.parse(unknown.stdout).pr_warnings, null);
   assert.equal(JSON.parse(unknown.stdout).mode, "workspace", "an unknown diff plans the whole workspace");
 }
 

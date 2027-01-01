@@ -91,7 +91,7 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
-## Unreleased changes to recovery
+## Upgrading to 0.9.43
 
 These steps apply when you install a build with the recovery changes.
 Plan downtime for everyone sharing a store. Even opening a store for a
@@ -222,6 +222,15 @@ recovery gate through settlement.
   earlier receipts on late no-ops. For `ScheduleStore::commit_wait_timer_retirement`,
   check `WaitTimerEvidence::check_retirement` against the schedule and all
   occurrences in the deletion transaction. The default leaves the timer in place.
+
+### Check session and turn requests
+
+If you build RPC requests directly, the generated Python and TypeScript
+types now reflect the existing server rules. Set `max_tokens`,
+`output_schema` and `structured_output_retries` when you create the session
+(`CreateSessionParams`). In a `turn/start` request (`StartTurnParams`),
+omit those fields or send `null` to inherit the session settings. The server
+still rejects other values for these fields on a turn.
 
 ### Restore a compatible snapshot
 

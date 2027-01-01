@@ -6610,8 +6610,14 @@ mod store_authority_tests {
             panic!("expected a stranded-input plan, got {resolution:?}");
         };
         assert_eq!(plan.verdict, HeldTailRepairVerdict::WouldRepair);
-        assert_eq!(plan.terminalized_inputs, [owned_id.clone()]);
-        assert_eq!(plan.requeued_inputs, [stranded_id.clone()]);
+        assert_eq!(
+            plan.terminalized_inputs.as_slice(),
+            std::slice::from_ref(&owned_id)
+        );
+        assert_eq!(
+            plan.requeued_inputs.as_slice(),
+            std::slice::from_ref(&stranded_id)
+        );
         let after = store.load_input_states_with_versions(&rid).await.unwrap();
         assert_eq!(before.exact_set_token(), after.exact_set_token());
         // A retained row changes neither visible action list. Its addition

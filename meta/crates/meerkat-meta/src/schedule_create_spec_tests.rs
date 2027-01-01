@@ -342,7 +342,7 @@ async fn dispatch_started_by(
     let claim = claims
         .transitions
         .iter()
-        .map(|commit| commit.successor())
+        .map(meerkat_schedule::OccurrenceTransitionCommit::successor)
         .find(|row| {
             row.schedule_id == schedule.schedule_id && row.phase == OccurrencePhase::Claimed
         })

@@ -672,12 +672,7 @@ impl ApprovalGrants {
             controller_intent_for_id(preview, &request.approval_branch_of, &basis, &branch);
         inner
             .grants
-            .child_admissible(
-                &intent,
-                &[ProcessorRef::Principal {
-                    principal: branch.clone(),
-                }],
-            )
+            .child_admissible(&intent, &[ProcessorRef::Principal { principal: branch }])
             .map_err(|refusal| match refusal {
                 ChildGrantRefusal::Denied => {
                     branch_unavailable(AccessOfferRefusalReason::ControllerCannotAdmitChild)

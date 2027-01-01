@@ -2060,6 +2060,8 @@ async function runSidebarManualAgentOrderProof() {
   try {
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+    // Keep all four fixture timestamps in the relative window across calendar years.
+    await page.clock.setFixedTime(activityBase + 4 * 60_000);
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await gotoConsole(page, `${server.baseUrl}/console`);
@@ -2094,9 +2096,9 @@ async function runSidebarManualAgentOrderProof() {
       "Reviewer · idle",
       "the row shows a human detail line",
     );
-    assert.match(
+    assert.equal(
       await page.getByTestId("sidebar-agent:team-ada").locator(".agent__meta time").textContent(),
-      /^(just now|\d+[smhd] ago|[A-Z][a-z]{2} \d+)$/,
+      "4m ago",
       "the row's last activity sits at its right",
     );
     assert.equal((await page.getByTestId("sidebar-agent:team-ada").textContent()).includes("team-ada"), false,

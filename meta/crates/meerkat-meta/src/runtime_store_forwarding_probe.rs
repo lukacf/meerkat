@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use meerkat_runtime::store::{
     ContinuationAdmission, ContinuationAdmissionOutcome, ContinuationAdmissionTransition,
-    ContinuationKeyBinding, DeliveryGenerationReader, KeyedRuntimeDeliveryCasOutcome, RefusedScope,
-    RuntimeDeliveryAuthorityListing, RuntimeDeliveryAuthorityRecord, RuntimeDeliveryStoreRecord,
-    RuntimeStoreControllerCustody, RuntimeStoreError, RuntimeStoreExecutionClaim,
-    RuntimeStoreExecutionCustody, ServiceCallAuditBatch, ServiceCallAuditKey,
-    ServiceCallAuditRecord, UnavailableRuntime,
+    ContinuationKeyBinding, DeliveryGenerationReader, DurableInputHistory,
+    KeyedRuntimeDeliveryCasOutcome, RefusedScope, RuntimeDeliveryAuthorityListing,
+    RuntimeDeliveryAuthorityRecord, RuntimeDeliveryStoreRecord, RuntimeStoreControllerCustody,
+    RuntimeStoreError, RuntimeStoreExecutionClaim, RuntimeStoreExecutionCustody,
+    ServiceCallAuditBatch, ServiceCallAuditKey, ServiceCallAuditRecord, UnavailableRuntime,
 };
 use meerkat_runtime::{HostingCapability, LogicalRuntimeId, RuntimeStore};
 
@@ -235,6 +235,13 @@ pub(crate) async fn assert_forwards_to(
             .is_some_and(|custody| std::ptr::eq(custody, &raw const probe.custody)),
         "the inner store's own execution custody"
     );
+    assert_eq!(
+        store
+            .durable_input_history(&LogicalRuntimeId::new(RECOVERY_WORK_RUNTIME))
+            .await
+            .expect("read the inner store's durable input history"),
+        Some(DurableInputHistory::Retained(uuid::Uuid::from_u128(41))),
+    );
     let claim = RuntimeStoreExecutionCustody::new()
         .try_acquire_shared()
         .expect("an ordinary claim");
@@ -454,6 +461,7 @@ pub(crate) async fn assert_forwards_to(
         probe.calls(),
         vec![
             "execution_custody",
+            "durable_input_history",
             "try_controller_mutation_custody",
             "hosting_capability",
             "self_fence",
@@ -525,6 +533,17 @@ mod store_impl {
         fn execution_custody(&self) -> Option<&RuntimeStoreExecutionCustody> {
             self.record("execution_custody");
             Some(&self.custody)
+        }
+
+        async fn durable_input_history(
+            &self,
+            runtime_id: &LogicalRuntimeId,
+        ) -> Result<Option<DurableInputHistory>, RuntimeStoreError> {
+            self.record("durable_input_history");
+            Ok(
+                (*runtime_id == LogicalRuntimeId::new(RECOVERY_WORK_RUNTIME))
+                    .then_some(DurableInputHistory::Retained(uuid::Uuid::from_u128(41))),
+            )
         }
 
         async fn list_runtimes_with_recovery_work(

@@ -219,12 +219,36 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
         ci.contains("scripts/ci-cargo-lanes.mjs"),
         "CI must select its lanes through the fail-closed changed-path classifier"
     );
+    // The example browser installer probes the runner it already has, before
+    // and after installing system dependencies. Neither probe selects a runner.
+    let web = &doc["jobs"]["example-web"];
+    assert_eq!(
+        web["runs-on"],
+        r#"${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}"#,
+        "example-web must use the hosted runner for pull requests"
+    );
+    let install = web["steps"]
+        .as_array()
+        .expect("example-web steps")
+        .iter()
+        .find(|step| step["name"] == "Install Playwright Chromium")
+        .and_then(|step| step["run"].as_str())
+        .expect("Chromium install script");
+    let probes = install
+        .lines()
+        .filter(|line| line.trim() == r#"if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then"#)
+        .count();
+    assert_eq!(probes, 2, "check Chromium before and after fallback");
+    assert_eq!(
+        ci.to_ascii_lowercase().matches("self-hosted").count(),
+        probes,
+        "only the example-web Chromium probes may mention self-hosted"
+    );
     for forbidden in [
         "uses: ./.github/workflows/buildbuddy.yml",
         "uses: ./.github/workflows/cargo.yml",
         "uses: ./.github/workflows/mob-dense-topology.yml",
         "buildbuddy",
-        "self-hosted",
     ] {
         assert!(
             !ci.to_lowercase().contains(forbidden),

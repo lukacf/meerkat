@@ -34,6 +34,13 @@ impl RuntimeStore for BodyReadCountingRuntimeStore {
         self.inner.session_authority_ops()
     }
 
+    async fn durable_input_history(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<Option<DurableInputHistory>, RuntimeStoreError> {
+        self.inner.durable_input_history(runtime_id).await
+    }
+
     fn execution_custody(&self) -> Option<&RuntimeStoreExecutionCustody> {
         self.inner.execution_custody()
     }

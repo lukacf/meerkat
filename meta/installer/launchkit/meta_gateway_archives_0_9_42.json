@@ -1,0 +1,21 @@
+{
+  "format": "forge-public-meta-gateway-archives-v1",
+  "version": "0.9.42",
+  "source": {
+    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.42",
+    "manifests": [
+      "checksums.sha256",
+      "checksums-trailing.sha256"
+    ]
+  },
+  "archives": {
+    "meta-gateway-0.9.42-aarch64-apple-darwin.tar.gz": "3f218c662091ed69ac1db1459c0ef5dc5d3b380425a6859599f2b01bf601d96a",
+    "meta-gateway-0.9.42-aarch64-unknown-linux-gnu.tar.gz": "f2c45990d85c280b4d3cb5a00f3e2dd895d4500f4024c8da1151df01d5134a75",
+    "meta-gateway-0.9.42-x86_64-apple-darwin.tar.gz": "a68a7c103d35f88c02a93e1c1cafbbd36e996528f1eed8d2d1e7fa78c4af6bff",
+    "meta-gateway-0.9.42-x86_64-unknown-linux-gnu.tar.gz": "809212b4a68daf7952df4baa60d52a6db1dbb77624b7beee344237ec77e867e8",
+    "meta-rpc-gateway-0.9.42-aarch64-apple-darwin.tar.gz": "02e7d982112016e79d153446a42f8ed28fe23929dc212de81e022ba7fd4cfed4",
+    "meta-rpc-gateway-0.9.42-aarch64-unknown-linux-gnu.tar.gz": "b790209a1e0f6e779854f54a92eba23ac7055a76661527b17e3350809a1d5315",
+    "meta-rpc-gateway-0.9.42-x86_64-apple-darwin.tar.gz": "a49094bc70e1f91e22c2b494b7b688d08e066109ce7b75d3262940cd14f2acc5",
+    "meta-rpc-gateway-0.9.42-x86_64-unknown-linux-gnu.tar.gz": "4d3c7be0367822dc38e3ee1110c024c373187a3ec24cac94f27d213d5314b021"
+  }
+}

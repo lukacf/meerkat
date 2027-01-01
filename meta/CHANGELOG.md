@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.43] - 2027-01-01
+
 ### Breaking
 
 - **Behavior:** a gateway can leave an identity approval pending past its

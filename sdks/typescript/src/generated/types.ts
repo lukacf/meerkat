@@ -1386,6 +1386,12 @@ export interface WireDecisionErrorDataNoDecisionStore {
 
 export type WireDecisionErrorData = WireDecisionErrorDataDecisionRefused | WireDecisionErrorDataDecisionNotFound | WireDecisionErrorDataDecisionUnreadable | WireDecisionErrorDataCandidateLaunch | WireDecisionErrorDataNoDecisionStore;
 
+export interface WireSkillRef {
+  skill_name: SkillName;
+  source_uuid: SourceUuid;
+  kind: "structured";
+}
+
 export interface ActivateInstructionParams {
   activation: Record<string, unknown>;
   session_id: string;
@@ -1542,6 +1548,44 @@ export interface CreateScheduleRequest {
   successor?: string | null;
   target: Record<string, unknown>;
   trigger: Record<string, unknown>;
+}
+
+export interface CreateSessionParams {
+  additional_instructions?: string[] | null;
+  app_context?: unknown;
+  auth_binding?: WireAuthBindingRef | null;
+  budget_limits?: BudgetLimits | null;
+  comms_name?: string | null;
+  enable_builtins?: boolean | null;
+  enable_memory?: boolean | null;
+  enable_mob?: boolean | null;
+  enable_schedule?: boolean | null;
+  enable_shell?: boolean | null;
+  enable_web_search?: boolean | null;
+  enable_workgraph?: boolean | null;
+  external_tools?: Record<string, unknown>[] | null;
+  grant_gated_tools?: WireGrantGatedTools | null;
+  hooks_override?: Record<string, unknown> | null;
+  initial_turn?: "run_immediately" | "deferred" | null;
+  injected_context?: ContentInput[] | null;
+  keep_alive?: boolean;
+  labels?: Record<string, string> | null;
+  max_tokens?: number | null;
+  model?: string | null;
+  output_schema?: unknown;
+  peer_meta?: Record<string, unknown> | null;
+  preload_skills?: SkillKey[] | null;
+  prompt: ContentInput;
+  provider?: string | null;
+  provider_params?: Record<string, unknown> | null;
+  reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+  session_events?: boolean | null;
+  shell_env?: Record<string, string> | null;
+  skill_refs?: WireSkillRef[] | null;
+  structured_output_retries?: number | null;
+  system_prompt?: string | { action: "disable" } | null;
+  tool_filter?: WireToolFilter | null;
+  transient_turn_context?: string | null;
 }
 
 export interface DeferredCreateResult {
@@ -1704,6 +1748,28 @@ export interface InstructionRevisionRef {
 
 export interface InterruptParams {
   session_id: string;
+}
+
+export interface StartTurnParams {
+  additional_instructions?: string[] | null;
+  auth_binding?: WireAuthBindingRef | Record<string, unknown> | null;
+  injected_context?: ContentInput[] | null;
+  keep_alive?: boolean | null;
+  max_tokens?: null;
+  model?: string | null;
+  output_schema?: null;
+  prompt: ContentInput;
+  provider?: string | null;
+  provider_params?: Record<string, unknown> | null;
+  reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | Record<string, unknown> | null;
+  self_hosted_server_id?: string | null;
+  session_events?: boolean | null;
+  session_id: string;
+  skill_refs?: WireSkillRef[] | null;
+  structured_output_retries?: null;
+  system_prompt?: string | null;
+  transient_turn_context?: string | null;
+  turn_tool_overlay?: PublicTurnToolOverlay | null;
 }
 
 export interface StopRunParams {

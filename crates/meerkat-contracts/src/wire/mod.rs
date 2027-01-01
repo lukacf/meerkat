@@ -127,12 +127,13 @@ pub use operator_instruction::{
 };
 pub use queued_input_recall::{RecallInputParams, RecallInputResult, WireQueuedInputRecall};
 pub use rpc_surface::{
-    ArchiveSessionParams, BlobGetParams, CallbackToolDefinition, DeferredCreateResult,
-    ExportAtifParams, InjectSystemContextParams, InjectSystemContextResult, InterruptParams,
-    ListSessionsParams, ListSessionsResult, ReadSessionHistoryParams, ReadSessionParams,
+    ArchiveSessionParams, BlobGetParams, CallbackToolDefinition, CreateSessionParams,
+    DeferredCreateResult, ExportAtifParams, InitialTurn, InjectSystemContextParams,
+    InjectSystemContextResult, InterruptParams, ListSessionsParams, ListSessionsResult,
+    ReadSessionHistoryParams, ReadSessionParams, SET_BUILD_SETTINGS_ON_CREATE,
     ScheduleToolCallParams, ScheduleToolsResult, ServerCapabilities, ServerInfo,
-    SessionInputStateParams, SessionInputStateResult, SessionInputStateSelector,
-    ToolsRegisterParams, ToolsRegisterResult,
+    SessionInputStateParams, SessionInputStateResult, SessionInputStateSelector, StartTurnParams,
+    ToolsRegisterParams, ToolsRegisterResult, build_setting_on_turn_message,
 };
 pub use run_stop::{
     MobStopMemberRunParams, MobStopMemberRunResult, StopRunParams, StopRunRequest, StopRunResult,

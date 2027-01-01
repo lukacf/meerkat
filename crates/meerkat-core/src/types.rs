@@ -4607,6 +4607,7 @@ impl std::ops::Deref for CumulativeUsage {
 }
 
 /// Source kind for tool provenance tracking.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSourceKind {
@@ -4626,6 +4627,7 @@ pub enum ToolSourceKind {
 ///
 /// Tracks which subsystem materialized this tool and the specific source
 /// instance (e.g., MCP server name, bundle name).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolProvenance {
     pub kind: ToolSourceKind,
@@ -4680,6 +4682,7 @@ pub const TOOL_ARTIFACT_REF_PART_MAX_BYTES: usize = 256;
 /// is not proof of the executable bytes or the semantics of the handler that
 /// actually runs, and it is not invocation authority: nothing grants or
 /// refuses a call by it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct ToolArtifactRef {
     artifact_id: String,
@@ -5165,6 +5168,7 @@ pub struct ToolIdentity {
 ///
 /// This is independent of execution permission. Both audiences still pass
 /// through the member's policy and tool-execution authority.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolAudience {
@@ -5191,6 +5195,7 @@ impl ToolAudience {
 }
 
 /// Tool definition projected for supported callers.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ToolDef {

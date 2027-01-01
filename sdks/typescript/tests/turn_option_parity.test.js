@@ -56,6 +56,39 @@ describe("turn option parity", () => {
     }
   });
 
+  it("forwards legacy build settings for server-side refusal on both turn paths", async () => {
+    const { client, sent } = recordingClient();
+    const options = { maxTokens: 64, outputSchema: { type: "string" }, structuredOutputRetries: 0 };
+    await new DeferredSession(client, "s1").startTurn("first", options);
+    new DeferredSession(client, "s1").stream("first", options);
+
+    assert.equal(sent.length, 2);
+    for (const { method, params } of sent) {
+      assert.equal(method, "turn/start");
+      assert.equal(params.max_tokens, 64);
+      assert.deepEqual(params.output_schema, options.outputSchema);
+      assert.equal(params.structured_output_retries, 0);
+    }
+  });
+
+  it("projects inline media on creation and both turn paths without mutating input", async () => {
+    const { client, sent } = recordingClient();
+    const image = Object.freeze({ type: "image", data: "aW1n", media_type: "image/png" });
+    const content = Object.freeze([image]);
+    const options = { injectedContext: Object.freeze([content]) };
+
+    await client.createSession(content, options);
+    await new DeferredSession(client, "s1").startTurn(content, options);
+    new DeferredSession(client, "s1").stream(content, options);
+
+    assert.deepEqual(sent.map(({ method }) => method), ["session/create", "turn/start", "turn/start"]);
+    for (const { params } of sent) {
+      assert.deepEqual(params.prompt, [{ ...image, source: "inline" }]);
+      assert.deepEqual(params.injected_context, [params.prompt]);
+    }
+    assert.equal(Object.hasOwn(image, "source"), false);
+  });
+
   it("mob turn start sends the auth-binding override as given", async () => {
     const { client, sent } = recordingClient();
 

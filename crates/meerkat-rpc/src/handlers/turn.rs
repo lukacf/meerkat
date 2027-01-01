@@ -3,18 +3,14 @@
 use std::sync::Arc;
 
 use meerkat_core::lifecycle::run_primitive::TurnMetadataOverride;
-use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use meerkat_contracts::SkillsParams;
-use meerkat_core::ContentInput;
 use meerkat_core::EventEnvelope;
 use meerkat_core::event::AgentEvent;
-use meerkat_core::service::PublicTurnToolOverlay;
 use meerkat_core::skills::{SkillKey, SkillRef};
 
-use super::skills::reject_retired_skill_references;
 use super::{RpcResponseExt, parse_params, parse_session_id_for_runtime};
 use crate::NOTIFICATION_CHANNEL_CAPACITY;
 use crate::error;
@@ -28,123 +24,32 @@ use meerkat_runtime::SessionServiceRuntimeExt;
 // Param types
 // ---------------------------------------------------------------------------
 
-/// Parameters for `turn/start`.
-///
-/// `provider_params`, `reasoning_effort` and `auth_binding` carry the
-/// canonical Inherit/Set/Clear
-/// tri-state via [`TurnMetadataOverride`]: `None` keeps the session's current
-/// value, `Some(Set)` overrides it, `Some(Clear)` removes it. Unknown fields
-/// (including the retired `clear_*` split wire form) fail closed at the serde
-/// boundary. This prevents cross-realm credential bleed in multi-tenant
-/// setups (deferral §2 / Dogma §10).
-///
-/// `max_tokens`, `output_schema` and `structured_output_retries` are build
-/// settings, fixed when the session's agent is built: a runtime-routed turn
-/// has no carrier for them. They are refused at the serde boundary, before
-/// any session work; an explicit `null` keeps meaning "inherit". The fields
-/// stay on the type for typed callers, which
-/// [`start_turn_with_params`] refuses the same way.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartTurnParams {
-    pub session_id: String,
-    pub prompt: ContentInput,
-    #[serde(default)]
-    pub skill_refs: Option<Vec<SkillRef>>,
-    #[serde(default, deserialize_with = "reject_retired_skill_references")]
-    pub skill_references: Option<Vec<String>>,
-    #[serde(default)]
-    pub turn_tool_overlay: Option<PublicTurnToolOverlay>,
-    #[serde(default)]
-    pub additional_instructions: Option<Vec<String>>,
-    #[serde(default)]
-    pub keep_alive: Option<bool>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub provider: Option<String>,
-    /// Exact configured local-server route for a self-hosted model.
-    #[serde(default)]
-    pub self_hosted_server_id: Option<String>,
-    /// Build setting: refused on a turn (see the type docs).
-    #[serde(default, deserialize_with = "refuse_max_tokens_on_turn")]
-    pub max_tokens: Option<u32>,
-    #[serde(default)]
-    pub system_prompt: Option<String>,
-    /// Build setting: refused on a turn (see the type docs).
-    #[serde(default, deserialize_with = "refuse_output_schema_on_turn")]
-    pub output_schema: Option<serde_json::Value>,
-    /// Build setting: refused on a turn (see the type docs).
-    #[serde(default, deserialize_with = "refuse_structured_output_retries_on_turn")]
-    pub structured_output_retries: Option<u32>,
-    #[serde(default)]
-    pub provider_params: Option<
-        TurnMetadataOverride<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
-    >,
-    /// Set, clear, or keep the session's provider-neutral reasoning effort
-    /// level, for this turn and the turns after it: a level (or
-    /// `{"action":"set","value":<level>}`) sets it, `{"action":"clear"}`
-    /// removes it, and omission keeps it. It is its own field: a turn that
-    /// replaces or clears `provider_params` keeps the level unless it also
-    /// names this field, or its new params name the nested
-    /// `reasoning_effort` key. Since 0.9.15; an older server refuses the
-    /// field.
-    #[serde(default)]
-    pub reasoning_effort:
-        Option<TurnMetadataOverride<meerkat_core::model_profile::capabilities::EffortLevel>>,
-    #[serde(default)]
-    pub auth_binding: Option<TurnMetadataOverride<meerkat_core::AuthBindingRef>>,
-    /// Host-attached injected context for this turn. Each entry materializes
-    /// as a separate typed injected-context user-channel message immediately
-    /// before the turn's user message, in order. Injected context is
-    /// excluded from semantic-memory indexing.
-    #[serde(default)]
-    pub injected_context: Option<Vec<ContentInput>>,
-    /// Request-only host context for this runtime-owned logical turn.
-    #[serde(default)]
-    pub transient_turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
-    /// `false`: this turn's events are not written as `session/event`
-    /// notifications. A caller that reads them from a `session/stream_open`
-    /// subscription, or not at all, sends it so each event reaches it once.
-    /// Absent or `true` keeps today's behaviour. If another input shares the
-    /// turn and its request wants the events, they are written. Since 0.9.5;
-    /// an older server refuses the field.
-    #[serde(default)]
-    pub session_events: Option<bool>,
-}
+pub use meerkat_contracts::wire::StartTurnParams;
 
-impl StartTurnParams {
+impl TurnOverrides {
     /// Move the turn's identity and build overrides out of the params, in
     /// the form the runtime carries them.
-    fn take_turn_overrides(&mut self) -> TurnOverrides {
+    fn take_from(params: &mut StartTurnParams) -> Self {
         TurnOverrides {
-            keep_alive: self.keep_alive,
-            model: self.model.take(),
-            provider: self.provider.take(),
-            self_hosted_server_id: self.self_hosted_server_id.take(),
-            max_tokens: self.max_tokens,
-            system_prompt: self.system_prompt.take(),
-            output_schema: self.output_schema.take(),
-            structured_output_retries: self.structured_output_retries,
-            provider_params: self.provider_params.take(),
-            reasoning_effort: self.reasoning_effort.take(),
-            auth_binding: self.auth_binding.take(),
-            transient_turn_context: self.transient_turn_context.take(),
+            keep_alive: params.keep_alive,
+            model: params.model.take(),
+            provider: params.provider.take(),
+            self_hosted_server_id: params.self_hosted_server_id.take(),
+            max_tokens: params.max_tokens,
+            system_prompt: params.system_prompt.take(),
+            output_schema: params.output_schema.take(),
+            structured_output_retries: params.structured_output_retries,
+            provider_params: params.provider_params.take(),
+            reasoning_effort: params.reasoning_effort.take(),
+            auth_binding: params.auth_binding.take(),
+            transient_turn_context: params.transient_turn_context.take(),
         }
     }
 }
 
-/// Where a session's build settings are set, for a refusal on a turn.
-pub(crate) const SET_BUILD_SETTINGS_ON_CREATE: &str =
-    "set it on session/create, a deferred create included";
-
-/// The refusal of build setting `setting` on a turn, naming where it is set.
-pub(crate) fn build_setting_on_turn_message(setting: &str, remedy: &str) -> String {
-    format!(
-        "{setting} is a build setting fixed when the session's agent is built; \
-         a turn cannot override it ({remedy})"
-    )
-}
+pub(crate) use meerkat_contracts::wire::{
+    SET_BUILD_SETTINGS_ON_CREATE, build_setting_on_turn_message,
+};
 
 /// The first build setting a turn names, in field order.
 pub(crate) fn first_build_setting_on_turn(
@@ -160,49 +65,6 @@ pub(crate) fn first_build_setting_on_turn(
     .into_iter()
     .flatten()
     .next()
-}
-
-/// Refuse a present build setting while the params are parsed. `null` is
-/// "inherit", as it always was.
-fn refuse_build_setting_on_turn<'de, D, T>(
-    deserializer: D,
-    setting: &'static str,
-) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    match Option::<serde::de::IgnoredAny>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(_) => Err(serde::de::Error::custom(build_setting_on_turn_message(
-            setting,
-            SET_BUILD_SETTINGS_ON_CREATE,
-        ))),
-    }
-}
-
-fn refuse_max_tokens_on_turn<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_build_setting_on_turn(deserializer, "max_tokens")
-}
-
-fn refuse_output_schema_on_turn<'de, D>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_build_setting_on_turn(deserializer, "output_schema")
-}
-
-fn refuse_structured_output_retries_on_turn<'de, D>(
-    deserializer: D,
-) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    refuse_build_setting_on_turn(deserializer, "structured_output_retries")
 }
 
 /// Parameters for `turn/interrupt` — canonical wire type from contracts.
@@ -399,7 +261,7 @@ pub(crate) async fn start_turn_with_params_answering(
         }
     });
 
-    let overrides = params.take_turn_overrides();
+    let overrides = TurnOverrides::take_from(&mut params);
     let skill_refs = match canonical_skill_ids(&runtime, params.skill_refs) {
         Ok(r) => r,
         Err(e) => {
@@ -524,7 +386,7 @@ pub async fn handle_stop_run(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod start_turn_params_tests {
-    use super::StartTurnParams;
+    use super::{StartTurnParams, TurnOverrides};
     use meerkat_core::ContentInput;
 
     /// The optional `injected_context` param parses as a list of
@@ -627,7 +489,7 @@ mod start_turn_params_tests {
             (None, None),
         ] {
             let mut params = parse(value.clone()).expect("turn/start reads the tri-state");
-            let overrides = params.take_turn_overrides();
+            let overrides = TurnOverrides::take_from(&mut params);
             assert_eq!(
                 overrides.reasoning_effort, expected,
                 "{value:?} reaches the turn's overrides"

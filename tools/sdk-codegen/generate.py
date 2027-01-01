@@ -8,7 +8,6 @@ code for Python and TypeScript SDKs.
 import argparse
 import ast
 import copy
-import datetime as _dt
 import json
 import keyword
 import re
@@ -475,6 +474,7 @@ PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "ConsentPresentationParams",
     "CreateProfileParams",
     "CreateScheduleRequest",
+    "CreateSessionParams",
     "DeferredCreateResult",
     "DeviceCompleteParams",
     "DeviceStartParams",
@@ -498,6 +498,7 @@ PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "InstructionActivationReceipt",
     "InstructionRevisionRef",
     "InterruptParams",
+    "StartTurnParams",
     "StopRunParams",
     "StopRunResult",
     "WireRunStopContributor",
@@ -2268,6 +2269,21 @@ def _build_contract_schema_roots(
         *wire_schema.get("__promoted_defs", set()),
         *runtime_host_schema.get("__promoted_defs", set()),
     }
+    # Schemars emits the structured discriminator beside a SkillKey $ref.
+    # Keep that overlay in a named request type, leaving preload_skills bare.
+    for request in ("CreateSessionParams", "StartTurnParams"):
+        if request not in params_schema:
+            continue
+        schema = params_schema[request]
+        defs = schema["$defs"]
+        variant, = defs["SkillRef"]["oneOf"]
+        tagged = _merge_ref_variant(schema, variant)
+        tagged["description"] = "Tagged skill reference for session and turn requests."
+        if params_schema.setdefault("WireSkillRef", tagged) != tagged:
+            raise ValueError("Session and turn skill reference schemas differ")
+        schema["properties"]["skill_refs"]["items"] = {"$ref": "#/$defs/WireSkillRef"}
+        params_schema["$defs"]["WireSkillRef"] = tagged
+
     roster = _sdk_contract_type_roster()
     params_report = _promote_inline_object_defs(params_schema, roster, roster)
     wire_report = _promote_inline_object_defs(wire_schema, roster, roster)
@@ -3237,6 +3253,8 @@ def _python_type_from_schema(
         schema_type = non_null[0]
 
     match schema_type:
+        case "null":
+            return ("None", False)
         case "string":
             if "enum" in field_schema and isinstance(field_schema["enum"], list):
                 values = ", ".join([repr(v) for v in field_schema["enum"]])
@@ -3385,6 +3403,8 @@ def _typescript_type_from_schema(
         schema_type = non_null[0]
 
     match schema_type:
+        case "null":
+            return ("null", False)
         case "string":
             if "enum" in field_schema and isinstance(field_schema["enum"], list):
                 values = " | ".join([f'"{v}"' for v in field_schema["enum"]])
@@ -4706,8 +4726,14 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
             append_python_contract_dataclass(dependency)
         alias_root = params_schema if name in PARAMS_UNION_ALIAS_TYPES else wire_schema
         append_python_alias(name, alias_root, f"Wire payload for {name}.")
+    if "WireSkillRef" in params_schema:
+        append_python_typed_dict("WireSkillRef", params_schema, "Tagged skill reference.")
     for name in PUBLIC_RPC_CATALOG_OBJECT_TYPES:
-        append_python_contract_dataclass(name)
+        if name in {"CreateSessionParams", "StartTurnParams"}:
+            # Session sends are dictionaries, including on the streaming path.
+            append_python_typed_dict(name, params_schema, f"Request payload for {name}.")
+        else:
+            append_python_contract_dataclass(name)
     for name in JOBS_RPC_CONTRACT_ALIAS_TYPES:
         append_python_alias(name, wire_schema, f"Durable job wire type for {name}.")
     for name in JOBS_RPC_CONTRACT_HELPER_TYPES:
@@ -5651,6 +5677,8 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
             append_typescript_contract_interface(dependency)
         alias_root = params_schema if name in PARAMS_UNION_ALIAS_TYPES else wire_schema
         append_typescript_alias(name, alias_root)
+    if "WireSkillRef" in params_schema:
+        append_typescript_interface("WireSkillRef", params_schema)
     for name in PUBLIC_RPC_CATALOG_OBJECT_TYPES:
         append_typescript_contract_interface(name)
     for name in JOBS_RPC_CONTRACT_ALIAS_TYPES:
@@ -8427,17 +8455,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def verify_contract_inventory_coverage(
-    schemas: dict, py_output: Path, ts_output: Path, baseline_path: Path
+    schemas: dict, py_output: Path, ts_output: Path
 ) -> None:
     """Close the schema -> SDK-roster direction of the generation ratchet.
 
     The RPC method catalog (artifacts/schemas/rpc-methods.json) is the contract
     authority for which params/result types exist on the public surface. The
-    SDK generation rosters in this file are hand-maintained, so a NEW
-    catalog-named type could otherwise ship in schema output without any
-    generated SDK exposure. This check derives the required type inventory
-    from the catalog and fails closed when a type outside the shrink-only
-    grandfather baseline is missing from generated SDK output.
+    Every named type, including each arm of a result union, must be
+    generated for both SDKs. No catalog entries are exempt.
     """
     methods = schemas.get("rpc-methods", {}).get("methods")
     if not isinstance(methods, list):
@@ -8473,66 +8498,15 @@ def verify_contract_inventory_coverage(
 
     missing = {name for name in inventory if not covered(name)}
 
-    baseline_doc = json.loads(baseline_path.read_text())
-    baseline = set(baseline_doc.get("grandfathered", []))
-    baseline_owner = baseline_doc.get("owner")
-    baseline_approved_by = baseline_doc.get("approved_by")
-    baseline_expires = baseline_doc.get("expires")
-    baseline_max = baseline_doc.get("max_grandfathered")
-
-    new_gaps = sorted(missing - baseline)
-    healed = sorted(baseline - missing)
-    errors = []
-    if not baseline_owner or not isinstance(baseline_owner, str):
-        errors.append(f"{baseline_path.name} must declare a non-empty `owner`.")
-    if not baseline_approved_by or not isinstance(baseline_approved_by, str):
-        errors.append(f"{baseline_path.name} must declare a non-empty `approved_by`.")
-    if not isinstance(baseline_max, int) or baseline_max < 0:
-        errors.append(f"{baseline_path.name} must declare non-negative integer `max_grandfathered`.")
-    elif len(baseline) > baseline_max:
-        errors.append(
-            f"{baseline_path.name} contains {len(baseline)} grandfathered entries, "
-            f"exceeding max_grandfathered={baseline_max}."
-        )
-    if not isinstance(baseline_expires, str):
-        errors.append(f"{baseline_path.name} must declare an ISO date `expires`.")
-    else:
-        try:
-            expires = _dt.date.fromisoformat(baseline_expires)
-        except ValueError:
-            errors.append(f"{baseline_path.name} has invalid ISO date `expires`: {baseline_expires!r}.")
-        else:
-            if expires < _dt.date.today():
-                errors.append(
-                    f"{baseline_path.name} expired on {baseline_expires}; "
-                    "promote or remove the grandfathered SDK contract types."
-                )
-    if new_gaps:
-        errors.append(
-            "catalog-named contract types are not exposed by generated SDK output "
-            "(add them to the generation rosters in tools/sdk-codegen/generate.py):"
-        )
-        for name in new_gaps:
-            errors.append(f"  {name} (catalogued by `{inventory_sources.get(name, '?')}`)")
-    if healed:
-        errors.append(
-            "grandfathered contract types are now covered; remove them from "
-            f"{baseline_path.name} (the ratchet only shrinks):"
-        )
-        errors.extend(f"  {name}" for name in healed)
-    if errors:
+    if missing:
         print(
             "Error: SDK contract-type inventory coverage check failed:",
             file=sys.stderr,
         )
-        for line in errors:
-            print(line, file=sys.stderr)
+        for name in sorted(missing):
+            print(f"  {name} (catalogued by `{inventory_sources[name]}`)", file=sys.stderr)
         sys.exit(1)
-    print(
-        f"Contract-type inventory coverage OK "
-        f"({len(inventory) - len(missing)}/{len(inventory)} covered, "
-        f"{len(missing)} grandfathered)"
-    )
+    print(f"Contract-type inventory coverage OK ({len(inventory)}/{len(inventory)} covered)")
 
 
 def generate_meta_file_contract(schema: dict, output_root: Path) -> None:
@@ -8655,14 +8629,7 @@ def main():
     generate_web_session_types(schemas, web_events_output)
     print(f"Generated web session contracts in {web_events_output}")
 
-    # Ratchet: every catalog-named contract type must be exposed by the
-    # generated SDK output (modulo the shrink-only grandfather baseline).
-    verify_contract_inventory_coverage(
-        schemas,
-        py_output,
-        ts_output,
-        Path(__file__).resolve().parent / "contract-inventory-baseline.json",
-    )
+    verify_contract_inventory_coverage(schemas, py_output, ts_output)
 
 
 if __name__ == "__main__":

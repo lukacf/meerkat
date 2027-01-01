@@ -1621,6 +1621,13 @@ class WireDecisionErrorDataNoDecisionStore(TypedDict, total=False):
 
 WireDecisionErrorData = WireDecisionErrorDataDecisionRefused | WireDecisionErrorDataDecisionNotFound | WireDecisionErrorDataDecisionUnreadable | WireDecisionErrorDataCandidateLaunch | WireDecisionErrorDataNoDecisionStore
 
+# Tagged skill reference for session and turn requests.
+class WireSkillRef(TypedDict, total=False):
+    skill_name: Required[SkillName]
+    source_uuid: Required[SourceUuid]
+    kind: Required[Literal['structured']]
+
+
 @dataclass
 class ActivateInstructionParams:
     """Request payload for `session/activate_instruction`."""
@@ -1832,6 +1839,49 @@ class CreateScheduleRequest:
     read_at_wake: Optional[list[dict[str, Any]]] = None
     condition: Optional[str] = None
     successor: Optional[str] = None
+
+
+# Parameters for `session/create`.
+#
+# Mirrors the fields of `AgentBuildConfig` that are relevant for session
+# creation via the JSON-RPC surface. Optional fields default to `None`/`false`
+# so callers only need to provide `prompt`.
+class CreateSessionParams(TypedDict, total=False):
+    additional_instructions: NotRequired[Optional[list[str]]]
+    app_context: NotRequired[Any]
+    auth_binding: NotRequired[Optional[WireAuthBindingRef]]
+    budget_limits: NotRequired[Optional[BudgetLimits]]
+    comms_name: NotRequired[Optional[str]]
+    enable_builtins: NotRequired[Optional[bool]]
+    enable_memory: NotRequired[Optional[bool]]
+    enable_mob: NotRequired[Optional[bool]]
+    enable_schedule: NotRequired[Optional[bool]]
+    enable_shell: NotRequired[Optional[bool]]
+    enable_web_search: NotRequired[Optional[bool]]
+    enable_workgraph: NotRequired[Optional[bool]]
+    external_tools: NotRequired[Optional[list[dict[str, Any]]]]
+    grant_gated_tools: NotRequired[Optional[WireGrantGatedTools]]
+    hooks_override: NotRequired[Optional[dict[str, Any]]]
+    initial_turn: NotRequired[Optional[Literal['run_immediately', 'deferred']]]
+    injected_context: NotRequired[Optional[list[ContentInput]]]
+    keep_alive: NotRequired[bool]
+    labels: NotRequired[Optional[dict[str, str]]]
+    max_tokens: NotRequired[Optional[int]]
+    model: NotRequired[Optional[str]]
+    output_schema: NotRequired[Any]
+    peer_meta: NotRequired[Optional[dict[str, Any]]]
+    preload_skills: NotRequired[Optional[list[SkillKey]]]
+    prompt: Required[ContentInput]
+    provider: NotRequired[Optional[str]]
+    provider_params: NotRequired[Optional[dict[str, Any]]]
+    reasoning_effort: NotRequired[Optional[Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']]]
+    session_events: NotRequired[Optional[bool]]
+    shell_env: NotRequired[Optional[dict[str, str]]]
+    skill_refs: NotRequired[Optional[list[WireSkillRef]]]
+    structured_output_retries: NotRequired[Optional[int]]
+    system_prompt: NotRequired[Optional[str | dict[str, Literal['disable']]]]
+    tool_filter: NotRequired[Optional[WireToolFilter]]
+    transient_turn_context: NotRequired[Optional[str]]
 
 
 @dataclass
@@ -2059,6 +2109,44 @@ class InstructionRevisionRef:
 class InterruptParams:
     """Parameters for `turn/interrupt`."""
     session_id: str
+
+
+# Parameters for `turn/start`.
+#
+# `provider_params`, `reasoning_effort` and `auth_binding` carry the
+# canonical Inherit/Set/Clear
+# tri-state via [`TurnMetadataOverride`]: `None` keeps the session's current
+# value, `Some(Set)` overrides it, `Some(Clear)` removes it. Unknown fields
+# (including the retired `clear_*` split wire form) fail closed at the serde
+# boundary. This prevents cross-realm credential bleed in multi-tenant
+# setups (deferral §2 / Dogma §10).
+#
+# `max_tokens`, `output_schema` and `structured_output_retries` are build
+# settings, fixed when the session's agent is built: a runtime-routed turn
+# has no carrier for them. They are refused at the serde boundary, before
+# any session work; an explicit `null` keeps meaning "inherit". The fields
+# stay on the type for typed callers, which
+# `start_turn_with_params` refuses the same way.
+class StartTurnParams(TypedDict, total=False):
+    additional_instructions: NotRequired[Optional[list[str]]]
+    auth_binding: NotRequired[Optional[WireAuthBindingRef | dict[str, Any]]]
+    injected_context: NotRequired[Optional[list[ContentInput]]]
+    keep_alive: NotRequired[Optional[bool]]
+    max_tokens: NotRequired[None]
+    model: NotRequired[Optional[str]]
+    output_schema: NotRequired[None]
+    prompt: Required[ContentInput]
+    provider: NotRequired[Optional[str]]
+    provider_params: NotRequired[Optional[dict[str, Any]]]
+    reasoning_effort: NotRequired[Optional[Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] | dict[str, Any]]]
+    self_hosted_server_id: NotRequired[Optional[str]]
+    session_events: NotRequired[Optional[bool]]
+    session_id: Required[str]
+    skill_refs: NotRequired[Optional[list[WireSkillRef]]]
+    structured_output_retries: NotRequired[None]
+    system_prompt: NotRequired[Optional[str]]
+    transient_turn_context: NotRequired[Optional[str]]
+    turn_tool_overlay: NotRequired[Optional[PublicTurnToolOverlay]]
 
 
 @dataclass

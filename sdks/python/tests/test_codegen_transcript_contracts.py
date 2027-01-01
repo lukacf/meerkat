@@ -1,5 +1,5 @@
 import sys
-from typing import Optional, get_args, get_origin
+from typing import Literal, Optional, get_args, get_origin
 
 # Python 3.10's typing lacks NotRequired/Required, and its get_type_hints keeps
 # the typing_extensions qualifiers that 3.11+ strips.
@@ -12,6 +12,10 @@ from meerkat.generated.types import (
     McpAttachmentRestoreWireOutcome,
     ToolConfigChangeStatusExternalToolDelta,
     BlobRef,
+    CreateSessionParams,
+    SkillKey,
+    StartTurnParams,
+    WireSkillRef,
     ForkSessionReplaceParams,
     ProviderImageMetadata,
     ProviderImageMetadataOpenai,
@@ -205,3 +209,15 @@ def test_tool_config_change_status_types_the_restore_outcome() -> None:
         "stage_failed",
         "renewal_required",
     }
+
+
+def test_session_and_turn_requests_keep_the_structured_skill_tag() -> None:
+    create = get_type_hints(CreateSessionParams)
+    turn = get_type_hints(StartTurnParams)
+    assert create["preload_skills"] == Optional[list[SkillKey]]
+    assert create["skill_refs"] == turn["skill_refs"] == Optional[list[WireSkillRef]]
+    fields = get_type_hints(WireSkillRef, include_extras=True)
+    assert fields["kind"] == Required[Literal["structured"]]
+    assert fields["source_uuid"] == fields["skill_name"] == Required[str]
+    for field in ("max_tokens", "output_schema", "structured_output_retries"):
+        assert turn[field] is type(None)

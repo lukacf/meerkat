@@ -976,6 +976,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "EventsLatestCursorParams": schema_for!(crate::wire::EventsLatestCursorParams),
         "EventsListSinceParams": schema_for!(crate::wire::EventsListSinceParams),
         "EventsSnapshotParams": schema_for!(crate::wire::EventsSnapshotParams),
+        "CreateSessionParams": schema_for!(crate::wire::CreateSessionParams),
+        "StartTurnParams": schema_for!(crate::wire::StartTurnParams),
         "ListSessionsParams": schema_for!(crate::wire::ListSessionsParams),
         "ReadSessionParams": schema_for!(crate::wire::ReadSessionParams),
         "ReadSessionHistoryParams": schema_for!(crate::wire::ReadSessionHistoryParams),

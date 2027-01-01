@@ -70,6 +70,8 @@ import type {
 import {
   CONTRACT_VERSION,
   type CallbackToolDefinition,
+  type CreateSessionParams,
+  type StartTurnParams,
   type AttentionBindingRequest,
   type CapabilitiesResponse,
   type ConfigPatchParams,
@@ -1048,9 +1050,22 @@ function toWireContentBlock(
     : { ...block, source: "inline" };
 }
 
+// The legacy options also target older servers. Forward them for the server's
+// field-specific refusal without widening the generated turn/start contract.
+function forwardTurnBuildSettings(params: StartTurnParams, options?: TurnOptions): void {
+  if (!options) return;
+  const settings: Pick<CreateSessionParams, "max_tokens" | "output_schema" | "structured_output_retries"> = {};
+  if (options.maxTokens) settings.max_tokens = options.maxTokens;
+  if (options.outputSchema) settings.output_schema = options.outputSchema;
+  if (options.structuredOutputRetries != null) {
+    settings.structured_output_retries = options.structuredOutputRetries;
+  }
+  Object.assign(params, settings);
+}
+
 function toWireContentInput(
   content: string | readonly ContentBlock[],
-): RpcWireContentInput {
+): RpcWireContentInput & CreateSessionParams["prompt"] {
   return typeof content === "string"
     ? content
     : content.map(toWireContentBlock);
@@ -1928,7 +1943,7 @@ export class MeerkatClient {
    * would be parsed and dropped. Sent only to a server whose contract (0.9.5
    * or later) takes the field; an older server refuses it on `turn/start`.
    */
-  private optOutOfTurnSessionEvents(params: Record<string, unknown>): void {
+  private optOutOfTurnSessionEvents(params: CreateSessionParams | StartTurnParams): void {
     if (this.serverContractAtLeast([0, 9, 5])) {
       params.session_events = false;
     }
@@ -5700,9 +5715,9 @@ export class MeerkatClient {
     options?: TurnOptions,
   ): Promise<RunResult> {
     this.requireReasoningEffortSupport(options?.reasoningEffort);
-    const params: Record<string, unknown> = { session_id: sessionId, prompt };
+    const params: StartTurnParams = { session_id: sessionId, prompt: toWireContentInput(prompt) };
     if (options?.injectedContext != null) {
-      params.injected_context = options.injectedContext;
+      params.injected_context = options.injectedContext.map(toWireContentInput);
     }
     if (options?.transientTurnContext != null) {
       params.transient_turn_context = options.transientTurnContext;
@@ -5723,14 +5738,10 @@ export class MeerkatClient {
     if (options?.selfHostedServerId != null) {
       params.self_hosted_server_id = options.selfHostedServerId;
     }
-    if (options?.maxTokens) params.max_tokens = options.maxTokens;
     if (options?.systemPrompt !== undefined) {
       params.system_prompt = options.systemPrompt;
     }
-    if (options?.outputSchema) params.output_schema = options.outputSchema;
-    if (options?.structuredOutputRetries != null) {
-      params.structured_output_retries = options.structuredOutputRetries;
-    }
+    forwardTurnBuildSettings(params, options);
     if (options?.providerParams) params.provider_params = options.providerParams;
     if (options?.reasoningEffort != null) params.reasoning_effort = options.reasoningEffort;
     if (options?.authBinding != null) params.auth_binding = options.authBinding;
@@ -5758,9 +5769,9 @@ export class MeerkatClient {
     this.eventQueues.set(sessionId, queue);
 
     const responsePromise = this.registerRequest(requestId);
-    const params: Record<string, unknown> = { session_id: sessionId, prompt };
+    const params: StartTurnParams = { session_id: sessionId, prompt: toWireContentInput(prompt) };
     if (options?.injectedContext != null) {
-      params.injected_context = options.injectedContext;
+      params.injected_context = options.injectedContext.map(toWireContentInput);
     }
     if (options?.transientTurnContext != null) {
       params.transient_turn_context = options.transientTurnContext;
@@ -5781,14 +5792,10 @@ export class MeerkatClient {
     if (options?.selfHostedServerId != null) {
       params.self_hosted_server_id = options.selfHostedServerId;
     }
-    if (options?.maxTokens) params.max_tokens = options.maxTokens;
     if (options?.systemPrompt !== undefined) {
       params.system_prompt = options.systemPrompt;
     }
-    if (options?.outputSchema) params.output_schema = options.outputSchema;
-    if (options?.structuredOutputRetries != null) {
-      params.structured_output_retries = options.structuredOutputRetries;
-    }
+    forwardTurnBuildSettings(params, options);
     if (options?.providerParams) params.provider_params = options.providerParams;
     if (options?.reasoningEffort != null) params.reasoning_effort = options.reasoningEffort;
     if (options?.authBinding != null) params.auth_binding = options.authBinding;
@@ -10592,11 +10599,11 @@ export class MeerkatClient {
   private static buildCreateParams(
     prompt: string | ContentBlock[],
     options?: SessionOptions,
-  ): Record<string, unknown> {
-    const params: Record<string, unknown> = { prompt };
+  ): CreateSessionParams {
+    const params: CreateSessionParams = { prompt: toWireContentInput(prompt) };
     if (!options) return params;
 
-    if (options.injectedContext != null) params.injected_context = options.injectedContext;
+    if (options.injectedContext != null) params.injected_context = options.injectedContext.map(toWireContentInput);
     if (options.transientTurnContext != null) {
       params.transient_turn_context = options.transientTurnContext;
     }
@@ -10617,7 +10624,7 @@ export class MeerkatClient {
     if (options.enableMob != null) params.enable_mob = options.enableMob;
     if (options.enableWebSearch != null) params.enable_web_search = options.enableWebSearch;
     if (options.toolFilter != null) params.tool_filter = options.toolFilter;
-    if (options.grantGatedTools != null) params.grant_gated_tools = options.grantGatedTools;
+    if (options.grantGatedTools != null) params.grant_gated_tools = toMutableWire(options.grantGatedTools);
     if (options.keepAlive != null) params.keep_alive = options.keepAlive;
     if (options.commsName) params.comms_name = options.commsName;
     if (options.peerMeta != null) params.peer_meta = options.peerMeta;
@@ -10632,11 +10639,11 @@ export class MeerkatClient {
     if (wireRefs) params.skill_refs = wireRefs;
     if (options.labels != null) params.labels = options.labels;
     if (options.additionalInstructions != null) {
-      params.additional_instructions = options.additionalInstructions;
+      params.additional_instructions = [...options.additionalInstructions];
     }
     if (options.appContext !== undefined) params.app_context = options.appContext;
     if (options.shellEnv != null) params.shell_env = options.shellEnv;
-    if (options.externalTools != null) params.external_tools = options.externalTools;
+    if (options.externalTools != null) params.external_tools = [...options.externalTools];
     return params;
   }
 

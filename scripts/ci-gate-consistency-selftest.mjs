@@ -138,14 +138,19 @@ function readJobs(text) {
       continue;
     }
     if (/^ {4}outputs:\s*$/.test(line)) {
-      // Read like a needs: list: comment and blank lines are skipped, and
-      // every other line deeper than the key must be one of the planner's
-      // outputs.
+      // Skip comments and blank lines as in a needs list.
+      // The hosted release policy selects a runner only. All other
+      // outputs must come from the planner.
       job.outputs = new Map();
       let next = index + 1;
       for (; next < lines.length; next += 1) {
         if (lines[next].trim() === "" || /^\s*#/.test(lines[next])) continue;
         if (lines[next].search(/\S/) <= 4) break;
+        if (job.name === "changes" && lines[next] === "      release_pr: ${{ steps.release_pool.outputs.eligible }}") {
+          assert.ok(!job.releasePool, "duplicate release runner output");
+          job.releasePool = true;
+          continue;
+        }
         const output = lines[next].match(/^ {6}([a-z0-9_]+): \$\{\{ steps\.plan\.outputs\.([a-z0-9_]+) \}\}\s*$/);
         assert.ok(output, `${job.name}: output ${lines[next].trim()} is not one of the planner's (line ${next + 1})`);
         job.outputs.set(output[1], output[2]);
@@ -474,8 +479,11 @@ assert.deepEqual(readStep(knownMap, "gate", "Check").env, { A: "one" });
 assert.throws(() => readJobs("jobs:\n  changes:\n    outputs:\n      a: ${{ steps.other.outputs.a }}\n"), /output a: \$\{\{ steps\.other\.outputs\.a \}\} is not one of the planner's/);
 
 const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+assert.throws(() => readJobs("jobs:\n  changes:\n    outputs:\n      rust_changed: ${{ steps.release_pool.outputs.eligible }}\n"), /not one of the planner/);
 const jobs = readJobs(workflow);
 const changes = jobs.find((job) => job.name === "changes");
+assert.equal(changes?.releasePool, true, "only the hosted classifier decides release PR routing");
+assert.ok(!changes.outputs.has("release_pr"), "a planner field cannot shadow routing");
 assert.ok(changes?.outputs?.size > 0, "the changes job declares the planner's outputs");
 const gateJob = jobs.find((job) => job.name === "gate");
 assert.ok(gateJob, "ci.yml has a gate job");

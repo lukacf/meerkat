@@ -465,8 +465,8 @@ list.
 
 Pull-request CI is `.github/workflows/ci.yml`. It runs on pull requests,
 pushes to `main` and to `release/**` integration branches, and manual
-dispatches (any other branch head runs once, through its pull request), entirely with Cargo on GitHub-hosted `ubuntu-24.04` runners
-(4 vCPU), with one exception the repository owner can switch on.
+dispatches. Other branch heads run once through their pull request.
+The default runner is GitHub-hosted `ubuntu-24.04` (4 vCPU).
 
 The hosted account runs 40 jobs at a time, so a whole-workspace push (about
 228 jobs) takes three to four and a half hours there. On a push or a
@@ -478,9 +478,7 @@ has failed there) run on the
 runner the repository
 variable `MEERKAT_CI_PUSH_RUNNER` names: one JSON value, a label string or a
 list of labels such as `["self-hosted","meerkat-gcp"]`. While the variable is
-unset they run on `ubuntu-24.04` like every other lane. A pull request never
-reads the variable, so code from a fork never reaches a runner it names; the
-lanes self-test binds the two forms of the line that reads it. The push's
+unset they use the hosted fallback. The push's
 attestation records the variable's value as `cargo_lane_runner` when one is
 set (its `validation_backend` stays `github-hosted-cargo`, the name of the
 Cargo lanes' backend). Meta CI reads the same variable with the same line on
@@ -489,6 +487,44 @@ build, the examples, the feature checks, the voice and extension-state
 targets, the console backends and fixtures, the flow editor and the cache
 warm-up; `meta/scripts/test_ci_workflow.py` names them), so one variable moves
 the long jobs of both workflows.
+
+A paired release pull request can use the same pool only when
+`MEERKAT_CI_PUSH_RUNNER` decodes to exactly `["self-hosted","meerkat-gcp"]`.
+Core and Meta each check the event in their hosted change classifier,
+using the base commit’s `scripts/ci-release-pr-runner.py`. A successful
+`Builder release PR eligible for meerkat-gcp` step records the decision
+for that workflow. No step starts machines.
+
+- The first attempt must come from an `opened` or `synchronize` event on an
+  open, non-draft PR to `main`. The actor, triggering actor, sender and PR
+  author must all be `meerkat-builder[bot]` (bot account ID `364880095`).
+  The event and both branches must belong to the original `lukacf/meerkat`
+  repository (ID `1139800076`).
+- The branch must match `prep/paired-X.Y.Z-rcN`. The trial commit must have
+  the exact base and head parents. The branch version must match the new
+  contract version and the new `X.Y.Z-rc.N` candidate marker. Changes under
+  `.github/` or to the runner policy keep the PR on hosted runners.
+- Eligible Core jobs are Clippy, unit tests, integration tests, TLC audits,
+  feature checks, the Wasm check and example web, including their existing
+  waves. Eligible Meta jobs are the shared Rust workloads and all six
+  PR-only Rust jobs. The Meta archive build and consumers require matching
+  workspace paths across the pool. The existing job conditions, commands,
+  timeouts, gates and push attestations still apply.
+
+Missing or inconsistent evidence, an unmatched runner setting and reruns
+use the usual hosted fallback. Jobs recheck the attempt and triggering
+actor even when a rerun reuses the original classifier result. Once a job
+has queued on GCP, unavailable capacity leaves it queued. Keep the runner
+group isolated and independently verify the reviewed workflow and policy
+before providing capacity. A PR can change workflow YAML, so workflow
+conditions alone cannot enforce runner access.
+
+The budget summary and queue warnings break down the critical path’s wait
+by the labels recorded for each job. A hosted classifier and GCP worker
+can contribute to the same total. Jobs without recognizable labels appear
+as `unknown`. This reporting leaves the queue exclusion and execution
+budgets unchanged. Only pushes to `main` and `release/**` produce Core
+release attestations. The PR classifier receipt records routing only.
 
 For paired releases, including replacement candidates, start the squash
 title with `Release Core and Meta ` followed by the version and include
@@ -508,10 +544,10 @@ is the repository owner's decision, and unset each leaves its jobs on
 
 - `MEERKAT_CI_META_UNIT_RUNNER` names the runner of a unit row that builds
   meerkat-meta (in the `unit`, `main-unit` and `main-unit-rest` jobs), on a
-  pull request, and on a push or a dispatch while `MEERKAT_CI_PUSH_RUNNER` is
-  unset. A pull request reads it, so its label must be a GitHub-hosted x64
-  Linux one, such as a larger runner of the account; nothing checks the
-  value.
+  pull request using the hosted fallback, and on a push or a dispatch
+  while `MEERKAT_CI_PUSH_RUNNER` is unset. Its label must be a GitHub-hosted
+  x64 Linux one, such as a larger runner of the account. The owner must
+  verify this setting.
 - `MEERKAT_CI_RUNNER` names the runner of seven jobs of `release.yml`
   (`require_ci_green`, `release_validate_buildbuddy`, `release_validate_gate`,
   `build_binaries_buildbuddy`, `build_binaries_buildbuddy_macos_x86`,

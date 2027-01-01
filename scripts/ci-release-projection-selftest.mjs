@@ -961,6 +961,12 @@ process.stdout.write(JSON.stringify(fixture[path]));
   assert.match(budget.stdout, /^\| Clippy \(core\+12\) \| 1 \| 4 \| 470 \| 504 \| 1215 \| 506 \| success \|$/m, "a rest-wave row waits for the stagger job");
   assert.match(budget.stdout, /^\| Clippy \(mob\) \| 1 \| 10 \| 900 \| 930 \| 946 \| 931 \| success \|$/m, "a first-wave row does not");
   assert.match(budget.stdout, /::warning title=CI runner queue wait::Clippy \(core\+12\) waited 709 s/);
+  assert.match(budget.stdout, /classification included, unknown 709 s/);
+  const mixed = runBudget([0], busy.map((entry) => ({
+    ...entry, labels: entry.name.startsWith("Clippy") ? ["self-hosted", "meerkat-gcp"] : ["ubuntu-24.04"],
+  })));
+  assert.deepEqual(mixed.outputs, budget.outputs, "runner labels have no effect on the budget or verdict");
+  assert.match(mixed.stdout, /::warning title=CI runner queue wait::.*GitHub-hosted 705 s, meerkat-gcp 4 s/);
   // A row re-run in a later attempt did not wait for the carried-over
   // stagger job.
   budget = runBudget([0, 2000], [...busy.slice(0, 4), job("Clippy (core+12)", 2000, 2003, 2473)]);

@@ -1,125 +1,107 @@
 ---
 title: "Meta Forge"
-description: "Design an agent team in a guided conversation, then build, try and install it as a Meta application on your own computer."
+description: "Describe a recurring job, review the team and its access, then deploy a colony you can run from Meta Console."
 icon: "hammer"
 ---
 
-*Mirrored from Meerkat Meta main at [1d9aa6f184d4](https://github.com/lukacf/meerkat/commit/1d9aa6f184d4e8e8adee0b878ec029930fd7e821) on 2027-01-01; Meta version 0.9.43 at that commit.*
+*Mirrored from Meerkat Meta main at [ea48ca39430a](https://github.com/lukacf/meerkat/commit/ea48ca39430a00e8d72b9029178aeca98bad6c09) on 2027-01-01; Meta version 0.9.43 at that commit.*
 
-Meta Forge is the setup and application authoring tool in Meerkat Meta. You
-describe a useful job, answer one focused question at a time, and inspect the
-proposed team of agents and its behavior. Forge then installs the result on
-your computer, or gives you a package you can review and install yourself.
+What would you like a team of agents to take care of every day? Start with
+the job, even if you have no idea how many agents it needs or what tools
+they should use.
 
-For a team that runs in the background, start with [a local colony](/meta/forge/quickstart#run-a-local-colony).
-You can review services, deploy the team, open Meta Console and schedule
-work from your browser. For an installable application, follow the
-[standalone ZIP walkthrough](/meta/forge/quickstart#choose-a-standalone-zip).
+**Forge** is where you design the team and decide when it can start. A
+**colony** is the running system. Its members can work together, keep
+their own histories and pick up new work while your browser is closed.
 
-<Note>
-Forge is a developer alpha. A running process or an attractive simulation does
-not establish that your job works. Try a real task in the installed
-application, correct it, and restart it before you rely on it.
-</Note>
-
-## How Forge fits with Core, Meta and Connect
-
-| Part | Role |
-| --- | --- |
-| Meerkat Core | Runs agents and mobs. Owns agent, session, communication and workflow semantics. |
-| Meerkat Meta | Composes applications around Core with lasting identities, policy and the Console, and provides the SDKs and gateways. |
-| Meta Forge | Owns the desired design (the blueprint), reviewable proposals, compilation and packaging. |
-| Meerkat Connect | Helps agents find tools and request access. The destination host and Core enforce access for a running colony. Applications built from the standalone ZIP can offer **Connect setup** in their installed Console. |
-
-Forge runs on your own computer as a local web application. It is a
-single-user tool, not a multi-tenant public server, and it listens only on
-`127.0.0.1`.
-
-Forge is not required to use Meta. If you compose your own application with
-the Meta SDKs, start with the [Meta quickstart](/meta/quickstart) instead.
-
-## What you can build
+![Forge welcome screen with a task editor, Answer two questions and Review game studio plan. The progress bar ends at Meta Console.](/meta/images/forge/welcome.png)
 
 <CardGroup cols={2}>
-  <Card title="Agent team" icon="users">
-    Your agents, their configured tools and the native Console. Forge compiles
-    the team directly and installs the published Meta release it pins. It adds
-    no custom application code.
+  <Card title="Explore a ready-made plan" icon="gamepad" href="/meta/forge/quickstart#explore-the-game-studio">
+    See how a producer and a reviewer work together. You can inspect the
+    plan before connecting a model or giving the team access.
   </Card>
-  <Card title="Custom application" icon="code">
-    For outcomes that need custom screens or application code. A builder agent
-    writes the code and its tests, and an independent reviewer checks them
-    before you can install the result.
+  <Card title="Start with your own idea" icon="pen" href="/meta/forge/quickstart#describe-your-own-job">
+    Turn a recurring task into a working brief. Decide who gets the
+    result and which actions should wait for you.
   </Card>
 </CardGroup>
+
+Need the desktop shortcut first? [Install Forge for your Meerkat version](/meta/forge/quickstart#run-a-local-colony).
 
 ## The guided workflow
 
-1. **Describe one job.** A rough sentence is enough. Forge asks about the
-   audience, scale, interaction, reliability and deployment before it narrows
-   down tools and connectors.
-2. **Shape the proposal.** Forge's own setup team, a durable four-agent team
-   (deployment architect, integration specialist, systems reviewer and
-   visualization programmer), asks the next question and publishes the
-   proposal. An animation shows the proposed agents and how they collaborate.
-3. **Accept the plan.** **Use this plan** saves the design and its choices. It
-   creates no infrastructure.
-4. **Build.** Install the agent team directly, or build a custom application
-   that the builder writes and an independent reviewer checks. Optional trials
-   run the design or the built application with sample data.
-5. **Install and use it.** Forge installs on the same computer when the plan's
-   destination matches it, and checks startup and runtime health. You then try
-   a real task through the application or its Console.
-6. **Return.** Saved setups, installations and their history stay on your
-   computer. Start, stop, change private settings and apply checked updates
-   from the same saved setup.
+Imagine you want a morning briefing. One agent collects project updates.
+A second checks the dates and writes a draft. You want to read it before
+anyone posts it to the team.
+
+| In Forge | A decision you make |
+| --- | --- |
+| **Describe** | What counts as a useful briefing? Give the Guide one example and a deadline. |
+| **Refine** | Does the writer need access to the original channel, or just the collector’s notes? |
+| **Connect services** | Which account and channel may the collector read? Leave posting out of a draft-only job. |
+| **Deploy** | Are you ready for the team to run on this computer, including any saved schedules? |
+| **Meta Console** | Does the first draft match the source? Ask the writer to correct a date and check the result. |
+
+Open **Learn** in the Forge header. It explains the decision in front
+of you. Close it to go back to your draft.
+
+<Frame>
+  <img src="/meta/images/forge/learn.png" width="530" alt="Learn explains the difference between reading updates and posting them, using a morning briefing as an example." />
+</Frame>
+
+## How Forge fits with Core, Meta and Connect
+
+- **Forge** helps you describe the job, inspect the proposal, review
+  access and manage deployments on your computer.
+- **Connect** helps agents find and set up missing tools. Installing a
+  tool and granting an agent access to data are separate decisions.
+- **Core** runs the agents and workflows. Core and the destination host
+  enforce what each member can do.
+- **Meta** gives the team lasting identities and a place to operate.
+  In [Meta Console](/meta/guides/console) you can talk to the team, follow its
+  work and review actions that need a person.
+
+## What you can build
+
+**A local colony** is the shortest route to a team that keeps working.
+Start with one workflow. Try it once, review the result, then decide whether
+it should run on a schedule. [See how local colonies work](/meta/forge/concepts#local-colonies).
+
+**An installable application** is useful when you need your own screens,
+application logic or a package you can take to another computer. The
+[standalone application wizard](/meta/forge/quickstart#choose-a-standalone-zip)
+can assemble an agent team directly or have a builder write custom code
+and tests for an independent reviewer to check. Follow the runtime and
+platform requirements of that specific ZIP.
+
+If you prefer to compose an application in code, start with the
+[Meta SDK quickstart](/meta/quickstart).
 
 ## What Forge checks and what you still verify
 
-Each stage is a separate outcome:
-
-| Stage | What it tells you |
-| --- | --- |
-| Proposal animation | An illustration of the current design. It does not run the agents. |
-| Agent design trial | Real native collaboration with sample data, without live services or application adapters. |
-| Checked application build | The code passed the build and independent review. Behavior on the destination still needs testing. |
-| Built application trial | Actual application callbacks run with isolated sample data. It does not install the application or verify live integrations. |
-| Installation | Startup and runtime availability. A useful job remains to be demonstrated. |
+| What you see | What you know | What to do next |
+| --- | --- | --- |
+| A proposal or an animation | You can inspect the proposed roles and handoffs. | Check the recipients, tools and timing before accepting. |
+| An accepted plan | Forge saved your design. | Review service access and decide whether to deploy. |
+| **Your colony is running** | The host started the team. | Try one task with known inputs. Check the output and which agents received the data. |
+| A successful trial or reviewed application build | The design or code passed its checks under the trial conditions. | Verify your own services and try the installed application after a restart. |
 
 ## Current scope
 
-- [Download the package for your computer](/meta/forge/quickstart): Meta installer
-  0.3.1 for Linux x86_64 with exactly glibc 2.39, or the earlier standalone
-  Forge 0.3.0 for Apple Silicon macOS 13.5 or newer. These ZIPs do not
-  qualify other platforms or cloud deployment.
+Run Forge on a private computer. Its browser interface listens on
+`127.0.0.1`. Reopen the desktop shortcut to reconnect. See the
+[platform table](/meta/forge/quickstart#run-a-local-colony) for the download
+that matches your system.
 
-- Generated applications support static durable identities, native flows and
-  the Console, scoped tools, local notes and an optional knowledge service.
-- Authenticated end-user applications, inbound messaging adapters, automatic
-  recurring triggers, data-driven rosters, ephemeral worker fleets and
-  synchronized ingestion are application extensions. The builder can write
-  them as ordinary code.
-- Forge installs on the computer it runs on. To run an agent team on another
-  computer, download its package and install it there from a terminal.
-- Forge also contains guided installation on an existing Linux computer over
-  SSH and on a Google Cloud VM, for ordinary application packages. It refuses
-  applications built on a selected Meta and Toolkit runtime, which is what the
-  release packages build, and a complete live cloud journey remains
-  unverified in this alpha.
+The application wizard can also deploy some ordinary packages over SSH
+or to a Google Cloud VM. Applications that require a selected Meta and
+Toolkit runtime must stay on the supported installation path in Forge.
+Check the [destination requirements](/meta/forge/reference) before planning a
+remote installation.
 
 ## Next steps
 
-<CardGroup cols={2}>
-  <Card title="Quickstart" icon="play" href="/meta/forge/quickstart">
-    Download and verify Forge, then install a first agent team.
-  </Card>
-  <Card title="Concepts" icon="diagram-project" href="/meta/forge/concepts">
-    Setups, blueprints, builds, trials, installations and updates.
-  </Card>
-  <Card title="Reference" icon="book" href="/meta/forge/reference">
-    Commands, settings, files, blueprint fields and limits.
-  </Card>
-  <Card title="Troubleshooting" icon="life-ring" href="/meta/forge/troubleshooting">
-    Messages Forge prints and what to do about them.
-  </Card>
-</CardGroup>
+- [Walk through a first deployment](/meta/forge/quickstart) and learn how to stop it.
+- [Look up colony controls](/meta/forge/reference#colony-controls), settings and files.
+- [Recover a setup or troubleshoot a deployment](/meta/forge/troubleshooting#local-colonies).

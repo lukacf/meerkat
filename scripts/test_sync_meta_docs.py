@@ -199,35 +199,13 @@ class SyncMetaDocsTests(unittest.TestCase):
                 {"navigation": {"products": []}},
             )
 
-    def test_version_stamp_names_the_source_commit_date_and_meta_version(self) -> None:
-        commit = "a" * 40
-        stamp = sync.version_stamp("1.2.3", "main", commit, "2026-09-22")
-        self.assertIn("Mirrored from Meerkat Meta main at", stamp)
-        self.assertIn(f"[{commit[:12]}](https://github.com/lukacf/meerkat/commit/{commit})", stamp)
-        self.assertIn("on 2026-09-22", stamp)
-        self.assertIn("Meta version 1.2.3 at that commit", stamp)
-        self.assertNotIn("MobKit", stamp)
-        standalone = sync.version_stamp("1.2.3", "main", commit, "2026-09-22", sync.STANDALONE_REPOSITORY)
-        self.assertIn(f"[{commit[:12]}](https://github.com/lukacf/meerkat-meta/commit/{commit})", standalone)
-        self.assertNotIn("This page documents Meta v", stamp)
-        self.assertTrue(stamp.startswith("*") and stamp.endswith("*"))
-        self.assertNotIn("\n", stamp)
-
-    def test_stamp_page_inserts_the_stamp_as_the_first_body_line(self) -> None:
-        source = '---\ntitle: "Quickstart"\ndescription: "Boot"\nicon: "rocket"\n---\n\n## Install\n\nText.\n'
-        rendered = sync.stamp_page(source, "*STAMP*", "quickstart")
-        self.assertEqual(
-            rendered,
-            '---\ntitle: "Quickstart"\ndescription: "Boot"\nicon: "rocket"\n---\n\n*STAMP*\n\n## Install\n\nText.\n',
-        )
-
-    def test_stamp_page_requires_frontmatter(self) -> None:
+    def test_every_page_requires_frontmatter(self) -> None:
         with self.assertRaisesRegex(SystemExit, "lacks frontmatter"):
-            sync.stamp_page("## No frontmatter\n", "*STAMP*", "guides/x")
+            sync.ensure_page_icon("## No frontmatter\n", "guides/x")
         with self.assertRaisesRegex(SystemExit, "unclosed frontmatter"):
-            sync.stamp_page('---\ntitle: "x"\n', "*STAMP*", "guides/x")
+            sync.ensure_page_icon('---\ntitle: "x"\n', "guides/x")
 
-    def test_snapshot_stamps_every_page_with_the_manifest_version(self) -> None:
+    def test_snapshot_keeps_publication_metadata_in_the_manifest_only(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "meerkat-meta"
             docs = source / "docs"
@@ -322,27 +300,20 @@ class SyncMetaDocsTests(unittest.TestCase):
             )
             self.assertIs(manifest["source_docs_dirty"], False)
             self.assertEqual(manifest["content_sha256"], sync.validate.tree_digest(destination))
-            expected_stamp = sync.version_stamp(
-                "1.2.3",
-                "main",
-                manifest["source_commit"],
-                manifest["source_commit_date"],
-                sync.STANDALONE_REPOSITORY,
-            )
             pages = sorted(destination.rglob("*.mdx"))
             self.assertEqual(len(pages), 5)
             for page in pages:
                 rendered = page.read_text(encoding="utf-8")
-                frontmatter_end = rendered.index("\n---\n", 4) + len("\n---\n")
-                body = rendered[frontmatter_end:]
-                self.assertTrue(
-                    body.startswith(f"\n{expected_stamp}\n\n"),
-                    f"{page.name} does not open with the version stamp:\n{body[:200]}",
-                )
+                self.assertNotIn("Mirrored from", rendered)
+                self.assertNotIn(manifest["source_commit"][:12], rendered)
+                self.assertNotIn(manifest["source_commit_date"], rendered)
+                self.assertNotIn(manifest["source_version"], rendered)
+            self.assertEqual(
+                (destination / "guides/deploy.mdx").read_bytes(),
+                (docs / "guides/deploy.mdx").read_bytes(),
+            )
             introduction = (destination / "introduction.mdx").read_text(encoding="utf-8")
             self.assertIn("[deploy](/meta/guides/deploy)", introduction)
-            self.assertIn("Mirrored from Meerkat Meta main at", introduction)
-            self.assertIn("Meta version 1.2.3 at that commit", introduction)
             self.assertNotIn("v1.2.3", introduction)
             self.assertIn('icon: "boxes-stacked"', introduction)
             for page_id in ("quickstart", "api/rpc"):
@@ -413,8 +384,9 @@ class SyncMetaDocsTests(unittest.TestCase):
             self.assertEqual(manifest["source_commit"], commit)
             self.assertIs(manifest["source_docs_dirty"], False)
             introduction = (destination / "introduction.mdx").read_text(encoding="utf-8")
-            self.assertIn(f"[{commit[:12]}](https://github.com/lukacf/meerkat/commit/{commit})", introduction)
-            self.assertIn("Meta version 0.9.8 at that commit", introduction)
+            self.assertNotIn(commit[:12], introduction)
+            self.assertNotIn("0.9.8", introduction)
+            self.assertEqual(introduction.split("\n---\n", 1)[1], "\nSee [deploy](/meta/guides/deploy).\n")
             self.assertIn("[deploy](/meta/guides/deploy)", introduction)
 
             (docs / "introduction.mdx").write_text("dirty", encoding="utf-8")

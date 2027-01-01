@@ -195,7 +195,7 @@ impl Review {
         let base = self
             .destination_sha256()
             .map(|digest| -> Result<_> {
-                let bytes = fs::read(root.join("startup.json"))?;
+                let bytes = reviewed_bytes(&root.join("startup.json"))?;
                 ReviewedFile::new(&bytes, digest)?;
                 Ok(bytes)
             })
@@ -203,7 +203,7 @@ impl Review {
         let mut additions = Vec::new();
         if let Some((_, pins)) = &self.observed {
             for pin in pins {
-                let bytes = fs::read(managed::verify(root, pin)?)?;
+                let bytes = reviewed_bytes(&managed::verify(root, pin)?)?;
                 ReviewedFile::new(&bytes, pin)?;
                 additions.push(bytes);
             }

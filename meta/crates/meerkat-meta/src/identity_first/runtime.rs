@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
@@ -2742,13 +2742,9 @@ impl IdentityFirstRuntimeContext {
         // (a row is its identity's one owner, also while the roster still
         // lists its name).
         let served_from_rows = self.runtime.row_registered_specs().await;
-        let roster = self
-            .runtime
-            .roster_without_row_identities(&roster)
-            .await
-            .into_iter()
-            .chain(served_from_rows)
-            .collect::<Vec<_>>();
+        let (kept, _) = self.runtime.roster_without_row_identities(&roster).await;
+        let mut roster = kept.into_owned();
+        roster.extend(served_from_rows);
         let identities = roster
             .iter()
             .map(|spec| spec.identity.clone())
@@ -3468,22 +3464,16 @@ impl IdentityFirstRuntimeContext {
         // adopted it into the store): the roster's declaration below names
         // the other identities only.
         let row_specs = self.runtime.tracked_row_identities().await;
-        let roster_held = self.runtime.roster_without_row_identities(roster).await;
-        // The names the roster lists that are served from their rows: the
-        // pass's result names them, so its caller learns that the roster's
-        // entries for them were not applied.
-        let roster_listings_superseded = roster
-            .iter()
-            .map(|spec| &spec.identity)
-            .filter(|identity| !roster_held.iter().any(|held| held.identity == **identity))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let roster = roster_held.as_slice();
-        let tracked = roster
-            .iter()
-            .chain(row_specs.iter())
-            .cloned()
-            .collect::<Vec<_>>();
+        let (mut tracked, roster_listings_superseded) =
+            self.runtime.roster_without_row_identities(roster).await;
+        // Both snapshots track the host roster followed by the rows. Keep
+        // those slices separate for declaration, borrowing the original
+        // roster when there is nothing to filter or append.
+        let host_count = tracked.len();
+        if !row_specs.is_empty() {
+            tracked.to_mut().extend(row_specs);
+        }
+        let (roster, row_specs) = tracked.split_at(host_count);
         // Publish the new pass before any provider/restore await. RPC dispatch
         // is concurrent, so retaining the previous complete/ready snapshot here
         // would let a readiness waiter falsely pass while reconcile is active.
@@ -3504,7 +3494,7 @@ impl IdentityFirstRuntimeContext {
             let result = match super::orchestrator::defer_roster_over_stopped_mob(
                 &self.runtime,
                 roster,
-                &row_specs,
+                row_specs,
                 self.topology_provider.as_deref(),
             )
             .await
@@ -3552,7 +3542,7 @@ impl IdentityFirstRuntimeContext {
                 super::orchestrator::restore_roster(
                     &self.runtime,
                     roster,
-                    &row_specs,
+                    row_specs,
                     self.topology_provider.as_deref(),
                     self.customizer.as_deref(),
                     true,
@@ -3564,7 +3554,7 @@ impl IdentityFirstRuntimeContext {
                 super::orchestrator::lazy_register_roster(
                     &self.runtime,
                     roster,
-                    &row_specs,
+                    row_specs,
                     self.topology_provider.as_deref(),
                     true,
                 )
@@ -3749,7 +3739,8 @@ struct IdentityEntries {
     /// reads ([`IdentityRuntime::row_registered_members`]). Every write that
     /// registers, re-registers or forgets an identity keeps it in step with
     /// the table, under the table's write lock
-    /// ([`IdentityEntriesWriteGuard::note_registration`], in
+    /// ([`IdentityEntriesWriteGuard::note_registration`] and
+    /// [`IdentityEntriesWriteGuard::register_roster`], in
     /// `runtime/created.rs`, the one module that reads which record holds
     /// an identity's spec).
     row_profiles: StdRwLock<BTreeMap<AgentIdentity, meerkat_mob::ProfileName>>,
@@ -3939,7 +3930,8 @@ pub(crate) enum NotServedHere {
 
 pub struct IdentityRuntime {
     entries: IdentityEntries,
-    event_channels: RwLock<BTreeMap<AgentIdentity, broadcast::Sender<IdentityEvent>>>,
+    // Registration reserves a slot. Only the first subscriber needs a buffer.
+    event_channels: RwLock<BTreeMap<AgentIdentity, OnceLock<broadcast::Sender<IdentityEvent>>>>,
     runtime_instance_id: String,
     has_runtime_store: bool,
     bridge: Option<Arc<dyn SessionBridge>>,
@@ -5239,11 +5231,26 @@ impl IdentityRuntime {
     pub(crate) fn identity_bootstrap_status_with_generation(
         &self,
     ) -> (u64, IdentityBootstrapStatus) {
+        self.read_bootstrap_status(|generation, status| (generation, status.clone()))
+    }
+
+    // Read the generation and snapshot together without cloning the roster
+    // for a predicate or a single member's state.
+    fn read_bootstrap_status<T>(&self, read: impl FnOnce(u64, &IdentityBootstrapStatus) -> T) -> T {
         let generation = self
             .bootstrap_generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*generation, self.bootstrap_status.borrow().clone())
+        read(*generation, &self.bootstrap_status.borrow())
+    }
+
+    // Registration stamps each entry with the current generation. It needs
+    // neither the contents of the snapshot nor a copy of every other entry.
+    fn current_bootstrap_generation(&self) -> u64 {
+        *self
+            .bootstrap_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn subscribe_identity_bootstrap_status(
@@ -5279,9 +5286,11 @@ impl IdentityRuntime {
         let mut receiver = self.subscribe_identity_bootstrap_status();
         let wait = async {
             loop {
-                let (generation, snapshot) = self.identity_bootstrap_status_with_generation();
-                if snapshot.complete && snapshot.materialization_terminal() {
-                    return (snapshot, generation);
+                if let Some(terminal) = self.read_bootstrap_status(|generation, status| {
+                    (status.complete && status.materialization_terminal())
+                        .then(|| (status.clone(), generation))
+                }) {
+                    return terminal;
                 }
                 if receiver.changed().await.is_err() {
                     let (generation, snapshot) = self.identity_bootstrap_status_with_generation();
@@ -5354,6 +5363,17 @@ impl IdentityRuntime {
         }
         self.bootstrap_status.send_modify(modify);
         true
+    }
+
+    fn modify_bootstrap_entry(
+        &self,
+        identity: &AgentIdentity,
+        generation: Option<u64>,
+        modify: impl FnOnce(&mut IdentityBootstrapEntry),
+    ) {
+        self.modify_bootstrap_status(generation, |snapshot| {
+            snapshot.update_entry(identity, modify);
+        });
     }
 
     /// Publish a pass's snapshot, with the head of Core's member lifecycle
@@ -5888,16 +5908,12 @@ impl IdentityRuntime {
         generation: Option<u64>,
     ) {
         let mut replaced = None;
-        self.modify_bootstrap_status(generation, |snapshot| {
-            let Some(entry) = snapshot.identities.get_mut(identity) else {
-                return;
-            };
+        self.modify_bootstrap_entry(identity, generation, |entry| {
             if entry.state != IdentityBootstrapState::Warming {
                 replaced = Some((entry.state, entry.error.clone()));
             }
             entry.state = IdentityBootstrapState::Warming;
             entry.error = None;
-            snapshot.refresh_aggregates();
         });
         if let Some(replaced) = replaced {
             self.bootstrap_warming_replaced
@@ -5913,10 +5929,7 @@ impl IdentityRuntime {
         lifecycle: IdentityLifecycleState,
         error: Option<String>,
     ) {
-        self.modify_bootstrap_status(None, |snapshot| {
-            let Some(entry) = snapshot.identities.get_mut(identity) else {
-                return;
-            };
+        self.modify_bootstrap_entry(identity, None, |entry| {
             entry.state = match lifecycle {
                 IdentityLifecycleState::Active => IdentityBootstrapState::Active,
                 IdentityLifecycleState::Broken => IdentityBootstrapState::Broken,
@@ -5927,7 +5940,6 @@ impl IdentityRuntime {
             } else {
                 None
             };
-            snapshot.refresh_aggregates();
         });
     }
 
@@ -5957,41 +5969,32 @@ impl IdentityRuntime {
             // Only an entry this materialization marked warming goes back:
             // one another step settled since stays as that step left it.
             if let Some((state, cause)) = replaced {
-                self.modify_bootstrap_status(generation, |snapshot| {
-                    if let Some(entry) = snapshot.identities.get_mut(identity)
-                        && entry.state == IdentityBootstrapState::Warming
-                    {
+                self.modify_bootstrap_entry(identity, generation, |entry| {
+                    if entry.state == IdentityBootstrapState::Warming {
                         entry.state = state;
                         entry.error = cause;
-                        snapshot.refresh_aggregates();
                     }
                 });
             }
             return;
         }
-        let deferral = error.and_then(candidate_deferral_of);
-        self.modify_bootstrap_status(generation, |snapshot| {
-            if !snapshot.identities.contains_key(identity) {
-                return;
-            }
-            if let Some(reason) = deferral {
-                snapshot.defer(identity, reason);
-                return;
-            }
-            let Some(entry) = snapshot.identities.get_mut(identity) else {
-                return;
-            };
-            match error {
-                None => {
-                    entry.state = IdentityBootstrapState::Active;
-                    entry.error = None;
+        if let Some(reason) = error.and_then(candidate_deferral_of) {
+            self.modify_bootstrap_status(generation, |snapshot| {
+                if snapshot.identities.contains_key(identity) {
+                    snapshot.defer(identity, reason);
                 }
-                Some(error) => {
-                    entry.state = IdentityBootstrapState::Broken;
-                    entry.error = Some(error.to_string());
-                }
+            });
+            return;
+        }
+        self.modify_bootstrap_entry(identity, generation, |entry| match error {
+            None => {
+                entry.state = IdentityBootstrapState::Active;
+                entry.error = None;
             }
-            snapshot.refresh_aggregates();
+            Some(error) => {
+                entry.state = IdentityBootstrapState::Broken;
+                entry.error = Some(error.to_string());
+            }
         });
     }
 
@@ -6025,12 +6028,9 @@ impl IdentityRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(identity);
-        self.modify_bootstrap_status(generation, |snapshot| {
-            if let Some(entry) = snapshot.identities.get_mut(identity) {
-                entry.state = IdentityBootstrapState::Dormant;
-                entry.error = None;
-                snapshot.refresh_aggregates();
-            }
+        self.modify_bootstrap_entry(identity, generation, |entry| {
+            entry.state = IdentityBootstrapState::Dormant;
+            entry.error = None;
         });
     }
 
@@ -6044,10 +6044,7 @@ impl IdentityRuntime {
         progress: IdentityRestoreProgress,
         error: Option<String>,
     ) {
-        self.modify_bootstrap_status(None, |snapshot| {
-            let Some(entry) = snapshot.identities.get_mut(identity) else {
-                return;
-            };
+        self.modify_bootstrap_entry(identity, None, |entry| {
             match &progress {
                 IdentityRestoreProgress::Minted | IdentityRestoreProgress::Resumed => {
                     entry.state = IdentityBootstrapState::Active;
@@ -6060,7 +6057,6 @@ impl IdentityRuntime {
                 IdentityRestoreProgress::Registered | IdentityRestoreProgress::Resuming => {}
             }
             entry.restore = Some(progress);
-            snapshot.refresh_aggregates();
         });
     }
 
@@ -8773,7 +8769,7 @@ impl IdentityRuntime {
     /// Emit an event for the given identity. Best-effort — no error if no subscribers.
     async fn emit_event(&self, identity: &AgentIdentity, event: IdentityEvent) {
         let channels = self.event_channels.read().await;
-        if let Some(tx) = channels.get(identity) {
+        if let Some(tx) = channels.get(identity).and_then(OnceLock::get) {
             let _ = tx.send(event);
         }
     }
@@ -8883,29 +8879,10 @@ impl IdentityRuntime {
         self.append_changed_instructions_on_registration(&spec)
             .await;
         let identity = spec.identity.clone();
-        let bootstrap_generation = self.identity_bootstrap_status_with_generation().0;
+        let bootstrap_generation = self.current_bootstrap_generation();
         {
             let mut entries = self.entries.write().await;
-            let (wake_refusal, previous_refused) = entries
-                .get(&identity)
-                .map(|existing| (existing.wake_refusal.clone(), existing.declaration_refused))
-                .unwrap_or_default();
-            entries.insert(
-                identity.clone(),
-                IdentityEntry {
-                    spec,
-                    bootstrap_generation,
-                    wake_refusal,
-                    last_delivery_error: None,
-                    last_reload: None,
-                    declaration_refused: declaration_refused.unwrap_or(previous_refused),
-                    // The host's declaration: a roster's listing of a created
-                    // entry registers the roster's row.
-                    created: false,
-                    roster_listing_superseded: false,
-                },
-            );
-            entries.note_registration(&identity);
+            entries.register_roster(spec, bootstrap_generation, declaration_refused);
         }
         // The event channel outlives a re-registration: its subscribers
         // belong to the identity's life, not to the roster row.
@@ -8913,7 +8890,7 @@ impl IdentityRuntime {
             .write()
             .await
             .entry(identity)
-            .or_insert_with(|| broadcast::channel(IDENTITY_EVENT_CHANNEL_CAPACITY).0);
+            .or_default();
     }
 
     async fn materialization_lock_for(&self, identity: &AgentIdentity) -> Arc<Mutex<()>> {
@@ -10394,16 +10371,20 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
     ) -> Result<Option<FirstBootRow>, IdentityRuntimeError> {
         self.load_first_boot_manifest().await?;
-        Ok(
-            match &*self
-                .first_boot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-            {
-                FirstBootRows::Pending { rows, .. } => rows.get(identity).cloned(),
-                _ => None,
-            },
-        )
+        Ok(self.pending_first_boot_row_snapshot(identity))
+    }
+
+    /// One pending row as of this read, without loading the manifest. A
+    /// roster pass may ask once per identity while other rows settle.
+    fn pending_first_boot_row_snapshot(&self, identity: &AgentIdentity) -> Option<FirstBootRow> {
+        match &*self
+            .first_boot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            FirstBootRows::Pending { rows, .. } => rows.get(identity).cloned(),
+            _ => None,
+        }
     }
 
     /// Whether `identity` has a first-boot row still to carry out, as the
@@ -10680,7 +10661,10 @@ impl IdentityRuntime {
                     // A row settled while the file was written is still in it.
                     *file_stale = manifest.rows().len() != rows.len();
                     unwritten.retain(|identity, _| {
-                        manifest.rows().iter().any(|row| row.identity() == identity)
+                        manifest
+                            .rows()
+                            .binary_search_by(|row| row.identity().cmp(identity))
+                            .is_ok()
                     });
                 }
             }
@@ -10858,15 +10842,10 @@ impl IdentityRuntime {
                 return;
             }
             self.bootstrap_status.send_if_modified(|snapshot| {
-                let Some(entry) = snapshot.identities.get_mut(identity) else {
-                    return false;
-                };
-                match entry.state {
-                    IdentityBootstrapState::Active => false,
-                    IdentityBootstrapState::Warming => {
-                        warming = true;
-                        false
-                    }
+                let mut raised = false;
+                snapshot.update_entry(identity, |entry| match entry.state {
+                    IdentityBootstrapState::Active => {}
+                    IdentityBootstrapState::Warming => warming = true,
                     IdentityBootstrapState::Dormant | IdentityBootstrapState::Broken => {
                         entry.state = IdentityBootstrapState::Active;
                         entry.error = None;
@@ -10875,10 +10854,10 @@ impl IdentityRuntime {
                         if matches!(entry.restore, Some(IdentityRestoreProgress::Refused { .. })) {
                             entry.restore = None;
                         }
-                        snapshot.refresh_aggregates();
-                        true
+                        raised = true;
                     }
-                }
+                });
+                raised
             });
         }
         if warming
@@ -11561,9 +11540,10 @@ impl IdentityRuntime {
     ) -> Result<broadcast::Receiver<IdentityEvent>, IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
         let channels = self.event_channels.read().await;
-        let tx = channels
+        let channel = channels
             .get(identity)
             .ok_or_else(|| IdentityRuntimeError::UnknownIdentity(identity.clone()))?;
+        let tx = channel.get_or_init(|| broadcast::Sender::new(IDENTITY_EVENT_CHANNEL_CAPACITY));
         Ok(tx.subscribe())
     }
 
@@ -15761,13 +15741,20 @@ impl IdentityRuntime {
         history: Option<&meerkat_mob::MemberBindingHistory>,
         tools_held: bool,
     ) -> Result<IdentityStatus, IdentityRuntimeError> {
-        let spec = self
-            .entries
-            .read()
-            .await
-            .get(identity)
-            .map(|entry| entry.spec.clone())
-            .ok_or_else(|| IdentityRuntimeError::UnknownIdentity(identity.clone()))?;
+        // Take just the registered fields the status reports. Release the
+        // table before reading Core, even on a sweep of the whole roster.
+        let (profile, addressability, display_name, labels) = {
+            let entries = self.entries.read().await;
+            let entry = entries
+                .get(identity)
+                .ok_or_else(|| IdentityRuntimeError::UnknownIdentity(identity.clone()))?;
+            (
+                entry.spec.profile.clone(),
+                entry.spec.addressability,
+                entry.spec.display_name.clone(),
+                entry.spec.labels.clone(),
+            )
+        };
         let facts = self.core_view_facts(identity, history).await?;
         let convergence = if facts.intent_managed {
             self.core_convergence(identity).await
@@ -15786,11 +15773,11 @@ impl IdentityRuntime {
             agent_runtime_id: facts.runtime_id,
             session_id: facts.session_id,
             member_id: facts.member_id,
-            profile: Some(spec.profile.clone()),
+            profile: Some(profile),
             runtime_mode: facts.runtime_mode,
-            addressability: spec.addressability,
-            display_name: spec.display_name.clone(),
-            labels: spec.labels.clone(),
+            addressability,
+            display_name,
+            labels,
             generation: facts.generation,
             intent_managed: facts.intent_managed,
             convergence,
@@ -17164,11 +17151,9 @@ impl IdentityRuntime {
         })?;
         let facts = self.core_view_facts(identity, history.as_ref()).await?;
         let wake_refusal = facts.wake_refusal(identity);
-        let bootstrap_state = self
-            .identity_bootstrap_status()
-            .identities
-            .get(identity)
-            .map(|entry| entry.state);
+        let bootstrap_state = self.read_bootstrap_status(|_, status| {
+            status.identities.get(identity).map(|entry| entry.state)
+        });
         let actor_loop = self
             .actor_loop_health()
             .map(|health| health.report())
@@ -18034,8 +18019,12 @@ impl IdentityRuntime {
         // for an incarnation Core had already retired, at the fresh life's
         // seat, which Core journals as the life after that incarnation.
 
-        // Subscriptions belong to the old life and end with it.
-        self.event_channels.write().await.remove(identity);
+        // Delete ends old subscriptions but keeps the identity registered.
+        // Reserve its next life's slot in the same write that closes the old one.
+        self.event_channels
+            .write()
+            .await
+            .insert(identity.clone(), OnceLock::new());
         self.settle_fresh_life(identity).await;
         let fresh = self.committed_fresh_binding(identity, "delete").await?;
         Ok(Some(fresh))
@@ -18267,8 +18256,9 @@ impl IdentityRuntime {
         if !roster_attached {
             return false;
         }
-        let (generation, status) = self.identity_bootstrap_status_with_generation();
-        generation == 0 || (generation == 1 && !status.complete)
+        self.read_bootstrap_status(|generation, status| {
+            generation == 0 || (generation == 1 && !status.complete)
+        })
     }
 
     /// Whether `name`, which this runtime has not registered and Core holds

@@ -3,6 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from launchkit.game_studio import propose_studio
+from launchkit.guide import GuideService
 from launchkit.guide_models import starter_state
 from launchkit.guide_store import GuideStore
 from launchkit.guide_timeline import GuideTimeline, legacy_binding, project_frame
@@ -149,9 +151,33 @@ async def test_new_setup_does_not_boot_model_runtime_for_empty_history(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_legacy_history_is_recovered_when_new_turn_already_has_binding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_reopening_local_studio_needs_no_model_timeline(tmp_path, accepted):
     store = GuideStore(tmp_path)
     state = store.create(starter_state({}))
+    propose_studio(state)
+    state = store.save(state, 1)
+    if accepted:
+        guide = GuideService(store, SimpleNamespace(), local_colony_browser=lambda: True)
+        state = await guide.apply(state["id"], state["version"])
+        assert state["status"] == "ready"
+
+    async def start():
+        pytest.fail("The built-in proposal has no native Guide turn")
+
+    timeline = GuideTimeline(GuideStore(tmp_path), SimpleNamespace(start=start))
+    assert await timeline.read(state["id"], after="console:7") == {
+        "available": False, "frames": [], "bindings": [], "next_cursor": "console:7", "exhausted": True,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("studio", [False, True])
+async def test_legacy_history_is_recovered_when_new_turn_already_has_binding(tmp_path, monkeypatch, studio):
+    store = GuideStore(tmp_path)
+    state = store.create(starter_state({}))
+    if studio:
+        propose_studio(state)
     old_message = {"id": "old-user", "role": "user", "text": "Original intent"}
     new_message = {"id": "new-user", "role": "user", "text": "Refined intent"}
     state["messages"] += [old_message, new_message]

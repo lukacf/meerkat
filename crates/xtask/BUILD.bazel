@@ -781,6 +781,7 @@ rust_test(
         ":package_runfiles",
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
+        "//connect/crates/forge-windows:package_runfiles",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",

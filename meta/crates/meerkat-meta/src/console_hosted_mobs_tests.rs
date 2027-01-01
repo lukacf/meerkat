@@ -1933,7 +1933,7 @@ fn experience_of_door(door: &str, members: &[(&str, Option<&str>)]) -> Value {
             auth: None,
         },
         None,
-        Some(&snapshot),
+        Some(snapshot),
         crate::runtime::SnapshotRows::OfRosters,
         None,
         None,

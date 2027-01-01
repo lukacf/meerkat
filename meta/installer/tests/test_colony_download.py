@@ -580,3 +580,88 @@ def test_smoke_checks_arch_before_launch(builder, tmp_path, monkeypatch, host, m
         with pytest.raises(LaunchReached):
             builder.smoke(archive, tmp_path / "check", prefix)
         assert inspected == signed == (tools if host == "darwin" else set())
+
+
+@pytest.mark.parametrize("missing", ["browser-models", "browser-plan", "browser-host", "browser-control", "agent", None])
+def test_staging_requires_the_native_browser_commands_before_packaging(builder, tmp_path, monkeypatch, missing):
+    bundle = tmp_path / "download"
+    binaries = {}
+    for name in builder.source_colony.TARGETS:
+        source = tmp_path / name
+        source.write_bytes(b"inert")
+        binaries[name] = source
+    monkeypatch.setenv("OPENAI_API_KEY", "unused")
+    seen = []
+
+    def probe(command, **options):
+        tool, action, flag = command
+        assert tool == bundle / "bin" / ("meerkat-connect" if action == "agent" else "meerkat-colony")
+        assert tool.read_bytes() == b"inert"
+        assert flag == "--help" and options["check"] and options["timeout"] == 30
+        assert options["stdin"] == subprocess.DEVNULL and "OPENAI_API_KEY" not in options["env"]
+        seen.append(action)
+        if action == missing:
+            raise subprocess.CalledProcessError(2, command, stderr=b"private diagnostic")
+
+    class ToolsReady(Exception):
+        pass
+
+    def next_stage(*args):
+        raise ToolsReady
+
+    monkeypatch.setattr(builder.subprocess, "run", probe)
+    monkeypatch.setattr(builder, "tracked", next_stage)
+    commands = ["browser-models", "browser-plan", "browser-host", "browser-control", "agent"]
+    if missing is None:
+        with pytest.raises(ToolsReady):
+            builder.stage(tmp_path, bundle, binaries, {"target": "linux-x86_64"})
+        assert seen == commands
+    else:
+        with pytest.raises(ValueError, match=missing) as error:
+            builder.stage(tmp_path, bundle, binaries, {"target": "linux-x86_64"})
+        assert "private diagnostic" not in str(error.value)
+        assert seen == commands[:commands.index(missing) + 1]
+
+
+@pytest.mark.parametrize("target", [*TARGETS.values(), "signing-failure"])
+def test_stage_hashes_the_final_native_copies(builder, tmp_path, monkeypatch, target):
+    # Stand in for the web and wheel builds. Exercise real copies and hashes.
+    dist = tmp_path / "web/dist"
+    (dist / "assets").mkdir(parents=True)
+    for asset in ("index.html", "app.js", "app.css", "assets/meerkat-transparent.png"):
+        (dist / asset).write_bytes(b"asset")
+    monkeypatch.setattr(builder, "FORGE", tmp_path)
+    monkeypatch.setattr(builder, "tracked", lambda *args: None)
+    monkeypatch.setattr(builder, "dependencies", lambda *args: None)
+    bundle = tmp_path / "bundle"
+    binaries = {name: tmp_path / name for name in builder.source_colony.TARGETS}
+    for path in binaries.values():
+        path.write_bytes(b"original")
+    signed = []
+
+    # Browser command probes have their own staging tests above.
+    monkeypatch.setattr(builder, "check_browser_commands", lambda root: None)
+
+    def sign(cmd, *, check, timeout):
+        tool = cmd[-1]
+        assert cmd[:-1] == ["/usr/bin/codesign", "--force", "--sign", "-"]
+        assert check and timeout > 0 and tool.parent == bundle / "bin"
+        if target == "signing-failure":
+            raise subprocess.CalledProcessError(1, cmd)
+        signed.append(tool.name)
+        tool.write_bytes(b"signed")
+
+    monkeypatch.setattr(builder.subprocess, "run", sign)
+    if target == "signing-failure":
+        with pytest.raises(subprocess.CalledProcessError):
+            builder.stage(tmp_path, bundle, binaries, {"target": "macos-x86_64", "version": "1"})
+        assert not (bundle / "manifest.json").exists()
+        return
+    builder.stage(tmp_path, bundle, binaries, {"target": target, "version": "1"})
+    files = json.loads((bundle / "manifest.json").read_text())["files"]
+    intel = target == "macos-x86_64"
+    assert sorted(signed) == (sorted(binaries) if intel else [])
+    expected = b"signed" if intel else b"original"
+    for name, path in binaries.items():
+        assert path.read_bytes() == b"original"
+        assert files[f"bin/{name}"] == {"sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected)}

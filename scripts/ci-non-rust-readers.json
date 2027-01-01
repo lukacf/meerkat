@@ -1433,6 +1433,16 @@
         ]
       }
     ],
+    "crates/meerkat-machine-schema/src/catalog/dsl/mob_machine.rs": [
+      {
+        "package": "meerkat-machine-dsl-core",
+        "target": "test:seat_guard_audit",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-machine-dsl-core/tests/seat_guard_audit.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mcp-server/src/runtime_ingress.rs": [
       {
         "package": "meerkat-runtime",

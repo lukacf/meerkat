@@ -1614,6 +1614,7 @@ rust_test(
     data = [
         ":package_runfiles",
         "//:reader_dir_ci",
+        "//connect/crates/forge-windows:package_runfiles",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",

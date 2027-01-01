@@ -1085,7 +1085,7 @@ async fn seat_comparison_mob(
 /// The comparison's two chunks: one the machine accepts whole, and a mixed
 /// one: a fresh seat, two resume seats of one session (the second one's peer
 /// id is the first one's, so the machine refuses it at the commit), an
-/// identity seated already, and one more resume seat.
+/// identity seated already, another resume seat and two late conflicts.
 fn seat_comparison_chunks(
     own: &SessionId,
     shared: &SessionId,
@@ -1111,6 +1111,8 @@ fn seat_comparison_chunks(
             resume(5, shared),
             resume(1, own),
             resume(6, other),
+            resume(7, shared),
+            resume(8, other),
         ],
     ]
 }
@@ -1252,15 +1254,15 @@ async fn seat_journal_rows(
         .collect()
 }
 
-/// The commit applies a seat chunk's inputs as one batch and its boot plans
-/// as another, and applies a batch the machine refuses again one identity
-/// at a time. Two mobs seat the same specs, one a chunk per call and the
+/// The commit applies the seats as one batch, retrying shorter prefixes
+/// on refusal, then applies each boot plan on the same authority.
+/// Two mobs seat the same specs, one a chunk per call and the
 /// other one spec per call: first a chunk the machine accepts whole, then a
 /// mixed one (a fresh seat, resume seats, an identity seated already, and
-/// an identity whose peer id another seat of the chunk holds, which the
-/// machine refuses at the commit). For these chunks (distinct identities,
+/// several identities whose peer ids other seats of the chunk hold, which
+/// the machine refuses at the commit). For these chunks (distinct identities,
 /// no spec that owes a kickoff, and every resume session's key pair stored
-/// before the seats, so both seats of the shared session carry its one key)
+/// before the seats, so the seats of each session carry its one key)
 /// the outcomes, the refusal, the journal rows (fence tokens included) and
 /// each identity's machine facts are the same. Other chunks can still differ
 /// from one spec per call, as they did before the batch: a chunk refuses a
@@ -1275,7 +1277,7 @@ async fn a_seat_chunk_answers_each_entry_as_seating_its_spec_alone_does() {
     let sessions = [&own, &shared, &other];
     let resumed = [(&own, "own"), (&shared, "shared"), (&other, "other")];
     let fresh = [worker(0), worker(2), worker(3)];
-    let identities = (0..7).map(worker).collect::<Vec<_>>();
+    let identities = (0..9).map(worker).collect::<Vec<_>>();
     let batch_keys = tempfile::tempdir().expect("a comms identity root");
     let alone_keys = tempfile::tempdir().expect("a comms identity root");
     let (batch, batch_events) =
@@ -1310,20 +1312,22 @@ async fn a_seat_chunk_answers_each_entry_as_seating_its_spec_alone_does() {
         one_by_one.push(answers);
     }
 
-    assert!(
-        matches!(
-            &batched[1][2],
-            DormantSeatOutcome::Refused {
-                error: MobError::MobMachineRejected {
-                    context: "dormant_seat",
+    for index in [2, 5, 6] {
+        assert!(
+            matches!(
+                &batched[1][index],
+                DormantSeatOutcome::Refused {
+                    error: MobError::MobMachineRejected {
+                        context: "dormant_seat",
+                        ..
+                    },
                     ..
-                },
-                ..
-            }
-        ),
-        "the machine refuses the seat whose peer id is held: {:?}",
-        batched[1]
-    );
+                }
+            ),
+            "the machine refuses the seat whose peer id is held: {:?}",
+            batched[1]
+        );
+    }
     let batched = batched
         .iter()
         .map(|outcomes| seat_outcome_summaries(outcomes, &batch_names))
@@ -1342,7 +1346,7 @@ async fn a_seat_chunk_answers_each_entry_as_seating_its_spec_alone_does() {
         ]
     );
     assert_eq!(
-        [&batched[1][..2], &batched[1][3..]].concat(),
+        [&batched[1][..2], &batched[1][3..5]].concat(),
         vec![
             "lazy-03 seated on fresh lazy-03",
             "lazy-04 seated on shared",
@@ -1363,7 +1367,9 @@ async fn a_seat_chunk_answers_each_entry_as_seating_its_spec_alone_does() {
             worker(index)
         );
     }
-    assert_eq!(phase_of(&batch, &worker(5)), None);
+    for index in [5, 7, 8] {
+        assert_eq!(phase_of(&batch, &worker(index)), None);
+    }
 
     assert_eq!(
         seat_journal_rows(&batch_events, batch_from, &batch_names).await,
@@ -1776,6 +1782,198 @@ async fn a_dormant_same_session_successor_reads_with_the_members_peer_id() {
         Some(dsl::MemberMaterializationPhase::Dormant),
         "no read woke the successor"
     );
+}
+
+/// A conflict during a singleton retry leaves earlier successes staged.
+/// A failed append still publishes none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_seat_retries_publish_only_the_successes_after_a_durable_append() {
+    let keys = tempfile::tempdir().expect("a comms identity root");
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let storage = MobStorage::with_events_and_runtime_metadata(
+        events.clone(),
+        Arc::new(InMemoryMobRuntimeMetadataStore::new()),
+    );
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let handle = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "seat-retry-chunk"),
+        storage,
+    )
+    .with_session_service(service)
+    .with_member_comms_identity_root(keys.path())
+    .create()
+    .await
+    .expect("create the mob");
+    let shared = meerkat_comms::Keypair::generate();
+    for index in [0, 1, 3] {
+        let session = fresh_seat_session_id(
+            handle.mob_id(),
+            handle.incarnation(),
+            &worker(index),
+            crate::ids::Generation::INITIAL,
+        );
+        shared
+            .save(&keys.path().join(session.to_string()))
+            .await
+            .unwrap();
+    }
+    let journal: Arc<dyn MobEventStore> = events.clone();
+    let before = journal_kinds(&journal).await;
+    let seats = || (0..5).map(|i| turn_driven(&worker(i))).collect();
+    events.fail_appends_for("MemberSpawned").await;
+    assert!(handle.seat_dormant_members(seats()).await.is_err());
+    assert_eq!(journal_kinds(&journal).await, before);
+    for i in 0..5 {
+        assert_eq!(phase_of(&handle, &worker(i)), None);
+    }
+
+    events.allow_appends_for("MemberSpawned").await;
+    let outcomes = handle.seat_dormant_members(seats()).await.unwrap();
+    assert_eq!(outcomes.len(), 5);
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if matches!(index, 1 | 3) {
+            assert!(
+                matches!(
+                    outcome,
+                    DormantSeatOutcome::Refused {
+                        error: MobError::MobMachineRejected {
+                            context: "dormant_seat",
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "{outcomes:?}"
+            );
+            assert_eq!(phase_of(&handle, &worker(index)), None);
+        } else {
+            assert!(
+                matches!(outcome, DormantSeatOutcome::Seated { .. }),
+                "{outcomes:?}"
+            );
+            assert_eq!(
+                phase_of(&handle, &worker(index)),
+                Some(dsl::MemberMaterializationPhase::Dormant)
+            );
+        }
+    }
+    assert_eq!(
+        journal_kinds(&journal).await.split_off(before.len()),
+        [0, 2, 4].map(|i| format!("MemberSpawned({})", worker(i))),
+    );
+}
+
+/// A key recovered from the journal is still held across a refused chunk,
+/// a failed append of its successful retries and a second cold start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_seat_retries_keep_the_replayed_key_holder_across_a_failed_append() {
+    use DormantSeatOutcome::{Refused, Seated};
+    let keys = tempfile::tempdir().unwrap();
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let storage = MobStorage::with_events_and_runtime_metadata(
+        events.clone(),
+        Arc::new(InMemoryMobRuntimeMetadataStore::new()),
+    );
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let handle = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "replayed-seat-owner"),
+        storage.clone(),
+    )
+    .with_session_service(service.clone())
+    .with_member_comms_identity_root(keys.path())
+    .create()
+    .await
+    .unwrap();
+    let restart = async |handle: MobHandle, service: Arc<MockSessionService>| {
+        assert!(service.recorded_create_requests().await.is_empty());
+        crash_stop_and_release_routes(handle).await;
+        let service = Arc::new(service.cold_restart_preserving_durable_state().await);
+        let _ = service.enable_runtime_adapter();
+        let builder = MobBuilder::for_resume(storage.clone())
+            .with_session_service(service.clone())
+            .with_member_comms_identity_root(keys.path())
+            .notify_orchestrator_on_resume(false);
+        (Box::pin(builder.resume()).await.unwrap(), service)
+    };
+
+    // Both the replay and the new chunk encounter this key second.
+    let shared = meerkat_comms::Keypair::generate();
+    for index in [1, 3] {
+        let session = fresh_seat_session_id(
+            handle.mob_id(),
+            handle.incarnation(),
+            &worker(index),
+            crate::ids::Generation::INITIAL,
+        );
+        shared
+            .save(&keys.path().join(session.to_string()))
+            .await
+            .unwrap();
+    }
+    let seat = |i| turn_driven(&worker(i));
+    let initial = handle
+        .seat_dormant_members(vec![seat(0), seat(1)])
+        .await
+        .unwrap();
+    assert!(matches!(initial.as_slice(), [Seated { .. }, Seated { .. }]));
+    let holder = recorded_comms_identity(&handle, &worker(1));
+    let (handle, service) = restart(handle, service).await;
+    assert_eq!(recorded_comms_identity(&handle, &worker(1)), holder);
+
+    let batch = || vec![seat(2), seat(3), seat(4)];
+    let recovered = handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_peer_endpoints
+        .clone();
+    let before = journal_kinds(&storage.events).await;
+    events.fail_appends_for("MemberSpawned").await;
+    assert!(matches!(
+        handle.seat_dormant_members(batch()).await,
+        Err(MobError::StorageError(_))
+    ));
+    assert_eq!(journal_kinds(&storage.events).await, before);
+    assert_eq!(
+        handle.machine_state_watch_rx.borrow().member_peer_endpoints,
+        recovered
+    );
+    for i in 2..=4 {
+        assert_eq!(phase_of(&handle, &worker(i)), None);
+    }
+
+    events.allow_appends_for("MemberSpawned").await;
+    let retried = handle.seat_dormant_members(batch()).await.unwrap();
+    assert!(
+        matches!(
+            retried.as_slice(),
+            [
+                Seated { .. },
+                Refused {
+                    agent_identity,
+                    error: MobError::MobMachineRejected { context: "dormant_seat", .. },
+                },
+                Seated { .. }
+            ] if agent_identity == &worker(3)
+        ),
+        "{retried:?}"
+    );
+    assert_eq!(
+        journal_kinds(&storage.events).await.split_off(before.len()),
+        [2, 4].map(|i| format!("MemberSpawned({})", worker(i))),
+    );
+    let (handle, service) = restart(handle, service).await;
+    assert_eq!(recorded_comms_identity(&handle, &worker(1)), holder);
+    assert_eq!(phase_of(&handle, &worker(3)), None);
+    for i in [0, 1, 2, 4] {
+        assert_eq!(
+            phase_of(&handle, &worker(i)),
+            Some(dsl::MemberMaterializationPhase::Dormant)
+        );
+    }
+    assert!(service.recorded_create_requests().await.is_empty());
+    crash_stop_and_release_routes(handle).await;
 }
 
 /// A seat whose journal append failed wrote and created nothing; its retry

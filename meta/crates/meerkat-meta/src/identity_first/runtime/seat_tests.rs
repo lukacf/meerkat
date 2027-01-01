@@ -1447,6 +1447,59 @@ async fn x3_r15_a_compile_seats_every_unheld_identity_in_one_core_call_and_wakes
     assert_eq!(core.wakes.load(Ordering::SeqCst), 0, "a seat wakes nothing");
 }
 
+/// A mixed pass keeps its old member and builds only the two new seats.
+/// With neither an explicit nor an installed customizer, building the
+/// drafts must not wait for a copy of the managed topology.
+#[tokio::test]
+async fn roster_builds_without_a_customizer_need_no_topology_snapshot() {
+    use crate::identity_first::orchestrator::RestoreOutcome;
+
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    let specs = ["personal:zed", "personal:bob", "personal:alice"].map(|name| {
+        let mut row = spec(&identity(name));
+        row.additional_instructions.push(name.to_string());
+        row
+    });
+    roster_pass(&runtime, &specs[1..2], None).await;
+    let previous = core.session_of(&specs[1].identity);
+    let topology = runtime.desired_peer_edges.write().await;
+    let outcomes =
+        tokio::time::timeout(Duration::from_secs(2), roster_pass(&runtime, &specs, None))
+            .await
+            .expect("plain drafts do not read the topology");
+    drop(topology);
+
+    assert_eq!(outcomes.len(), specs.len());
+    for (index, row) in specs.iter().enumerate() {
+        let draft = match &outcomes[&row.identity] {
+            RestoreOutcome::Created { draft, .. } if index != 1 => draft,
+            RestoreOutcome::Resumed { draft, binding } if index == 1 => {
+                assert_eq!(binding.session_id, previous);
+                draft
+            }
+            other => panic!("unexpected result for {}: {other:?}", row.identity),
+        };
+        assert_eq!(draft, &IdentityRuntime::base_build_draft(row));
+    }
+    assert_eq!(
+        lock(&core.seat_calls).last().unwrap(),
+        &vec![
+            (specs[0].identity.clone(), None),
+            (specs[2].identity.clone(), None)
+        ]
+    );
+
+    // An installed customizer must still run when the caller supplies none.
+    runtime
+        .set_agent_customizer(Some(Arc::new(RefusesBuilds::default())))
+        .await;
+    let extra = identity("personal:extra");
+    let refused = roster_pass(&runtime, &[spec(&extra)], None).await;
+    assert!(pass_refusal(&refused[&extra]).is_some());
+    assert!(core.session_of(&extra).is_none());
+}
+
 /// A roster pass over identities Core already holds seats nothing again:
 /// Core keeps every member, nothing is seated, rotated or woken, and the
 /// pass reads Core's member history two times at most, as a pass that
@@ -4981,6 +5034,242 @@ async fn a_reprofiled_identity_with_a_declared_migration_moves_onto_its_own_sess
         .send(&alice, &text("hello"))
         .await
         .expect("the moved identity's delivery goes through");
+}
+
+#[tokio::test]
+async fn delete_ends_old_subscriptions_and_keeps_the_fresh_life_subscribable() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    let mut old = runtime.subscribe(&alice).await.unwrap();
+
+    runtime.delete_identity(&alice).await.unwrap().unwrap();
+    assert!(matches!(old.try_recv(), Err(TryRecvError::Closed)));
+    let mut fresh = runtime.subscribe(&alice).await.expect("still registered");
+    assert!(matches!(fresh.try_recv(), Err(TryRecvError::Empty)));
+    runtime.reset(&alice).await.unwrap();
+    assert!(matches!(
+        fresh.try_recv(),
+        Ok(IdentityEvent::StateChanged {
+            identity,
+            new_state: IdentityLifecycleState::Active,
+        }) if identity == alice
+    ));
+}
+
+#[tokio::test]
+async fn roster_replacement_publishes_the_note_and_row_index_in_one_write() {
+    use crate::identity_first::types::{
+        DeliveryErrorClass, DeliveryErrorRecord, ReloadAttemptOutcome, ReloadAttemptRecord,
+        WakeRefusal, WakeRefusalRemedy,
+    };
+
+    let runtime = runtime_over(None, &Arc::new(SeatCore::default()));
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    runtime.register_created_locked(spec(&bob)).await;
+    // The first roster insertion leaves the existing row alone. Adoption
+    // then puts both profiles in the index before the roster takes Alice back.
+    runtime.register_locked(spec(&alice)).await;
+    assert!(runtime.row_profiles_in_step().await);
+    runtime.register_created_locked(spec(&alice)).await;
+    assert!(runtime.row_profiles_in_step().await);
+    let mut events = runtime.subscribe(&alice).await.unwrap();
+    let refusal = WakeRefusal {
+        code: -1,
+        session_id: SessionId::new(),
+        remedy: WakeRefusalRemedy::OperatorReview,
+    };
+    {
+        let mut entries = runtime.entries.write().await;
+        let previous = entries.get_mut(&alice).unwrap();
+        previous.wake_refusal = Some(refusal.clone());
+        assert!(previous.roster_listing_superseded);
+        previous.last_delivery_error = Some(DeliveryErrorRecord {
+            class: DeliveryErrorClass::AdmissionTimeout,
+            detail: String::new(),
+            data: None,
+            at_unix_ms: 1,
+        });
+        previous.last_reload = Some(ReloadAttemptRecord {
+            outcome: ReloadAttemptOutcome::Failed,
+            detail: None,
+            data: None,
+            at_unix_ms: 2,
+        });
+    }
+    let mut updates = runtime.entries.subscribe();
+    for (note, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+        let mut next = spec(&alice);
+        next.profile = meerkat_mob::ProfileName::from("reviewer");
+        // Hold the next lock to inspect the transaction immediately on publication.
+        let channels = runtime.event_channels.read().await;
+        let write = runtime.register_locked_noting(next.clone(), note);
+        tokio::pin!(write);
+        tokio::select! {
+            changed = updates.changed() => changed.unwrap(),
+            () = &mut write => panic!("registration skipped the event channel lock"),
+        }
+        assert!(runtime.row_profiles_in_step().await);
+        assert!(runtime.entries.row_profiles().contains_key(&bob));
+        {
+            let entries = runtime.entries.read().await;
+            let entry = &entries[&alice];
+            assert_eq!(entry.spec, next);
+            assert_eq!(
+                entry.bootstrap_generation,
+                runtime.current_bootstrap_generation()
+            );
+            assert_eq!(entry.declaration_refused, expected);
+            assert_eq!(entry.wake_refusal.as_ref(), Some(&refusal));
+            assert!(!entry.created && !entry.roster_listing_superseded);
+            assert!(entry.last_delivery_error.is_none() && entry.last_reload.is_none());
+        }
+        drop(channels);
+        write.await;
+        assert!(!updates.has_changed().unwrap());
+    }
+    runtime
+        .emit_event(
+            &alice,
+            IdentityEvent::StateChanged {
+                identity: alice.clone(),
+                new_state: IdentityLifecycleState::Active,
+            },
+        )
+        .await;
+    assert!(events.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn identity_events_allocate_on_subscribe_and_end_on_removal() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let runtime = runtime_over(None, &Arc::new(SeatCore::default()));
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    let event = || IdentityEvent::StateChanged {
+        identity: alice.clone(),
+        new_state: IdentityLifecycleState::Active,
+    };
+    runtime.register_locked(spec(&alice)).await;
+    runtime.register_created_locked(spec(&bob)).await;
+    runtime.emit_event(&alice, event()).await;
+    assert!(
+        runtime
+            .event_channels
+            .read()
+            .await
+            .values()
+            .all(|channel| channel.get().is_none())
+    );
+
+    let mut first = runtime.subscribe(&alice).await.unwrap();
+    assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+    runtime.register_created_locked(spec(&alice)).await;
+    runtime.register_locked(spec(&alice)).await;
+    let mut second = runtime.subscribe(&alice).await.unwrap();
+    runtime.emit_event(&alice, event()).await;
+    for receiver in [&mut first, &mut second] {
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(IdentityEvent::StateChanged { identity, .. }) if identity == alice
+        ));
+    }
+    assert!(runtime.event_channels.read().await[&bob].get().is_none());
+
+    runtime.remove_unrecorded_for_test(&alice).await.unwrap();
+    runtime.register_locked(spec(&alice)).await;
+    let mut next = runtime.subscribe(&alice).await.unwrap();
+    runtime.emit_event(&alice, event()).await;
+    assert!(next.try_recv().is_ok());
+    assert!(matches!(first.try_recv(), Err(TryRecvError::Closed)));
+    assert!(matches!(second.try_recv(), Err(TryRecvError::Closed)));
+}
+
+#[tokio::test]
+async fn restore_progress_keeps_each_watch_snapshot_counted_and_waits_for_the_pass() {
+    use IdentityRestoreProgress::{Minted, Refused, Registered, Resumed, Resuming};
+
+    let runtime = runtime_over(None, &Arc::new(SeatCore::default()));
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    let mode = IdentityBootstrapMode::EagerMaterialize;
+    let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
+    runtime
+        .begin_identity_bootstrap(generation, mode, &[spec(&alice), spec(&bob)])
+        .await;
+    runtime.register_locked(spec(&alice)).await;
+    runtime.register_created_locked(spec(&bob)).await;
+    for member in [&alice, &bob] {
+        assert_eq!(
+            runtime
+                .entries
+                .read()
+                .await
+                .get(member)
+                .expect("registered")
+                .bootstrap_generation,
+            generation
+        );
+    }
+
+    let mut watch = runtime.watch_identity_bootstrap_status();
+    let wait = runtime.wait_identity_bootstrap_terminal_with_generation(Duration::from_secs(10));
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    for (member, progress) in [
+        (&alice, Registered),
+        (&alice, Resuming),
+        (&alice, Minted),
+        (&alice, Resumed),
+        (
+            &bob,
+            Refused {
+                code: -1,
+                kind: None,
+            },
+        ),
+    ] {
+        runtime.publish_restore_progress(member, progress.clone(), None);
+        assert!(watch.has_changed().expect("watch open"));
+        let snapshot = watch.borrow_and_update().clone();
+        assert_eq!(
+            snapshot.identities[member].restore.as_ref(),
+            Some(&progress)
+        );
+        let mut recounted = snapshot.clone();
+        recounted.refresh_aggregates();
+        assert_eq!(snapshot, recounted);
+        assert!(!snapshot.ready);
+        assert!(futures::poll!(&mut wait).is_pending());
+    }
+    // Both members are terminal, but this pass is still open.
+    assert!(watch.borrow().materialization_terminal());
+    runtime.modify_bootstrap_status(Some(generation), |snapshot| {
+        snapshot.complete = true;
+        snapshot.refresh_aggregates();
+    });
+    let (settled, timed_out, observed_generation) = wait.await;
+    assert!(!timed_out);
+    assert_eq!(observed_generation, generation);
+    assert_eq!(
+        (settled.counts.active, settled.counts.broken, settled.ready),
+        (1, 1, false)
+    );
+
+    runtime.publish_restore_progress(&bob, Resumed, None);
+    assert!(watch.borrow().ready);
+    runtime.mark_bootstrap_materialization_cancelled(&alice, Some(generation));
+    assert_eq!(watch.borrow().counts.dormant, 1);
+    assert!(!watch.borrow().ready);
 }
 
 /// The bootstrap pass's snapshot of one seated identity, `Active` and

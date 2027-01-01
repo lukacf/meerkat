@@ -423,7 +423,23 @@ type FirstBuildWaiters = Arc<StdMutex<HashMap<SessionId, tokio::sync::oneshot::S
 
 /// Per session, how many holds stand on the capacity of a session that is
 /// staged again after its first turn (see [`StagedTakeoverHold`]).
-type StagedTakeoverHolds = Arc<StdMutex<HashMap<SessionId, usize>>>;
+type StagedTakeoverHolds = Arc<StdMutex<HashMap<SessionId, StagedTakeoverState>>>;
+
+#[derive(Default)]
+struct StagedTakeoverState {
+    count: usize,
+    // Only a competing request needs a channel. Removing the final hold
+    // closes it, so failed builds wake after cleanup as well.
+    progress: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl StagedTakeoverState {
+    fn subscribe(&mut self) -> tokio::sync::watch::Receiver<()> {
+        self.progress
+            .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
+}
 
 /// A hold on the capacity of a session that is staged again after a first
 /// turn that did not build it. While one stands, a request that waited for
@@ -443,11 +459,12 @@ pub(crate) struct StagedTakeoverHold {
 
 impl StagedTakeoverHold {
     fn new(holds: &StagedTakeoverHolds, session_id: &SessionId) -> Self {
-        *holds
+        holds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(session_id.clone())
-            .or_insert(0) += 1;
+            .or_default()
+            .count += 1;
         Self {
             holds: Arc::clone(holds),
             session_id: session_id.clone(),
@@ -461,9 +478,9 @@ impl Drop for StagedTakeoverHold {
             .holds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = holds.get_mut(&self.session_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(state) = holds.get_mut(&self.session_id) {
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
                 holds.remove(&self.session_id);
             }
         }
@@ -791,6 +808,21 @@ impl PrePromotionPause {
                 return;
             }
             reached.await;
+        }
+    }
+
+    /// Arm the next pause before waking this one. A waiter that immediately
+    /// retries after a buffered progress signal cannot slip between them.
+    pub(crate) fn release_and_pause_again(self) -> Self {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        self.hook.release.notify_waiters();
+        Self {
+            slot: self.slot,
+            hook,
         }
     }
 
@@ -5501,13 +5533,8 @@ impl SessionRuntime {
     /// (`SESSION_BUSY`, retryable).
     const FIRST_TURN_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    /// How often such a request asks again. It asks at an interval and waits
-    /// on no signal: a build that fails stages the session again and gives
-    /// its capacity back from the promotion's own task, and the request that
-    /// sent the turn then retires the turn's runtime in its cleanup; nothing
-    /// signals the end of those steps. The one signal there is
-    /// ([`Self::materialized_session_callback`]) reports a successful build,
-    /// to one waiter.
+    /// Fallback if there is no hold or a transition does not signal.
+    /// Every wake rechecks admission under the registration lock.
     const FIRST_TURN_BUILD_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
     /// The bound and the interval of [`Self::lock_registration_after_first_turn_build`].
@@ -5555,7 +5582,14 @@ impl SessionRuntime {
         let mut waited = false;
         loop {
             let guard = registration_lock.mutex().lock().await;
-            if !self.first_turn_still_building(session_id, waited).await {
+            let mut progress = None;
+            if !self
+                .first_turn_still_building(session_id, waited, &mut progress)
+                .await
+            {
+                // A shutdown may start while the waiter reacquires this
+                // lock or checks live admission after a wake.
+                self.refuse_admission_after_shutdown(session_id)?;
                 return Ok(guard);
             }
             drop(guard);
@@ -5570,7 +5604,12 @@ impl SessionRuntime {
             }
             #[cfg(test)]
             Self::wait_pending_promotion_pre_turn_hook(&self.first_turn_build_wait_hook).await;
-            tokio::time::sleep(recheck.min(deadline - now)).await;
+            let fallback = recheck.min(deadline - now);
+            if let Some(mut progress) = progress {
+                let _ = tokio::time::timeout(fallback, progress.changed()).await;
+            } else {
+                tokio::time::sleep(fallback).await;
+            }
             // A shutdown may have begun during the wait.
             self.refuse_admission_after_shutdown(session_id)?;
         }
@@ -5582,19 +5621,30 @@ impl SessionRuntime {
     /// already, the session is staged again and a hold still stands on it
     /// ([`StagedTakeoverHold`]). Asked under the session's registration
     /// lock.
-    async fn first_turn_still_building(&self, session_id: &SessionId, waited: bool) -> bool {
+    async fn first_turn_still_building(
+        &self,
+        session_id: &SessionId,
+        waited: bool,
+        progress: &mut Option<tokio::sync::watch::Receiver<()>>,
+    ) -> bool {
         if !self.staged_sessions.contains(session_id).await {
             return false;
         }
-        if self.has_staged_capacity_admission(session_id) {
-            // The session holds its capacity: no turn has taken it, or the
-            // turn that had has given it back.
-            return waited
-                && self
-                    .staged_takeover_holds
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains_key(session_id);
+        // Subscribe before testing live admission. A successful build can
+        // be signalled while that check is in flight. A restored capacity
+        // remains unavailable to a waiter until the final hold is released.
+        let restored = self.has_staged_capacity_admission(session_id);
+        if restored && !waited {
+            return false;
+        }
+        *progress = self
+            .staged_takeover_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(session_id)
+            .map(StagedTakeoverState::subscribe);
+        if restored {
+            return progress.is_some();
         }
         // A first turn has the capacity. The session is built once the
         // session service takes a turn for it. The admission asked for here
@@ -13986,11 +14036,23 @@ impl SessionRuntime {
     ) -> meerkat::session_runtime::staged_promotion::CommsContextRefreshFn {
         let comms_context_refresh = self.comms_context_refresh_callback(keep_alive);
         let first_build_waiters = Arc::clone(&self.first_build_waiters);
+        let holds = Arc::clone(&self.staged_takeover_holds);
         Arc::new(move |session_id| {
+            let holds = Arc::clone(&holds);
             let comms_context_refresh = Arc::clone(&comms_context_refresh);
             let first_build_waiters = Arc::clone(&first_build_waiters);
             Box::pin(async move {
                 comms_context_refresh(session_id.clone()).await;
+                // A build has its own one-shot create waiter. Competing
+                // requests only get a hint to recheck admission.
+                if let Some(progress) = holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&session_id)
+                    .and_then(|state| state.progress.as_ref())
+                {
+                    let _ = progress.send(());
+                }
                 let waiter = first_build_waiters
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -19566,6 +19628,83 @@ mod tests {
             routed_to(&sinks(std::slice::from_ref(&queued)), &[&default]),
             "an archived session's holder is released"
         );
+    }
+
+    #[tokio::test]
+    async fn competing_registration_waits_observe_materialization_and_final_release() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        let id = SessionId::new();
+        let first = runtime.hold_staged_session_for_create(&id);
+        let second = runtime.hold_staged_session_for_create(&id);
+        let mut progress = runtime
+            .staged_takeover_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&id)
+            .expect("holds registered")
+            .subscribe();
+        let other = progress.clone();
+        let materialized = runtime.materialized_session_callback(true);
+        materialized(SessionId::new()).await;
+        assert!(!progress.has_changed().unwrap());
+        materialized(id.clone()).await;
+        assert!(progress.has_changed().unwrap());
+        assert!(other.has_changed().unwrap());
+        progress.borrow_and_update();
+        drop(first);
+        assert!(!progress.has_changed().unwrap());
+        drop(second);
+        assert!(progress.has_changed().is_err());
+    }
+
+    // A wake can win the timer race while another registration still owns
+    // the mutex. Shutdown can close admission before that mutex is returned.
+    #[tokio::test]
+    async fn a_woken_registration_rechecks_shutdown_after_reacquiring_the_lock() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        let id = runtime
+            .create_session(mock_build_config(), None, None, Vec::new())
+            .await
+            .expect("stage session");
+        let capacity = runtime
+            .take_staged_capacity_admission(&id)
+            .expect("capacity");
+        let hold = runtime.hold_staged_session_for_create(&id);
+        let pause = runtime.pause_waits_for_first_turn_build();
+        let lease = runtime.runtime_registration_lock(&id);
+        let mut waiting = Box::pin(runtime.lock_registration_after_first_turn_build(&lease, &id));
+        tokio::select! {
+            result = &mut waiting => panic!("unexpected early admission result {result:?}"),
+            () = pause.reached() => {}
+            () = tokio::time::sleep(Duration::from_secs(10)) => panic!("never waited for build"),
+        }
+        let owner = lease.mutex().lock().await;
+        runtime
+            .insert_staged_capacity_admission(id.clone(), capacity)
+            .unwrap();
+        drop(hold);
+        pause.release();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        runtime.runtime_registration_fence.begin_close();
+        drop(owner);
+        assert!(
+            lease.mutex().try_lock().is_err(),
+            "waiter was queued on the lock"
+        );
+        let error = waiting
+            .await
+            .expect_err("admission closed during reacquisition");
+        assert_eq!(
+            error.code,
+            meerkat_contracts::ErrorCode::SessionRuntimeUnavailable.jsonrpc_code()
+        );
+        assert_eq!(
+            error.data.as_ref().and_then(|data| data.get("kind")),
+            Some(&serde_json::json!("runtime_shutting_down"))
+        );
+        assert!(runtime.has_staged_capacity_admission(&id));
     }
 
     /// A create's wait for its session's first build resolves on the

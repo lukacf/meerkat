@@ -4,36 +4,63 @@
 //! Never reuse a server/tool pair for a different manifest while any decision
 //! or grant for it survives. Grants apply to all arguments of a published tool.
 
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "remote-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod acquisition;
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "remote-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod download;
 #[cfg(feature = "public-mcp")]
 pub mod http;
-#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "agent-host",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod http_routes;
 #[cfg(any(feature = "meta-host", feature = "connector-research"))]
 pub mod lead;
-#[cfg(all(feature = "local-live", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "local-live",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod live;
-#[cfg(all(feature = "local-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "local-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod mcpb;
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "remote-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod npm;
 #[cfg(feature = "connector-research")]
 pub mod proposal;
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "remote-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod recipe;
 #[cfg(feature = "connector-research")]
 pub mod research;
 #[cfg(any(
     feature = "colony-host",
-    all(feature = "agent-host", any(target_os = "linux", target_os = "macos"))
+    all(
+        feature = "agent-host",
+        any(target_os = "linux", target_os = "macos", windows)
+    )
 ))]
 pub mod slack;
 #[cfg(feature = "remote-mcpb")]
 mod slack_endpoint;
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "remote-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod workbook;
 #[cfg(feature = "remote-mcpb")]
 pub mod write;

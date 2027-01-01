@@ -2,7 +2,11 @@
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_arch = "x86_64")
+))]
 mod agent;
 #[cfg(feature = "cli")]
 mod main_connector;
@@ -25,7 +29,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start a standalone agent that can request missing tools.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_arch = "x86_64")
+    ))]
     Agent(Box<agent::Options>),
     /// Inspect, set or remove credentials for an existing service without setup or a model.
     #[cfg(feature = "cli")]
@@ -52,7 +60,11 @@ async fn cli_main() -> ExitCode {
         eprintln!("{}", display_text(&error.to_string()));
         return ExitCode::FAILURE;
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_arch = "x86_64")
+    ))]
     if let Some(Command::Agent(options)) = cli.command {
         return match agent::run(*options).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -72,12 +84,19 @@ async fn cli_main() -> ExitCode {
     }
     #[cfg(not(feature = "cli"))]
     {
-        eprintln!("The agent command requires a Linux or macOS terminal.");
+        eprintln!("Run the agent command from a Linux, macOS or Windows x64 terminal.");
         ExitCode::FAILURE
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_arch = "x86_64")
+    )
+))]
 mod tests {
     use super::*;
 

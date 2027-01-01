@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { guideWaitBinding, guideWaitElapsed } from "./guide-wait.mjs";
+import { guideWaitBinding, guideWaitElapsed, guideWaitProgress } from "./guide-wait.mjs";
 
 const require = createRequire(import.meta.url);
 const bundled = await build({ entryPoints: [fileURLToPath(new URL("guide-wait.jsx", import.meta.url))],
@@ -77,10 +77,26 @@ test("wait status retains a confirmed tool label without claiming proposal compl
     data: {id: "call", name: "read_design_reference", is_error: false, result: "PRIVATE_RESULT"}}]};
   const render = (changed = snapshot) => renderToStaticMarkup(React.createElement(GuideWaitStatus, {state, snapshot: changed}));
   assert.match(render(), /Last tool: read design reference - completed/);
-  assert.match(render(), /Guide request running/);
+  assert.match(render(), /Waiting for your guide’s reply/);
   assert.doesNotMatch(render(), /PRIVATE_ARGUMENT|PRIVATE_RESULT|Proposal completed/);
   assert.doesNotMatch(render({...snapshot, guideId: "different-guide"}), /Last tool/);
   assert.doesNotMatch(render({...snapshot, available: false}), /Last tool/);
+});
+
+test("draft and publication tools describe checks without treating a tool outcome as a saved plan", () => {
+  const progress = (name, status = "pending") => guideWaitProgress({
+    activity: { phase: status === "pending" ? "tool-executing" : "waiting", tool: { name, status } },
+  });
+  assert.equal(progress("propose_blueprint").label, "Checking a draft plan");
+  assert.equal(progress("publish_guide_edit").label, "Checking changes to your plan");
+  assert.equal(progress("publish_guide_step").label, "Checking the next reply");
+  assert.equal(progress("custom_lookup").label, "Using tool: custom lookup");
+  assert.deepEqual(progress("publish_guide_step", "error"), {
+    label: "Waiting for your guide’s reply", detail: "Last tool: publish guide step - failed",
+  });
+  assert.deepEqual(progress("publish_guide_edit", "success"), {
+    label: "Waiting for your guide’s reply", detail: "Last tool: publish guide edit - completed",
+  });
 });
 
 test("a saved first idea uses one status while later turns retain their presentation and the timer stays quiet", () => {
@@ -89,7 +105,7 @@ test("a saved first idea uses one status while later turns retain their presenta
   const snapshot = { guideId: state.id, available: true };
   const props = { state, snapshot, following: false, onFollow: () => assert.fail("Rendering must not follow") };
   const render = (changes = {}) => renderToStaticMarkup(React.createElement(GuideWaitStatus, { ...props, ...changes }));
-  const laterCopy = "Your submitted answer is saved. You can keep writing below.";
+  const laterCopy = "Your submitted answer is saved. You can keep writing.";
   const first = render({ firstIdea: true });
   assert.match(first, /<p role="status">Saved - your guide is working<\/p>/);
   assert.doesNotMatch(first, /Guide request running|Your idea is saved|write your next message|<small>/);
@@ -112,19 +128,58 @@ test("retained tool activity is qualified while live updates or startup recover"
   const render = (changes = {}) => renderToStaticMarkup(React.createElement(GuideWaitStatus, {
     state, snapshot: { ...snapshot, ...changes }, firstIdea: true,
   }));
-  assert.match(render(), /Using tool: read design reference/);
+  assert.match(render(), /Reading the design guide/);
   for (const recovery of [{ error: "Interrupted observation" }, { retrying: true },
     { startup: { retryRequired: true } }, { startup: { status: "starting" } },
     { startup: { available: false } }]) {
     const markup = render(recovery);
     assert.match(markup, /Last observed tool: read design reference/);
     assert.match(markup, /Your submitted answer is saved/);
-    assert.doesNotMatch(markup, /Using tool|PRIVATE_ARGUMENT|Saved - your guide is working/);
+    assert.doesNotMatch(markup, /Reading the design guide|PRIVATE_ARGUMENT|Saved - your guide is working/);
   }
-  assert.match(render({ error: "" }), /Using tool: read design reference/,
+  assert.match(render({ error: "" }), /Reading the design guide/,
     "A recovered timeline restores the current activity caption");
-  assert.doesNotMatch(render({ guideId: "another-guide", error: "Interrupted observation" }), /observed tool|Using tool/);
+  assert.doesNotMatch(render({ guideId: "another-guide", error: "Interrupted observation" }), /observed tool|Reading the design guide/);
+  const signIn = render({ authenticationRequired: true });
+  assert.match(signIn, /Sign in to resume live updates/);
+  assert.doesNotMatch(signIn, /observed tool|Reading the design guide|guide is working/);
+  assert.match(render({ startup: {status: "starting", phase: "readiness_check"} }), /Checking that your guide is ready/);
   assert.deepEqual({ state, snapshot }, before, "Presentation preserves the native frames and request binding");
+});
+
+test("only current activity advances the single spoken status, even with an unresolved tool card", () => {
+  const state = { id: "guide", operation: { status: "running", request_id: "request",
+    started_at: "2026-10-02T12:00:00Z" } };
+  const binding = { interaction_id: "current", operation_request_id: state.operation.request_id,
+    operation_started_at: state.operation.started_at };
+  const frames = [];
+  const add = (event, data = {}) => frames.push({ id: String(frames.length), interactionId: "current",
+    timestampMs: 1000 + frames.length, event, data });
+  const render = (changes = {}) => renderToStaticMarkup(React.createElement(GuideWaitStatus, {
+    state, snapshot: { guideId: state.id, available: true, frames, bindings: [binding], ...changes },
+  }));
+  add("run_started");
+  assert.match(render(), /Waiting for your guide’s reply/);
+  add("tool_call_requested", { id: "call", name: "consult_setup_peer", args: { question: "PRIVATE" } });
+  assert.match(render(), /<p role="status">Consulting a setup specialist<\/p>/);
+  assert.doesNotMatch(render(), /<small>|PRIVATE|Guide request running/);
+  for (const event of ["reasoning_delta", "text_delta"]) {
+    add(event, { delta: "PRIVATE" });
+    const markup = render();
+    assert.match(markup, /<p role="status">Preparing a reply<\/p>/);
+    assert.equal(markup.match(/role="status"/g).length, 1);
+    assert.doesNotMatch(markup, /<small>|PRIVATE|Consulting|Using tool/);
+    for (const invalid of [{ available: false }, { guideId: "different" }, { bindings: [] },
+      { bindings: [{ ...binding, operation_started_at: "earlier" }] },
+      { bindings: [binding, { ...binding, interaction_id: "ambiguous" }] }]) {
+      assert.doesNotMatch(render(invalid), /Preparing a reply|Consulting|Using tool/);
+    }
+    assert.match(render({ error: "PRIVATE" }), /Reconnecting/);
+    assert.doesNotMatch(render({ error: "PRIVATE" }), /Preparing a reply|PRIVATE/);
+  }
+  add("interaction_complete");
+  assert.match(render(), /Guide request running/);
+  assert.doesNotMatch(render(), /Preparing a reply|Consulting|Using tool|completed/);
 });
 
 test("first idea copy does not claim an unconfirmed submission or replace startup and reconnecting guidance", () => {

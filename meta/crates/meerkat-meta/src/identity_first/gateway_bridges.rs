@@ -2642,6 +2642,17 @@ model = "gpt-5.5"
         assert!(scopes[1].starts_with("customize-agent:alpha-"));
     }
 
+    // Each mob publishes {mob_id}/__mob_supervisor__ process-wide, even
+    // with separate stores. Hold the guard until the shared names are free.
+    static NAMED_MOBS: Mutex<()> = Mutex::const_new(());
+    static EMPTY_ID_MOB: Mutex<()> = Mutex::const_new(());
+
+    async fn shutdown_mobs(mobs: impl IntoIterator<Item = crate::MobRuntime>) {
+        for mob in mobs {
+            mob.handle().shutdown().await.expect("shutdown");
+        }
+    }
+
     /// A mob runtime in memory whose handle answers `mob_id`: the mob a
     /// build context names through its runtime services.
     async fn mob_of(mob_id: &str, dir: &tempfile::TempDir) -> crate::MobRuntime {
@@ -2724,6 +2735,7 @@ model = "gpt-5.5"
         // of one name. The SDK keeps one live scope per mob and member name,
         // so each callback names the mob its member belongs to, beside the
         // scope id and outside the context object.
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -2766,12 +2778,14 @@ model = "gpt-5.5"
                 json!("customize-scope-mob-b")
             ]
         );
+        shutdown_mobs(mobs).await;
     }
 
     #[tokio::test]
     async fn test_identity_first_gateway_customizer_shared_by_two_mobs_names_each_builds_mob() {
         // The mob is the build's, not the bridge's: one bridge that serves
         // the builds of two mobs names each build's own mob.
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -2806,6 +2820,7 @@ model = "gpt-5.5"
                 json!("customize-scope-mob-a")
             ]
         );
+        shutdown_mobs(mobs).await;
     }
 
     #[tokio::test]
@@ -2813,6 +2828,7 @@ model = "gpt-5.5"
         // Beside the mob's id the callback names the mob's incarnation, as
         // the text of the mob handle's own. An SDK keeps its scopes by mob
         // id; the incarnation tells it which mob of that id a build is of.
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -2864,6 +2880,7 @@ model = "gpt-5.5"
             ]
         );
         assert_ne!(named[0], named[1], "two mobs: two incarnations");
+        shutdown_mobs(mobs).await;
     }
 
     #[tokio::test]
@@ -2872,6 +2889,7 @@ model = "gpt-5.5"
         // the two name the same mob id and two incarnations, each the text
         // of its own handle's. (One process keeps one mob of an id at a
         // time, so the first is destroyed before the second is made.)
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -2898,6 +2916,11 @@ model = "gpt-5.5"
             named.push(params["mob_incarnation"].clone());
             of_the_handles.push(json!(mob.handle().incarnation().to_string()));
             mob.handle().destroy().await.expect("the mob is destroyed");
+            // Destroy replies before the actor retires its supervisor route.
+            assert_eq!(
+                mob.handle().actor_task_watch().wait().await,
+                meerkat_mob::MobActorTaskWait::Returned
+            );
         }
         // What the row stands on: the second mob was made under the first
         // one's id, and it has an incarnation of its own.
@@ -3213,6 +3236,7 @@ model = "gpt-5.5"
         // The bridge of a mob's identity runtime names that mob on
         // `after_create`, beside the identity; the other members are as they
         // were.
+        let _guard = NAMED_MOBS.lock().await;
         let dir = tempfile::tempdir().expect("fixture directory");
         let mob = mob_of("customize-scope-mob-a", &dir).await;
         let mock = Arc::new(MockBridge::new());
@@ -3230,10 +3254,12 @@ model = "gpt-5.5"
             ]
         );
         assert_eq!(params["identity"], "agent:alpha");
+        shutdown_mobs([mob]).await;
     }
 
     #[tokio::test]
     async fn test_identity_first_gateway_customizers_of_two_mobs_name_their_mob_after_create() {
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -3255,6 +3281,7 @@ model = "gpt-5.5"
                 json!("customize-scope-mob-b")
             ]
         );
+        shutdown_mobs(mobs).await;
     }
 
     #[tokio::test]
@@ -3263,6 +3290,7 @@ model = "gpt-5.5"
         // A gateway makes the bridge of each mob it hosts from its launch's
         // bridge: the one made for another mob's services names that mob on
         // `after_create`, and the launch's own keeps naming the launch mob.
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -3288,6 +3316,7 @@ model = "gpt-5.5"
             members_of(&after_create_params(&mock, &of_none).await),
             ["identity", "labels", "model", "session_id", "system_prompt"]
         );
+        shutdown_mobs(mobs).await;
     }
 
     #[tokio::test]
@@ -3307,6 +3336,7 @@ model = "gpt-5.5"
         // The bridge of a mob's identity runtime names that mob on
         // `compute_edges`, beside the target identities and outside the
         // context object.
+        let _guard = NAMED_MOBS.lock().await;
         let dir = tempfile::tempdir().expect("fixture directory");
         let mob = mob_of("customize-scope-mob-a", &dir).await;
         let mock = Arc::new(MockBridge::new());
@@ -3318,10 +3348,12 @@ model = "gpt-5.5"
         );
         assert_eq!(members_of(&params["context"]), ["roster"]);
         assert_eq!(params["target_identities"], json!(["agent:alpha"]));
+        shutdown_mobs([mob]).await;
     }
 
     #[tokio::test]
     async fn test_identity_first_gateway_topology_providers_of_two_mobs_name_their_own_mob() {
+        let _guard = NAMED_MOBS.lock().await;
         let dirs = [
             tempfile::tempdir().expect("fixture directory"),
             tempfile::tempdir().expect("fixture directory"),
@@ -3343,6 +3375,7 @@ model = "gpt-5.5"
                 json!("customize-scope-mob-b")
             ]
         );
+        shutdown_mobs(mobs).await;
     }
 
     #[tokio::test]
@@ -3361,6 +3394,7 @@ model = "gpt-5.5"
 
     #[tokio::test]
     async fn test_identity_first_gateway_customizer_refuses_a_build_of_a_mob_whose_id_is_empty() {
+        let _guard = EMPTY_ID_MOB.lock().await;
         let dir = tempfile::tempdir().expect("fixture directory");
         let mob = mob_of("", &dir).await;
         let mock = Arc::new(MockBridge::new());
@@ -3379,10 +3413,12 @@ model = "gpt-5.5"
         };
         assert!(reason.contains("empty id"), "{reason}");
         assert_eq!(mock.call_count().await, 0, "the host was not asked");
+        shutdown_mobs([mob]).await;
     }
 
     #[tokio::test]
     async fn test_identity_first_gateway_after_create_refuses_a_mob_whose_id_is_empty() {
+        let _guard = EMPTY_ID_MOB.lock().await;
         let dir = tempfile::tempdir().expect("fixture directory");
         let mob = mob_of("", &dir).await;
         let mock = Arc::new(MockBridge::new());
@@ -3400,10 +3436,12 @@ model = "gpt-5.5"
         };
         assert!(reason.contains("empty id"), "{reason}");
         assert_eq!(mock.call_count().await, 0, "the host was not asked");
+        shutdown_mobs([mob]).await;
     }
 
     #[tokio::test]
     async fn test_identity_first_gateway_topology_provider_refuses_a_mob_whose_id_is_empty() {
+        let _guard = EMPTY_ID_MOB.lock().await;
         let dir = tempfile::tempdir().expect("fixture directory");
         let mob = mob_of("", &dir).await;
         let mock = Arc::new(MockBridge::new());
@@ -3420,6 +3458,7 @@ model = "gpt-5.5"
         };
         assert!(reason.contains("empty id"), "{reason}");
         assert_eq!(mock.call_count().await, 0, "the host was not asked");
+        shutdown_mobs([mob]).await;
     }
 
     // -----------------------------------------------------------------------

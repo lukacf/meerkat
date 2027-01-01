@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import contextmanager, suppress
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -30,6 +31,8 @@ COMMAND_TIMEOUT = 315
 # Include an active command (300 s), scheduler drain (900 s), Meta shutdown
 # (377 s), and the native connection and acknowledgement deadlines.
 CONTROL_TIMEOUT = {"status": 15, "stop": 28 * 60}
+_WINDOWS = os.name == "nt"
+_RECEIPT_TIMEOUT = 10
 
 
 class ColonyError(RuntimeError):
@@ -112,7 +115,54 @@ class LaunchExit(Event):
         }.get(self.returncode, "The host exited before Forge confirmed startup. Check status before retrying.")
 
 
+def _detach_windows(args, env, receipt: bytes) -> LaunchExit:
+    # Windows selectors only handle sockets. Give one worker exclusive use
+    # of the unbuffered pipe. Closing the child's read end by killing it on
+    # timeout releases a blocked write without a concurrent close or flush.
+    delivered = Future()
+    exited = LaunchExit()
+
+    def send_and_reap():
+        try:
+            with host.stdin as pipe:
+                pending = memoryview(receipt)
+                while pending:
+                    count = pipe.write(pending)
+                    if not count:
+                        raise BrokenPipeError
+                    pending = pending[count:]
+        except BaseException as error:
+            delivered.set_exception(error)
+            return
+        delivered.set_result(None)
+        exited.returncode = host.wait()
+        exited.set()
+
+    worker = Thread(target=send_and_reap, daemon=True)
+    host = subprocess.Popen(
+        args, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, bufsize=0,
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    try:
+        worker.start()
+        delivered.result(timeout=_RECEIPT_TIMEOUT)
+        return exited
+    except BaseException:
+        try:
+            host.kill()
+            host.wait(timeout=2)
+        finally:
+            if worker.ident is None:
+                host.stdin.close()
+            else:
+                worker.join(timeout=2)
+        raise
+
+
 def _detach(args, env, receipt: bytes) -> LaunchExit:
+    if _WINDOWS:
+        return _detach_windows(args, env, receipt)
     # An asyncio subprocess transport can kill its live child at loop shutdown.
     # A daemon waiter reaps the host if it exits while Forge is still running.
     host = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -127,7 +177,7 @@ def _detach(args, env, receipt: bytes) -> LaunchExit:
         with host.stdin, selectors.DefaultSelector() as selector:
             os.set_blocking(host.stdin.fileno(), False)
             selector.register(host.stdin, selectors.EVENT_WRITE)
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + _RECEIPT_TIMEOUT
             pending = memoryview(receipt)
             while pending:
                 remaining = deadline - time.monotonic()
@@ -149,6 +199,18 @@ class ColonyClient:
         self._operator = operator
         self._config = config
         self._env = dict(colony_env)
+        self._catalog_env = {"RKAT_WORKER_THREADS": "2"}
+        self._command_options = {}
+        if _WINDOWS:
+            # Windows environment names are case insensitive. Capture the
+            # system directory once, without forwarding host inputs to models.
+            self._env = {key.upper(): value for key, value in self._env.items()}
+            system_root = self._env.get("SYSTEMROOT") or os.environ.get("SYSTEMROOT")
+            if not system_root:
+                raise ValueError("Windows needs a system directory to launch the colony host.")
+            self._catalog_env["SYSTEMROOT"] = self._env["SYSTEMROOT"] = system_root
+            self._env.setdefault("HOME", self._env.get("USERPROFILE", ""))
+            self._command_options = {"creationflags": subprocess.CREATE_NO_WINDOW}
         # Every browser status/stop request starts a short-lived native process.
         # Keep the previous two-worker footprint even on large hosts, leaving
         # stack sizing and validation of explicit settings to Core.
@@ -159,28 +221,43 @@ class ColonyClient:
         home = Path(self._env.get("HOME", ""))
         if not home.is_absolute() or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError
+        if _WINDOWS:
+            from .windows_launcher_storage import _require_local_drive
+            _require_local_drive(home)
+            if ".." in home.parts:
+                raise ValueError
         state = home / ".local/state/meerkat/portable-teams" / digest
         return ["--state-dir", state, "--approved-sha256", digest]
 
-    async def _executable(self) -> Path:
-        if isinstance(self._operator, ExactFile):
+    async def _executable(self, pins: ExitStack) -> Path:
+        if not isinstance(self._operator, ExactFile):
+            return self._operator
+        if not _WINDOWS:
             await asyncio.to_thread(self._operator.verify, executable=True)
             return self._operator.path
-        return self._operator
+        # Hash off the event loop. Even on cancellation the worker must finish
+        # registering the handles before the caller's stack can release them.
+        path, cancelled = await _joined_filesystem(
+            pins.enter_context, self._operator.pinned_executable())
+        if cancelled:
+            raise asyncio.CancelledError
+        return path
 
-    async def _pipe(self, action: str, args: list, env: dict[str, str]):
+    async def _pipe(self, executable: Path, action: str, args: list, env: dict[str, str]):
         return await asyncio.create_subprocess_exec(
-            await self._executable(), action, *args, env=env, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=RESPONSE_LIMIT)
+            executable, action, *args, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=RESPONSE_LIMIT,
+            **self._command_options)
 
     async def guide_models(self) -> dict[str, list[str]]:
         """Read Core's ordered model IDs before selecting a team or credentials."""
         with _transport("Could not load Guide models. Check the installed colony version."):
             async with asyncio.timeout(CATALOG_TIMEOUT):
-                process = await asyncio.create_subprocess_exec(
-                    await self._executable(), "browser-models", env={"RKAT_WORKER_THREADS": "2"},
-                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL, limit=CATALOG_LIMIT)
+                with ExitStack() as pins:
+                    process = await asyncio.create_subprocess_exec(
+                        await self._executable(pins), "browser-models", env=self._catalog_env,
+                        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL, limit=CATALOG_LIMIT, **self._command_options)
                 try:
                     catalog = await _response(process)
                     await _finish(process)
@@ -204,6 +281,17 @@ class ColonyClient:
         if self._config is not None:
             return {"host_configured": True, "providers": []}, self._env
         return ColonyProviders(self._root, team, self._env).selection()
+
+    async def _launch_inputs(self, pins: ExitStack, team: SelectedTeam) -> tuple[Path, dict[str, str]]:
+        executable = await self._executable(pins)
+        if _WINDOWS and isinstance(self._operator, ExactFile):
+            # A cancelled selection must also finish before releasing the pin.
+            (_, env), cancelled = await _joined_filesystem(self._selection, team)
+            if cancelled:
+                raise asyncio.CancelledError
+        else:
+            _, env = await asyncio.to_thread(self._selection, team)
+        return executable, env
 
     async def providers(self, team: SelectedTeam) -> dict:
         with _transport():
@@ -236,8 +324,15 @@ class ColonyClient:
             args = ["--team", path, "--project", team.project, *destination]
             if self._config is not None:
                 args.extend(["--meerkat-config", self._config])
-            _, env = await asyncio.to_thread(self._selection, team)
-            process = await self._pipe("browser-plan", args, env)
+            with ExitStack() as pins:
+                # Hold the Windows program while reading destination settings.
+                # Unix verifies immediately before spawning, as before.
+                if _WINDOWS:
+                    executable, env = await self._launch_inputs(pins, team)
+                else:
+                    _, env = await asyncio.to_thread(self._selection, team)
+                    executable = await self._executable(pins)
+                process = await self._pipe(executable, "browser-plan", args, env)
             try:
                 async with asyncio.timeout(COMMAND_TIMEOUT):
                     response = await _plan_response(process, {"services"})
@@ -257,7 +352,9 @@ class ColonyClient:
             elif command != {"action": "status"}:
                 raise ValueError
             data = _request(request)
-            process = await self._pipe("browser-control", self._destination(digest), self._env)
+            args = self._destination(digest)
+            with ExitStack() as pins:
+                process = await self._pipe(await self._executable(pins), "browser-control", args, self._env)
             try:
                 async with asyncio.timeout(CONTROL_TIMEOUT.get(command["action"], COMMAND_TIMEOUT)):
                     process.stdin.write(data)
@@ -320,20 +417,21 @@ class ColonyPlan:
     async def deploy(self, launch: str, *, before_launch: Callable[[], Awaitable[None]] | None = None) -> LaunchExit:
         """Return an exit signal. Only a status reply identifying this launch confirms startup."""
         async with self._lock:
-            with _transport():
-                _uuid(launch)
-                reply = await self._exchange({"action": "deploy", "launch": launch}, {"receipt"})
-                args = [await self._client._executable(), "browser-host", *self._args]
-                receipt = _request(reply["receipt"])
-                # Pin the exact reviewed environment through the handoff. A second
-                # Forge may have changed its private settings during setup.
-                _, current = await asyncio.to_thread(self._client._selection, self._team)
-                if current != self._env:
-                    raise ColonyError("Destination model settings changed. Review this team again.")
-            if before_launch is not None:
-                await before_launch()
-            with _transport():
-                exited, cancelled = await _joined_filesystem(_detach, args, self._env, receipt)
-                if cancelled:
-                    raise asyncio.CancelledError
-                return exited
+            with ExitStack() as pins:
+                with _transport():
+                    _uuid(launch)
+                    reply = await self._exchange({"action": "deploy", "launch": launch}, {"receipt"})
+                    receipt = _request(reply["receipt"])
+                    # Pin the exact reviewed environment through the handoff. A second
+                    # Forge may have changed its private settings during setup.
+                    executable, current = await self._client._launch_inputs(pins, self._team)
+                    if current != self._env:
+                        raise ColonyError("Destination model settings changed. Review this team again.")
+                    args = [executable, "browser-host", *self._args]
+                if before_launch is not None:
+                    await before_launch()
+                with _transport():
+                    exited, cancelled = await _joined_filesystem(_detach, args, self._env, receipt)
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    return exited

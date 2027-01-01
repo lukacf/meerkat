@@ -1,7 +1,7 @@
 //! One request per private connection. Only this client handles Forge's
 //! stdin. The running host has no terminal and dispatches the original
 //! command bytes to its own typed handlers.
-use super::{ContentDigest, Control, DRAIN, Result, SHORT, Team};
+use super::{ContentDigest, Control, DRAIN, Result, SHORT, ServerStream, Team};
 use crate::unique_json::UniqueJson;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -10,11 +10,9 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-    time::timeout,
-};
+#[cfg(any(unix, test))]
+use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncWriteExt, time::timeout};
 use uuid::Uuid;
 
 // Cannot collide with the legacy status (nil) or stop (v4 instance).
@@ -37,17 +35,28 @@ pub(super) enum Event {
 }
 
 pub(super) enum StopReply {
+    #[cfg(unix)]
     Terminal,
     Browser,
 }
 
+#[cfg(windows)]
+use super::windows::write_reply;
+
+#[cfg(unix)]
+async fn write_reply(stream: &mut ServerStream, bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes).await
+}
+
 impl StopReply {
-    pub(super) fn receipt(self, instance: Uuid) -> Vec<u8> {
+    pub(super) async fn send(self, stream: &mut ServerStream, instance: Uuid) -> io::Result<()> {
         match self {
-            Self::Terminal => b"stopped".to_vec(),
-            Self::Browser => json!({"status":"stopped","instance":instance})
-                .to_string()
-                .into_bytes(),
+            #[cfg(unix)]
+            Self::Terminal => stream.write_all(b"stopped").await,
+            Self::Browser => {
+                let reply = json!({"status":"stopped","instance":instance}).to_string();
+                write_reply(stream, reply.as_bytes()).await
+            }
         }
     }
 }
@@ -84,7 +93,7 @@ fn parse(bytes: &[u8]) -> io::Result<(Envelope, Action)> {
 
 pub(super) struct BrowserRequest {
     pub(super) command: Box<RawValue>,
-    pub(super) stream: UnixStream,
+    pub(super) stream: ServerStream,
 }
 
 impl BrowserRequest {
@@ -94,7 +103,7 @@ impl BrowserRequest {
         if let Ok(bytes) = serde_json::to_vec(&response)
             && bytes.len() as u64 <= OUTPUT
         {
-            let _ = timeout(SHORT, self.stream.write_all(&bytes)).await;
+            let _ = timeout(SHORT, write_reply(&mut self.stream, &bytes)).await;
         }
     }
 }
@@ -175,11 +184,17 @@ impl Control {
 
     pub(super) async fn browser_request(
         &self,
-        stream: &mut UnixStream,
+        stream: &mut ServerStream,
         mode: ListenerMode,
     ) -> io::Result<Event> {
-        let mut bytes = Vec::new();
-        stream.take(INPUT + 1).read_to_end(&mut bytes).await?;
+        #[cfg(unix)]
+        let bytes = {
+            let mut bytes = Vec::new();
+            stream.take(INPUT + 1).read_to_end(&mut bytes).await?;
+            bytes
+        };
+        #[cfg(windows)]
+        let bytes = super::windows::read_frame(stream, INPUT).await?;
         let (request, action) = parse(&bytes)?;
         if request.instance.is_some_and(|id| id != self.instance) {
             return Ok(Event::Handled);
@@ -195,7 +210,7 @@ impl Control {
                         "generation": self.generation,
                     }),
                 };
-                stream.write_all(&serde_json::to_vec(&status)?).await?;
+                write_reply(stream, &serde_json::to_vec(&status)?).await?;
                 Ok(Event::Handled)
             }
             _ if mode != ListenerMode::Browser => Ok(Event::Handled),
@@ -229,6 +244,9 @@ impl BrowserControl {
             state: &self.state_dir,
             digest: &digest,
         };
+        #[cfg(windows)]
+        let stream = timeout(SHORT, team.connect()).await??;
+        #[cfg(unix)]
         let stream = if team.state.try_exists()? {
             timeout(SHORT, team.connect()).await??
         } else {
@@ -242,11 +260,16 @@ impl BrowserControl {
         };
         timeout(SHORT, async {
             stream.write_all(PREFIX.as_bytes()).await?;
+            // A named pipe cannot half-close. The Windows host reads exactly
+            // one bounded frame and keeps this same connection for the reply.
+            #[cfg(windows)]
+            stream.write_u32(bytes.len() as u32).await?;
             stream.write_all(bytes).await?;
-            stream.shutdown().await
+            #[cfg(unix)]
+            stream.shutdown().await?;
+            Ok::<_, io::Error>(())
         })
         .await??;
-        let mut reply = Vec::new();
         let deadline = match action {
             Action::Status {} => SHORT,
             // One admitted decision and the calendar can use their whole
@@ -259,7 +282,15 @@ impl BrowserControl {
             }
             Action::Dispatch => COMMAND,
         };
-        timeout(deadline, stream.take(OUTPUT + 1).read_to_end(&mut reply))
+        #[cfg(unix)]
+        let receive = async {
+            let mut reply = Vec::new();
+            stream.take(OUTPUT + 1).read_to_end(&mut reply).await?;
+            Ok::<_, io::Error>(reply)
+        };
+        #[cfg(windows)]
+        let receive = super::windows::read_frame(&mut stream, OUTPUT);
+        let reply = timeout(deadline, receive)
             .await
             .map_err(|_| "Colony response timed out. Recheck status before retrying.")??;
         if reply.len() as u64 > OUTPUT {

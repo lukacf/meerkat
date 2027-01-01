@@ -57,7 +57,8 @@ def checkout(git_program="git"):
     return commit
 
 
-def artifacts(lines):
+def artifacts(lines, *, windows=False):
+    suffix = ".exe" if windows else ""
     selected = {}
     for line in lines:
         message = json.loads(line)
@@ -70,7 +71,8 @@ def artifacts(lines):
         path = Path(message["executable"])
         if (name in selected or target["kind"] != ["bin"] or message["profile"]["test"]
                 or message["manifest_path"] != str(ROOT / TARGETS[name] / "Cargo.toml")
-                or not path.is_absolute() or path.name != name or not os.access(path, os.X_OK)):
+                or not path.is_absolute() or path.name != name + suffix
+                or not path.is_file() or path.is_symlink() or not os.access(path, os.X_OK)):
             raise ValueError("Unexpected colony build artifact.")
         selected[name] = path
     if selected.keys() != TARGETS.keys():
@@ -78,16 +80,21 @@ def artifacts(lines):
     return selected
 
 
-def build(*, release=False):
-    env = child_environment(os.environ, inherit_provider=False)
-    env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
-    subprocess.run(["npm", "--prefix", "web", "run", "build", "--silent"], cwd=FORGE, env=env, check=True)
+def native_build_command(*, release):
     command = [ROOT / "scripts/repo-cargo", "build", "--locked", "--message-format=json-render-diagnostics",
                "-p", "meerkat-connect", "-p", "meerkat-meta", "--no-default-features",
                "--features", "meerkat-connect/colony-host,meerkat-connect/agent-cli",
                *[arg for name in TARGETS for arg in ("--bin", name)]]
     if release:
         command.extend(["--profile", "release-meta"])
+    return command
+
+
+def build(*, release=False):
+    env = child_environment(os.environ, inherit_provider=False)
+    env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_INCREMENTAL="0")
+    subprocess.run(["npm", "--prefix", "web", "run", "build", "--silent"], cwd=FORGE, env=env, check=True)
+    command = native_build_command(release=release)
     with tempfile.TemporaryFile(mode="w+t") as messages:
         subprocess.run(command, check=True, cwd=ROOT, env=env, stdout=messages)
         messages.seek(0)

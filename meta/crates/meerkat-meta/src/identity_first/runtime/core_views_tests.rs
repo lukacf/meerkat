@@ -54,6 +54,48 @@ fn runtime_over(bridge: &Arc<CoreReadsBridge>, instance: &str) -> Arc<IdentityRu
     }))
 }
 
+#[tokio::test]
+async fn status_and_roster_reads_follow_registered_metadata_after_an_edit() {
+    let bridge = Arc::new(CoreReadsBridge::default());
+    let runtime = runtime_over(&bridge, "views-metadata");
+    let alice = id("alice");
+    let bob = id("bob");
+    for identity in [&bob, &alice] {
+        register_live(&runtime, &bridge.core, spec(identity), 1, SessionId::new())
+            .await
+            .unwrap();
+    }
+
+    let before = runtime.status(&alice).await.unwrap();
+    let mut edited = spec(&alice);
+    edited.addressability = AgentAddressability::InternalOnly;
+    edited.display_name = Some(crate::identity_first::DisplayName::parse("Alice").unwrap());
+    edited.labels.insert("team".into(), "on-call".into());
+    edited.context = Some(serde_json::json!({"workspace": "one"}));
+    edited
+        .additional_instructions
+        .push("Check the queue".into());
+    runtime.update_spec(edited.clone()).await.unwrap();
+
+    let after = runtime.status(&alice).await.unwrap();
+    assert_eq!(after.profile.as_ref(), Some(&edited.profile));
+    assert_eq!(after.addressability, edited.addressability);
+    assert_eq!(after.display_name, edited.display_name);
+    assert_eq!(after.labels, edited.labels);
+    assert_eq!(after.session_id, before.session_id);
+    assert!(before.display_name.is_none() && before.labels.is_empty());
+    let other = runtime.status(&bob).await.unwrap();
+    assert!(other.display_name.is_none() && other.labels.is_empty());
+    assert_eq!(
+        runtime.statuses().await.unwrap(),
+        vec![after.clone(), other]
+    );
+    assert_eq!(
+        runtime.roster_inspect().await.unwrap()[&alice],
+        (edited, after)
+    );
+}
+
 /// A final wake refusal, then a restart: the identity's status reads the
 /// same before and after it, because every field of it is Core's. Core
 /// refused the wake of the identity's member for good and held the member

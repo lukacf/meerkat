@@ -7,16 +7,76 @@ use crate::gen_state::state_struct_name;
 
 /// Controls how `self.field` references are generated.
 #[derive(Clone, Copy)]
-pub(crate) enum FieldPrefix {
+pub(crate) enum FieldPrefix<'a> {
     /// `self.state.field` — inside authority methods
-    AuthorityState,
+    AuthorityState(Option<&'a Ident>),
     /// `self.field` — inside state struct methods (e.g., phase())
     DirectSelf,
+    /// The unique mutable state borrowed for a transition's updates.
+    MutableState,
+}
+
+impl FieldPrefix<'_> {
+    fn receiver(self) -> TokenStream {
+        match self {
+            Self::AuthorityState(_) => quote! { self.state },
+            Self::DirectSelf => quote! { self },
+            Self::MutableState => {
+                let binding =
+                    format_ident!("__machine_state", span = proc_macro2::Span::mixed_site());
+                quote! { #binding }
+            }
+        }
+    }
+}
+
+fn guard_prefix<'a>(def: &'a MachineDef, t: &TransitionDef) -> FieldPrefix<'a> {
+    let configured = match t.trigger.kind {
+        TriggerKindDef::Input => &def.batch_guard,
+        TriggerKindDef::Signal => &def.signal_guard,
+    };
+    let helper = configured
+        .as_ref()
+        .and_then(|(variant, helper, _)| (t.trigger.variant == *variant).then_some(helper));
+    FieldPrefix::AuthorityState(helper)
+}
+
+fn guard_binding() -> Ident {
+    format_ident!("__batch_guard", span = proc_macro2::Span::mixed_site())
+}
+
+fn guard_index_binding() -> Ident {
+    format_ident!("__batch_index", span = proc_macro2::Span::mixed_site())
 }
 
 /// Generate the sealed dispatch function (apply/apply_signal).
 pub fn generate(def: &MachineDef) -> TokenStream {
     let state_name = state_struct_name(def);
+    // Large value-only machines can share the immutable pre-transition state
+    // across a fork, its prepared base and a rollback checkpoint. Keep the
+    // state and snapshot APIs owned, and never share authority owner tokens.
+    let storage = if def.shared_authority_state {
+        quote! { std::sync::Arc<#state_name> }
+    } else {
+        quote! { #state_name }
+    };
+    let store = |state: TokenStream| {
+        if def.shared_authority_state {
+            quote! { std::sync::Arc::new(#state) }
+        } else {
+            state
+        }
+    };
+    let default_state = store(quote! { #state_name::default() });
+    let (recovered_field, snapshot_state) = if def.shared_authority_state {
+        (
+            quote! { state: std::sync::Arc::new(state) },
+            quote! { self.state().clone() },
+        )
+    } else {
+        (quote! { state }, quote! { self.state.clone() })
+    };
+    let restored_state = store(quote! { snapshot.state });
     let input_name = &def.inputs.name;
     let input_variant_name = format_ident!("{}Variant", input_name);
     let phase_name = &def.phase_enum.name;
@@ -32,6 +92,20 @@ pub fn generate(def: &MachineDef) -> TokenStream {
     let prepared_commit_error_name = format_ident!("{}PreparedCommitError", machine_name);
     let prepared_commit_effect_error_name =
         format_ident!("{}PreparedCommitEffectError", machine_name);
+    let batch = guard_binding();
+    let (batch_init, batch_argument, batch_param, observe_input, no_batch) =
+        if let Some((_, _, index)) = &def.batch_guard {
+            let local = guard_index_binding();
+            (
+                quote! { let mut #batch = #index::new(&checkpoint); },
+                quote! { , Some(&mut #batch) },
+                quote! { , mut #batch: Option<&mut #index<'_>> },
+                quote! { if let Some(#local) = #batch.as_deref_mut() { #local.observe(&input); } },
+                quote! { , None },
+            )
+        } else {
+            Default::default()
+        };
     let mutator_trait = format_ident!("{}Mutator", machine_name);
 
     let input_transitions: Vec<_> = def
@@ -89,7 +163,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
         .iter()
         .map(|inv| {
             let inv_name_str = inv.name.to_string();
-            let check = gen_expr(&inv.expr, FieldPrefix::AuthorityState);
+            let check = gen_expr(&inv.expr, FieldPrefix::AuthorityState(None));
             quote! {
                 debug_assert!(#check, "invariant '{}' violated", #inv_name_str);
             }
@@ -100,7 +174,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
         .iter()
         .map(|inv| {
             let inv_name_str = inv.name.to_string();
-            let check = gen_expr(&inv.expr, FieldPrefix::AuthorityState);
+            let check = gen_expr(&inv.expr, FieldPrefix::AuthorityState(None));
             quote! {
                 if !(#check) {
                     return Err(#error_name::RecoveredStateInvariantRejected {
@@ -120,10 +194,38 @@ pub fn generate(def: &MachineDef) -> TokenStream {
 
     let helpers: Vec<_> = def.helpers.iter().map(gen_helper).collect();
 
+    let (
+        cache_field,
+        cache_empty,
+        drop_input_cache,
+        cache_before,
+        cache_after,
+        reset_cache,
+        reset_live,
+        reset_prepared,
+    ) = if let Some((_, _, index)) = &def.signal_guard {
+        let pending = format_ident!("__signal_pending", span = proc_macro2::Span::mixed_site());
+        (
+            quote! { signal_guard: Option<Box<#index>>, },
+            quote! { signal_guard: None, },
+            quote! { if self.signal_guard.is_some() && !#index::keep_input(&input) { self.signal_guard = None; } },
+            quote! {
+                let mut #batch = self.signal_guard.take();
+                let #pending = #index::prepare(&mut #batch, self.state(), &signal);
+            },
+            quote! { self.signal_guard = #index::finish(#batch, self.state(), #pending); },
+            quote! { self.signal_guard = None; },
+            quote! { live.signal_guard = None; },
+            quote! { self.authority.signal_guard = None; },
+        )
+    } else {
+        Default::default()
+    };
     let signal_method = if has_signals {
         quote! {
             pub fn apply_signal(&mut self, signal: #signal_name) -> Result<#transition_name, #error_name> {
                 let from_phase = self.state.phase();
+                #cache_before
                 let signal_variant = signal.variant();
                 let mut effects = Vec::new();
 
@@ -138,6 +240,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
 
                 let to_phase = self.state.phase();
                 #(#invariant_checks)*
+                #cache_after
                 Ok(#transition_name {
                     from_phase,
                     to_phase,
@@ -315,12 +418,13 @@ pub fn generate(def: &MachineDef) -> TokenStream {
         }
 
         pub struct #authority_name {
-            state: #state_name,
+            state: #storage,
+            #cache_field
             authority_owner_token: std::sync::Arc<dyn std::any::Any + Send + Sync>,
         }
 
         pub struct #prepared_authority_name {
-            base_state: #state_name,
+            base_state: #storage,
             authority: #authority_name,
         }
 
@@ -359,11 +463,13 @@ pub fn generate(def: &MachineDef) -> TokenStream {
                 I: IntoIterator<Item = #input_name>,
             {
                 let checkpoint = self.authority.state.clone();
+                #batch_init
                 let mut transitions = Vec::new();
                 for input in inputs {
-                    match self.authority.apply_without_invariant_validation(input) {
+                    match self.authority.apply_without_invariant_validation(input #batch_argument) {
                         Ok(transition) => transitions.push(transition),
                         Err(error) => {
+                            #reset_prepared
                             self.authority.state = checkpoint;
                             return Err(error);
                         }
@@ -371,6 +477,26 @@ pub fn generate(def: &MachineDef) -> TokenStream {
                 }
                 self.authority.validate_debug_invariants();
                 Ok(transitions)
+            }
+
+            /// Run independent guarded inputs in order on this prepared state.
+            /// Each refusal leaves earlier successes in place and later inputs
+            /// still run. The caller must handle every outcome or discard the
+            /// entire prepared step. Use apply_batch for rollback on refusal.
+            /// As in apply_batch, check whole-state invariants at the boundary.
+            #[must_use]
+            pub(crate) fn apply_independent<I>(
+                &mut self,
+                inputs: I,
+            ) -> Vec<Result<#transition_name, #error_name>>
+            where
+                I: IntoIterator<Item = #input_name>,
+            {
+                let outcomes = inputs.into_iter()
+                    .map(|input| self.authority.apply_without_invariant_validation(input #no_batch))
+                    .collect();
+                self.authority.validate_debug_invariants();
+                outcomes
             }
 
             fn validate_commit_base(
@@ -387,6 +513,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
             }
 
             fn commit_into_unchecked(self, live: &mut #authority_name) {
+                #reset_live
                 live.state = self.authority.state;
             }
 
@@ -409,7 +536,8 @@ pub fn generate(def: &MachineDef) -> TokenStream {
         impl #authority_name {
             pub fn new() -> Self {
                 Self {
-                    state: #state_name::default(),
+                    state: #default_state,
+                    #cache_empty
                     authority_owner_token: std::sync::Arc::new(()),
                 }
             }
@@ -420,7 +548,8 @@ pub fn generate(def: &MachineDef) -> TokenStream {
 
             pub fn recover_from_state(state: #state_name) -> Result<Self, #error_name> {
                 let authority = Self {
-                    state,
+                    #recovered_field,
+                    #cache_empty
                     authority_owner_token: std::sync::Arc::new(()),
                 };
                 authority.validate_recovered_state()?;
@@ -436,8 +565,10 @@ pub fn generate(def: &MachineDef) -> TokenStream {
 
             fn apply_without_invariant_validation(
                 &mut self,
-                input: #input_name,
+                input: #input_name #batch_param,
             ) -> Result<#transition_name, #error_name> {
+                #drop_input_cache
+                #observe_input
                 let from_phase = self.state.phase();
                 let input_variant = input.variant();
                 #[allow(unused_mut)]
@@ -464,6 +595,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
             pub fn fork(&self) -> Self {
                 Self {
                     state: self.state.clone(),
+                    #cache_empty
                     authority_owner_token: std::sync::Arc::new(()),
                 }
             }
@@ -509,12 +641,13 @@ pub fn generate(def: &MachineDef) -> TokenStream {
 
             pub fn snapshot(&self) -> #authority_snapshot_name {
                 #authority_snapshot_name {
-                    state: self.state.clone(),
+                    state: #snapshot_state,
                 }
             }
 
             pub fn restore_snapshot(&mut self, snapshot: #authority_snapshot_name) {
-                self.state = snapshot.state;
+                #reset_cache
+                self.state = #restored_state;
             }
 
             #(#helpers)*
@@ -528,7 +661,7 @@ pub fn generate(def: &MachineDef) -> TokenStream {
 
         impl #mutator_trait for #authority_name {
             fn apply(&mut self, input: #input_name) -> Result<#transition_name, #error_name> {
-                let transition = self.apply_without_invariant_validation(input)?;
+                let transition = self.apply_without_invariant_validation(input #no_batch)?;
                 self.validate_debug_invariants();
                 Ok(transition)
             }
@@ -559,6 +692,16 @@ fn gen_input_match_arms_and_methods(
     let mut methods = Vec::new();
     for (variant, transitions) in groups {
         let method_name = format_ident!("apply_input_{}", variant.to_string().to_lowercase());
+        let (index_arg, index_param) = match &def.batch_guard {
+            Some((target, _, index)) if variant == target => {
+                let batch = guard_binding();
+                (
+                    quote! { , #batch.as_deref() },
+                    quote! { , #batch: Option<&#index<'_>> },
+                )
+            }
+            _ => Default::default(),
+        };
         let bindings: Vec<_> = transitions[0].trigger.bindings.iter().collect();
         let binding_pattern = if bindings.is_empty() {
             quote! {}
@@ -572,7 +715,7 @@ fn gen_input_match_arms_and_methods(
         };
         arms.push(quote! {
             #enum_name::#variant #binding_pattern => {
-                self.#method_name(from_phase, &mut effects #call_args)?;
+                self.#method_name(from_phase, &mut effects #call_args #index_arg)?;
             }
         });
 
@@ -613,7 +756,7 @@ fn gen_input_match_arms_and_methods(
                 &mut self,
                 from_phase: Phase,
                 effects: &mut Vec<#effect_name>
-                #method_params
+                #method_params #index_param
             ) -> Result<(), #error_name> {
                 #body
                 Ok(())
@@ -647,6 +790,16 @@ fn gen_signal_match_arms_and_methods(
     let mut methods = Vec::new();
     for (variant, transitions) in groups {
         let method_name = format_ident!("apply_signal_{}", variant.to_string().to_lowercase());
+        let (index_arg, index_param) = match &def.signal_guard {
+            Some((target, _, index)) if variant == target => {
+                let batch = guard_binding();
+                (
+                    quote! { , #batch.as_deref() },
+                    quote! { , #batch: Option<&#index> },
+                )
+            }
+            _ => Default::default(),
+        };
         let bindings: Vec<_> = transitions[0].trigger.bindings.iter().collect();
         let binding_pattern = if bindings.is_empty() {
             quote! {}
@@ -660,7 +813,7 @@ fn gen_signal_match_arms_and_methods(
         };
         arms.push(quote! {
             #enum_name::#variant #binding_pattern => {
-                self.#method_name(from_phase, &mut effects #call_args)?;
+                self.#method_name(from_phase, &mut effects #call_args #index_arg)?;
             }
         });
 
@@ -701,7 +854,7 @@ fn gen_signal_match_arms_and_methods(
                 &mut self,
                 from_phase: Phase,
                 effects: &mut Vec<#effect_name>
-                #method_params
+                #method_params #index_param
             ) -> Result<(), #error_name> {
                 #body
                 Ok(())
@@ -786,13 +939,13 @@ fn gen_strict_transition_chain(
             let guard_exprs: Vec<_> = t
                 .guards
                 .iter()
-                .map(|g| gen_expr(&g.expr, FieldPrefix::AuthorityState))
+                .map(|g| gen_expr(&g.expr, guard_prefix(def, t)))
                 .collect();
             let combined = quote! { #(#guard_exprs)&&* };
             let conjunction = ExprDef::And(t.guards.iter().map(|g| g.expr.clone()).collect());
             let cond = match crate::strict_reads::definedness(&conjunction) {
                 Some(defined) => {
-                    let defined = gen_expr(&defined, FieldPrefix::AuthorityState);
+                    let defined = gen_expr(&defined, FieldPrefix::AuthorityState(None));
                     let field = crate::strict_reads::first_map_value_field(&conjunction)
                         .unwrap_or_else(|| "map".to_string());
                     quote! {
@@ -862,7 +1015,7 @@ fn gen_transition_chain_inner(
             let guard_exprs: Vec<_> = t
                 .guards
                 .iter()
-                .map(|g| gen_expr(&g.expr, FieldPrefix::AuthorityState))
+                .map(|g| gen_expr(&g.expr, guard_prefix(def, t)))
                 .collect();
             let combined = quote! { #(#guard_exprs)&&* };
             let body = gen_transition_body(def, t);
@@ -889,7 +1042,7 @@ fn gen_transition_chain_inner(
                 let guard_exprs: Vec<_> = t
                     .guards
                     .iter()
-                    .map(|g| gen_expr(&g.expr, FieldPrefix::AuthorityState))
+                    .map(|g| gen_expr(&g.expr, guard_prefix(def, t)))
                     .collect();
                 let combined = quote! { #(#guard_exprs)&&* };
                 let condition = if cfg!(feature = "transition-exclusivity-checks") {
@@ -941,9 +1094,16 @@ fn gen_transition_chain_inner(
 }
 
 fn gen_transition_body(def: &MachineDef, t: &TransitionDef) -> TokenStream {
-    let prefix = FieldPrefix::AuthorityState;
     let mut stmts = Vec::new();
-
+    // Only a selected arm can detach a shared version. Borrow once before
+    // its first update, preserving the order of reads and writes.
+    let prefix = if def.shared_authority_state && !t.updates.is_empty() {
+        let binding = FieldPrefix::MutableState.receiver();
+        stmts.push(quote! { let #binding = std::sync::Arc::make_mut(&mut self.state); });
+        FieldPrefix::MutableState
+    } else {
+        FieldPrefix::AuthorityState(None)
+    };
     for update in &t.updates {
         stmts.push(gen_update(update, prefix));
     }
@@ -951,7 +1111,18 @@ fn gen_transition_body(def: &MachineDef, t: &TransitionDef) -> TokenStream {
     if let Some(phase_field) = def.phase_field_name() {
         let phase_enum = &def.phase_enum.name;
         let to_phase = &t.to_phase;
-        stmts.push(quote! { self.state.#phase_field = #phase_enum::#to_phase; });
+        if def.shared_authority_state && t.updates.is_empty() {
+            // A pure probe is a self-loop. An empty update that changes
+            // phase is still a write and must isolate the new state.
+            stmts.push(quote! {
+                if self.state.#phase_field != #phase_enum::#to_phase {
+                    std::sync::Arc::make_mut(&mut self.state).#phase_field = #phase_enum::#to_phase;
+                }
+            });
+        } else {
+            let state = prefix.receiver();
+            stmts.push(quote! { #state.#phase_field = #phase_enum::#to_phase; });
+        }
     }
 
     let effect_name = &def.effects.name;
@@ -982,7 +1153,7 @@ fn gen_transition_body(def: &MachineDef, t: &TransitionDef) -> TokenStream {
 /// receiver copied the whole map or set at every read: inside a helper's
 /// quantifier that is once per element, so a guard over a table of n rows
 /// cost n squared copies of row text for each input.
-fn gen_receiver(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+fn gen_receiver(expr: &ExprDef, prefix: FieldPrefix<'_>) -> TokenStream {
     match expr {
         ExprDef::Binding(name) => quote! { #name },
         other => gen_expr(other, prefix),
@@ -992,7 +1163,7 @@ fn gen_receiver(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
 /// The iterator a quantifier ranges over. The keys of a map are walked in
 /// place, in the order the collected key set would have: collecting them
 /// first copied every key for each evaluation of the quantifier.
-fn gen_quantifier_domain(over: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+fn gen_quantifier_domain(over: &ExprDef, prefix: FieldPrefix<'_>) -> TokenStream {
     match over {
         ExprDef::MapKeys(map) => {
             let map = gen_receiver(map, prefix);
@@ -1010,7 +1181,11 @@ fn gen_quantifier_domain(over: &ExprDef, prefix: FieldPrefix) -> TokenStream {
 /// Collecting each side into a set first copied every key of both maps for
 /// one comparison; an invariant that says a row is whole compares the keys of
 /// eight maps, and every transition of a debug build checks it.
-fn gen_key_sets_equal(left: &ExprDef, right: &ExprDef, prefix: FieldPrefix) -> Option<TokenStream> {
+fn gen_key_sets_equal(
+    left: &ExprDef,
+    right: &ExprDef,
+    prefix: FieldPrefix<'_>,
+) -> Option<TokenStream> {
     let (ExprDef::MapKeys(left), ExprDef::MapKeys(right)) = (left, right) else {
         return None;
     };
@@ -1020,7 +1195,7 @@ fn gen_key_sets_equal(left: &ExprDef, right: &ExprDef, prefix: FieldPrefix) -> O
 }
 
 /// Generate Rust expression from an ExprDef.
-pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
+pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix<'_>) -> TokenStream {
     match expr {
         ExprDef::Bool(v) => quote! { #v },
         ExprDef::U64(v) => quote! { #v },
@@ -1034,15 +1209,15 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
         ExprDef::EmptySeq => quote! { Vec::new() },
         ExprDef::EmptySet => quote! { std::collections::BTreeSet::new() },
         ExprDef::EmptyMap => quote! { std::collections::BTreeMap::new() },
-        ExprDef::Field(name) => match prefix {
-            FieldPrefix::AuthorityState => quote! { self.state.#name },
-            FieldPrefix::DirectSelf => quote! { self.#name },
-        },
+        ExprDef::Field(name) => {
+            let state = prefix.receiver();
+            quote! { #state.#name }
+        }
         ExprDef::Binding(name) => quote! { #name.clone() },
-        ExprDef::CurrentPhase => match prefix {
-            FieldPrefix::AuthorityState => quote! { self.state.phase() },
-            FieldPrefix::DirectSelf => quote! { self.phase() },
-        },
+        ExprDef::CurrentPhase => {
+            let state = prefix.receiver();
+            quote! { #state.phase() }
+        }
         ExprDef::Phase(variant) => {
             quote! { Phase::#variant }
         }
@@ -1242,7 +1417,20 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
                     quote! { &#e }
                 })
                 .collect();
-            quote! { Self::#helper(#(#arg_exprs),*) }
+            if let FieldPrefix::AuthorityState(Some(indexed)) = prefix
+                && helper == indexed
+            {
+                let batch = guard_binding();
+                let local = guard_index_binding();
+                quote! {
+                    match #batch {
+                        Some(#local) => #local.#helper(#(#arg_exprs),*),
+                        None => Self::#helper(#(#arg_exprs),*),
+                    }
+                }
+            } else {
+                quote! { Self::#helper(#(#arg_exprs),*) }
+            }
         }
         ExprDef::IfElse {
             condition,
@@ -1260,10 +1448,11 @@ pub(crate) fn gen_expr(expr: &ExprDef, prefix: FieldPrefix) -> TokenStream {
 /// Convenience alias for authority-context expressions.
 #[allow(dead_code)]
 pub(crate) fn gen_guard_expr(expr: &ExprDef) -> TokenStream {
-    gen_expr(expr, FieldPrefix::AuthorityState)
+    gen_expr(expr, FieldPrefix::AuthorityState(None))
 }
 
-fn gen_update(update: &UpdateDef, prefix: FieldPrefix) -> TokenStream {
+fn gen_update(update: &UpdateDef, prefix: FieldPrefix<'_>) -> TokenStream {
+    let state = prefix.receiver();
     match update {
         UpdateDef::Assign { field, value } => {
             let val = gen_expr(value, prefix);
@@ -1273,88 +1462,51 @@ fn gen_update(update: &UpdateDef, prefix: FieldPrefix) -> TokenStream {
             } else {
                 val
             };
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field = #val; },
-                FieldPrefix::DirectSelf => quote! { self.#field = #val; },
-            }
+            quote! { #state.#field = #val; }
         }
         UpdateDef::Increment { field, amount } => {
             let amt = gen_expr(amount, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field += #amt; },
-                FieldPrefix::DirectSelf => quote! { self.#field += #amt; },
-            }
+            quote! { #state.#field += #amt; }
         }
         UpdateDef::Decrement { field, amount } => {
             let amt = gen_expr(amount, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field -= #amt; },
-                FieldPrefix::DirectSelf => quote! { self.#field -= #amt; },
-            }
+            quote! { #state.#field -= #amt; }
         }
         UpdateDef::SetInsert { field, value } => {
             let val = gen_expr(value, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field.insert(#val); },
-                FieldPrefix::DirectSelf => quote! { self.#field.insert(#val); },
-            }
+            quote! { #state.#field.insert(#val); }
         }
         UpdateDef::SetRemove { field, value } => {
             let val = gen_expr(value, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field.remove(&#val); },
-                FieldPrefix::DirectSelf => quote! { self.#field.remove(&#val); },
-            }
+            quote! { #state.#field.remove(&#val); }
         }
         UpdateDef::MapInsert { field, key, value } => {
             let k = gen_expr(key, prefix);
             let v = gen_expr(value, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field.insert(#k, #v); },
-                FieldPrefix::DirectSelf => quote! { self.#field.insert(#k, #v); },
-            }
+            quote! { #state.#field.insert(#k, #v); }
         }
         UpdateDef::MapRemove { field, key } => {
             let k = gen_expr(key, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! { self.state.#field.remove(&#k); },
-                FieldPrefix::DirectSelf => quote! { self.#field.remove(&#k); },
-            }
+            quote! { #state.#field.remove(&#k); }
         }
         UpdateDef::MapIncrement { field, key, amount } => {
             let k = gen_expr(key, prefix);
             let amt = gen_expr(amount, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! {
-                    {
-                        let entry = self.state.#field.entry(#k).or_insert(0);
-                        *entry = entry.saturating_add(#amt);
-                    }
-                },
-                FieldPrefix::DirectSelf => quote! {
-                    {
-                        let entry = self.#field.entry(#k).or_insert(0);
-                        *entry = entry.saturating_add(#amt);
-                    }
-                },
+            quote! {
+                {
+                    let entry = #state.#field.entry(#k).or_insert(0);
+                    *entry = entry.saturating_add(#amt);
+                }
             }
         }
         UpdateDef::MapDecrement { field, key, amount } => {
             let k = gen_expr(key, prefix);
             let amt = gen_expr(amount, prefix);
-            match prefix {
-                FieldPrefix::AuthorityState => quote! {
-                    {
-                        let entry = self.state.#field.entry(#k).or_insert(0);
-                        *entry = entry.saturating_sub(#amt);
-                    }
-                },
-                FieldPrefix::DirectSelf => quote! {
-                    {
-                        let entry = self.#field.entry(#k).or_insert(0);
-                        *entry = entry.saturating_sub(#amt);
-                    }
-                },
+            quote! {
+                {
+                    let entry = #state.#field.entry(#k).or_insert(0);
+                    *entry = entry.saturating_sub(#amt);
+                }
             }
         }
         UpdateDef::Conditional {
@@ -1391,7 +1543,7 @@ fn gen_update(update: &UpdateDef, prefix: FieldPrefix) -> TokenStream {
 fn gen_helper(helper: &HelperDef) -> TokenStream {
     let name = &helper.name;
     let return_ty = crate::gen_state::gen_type(&helper.return_ty);
-    let body = gen_expr(&helper.body, FieldPrefix::AuthorityState);
+    let body = gen_expr(&helper.body, FieldPrefix::AuthorityState(None));
 
     let params: Vec<_> = helper
         .params

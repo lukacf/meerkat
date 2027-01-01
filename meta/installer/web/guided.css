@@ -502,7 +502,7 @@
   resize: none;
 }
 .setup-composer-area textarea::placeholder {
-  color: #9a9183;
+  color: var(--setup-muted);
   opacity: 1;
 }
 .setup-composer-area .cc-composer__main-row {
@@ -674,7 +674,7 @@
 }
 .setup-review-card p {
   font-size: 12px;
-  color: #7c7264;
+  color: var(--setup-muted);
 }
 .setup-package-tags {
   display: flex;
@@ -687,13 +687,13 @@
   font-size: 10px;
   border-radius: 4px;
   background: #f0eadd;
-  color: #83725b;
+  color: #65584a;
 }
 .setup-card-foot {
   display: block;
   margin-top: 12px;
   font-size: 10px;
-  color: #9d8d77;
+  color: var(--setup-muted);
 }
 .setup-prereqs {
   font-size: 11px;
@@ -1057,7 +1057,7 @@
     background: transparent;
     padding: 8px 12px;
     border: none;
-    color: #938471;
+    color: var(--setup-muted);
     border-radius: 5px;
     font-size: 11px;
     font-weight: 600;
@@ -1070,8 +1070,8 @@
   .setup-mobile-tabs button span {
     padding: 1px 5px;
     margin-left: 4px;
-    background: #d9c4ae;
-    color: white;
+    background: #e8dfd1;
+    color: #594638;
     border-radius: 20px;
     font-size: 9px;
   }
@@ -1641,7 +1641,10 @@
   background: #fffdf8;
   color: #4d4238;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
+.setup-operation-failure blockquote p { margin: 6px 0 0; font-weight: 600; }
+.setup-operation-failure blockquote ul { margin: 0; padding-inline-start: 20px; }
 .setup-operation-failure > .setup-operation-failure-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2224,3 +2227,33 @@
   .setup-advanced-tools-menu { position: static; width: auto; box-shadow: none; }
   [data-forge-workspace-slot] { flex-basis: 100%; }
 }
+
+.setup-upload-notice {
+  width: min(390px, calc(100% - 32px));
+  box-sizing: border-box;
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  margin: auto;
+  padding: 22px;
+  border: 1px solid var(--setup-line);
+  border-radius: 14px;
+  background: #fffdf9;
+  color: var(--setup-ink);
+}
+.setup-upload-notice::backdrop { background: rgb(28 28 26 / 40%); }
+.setup-upload-notice h2 { margin: 0; font-size: 18px; }
+.setup-upload-notice p { margin: 10px 0 18px; font-size: 14px; line-height: 1.55; }
+.setup-upload-notice > div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.setup-upload-notice button {
+  min-height: 44px;
+  padding: 0 14px;
+  font: inherit;
+  font-weight: 600;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.setup-upload-notice button:last-child { color: white; background: var(--setup-ink); }
+.setup-upload-notice button:disabled { opacity: .6; cursor: wait; }

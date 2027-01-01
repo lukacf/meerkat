@@ -47,7 +47,7 @@ public-mcp = ["mcp-host", "dep:jsonschema", "dep:tokio", "dep:thiserror", "dep:u
 remote-mcpb = ["public-mcp", "local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2", "dep:semver", "dep:futures-util", "dep:base64"]
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:tokio", "dep:thiserror", "dep:meerkat-llm-core", "dep:url"]
-local-mcpb = ["mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
+local-mcpb = ["dep:forge-windows", "dep:same-file", "mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
 colony-host = ["remote-mcpb", "dep:base64", "dep:meerkat-models", "dep:axum", "axum/ws", "dep:futures-util", "dep:uuid", "meta-host", "connector-research", "dep:reqwest", "dep:clap", "dep:meerkat-runtime", "dep:nix", "dep:tempfile", "dep:tokio"]
 meta-host = [
     "public-mcp",
@@ -132,6 +132,10 @@ async-trait = { workspace = true }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "cookies"], optional = true }
 cookie = { version = "=0.18.3", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+forge-windows = { path = "../forge-windows", optional = true }
+same-file = { version = "1", optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"], optional = true }
 
@@ -142,10 +146,12 @@ dbus-secret-service = { version = "=4.1.0", default-features = false, features =
 [target.'cfg(unix)'.dependencies]
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optional = true }
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(any(unix, windows))'.dev-dependencies]
 # Offline npm tarball fixtures for the library and destination host tests.
 tar = { version = "=0.4.46", default-features = false }
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 # Read-only recovery observation for the real Driver late-adoption child control.
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 # Exercise the MCP adapter and restart fixtures with setup disabled.

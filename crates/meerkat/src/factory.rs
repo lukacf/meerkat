@@ -462,6 +462,65 @@ impl ConstructionCleanup {
         self.mcp = Some((adapter, tokio::runtime::Handle::current()));
     }
 
+    /// Only the composed dispatcher can say that *all* sources are ready.
+    /// The construction's own router can wake the poll early, but other
+    /// sources may have no signal, so keep their periodic fallback.
+    async fn wait_for_mcp_startup(
+        &self,
+        tools: &dyn AgentToolDispatcher,
+        session: &mut Session,
+        rebuild_wait_bound: Option<std::time::Duration>,
+    ) {
+        const REPOLL: std::time::Duration = std::time::Duration::from_millis(500);
+        #[cfg(not(target_arch = "wasm32"))]
+        let rebuild_deadline = rebuild_wait_bound.map(|bound| tokio::time::Instant::now() + bound);
+        #[cfg(target_arch = "wasm32")]
+        let _ = rebuild_wait_bound;
+        loop {
+            #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+            let (update, progress) = meerkat_mcp::McpRouterAdapter::poll_startup(
+                tools,
+                self.mcp.as_ref().map(|(adapter, _)| adapter.as_ref()),
+            )
+            .await;
+            #[cfg(not(all(feature = "mcp", not(target_arch = "wasm32"))))]
+            let update = tools.poll_external_updates().await;
+            // This wait consumes the same completed notices as a model
+            // boundary. Preserve their safe failure projection before
+            // the first request instead of silently discarding it.
+            for notice in &update.notices {
+                if let Some(message) = notice.model_setup_failure_notice() {
+                    session.push(message);
+                }
+            }
+            if update.pending.is_empty() {
+                break;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let now = tokio::time::Instant::now();
+                if rebuild_deadline.is_some_and(|deadline| now >= deadline) {
+                    tracing::warn!(
+                        session_id = %session.id(),
+                        pending = ?update.pending,
+                        "a rebuilt session's MCP servers were still connecting at their connect timeout; its first request goes out without their tools, and they keep connecting in the background"
+                    );
+                    break;
+                }
+                let repoll = now + REPOLL;
+                let wake_at = rebuild_deadline.map_or(repoll, |deadline| deadline.min(repoll));
+                #[cfg(feature = "mcp")]
+                if let Some(progress) = progress {
+                    let _ = tokio::time::timeout_at(wake_at, progress).await;
+                    continue;
+                }
+                tokio::time::sleep_until(wake_at).await;
+            }
+            #[cfg(target_arch = "wasm32")]
+            crate::tokio::time::sleep(REPOLL).await;
+        }
+    }
+
     /// The construction is for the session registration that owns `slot`.
     #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
     fn observe_into(&mut self, slot: Option<meerkat_core::McpObservationSlot>) {
@@ -12490,37 +12549,9 @@ impl AgentFactory {
             None
         };
         if build_config.wait_for_mcp || rebuild_mcp_wait_bound.is_some() {
-            #[cfg(not(target_arch = "wasm32"))]
-            let rebuild_deadline =
-                rebuild_mcp_wait_bound.map(|bound| tokio::time::Instant::now() + bound);
-            loop {
-                let update = tools.poll_external_updates().await;
-                // This wait consumes the same completed notices as a model
-                // boundary. Preserve their safe failure projection before
-                // the first request instead of silently discarding it.
-                for notice in &update.notices {
-                    if let Some(message) = notice.model_setup_failure_notice() {
-                        session.push(message);
-                    }
-                }
-                if update.pending.is_empty() {
-                    break;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if rebuild_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-                {
-                    tracing::warn!(
-                        session_id = %session.id(),
-                        pending = ?update.pending,
-                        "a rebuilt session's MCP servers were still connecting at their connect timeout; its first request goes out without their tools, and they keep connecting in the background"
-                    );
-                    break;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                #[cfg(target_arch = "wasm32")]
-                crate::tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
+            cleanup
+                .wait_for_mcp_startup(tools.as_ref(), &mut session, rebuild_mcp_wait_bound)
+                .await;
         }
 
         // Per-session MCP attachment intents and their revision counter are
@@ -20000,6 +20031,162 @@ mod tests {
 
             resumed.release_owned_resources().await;
             parent.release_owned_resources().await;
+        }
+    }
+
+    #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+    mod mcp_startup {
+        use super::*;
+        use meerkat_core::confinement::ConfinementRefusal;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::{Duration, Instant};
+
+        struct Composed {
+            adapter: Arc<meerkat_mcp::McpRouterAdapter>,
+            host_ready: Instant,
+            polls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for Composed {
+            fn tools(&self) -> Arc<[Arc<meerkat_core::ToolDef>]> {
+                self.adapter.tools()
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+                self.adapter.dispatch(call).await
+            }
+
+            async fn poll_external_updates(&self) -> meerkat_core::ExternalToolUpdate {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                let mut update = self.adapter.poll_external_updates().await;
+                // Let a pending result arrive after the adapter read but
+                // before the composed poll returns to the factory.
+                tokio::task::yield_now().await;
+                if Instant::now() < self.host_ready {
+                    update.pending.push("host".into());
+                }
+                update
+            }
+        }
+
+        fn composed(host_ready: Instant) -> (ConstructionCleanup, Composed) {
+            let router = meerkat_mcp::McpRouter::new_with_surface_handle_and_stdio_profile(
+                Arc::new(meerkat_runtime::RuntimeExternalToolSurfaceHandle::ephemeral()),
+                meerkat_mcp::McpStdioLaunchProfile::trusted_host(),
+            );
+            let adapter = Arc::new(meerkat_mcp::McpRouterAdapter::new(router));
+            let mut cleanup = ConstructionCleanup::default();
+            cleanup.arm_mcp(Arc::clone(&adapter));
+            (
+                cleanup,
+                Composed {
+                    adapter,
+                    host_ready,
+                    polls: AtomicUsize::new(0),
+                },
+            )
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn progress_during_poll_wakes_the_wait_and_preserves_the_refusal_once() {
+            let start = Instant::now();
+            let (mut cleanup, tools) = composed(start);
+            // A refused add delivers its result on the real background
+            // channel without launching a process or opening a connection.
+            tools
+                .adapter
+                .stage_add_refused(
+                    meerkat_core::McpServerConfig::stdio(
+                        "refused",
+                        "must-never-run",
+                        Vec::new(),
+                        HashMap::new(),
+                    ),
+                    ConfinementRefusal::UntrustedConfigurationSource,
+                )
+                .await
+                .unwrap();
+            tools.adapter.apply_staged().await.unwrap();
+            let mut session = Session::new();
+            cleanup
+                .wait_for_mcp_startup(&tools, &mut session, None)
+                .await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(tools.polls.load(Ordering::Relaxed), 2);
+            let [meerkat_core::Message::SystemNotice(notice)] = session.messages() else {
+                panic!("expected one setup failure notice");
+            };
+            assert!(matches!(
+                notice.blocks.as_slice(),
+                [meerkat_core::types::SystemNoticeBlock::Mcp {
+                    confinement_refusal: Some(ConfinementRefusal::UntrustedConfigurationSource),
+                    ..
+                }]
+            ));
+            cleanup.settle().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn host_adapter_progress_wakes_a_composed_wait() {
+            let start = Instant::now();
+            let (mut cleanup, owned) = composed(start);
+            let (mut host_cleanup, host) = composed(start);
+            host.adapter
+                .stage_add_refused(
+                    meerkat_core::McpServerConfig::stdio(
+                        "host-refused",
+                        "must-never-run",
+                        Vec::new(),
+                        HashMap::new(),
+                    ),
+                    ConfinementRefusal::UntrustedConfigurationSource,
+                )
+                .await
+                .unwrap();
+            host.adapter.apply_staged().await.unwrap();
+            // The host's result arrives during the forwarded poll. The
+            // construction's own router has no pending work and never wakes.
+            let host = Arc::new(host);
+            let gateway =
+                meerkat_core::gateway::ToolGateway::new(host.clone(), Some(owned.adapter.clone()))
+                    .unwrap();
+            let tools = meerkat_core::gateway::DynamicToolComposite::new(vec![Arc::new(gateway)]);
+            let mut session = Session::new();
+            cleanup
+                .wait_for_mcp_startup(&tools, &mut session, None)
+                .await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(host.polls.load(Ordering::Relaxed), 2);
+            assert_eq!(session.messages().len(), 1);
+            assert!(
+                host.adapter
+                    .poll_external_updates()
+                    .await
+                    .notices
+                    .is_empty()
+            );
+            host_cleanup.settle().await;
+            cleanup.settle().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_unsignalled_host_gets_periodic_polls_and_one_at_the_rebuild_deadline() {
+            let start = Instant::now();
+            let (mut cleanup, tools) = composed(start + Duration::from_secs(2));
+            let bound = Duration::from_millis(625);
+            let mut session = Session::new();
+            cleanup
+                .wait_for_mcp_startup(&tools, &mut session, Some(bound))
+                .await;
+            // Tokio rounds sleep deadlines up to the next millisecond.
+            assert!((bound..=bound + Duration::from_millis(1)).contains(&start.elapsed()));
+            assert_eq!(tools.polls.load(Ordering::Relaxed), 3);
+            assert!(session.messages().is_empty());
+            cleanup.settle().await;
         }
     }
 

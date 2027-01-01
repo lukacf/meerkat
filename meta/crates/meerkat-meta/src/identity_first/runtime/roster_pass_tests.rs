@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use meerkat_core::types::SessionId;
@@ -369,14 +369,10 @@ async fn after_an_adoption_the_row_is_registered_and_the_rosters_listing_gives_w
         Some("analyst".to_string()),
         "the row's spec is the registration, though the roster registered the name"
     );
-    assert_eq!(
-        identities
-            .roster_without_row_identities(&[spec(&name)])
-            .await
-            .len(),
-        0,
-        "a pass no longer registers or declares the roster's listing of it"
-    );
+    let roster = [spec(&name)];
+    let (kept, superseded) = identities.roster_without_row_identities(&roster).await;
+    assert!(kept.is_empty(), "the pass leaves the adopted listing out");
+    assert!(superseded.contains(&name));
     assert_eq!(
         identities
             .tracked_row_identities()
@@ -451,13 +447,12 @@ async fn a_roster_listing_its_row_supersedes_is_marked_and_noted_once() {
 
     // A pass whose roster lists the name: marked, and noted.
     for _ in 0..2 {
-        assert!(
-            identities
-                .roster_without_row_identities(&[spec(&adopted)])
-                .await
-                .is_empty(),
-            "the pass leaves the roster's listing out"
-        );
+        let first = spec(&id("zed"));
+        let last = spec(&id("alice"));
+        let roster = [first.clone(), spec(&adopted), last.clone(), spec(&adopted)];
+        let (kept, superseded) = identities.roster_without_row_identities(&roster).await;
+        assert_eq!(kept, vec![first, last], "keep the roster's order");
+        assert_eq!(superseded, BTreeSet::from([adopted.clone()]));
         assert!(identities.roster_listing_superseded(&adopted).await);
         assert!(!identities.roster_listing_superseded(&unlisted).await);
     }
@@ -470,13 +465,14 @@ async fn a_roster_listing_its_row_supersedes_is_marked_and_noted_once() {
         "no pass noted an identity the roster does not list"
     );
 
-    // A pass whose roster no longer lists it: the mark is cleared.
-    assert!(
-        identities
-            .roster_without_row_identities(&[])
-            .await
-            .is_empty()
-    );
+    // Clearing the mark need not copy a roster with no omitted listings.
+    let roster = [spec(&id("alice")), spec(&id("zed"))];
+    let (kept, superseded) = identities.roster_without_row_identities(&roster).await;
+    assert!(std::ptr::eq(kept.as_ref(), roster.as_slice()));
+    assert!(superseded.is_empty());
+    assert!(!identities.roster_listing_superseded(&adopted).await);
+    let (kept, superseded) = identities.roster_without_row_identities(&[]).await;
+    assert!(kept.is_empty() && superseded.is_empty());
     assert!(
         !identities.roster_listing_superseded(&adopted).await,
         "a roster that no longer lists the name supersedes nothing"

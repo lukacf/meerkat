@@ -55,18 +55,18 @@ fn show(row: &Read, number: usize) {
 
 impl Review {
     pub(super) fn studio_flow(&self, name: &str) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.studio.is_some() && matches!(name, "prototype" | "improve")
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = name;
             false
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn activation(&self, name: &str, input: &str) -> Option<Value> {
         self.flows.activation(name, input, self.studio_flow(name))
     }
@@ -633,21 +633,21 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 
 #[derive(Clone, Default)]
 pub(super) struct Review {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub studio: Option<crate::studio::Studio>,
     pub live_reads: Option<meerkat_connect::portable::live::LiveReads>,
     // Only the serialized browser loop projects live bindings onto the
     // original read inventory. Never infer provenance from a tool prefix.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub live_rows: BTreeMap<String, Value>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub live_revision: usize,
     // Finder resolves models against the team that this browser host booted.
     // Live reads change its tool inventory, never the reviewed profiles.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub finder_team: Option<std::sync::Arc<PortableTeam>>,
     pub roster: Roster,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub read_proposals: Option<meerkat_connect::portable::local::LocalReadProposals>,
     pub flows: Workflows,
     pub finder: Option<super::finder::Settings>,
@@ -819,7 +819,7 @@ fn hint_lines(text: &str) -> Option<(&str, Option<&str>)> {
 // An existing session can still have its original setup instructions after
 // the operator binds a read. Match only the exact scope on this member and
 // discard any search phrase. The browser still needs a separate grant review.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn bound_setup_hint(reads: &[Read], member: &str, text: &str) -> Option<usize> {
     let (last, _) = hint_lines(text)?;
     let mut matches = reads.iter().enumerate().filter(|(_, row)| {
@@ -846,7 +846,7 @@ pub(super) fn bound_setup_hint(reads: &[Read], member: &str, text: &str) -> Opti
 
 // This is an editable suggestion, never an input to the service plan. The
 // destination validates the operator's selection again via local_read_preview.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn proposed_read(review: &Review, member: &str, text: &str) -> Option<Value> {
     let (last, public_search) = hint_lines(text)?;
     let (operation, rest) = last.strip_prefix("Please add read ")?.split_once(" on ")?;

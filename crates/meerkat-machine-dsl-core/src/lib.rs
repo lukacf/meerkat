@@ -11,6 +11,7 @@ mod phase_guard_fidelity;
 mod strict_reads;
 #[cfg(test)]
 mod test_machines;
+mod undo_prefix;
 mod validate;
 
 use proc_macro2::TokenStream;
@@ -132,7 +133,7 @@ pub fn expand_machine(input: TokenStream) -> Result<TokenStream, Error> {
     fix_remove_types(&mut def);
     validate::validate(&def)?;
 
-    let mut output = TokenStream::new();
+    let mut output = undo_prefix::generate(&def)?;
     output.extend(gen_state::generate(&def));
     output.extend(gen_phase::generate(&def));
     output.extend(gen_enums::generate(&def));

@@ -3,12 +3,17 @@ mod slack;
 
 const TEAM: &[u8] = include_bytes!("../../../tests/fixtures/portable/team.json");
 const PROJECT: &str = "launch-brief";
+#[cfg(unix)]
+const REPORT_PATH: &str = "/private/never-read.json";
+#[cfg(windows)]
+const REPORT_PATH: &str = r"C:\private\never-read.json";
 
 #[test]
 fn desktop_node_selection_survives_a_different_path_without_silent_substitution() {
     let root = tempfile::tempdir().unwrap();
-    let selected = root.path().join("node-from-installer");
-    let other = root.path().join("node");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let selected = root.path().join(format!("node-from-installer{suffix}"));
+    let other = root.path().join(format!("node{suffix}"));
     fs::write(&selected, b"installer").unwrap();
     fs::write(&other, b"desktop").unwrap();
     let selected = selected.canonicalize().unwrap();
@@ -25,6 +30,17 @@ fn desktop_node_selection_survives_a_different_path_without_silent_substitution(
         select_node(Some(selected.as_os_str()), search).as_ref(),
         Some(&selected)
     );
+    #[cfg(windows)]
+    {
+        let drive = selected.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        assert_eq!(
+            select_node(Some(drive.as_ref()), search).as_ref(),
+            Some(&selected)
+        );
+        let wrapper = root.path().join("node.cmd");
+        fs::write(&wrapper, b"wrapper").unwrap();
+        assert!(select_node(Some(wrapper.as_os_str()), search).is_none());
+    }
     fs::remove_file(&selected).unwrap();
     assert_eq!(select_node(Some(selected.as_os_str()), search), None);
     assert_eq!(select_node(Some("node".as_ref()), search), None);
@@ -52,7 +68,7 @@ fn authorize(preview: &Value) -> Action {
 
 #[tokio::test]
 async fn pasted_rows_and_columns_are_part_of_the_approved_excerpt() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path().join("state");
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
@@ -88,7 +104,7 @@ async fn pasted_rows_and_columns_are_part_of_the_approved_excerpt() -> Result<()
 
 #[tokio::test]
 async fn authorization_is_single_use_and_only_exact_bytes_recover() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path().join("state");
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
@@ -188,7 +204,7 @@ async fn authorization_is_single_use_and_only_exact_bytes_recover() -> Result<()
 
 #[tokio::test]
 async fn stale_files_and_uninspected_or_unconfirmed_inputs_never_start_setup() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
@@ -337,7 +353,7 @@ async fn account_access_is_bound_to_the_exact_authorized_startup_server() -> Res
     let bytes = include_bytes!("../../../tests/fixtures/portable/paired.json");
     let team = PortableTeam::parse("launch-desk", bytes)?;
     let config = Config::default();
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let mut review = Review::open(&team, bytes, &config, root).await?;
     let action = serde_json::from_value(json!({"action":"prepare","bindings":[
@@ -422,7 +438,7 @@ async fn optional_only_team_can_skip_or_configure_without_granting() -> Result<(
     let bytes = serde_json::to_vec(&source)?;
     let team = PortableTeam::parse(PROJECT, &bytes)?;
     let config = Config::default();
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path().join("private");
     let mut review = Review::open(&team, &bytes, &config, &root).await?;
     assert!(!review.ready());
@@ -483,12 +499,11 @@ async fn optional_only_team_can_skip_or_configure_without_granting() -> Result<(
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn hosted_pins_and_report_paths_are_validated_offline() -> Result<()> {
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let mut review = Review::open(&team, TEAM, &config, root).await?;
     let view = review.view(&team, &config)?;
@@ -515,8 +530,7 @@ async fn hosted_pins_and_report_paths_are_validated_offline() -> Result<()> {
             .await
             .is_err()
     );
-    let mut report =
-        json!({"kind":"report","path":"/private/never-read.json","max_age_seconds":120});
+    let mut report = json!({"kind":"report","path":REPORT_PATH,"max_age_seconds":120});
     let preview = review
         .act(&team, TEAM, &config, root, prepare_binding(&report)?)
         .await?;
@@ -524,7 +538,7 @@ async fn hosted_pins_and_report_paths_are_validated_offline() -> Result<()> {
         preview["review"]["startup_reports"][0]["path"],
         report["path"]
     );
-    report["path"] = json!("/private/../other");
+    report["path"] = json!(Path::new(REPORT_PATH).with_file_name("..").join("other"));
     assert!(
         review
             .act(&team, TEAM, &config, root, prepare_binding(&report)?)
@@ -535,14 +549,11 @@ async fn hosted_pins_and_report_paths_are_validated_offline() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn interrupted_setup_requires_exact_fresh_review_without_disclosing_the_orphan() -> Result<()>
 {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
     let mut review = Review::open(&team, TEAM, &config, root).await?;
@@ -618,7 +629,7 @@ fn registry_accepts_only_an_omitted_or_exact_page_digest() {
 
 #[tokio::test]
 async fn registry_page_requires_new_confirmation_and_a_known_host_selection() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
@@ -670,7 +681,7 @@ async fn registry_page_requires_new_confirmation_and_a_known_host_selection() ->
 
 #[tokio::test]
 async fn public_discovery_obeys_the_destination_host_before_touching_any_service() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let mut config = Config::default();
     config.confinement.all = Some(meerkat_core::LaunchConfinement::TrustedHost);
@@ -713,7 +724,7 @@ async fn public_discovery_obeys_the_destination_host_before_touching_any_service
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let project = "stopped-live-reads";
     let mut source: Value =
@@ -954,7 +965,7 @@ async fn stopped_review_replays_live_sources_and_can_fill_the_remaining_read() -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_deployment_adds_only_missing_reads_at_the_reviewed_epoch() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let project = "browser-stopped-update";
     let mut source: Value =
@@ -1059,7 +1070,6 @@ async fn stopped_deployment_adds_only_missing_reads_at_the_reviewed_epoch() -> R
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn saved_report_and_public_service_inventory_omits_private_details() -> Result<()> {
     let team = PortableTeam::parse(PROJECT, TEAM)?;
@@ -1068,7 +1078,7 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
         "startup_reports": [{
             "member": "researcher:main", "operation": "messages.history",
             "purpose": "weekly-summary", "resource": "launch-channel",
-            "path": "/private/never-read.json", "max_age_seconds": 120, "tool": "report_source"
+            "path": REPORT_PATH, "max_age_seconds": 120, "tool": "report_source"
         }],
         "http_reads": [{
             "member": "researcher:main", "operation": "documents.read",
@@ -1095,6 +1105,7 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
     assert_eq!(public["operator_reviewed"], true);
     for private in [
         "/private",
+        "never-read.json",
         "public_arguments",
         "query",
         "fetch",
@@ -1126,7 +1137,7 @@ fn saved_report_and_public_service_inventory_omits_private_details() -> Result<(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let project = "browser-new-read";
     let mut source: Value =
@@ -1261,7 +1272,7 @@ async fn stopped_team_with_no_services_can_review_a_new_local_read() -> Result<(
 #[tokio::test]
 async fn lookup_requires_its_own_domain_confirmation_and_never_accepts_slack_or_private_inputs()
 -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
     let mut review = Review::open(&team, TEAM, &config, dir.path()).await?;

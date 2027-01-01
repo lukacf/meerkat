@@ -269,22 +269,14 @@ impl MobActor {
                     a_identity: batched.edge.a.clone(),
                     b_identity: batched.edge.b.clone(),
                 }
-            }))
-            .collect::<Vec<_>>();
+            }));
+        // Both inputs only observe edges already held by the machine. Drop
+        // this entire prepared step on any refusal. A rollback copy of all
+        // members and edges within the private step would never be reused.
         let mut authority = self.dsl_authority.prepare_authority();
-        let mut wired = match authority.apply_batch(inputs) {
-            Ok(transitions) if transitions.len() == batched.len() * 2 => transitions,
-            Ok(_) => {
-                tracing::warn!(
-                    mob_id = %self.definition.id,
-                    agent_identity = %woken,
-                    edges = batched.len(),
-                    "MobMachine answered a woken member's batched edges with a transition count \
-                     that does not match them; each takes the single-edge path"
-                );
-                unbatched.extend(batched.into_iter().map(|batched| batched.item));
-                return unbatched;
-            }
+        let transitions = authority.apply_independent(inputs);
+        let mut wired = match transitions.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(transitions) => transitions,
             Err(error) => {
                 tracing::warn!(
                     mob_id = %self.definition.id,

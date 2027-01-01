@@ -63,7 +63,7 @@ test('denied session storage retains uploaded files in page without promising re
   assert.equal(store.persistent(), false);
 });
 
-async function mount({ session = new Map(), state = structuredClone(guide), onPost, onRead, local: retainedLocal, draft = '  Keep my unsent context. Å  ', selected = ['current'], mode = 'chat', otherGuides = [], savedToolkit, narrow = false, setupDom } = {}, verify) {
+async function mount({ session = new Map(), state = structuredClone(guide), onPost, onRead, local: retainedLocal, draft = '  Keep my unsent context. Å  ', selected = ['current'], mode = 'chat', otherGuides = [], savedToolkit, narrow = false, available = true, setupDom } = {}, verify) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const input = { key: inputKey(state), draft, selected, mode };
   const local = retainedLocal || new Map([[GUIDE_KEY, state.id], [input.key, JSON.stringify(input)]]);
@@ -117,7 +117,7 @@ async function mount({ session = new Map(), state = structuredClone(guide), onPo
   };
   try {
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
-      onBlueprint() {}, config: { architect: { available: true } } })); await pause(); });
+      onBlueprint() {}, config: { architect: { available } } })); await pause(); });
     await act(pause);
     await verify({ document: dom.window.document, window: dom.window, calls, choose, input, session, local,
       setNarrow: async value => act(async () => { media.matches = value; for (const listener of mediaListeners) listener(); }) });
@@ -229,6 +229,7 @@ test('mobile New response sits above the conversation and only opening the exact
     const notice = () => document.querySelector('.setup-new-response');
     const scroll = document.querySelector('.setup-chat-scroll'), before = local.get(input.key);
     assert.ok(scroll.querySelector('.cc-message--assistant'), 'The real native transcript contains the saved reply');
+    assert.ok(document.activeElement === document.body, 'Automatic arrival leaves keyboard focus alone');
     assert.ok(notice(), 'Automatic decision arrival does not claim the off-screen reply was read');
     assert.equal(notice().closest('.setup-journey-now') !== null, true);
     assert.ok(notice().parentElement.compareDocumentPosition(scroll) & window.Node.DOCUMENT_POSITION_FOLLOWING);
@@ -238,7 +239,9 @@ test('mobile New response sits above the conversation and only opening the exact
       scroll.dispatchEvent(new window.Event('scroll', { bubbles: true }));
     });
     assert.ok(notice(), 'Typing and seeing the choices leave the actual reply unseen');
-    await act(async () => notice().click());
+    await act(async () => { notice().focus(); notice().click(); });
+    assert.ok(document.activeElement === scroll.querySelector('.cc-message--assistant'),
+      'The reply takes keyboard focus when its shortcut disappears');
     assert.equal(scroll.querySelector('.cc-message--assistant').getBoundingClientRect().top, 116);
     assert.equal(notice() === null, true, 'Only the opened native reply clears its exact publication notice');
     assert.equal(document.querySelector('#setup-message').value, input.draft);
@@ -286,24 +289,38 @@ test('a fresh anonymous setup keeps Saved tools closed and never reads a null gu
   });
 });
 
-test('discussing an approved saved-tool review preserves the real unsent note, choices and attachment drafts', async () => {
+const disconnectedSettings = ({ url }) => {
+  if (url === '/api/architect/status') return { status: 'unavailable', available: false };
+  if (url === '/api/provider-settings') return { providers: [], effective_provider: null, runtime_active: false, work_active: false };
+};
+
+for (const available of [false, true]) test(`saved-tool discussion keeps the note, choices and file (${available ? 'connected' : 'disconnected'})`, async () => {
   const session = new Map();
   createGuideAttachmentStore(() => storage(session)).add(guide.id, [ref('keep-unsent.md')]);
   const savedToolkit = { available: true, status: 'review_required', host: { target: 'macos-arm64', families: ['services'] },
     selection: { request_id: '1'.repeat(32), request_sha256: 'a'.repeat(64), version: guide.version },
     review: { status: 'review_required', profile: 'gmail', values: {}, prior_operations: ['old_operation'], unapplied: [] } };
-  await mount({ session, savedToolkit }, async ({ document, calls, input }) => {
+  await mount({ session, savedToolkit, available, onRead: available ? undefined : disconnectedSettings }, async ({ document, calls, input }) => {
     await act(async () => { document.querySelector('.setup-advanced-tools summary').click(); await pause(); });
     await act(async () => { [...document.querySelectorAll('button')].find(node => node.textContent === 'Import saved tool').click(); await pause(); });
     assert.equal(calls.filter(call => call.method === 'POST').length, 0);
-    await act(async () => { [...document.querySelectorAll('button')].find(node => node.textContent === 'Discuss how this fits my mob').click(); await pause(); });
-    const posted = calls.find(call => call.url.endsWith('/respond')).body;
-    assert.equal(posted.version, guide.version);
-    assert.equal(posted.action, 'chat');
-    assert.deepEqual(posted.attachments, []);
-    assert.deepEqual(posted.selected, []);
-    assert.doesNotMatch(posted.text, /Keep my unsent context/);
-    assert.match(posted.text, /distinct expertise or private context/);
+    if (available) {
+      await act(async () => { [...document.querySelectorAll('button')].find(node => node.textContent === 'Discuss how this fits my mob').click(); await pause(); });
+      const posted = calls.find(call => call.url.endsWith('/respond')).body;
+      assert.equal(posted.version, guide.version);
+      assert.equal(posted.action, 'chat');
+      assert.deepEqual(posted.attachments, []);
+      assert.deepEqual(posted.selected, []);
+      assert.doesNotMatch(posted.text, /Keep my unsent context/);
+      assert.match(posted.text, /distinct expertise or private context/);
+    } else {
+      const discussion = document.querySelector('.setup-saved-tools-current button');
+      assert.equal(discussion.textContent, 'Connect to discuss this tool');
+      await act(async () => { discussion.click(); await pause(); });
+      assert.ok(document.querySelector('.setup-provider'));
+      assert.ok(document.querySelector('.setup-saved-tools-current'));
+      assert.ok(calls.every(call => call.method === 'GET'));
+    }
     assert.equal(document.querySelector('#setup-message').value, input.draft);
     assert.equal(document.querySelectorAll('.setup-choice.selected').length, 1);
     assert.equal(document.querySelector('.setup-attachments a').textContent, 'keep-unsent.md');
@@ -331,11 +348,34 @@ test('failed upload and failed answer admission preserve the actual note, select
   });
 });
 
+test('connecting for help preserves the saved file, selection and unsent answer without another upload', async () => {
+  const session = new Map();
+  const saved = createGuideAttachmentStore(() => storage(session));
+  saved.add(guide.id, [ref()]);
+  const state = { ...structuredClone(guide), capabilities: { available: false } };
+  await mount({ session, state, available: false, mode: 'answer', onRead: disconnectedSettings }, async ({ document, calls, input }) => {
+    const close = () => document.querySelector('[aria-label="Close provider settings"]');
+    if (close()) await act(async () => close().click());
+    const help = [...document.querySelectorAll('button')].find(node => node.textContent === 'Connect for help');
+    await act(async () => help.click());
+    assert.ok(close());
+    await act(async () => close().click());
+    assert.equal(document.querySelector('#setup-message').value, input.draft);
+    assert.equal(document.querySelector('.setup-choice').getAttribute('aria-pressed'), 'true');
+    assert.equal(document.querySelector('.setup-attachments a').getAttribute('href'), ref().url);
+    assert.deepEqual(saved.read(guide.id), [ref()]);
+    assert.ok(calls.every(call => call.method === 'GET'));
+  });
+});
+
 test('Help discusses the actual checked attachments without consuming files, note or choices', async () => {
   const session = new Map();
   await mount({ session }, async ({ document, calls, choose, input }) => {
     await choose('notes.md');
-    await act(async () => [...document.querySelectorAll('button')].find(node => node.textContent === 'Help me decide').click());
+    const help = [...document.querySelectorAll('button')].find(node => node.textContent === 'Help me decide');
+    const context = document.getElementById(help.getAttribute('aria-describedby'));
+    assert.match(context.textContent, /your note, tentative choices, and attached files/);
+    await act(async () => help.click());
     const send = calls.find(call => call.url.endsWith('/respond'));
     assert.equal(send.body.action, 'chat'); assert.deepEqual(send.body.selected, []);
     assert.deepEqual(send.body.attachments, [ref()]);
@@ -504,6 +544,96 @@ for (const status of [undefined, 'running', 'failed', 'interrupted']) test(`lost
     assert.equal(document.querySelector('.setup-attachments a').textContent, 'notes.md');
     assert.equal(document.querySelector('#setup-message').value, input.draft);
     assert.equal(calls.filter(call => call.url.endsWith('/respond')).length, 1);
+  });
+});
+
+function savedRetry(action = 'answer') {
+  const request = { version: guide.version, action, text: 'Earlier note', selected: action === 'answer' ? ['current'] : [],
+    attachments: [ref('original.md')], stage: null, blueprint: null };
+  return { ...structuredClone(guide), operation: {
+    status: action === 'answer' ? 'interrupted' : 'failed', request_id: 'a'.repeat(64), version: guide.version, request } };
+}
+
+for (const [action, outcome] of [['answer', 'running'], ['answer', 'lost'], ['chat', 'immediate']]) {
+  test(`saved ${action} retry discloses its own files and keeps reselected draft context through ${outcome} and reload`, async () => {
+    const state = savedRetry(action);
+    const completed = { ...state, version: state.version + 1, operation: { ...state.operation, status: 'completed' } };
+    let posted = false, savedLocal;
+    const session = new Map();
+    const draft = action === 'answer' ? 'Separate next request' : state.operation.request.text;
+    const checkDraft = document => {
+      assert.equal(document.querySelector('#setup-message').value, draft);
+      assert.equal(document.querySelector('.setup-choice').getAttribute('aria-pressed'), 'true');
+      assert.deepEqual([...document.querySelectorAll('.setup-attachments a')].map(link => link.textContent),
+        ['original.md', 'next.md']);
+    };
+    await mount({ state, session, draft, selected: [], mode: 'answer',
+      onPost: ({url, body}) => {
+        if (url.endsWith('/attachments')) {
+          const name = body.getAll('files')[0].name;
+          return { attachments: [ref(name, name === 'original.md' ? 1 : 2)] };
+        }
+        posted = true;
+        if (outcome === 'lost') throw new Error('Connection interrupted');
+        if (outcome === 'immediate') return { ...completed, operation: undefined };
+        return { ...state, operation: { ...state.operation, status: 'running' } };
+      },
+      onRead: ({url}) => posted && url === `/api/guide/${state.id}` ? completed : null,
+    }, async ({ document, choose, calls, local }) => {
+      const card = document.querySelector('.setup-operation-failure');
+      const button = card.querySelector('button');
+      const summary = document.getElementById(button.getAttribute('aria-describedby'));
+      assert.equal(button.textContent, 'Retry saved answer');
+      assert.ok(card.contains(summary));
+      assert.match(summary.textContent, /Earlier note/);
+      assert.match(summary.textContent, /Retry sends these saved files to your guide/);
+      assert.match(summary.textContent, /original\.md/);
+      if (action === 'answer') assert.match(summary.textContent, /Current evidence/);
+      assert.equal(document.querySelector('.setup-attachments a') === null, true);
+      await act(async () => document.querySelector('.setup-choice').click());
+      await choose('original.md');
+      await choose('next.md');
+      assert.doesNotMatch(summary.textContent, /next\.md/);
+      checkDraft(document);
+      await act(async () => { button.click(); await pause(); });
+      assert.deepEqual(calls.filter(call => call.url.endsWith('/respond')).map(call => call.body), [state.operation.request]);
+      if (outcome === 'lost') {
+        const check = document.querySelector('.setup-delivery-recovery button');
+        await act(async () => { check.click(); await pause(); });
+      }
+      checkDraft(document);
+      assert.equal(document.querySelector('.setup-delivery-recovery') === null, true);
+      assert.doesNotMatch([...local.values()].join(''), /original\.md|next\.md/);
+      savedLocal = local;
+    });
+    await mount({ state: completed, local: savedLocal, session }, ({document, calls}) => {
+      checkDraft(document);
+      assert.equal(calls.filter(call => call.method === 'POST').length, 0);
+    });
+  });
+}
+
+test('older failed receipts cannot replay against a later setup version or borrow its choice labels', async () => {
+  const state = savedRetry();
+  state.version++;
+  await mount({state}, ({document, calls}) => {
+    const card = document.querySelector('.setup-operation-failure');
+    assert.match(card.textContent, /This setup has changed/);
+    assert.match(card.textContent, /original\.md/);
+    assert.doesNotMatch(card.textContent, /Retry saved answer|Current evidence/);
+    assert.equal(calls.filter(call => call.method === 'POST').length, 0);
+  });
+});
+
+test('a disconnected retry offers connection and keeps the saved files separate from current files', async () => {
+  await mount({ state: savedRetry(), available: false }, async ({document, calls}) => {
+    const card = document.querySelector('.setup-operation-failure');
+    assert.match(card.textContent, /original\.md/);
+    const button = card.querySelector('button');
+    assert.equal(button.textContent, 'Connect to retry');
+    await act(async () => button.click());
+    assert.ok(document.querySelector('.setup-provider'));
+    assert.equal(calls.filter(call => call.method === 'POST').length, 0);
   });
 });
 
@@ -1132,3 +1262,33 @@ test('deployments modal presents authoritative sign-in recovery and only refresh
     assert.deepEqual(calls.filter(call => call.method === 'POST'), []);
   });
 });
+
+for (const available of [false, true]) {
+  test('explains storage before selection, cancellation is inert, and attaching never submits, provider ' + available, async () => {
+    await mount({ available, setupDom(dom) {
+      dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+      dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+    } }, async ({ document, choose, calls }) => {
+      const attach = document.querySelector('[aria-label="Attach files"]');
+      assert.equal(attach.getAttribute('aria-haspopup'), 'dialog');
+      const picker = document.querySelector('#setup-attachments-picker');
+      let selections = 0;
+      picker.click = () => { selections++; };
+      await act(async () => attach.click());
+      let notice = document.querySelector(".setup-upload-notice");
+      assert.equal(notice.open, true);
+      assert.match(notice.textContent, /stores the files.*immediately.*Removing.*stored copy/);
+      await act(async () => notice.querySelector('button').click());
+      assert.equal(notice.open, false);
+      assert.equal(selections, 0);
+      await act(async () => attach.click());
+      notice = document.querySelector(".setup-upload-notice");
+      await act(async () => notice.querySelector('[aria-controls="setup-attachments-picker"]').click());
+      assert.equal(notice.open, false);
+      assert.equal(selections, 1);
+      await choose('draft.md');
+      await act(async () => document.querySelector('[aria-label="Remove attachment draft.md"]').click());
+      assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => c.url.split('/').pop()), ['attachments']);
+    });
+  });
+}

@@ -189,7 +189,7 @@ fn experience_of(
             auth: None,
         },
         None,
-        Some(snapshot),
+        Some(snapshot.clone()),
         rows,
         None,
         audience,

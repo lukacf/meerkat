@@ -1,20 +1,20 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod background;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod browser;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod browser_commands;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod browser_registry;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod console;
 mod daily;
 mod draft;
 mod finder;
 mod http;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod installed;
 mod managed;
 mod open;
@@ -27,12 +27,12 @@ mod reload;
 mod report;
 mod runner;
 mod service;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod startup_review;
 mod stdio;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod studio;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "../unique_json.rs"]
 mod unique_json;
 
@@ -209,7 +209,7 @@ enum Mode<'a> {
         #[cfg(unix)] Option<&'a background::Control>,
         #[cfg(not(unix))] std::marker::PhantomData<&'a ()>,
     ),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Browser {
         launch: uuid::Uuid,
         live_revision: usize,
@@ -281,7 +281,17 @@ async fn run_team(
     let team_file = ReviewedFile::new(&bytes, &approved)
         .map_err(|_| "team does not match the approved SHA-256")?;
     let project = &options.project;
-    let destination = options.destination.as_ref().map(fs::read).transpose()?;
+    let destination = options
+        .destination
+        .as_ref()
+        .map(|path| -> Result<_> {
+            #[cfg(windows)]
+            if matches!(mode, Mode::Browser { .. }) {
+                return startup_review::reviewed_bytes(path);
+            }
+            Ok(fs::read(path)?)
+        })
+        .transpose()?;
     let destination_digest = options
         .destination_sha256
         .clone()
@@ -456,7 +466,7 @@ async fn run_team(
         .as_deref()
         .ok_or("missing destination state directory")?;
     let inputs = if allow_public(config) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let host = LocalDeployment::with_installed_reads(
             project,
             team_file,
@@ -466,7 +476,7 @@ async fn run_team(
             report::source(),
             Arc::new(installed::Store::new(root)),
         )?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let host = LocalDeployment::with_public_reads(
             project,
             team_file,
@@ -486,7 +496,7 @@ async fn run_team(
             report::source(),
         )?
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let inputs = if let Mode::Browser { live_revision, .. } = mode {
         inputs
             .with_browser_read_proposals()
@@ -519,7 +529,7 @@ async fn run_team(
     // in the poll frame while the operator sends a turn through Meta. Build
     // them in separate frames so dispatch fits the host stack budget.
     let preparation = match (options.apply_reads_at, expected) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         (None, choice) if matches!(mode, Mode::Browser { .. }) => {
             box_in_own_frame(|| inputs.open_reviewed(root, choice, resolver))
         }
@@ -533,7 +543,7 @@ async fn run_team(
     };
     let result = preparation.await;
     let local = result.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if matches!(mode, Mode::Browser { .. })
             && matches!(
                 error.downcast_ref::<meerkat_connect::portable::selection::SelectionError>(),
@@ -580,7 +590,7 @@ async fn run_team(
     let mut prepared = local.prepared;
     let selected = local.selection;
     prepared.builder = prepared.builder.meerkat_config(config.clone());
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let browser = match mode {
         Mode::Browser { launch, .. } => Some(background::Control::bind(
             root,
@@ -593,8 +603,9 @@ async fn run_team(
     let inputs = reload::Inputs {
         selection: &selected,
         unattended: matches!(mode, Mode::Service(_)),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         background: match mode {
+            #[cfg(unix)]
             Mode::Service(control) => control,
             Mode::Browser { .. } => browser.as_ref(),
             _ => None,
@@ -614,7 +625,7 @@ async fn run_team(
         &local.destination,
         local.live_reads,
     ));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let change = if let Some(control) = browser.as_ref() {
         let change = control.observe_browser_shutdown(session).await?;
         if change.is_some() {
@@ -624,9 +635,9 @@ async fn run_team(
     } else {
         session.await?
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let change = session.await?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(control) = browser {
         control.finish().await;
     }
@@ -695,16 +706,16 @@ async fn serve(
             })
             .collect();
         Some(Arc::new(operator::Review {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             studio: startup_review::studio::host(inputs, &team, &flows)?,
             live_reads,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             live_rows: Default::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             live_revision: 0,
             installed_reads,
             roster,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             read_proposals: if inputs.browser() {
                 Some(meerkat_connect::portable::local::LocalReadProposals::new(
                     &inputs.options.project,
@@ -714,7 +725,7 @@ async fn serve(
             } else {
                 None
             },
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             finder_team: inputs.browser().then(|| Arc::new(team)),
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
@@ -748,7 +759,7 @@ async fn serve(
     if let Some(owner) = &accounts {
         Box::pin(owner.verify_startup(guided)).await?;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let builder = if inputs.browser() {
         builder.access_controller(console::access()?)
     } else {
@@ -807,7 +818,7 @@ fn main() -> Result<std::process::ExitCode> {
     // A workflow can overflow a default Tokio worker after admission. Run
     // both the main future and its workers on Core's host stack budget.
     let result = meerkat_runtime::host_stack::run_host("meerkat-colony", colony_main)?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Err(err) = &result
         && let Some(failure) = err.downcast_ref::<browser::LaunchFailure>()
     {
@@ -845,14 +856,14 @@ fn colony_command() -> clap::Command {
         clap::Command::new("background")
             .about("Check or stop the background host of one local team"),
     ));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let cli = browser::commands(cli);
     cli
 }
 
 async fn colony_main() -> Result<()> {
     let matches = colony_command().get_matches();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some((
         name @ ("browser-models" | "browser-plan" | "browser-host" | "browser-control"),
         args,
@@ -932,6 +943,25 @@ mod tests {
             reviewed.snapshots().clone(),
             swapped.snapshots().clone(),
         )
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn browser_protocol_commands_are_available_to_the_launcher() {
+        for command in [
+            "browser-models",
+            "browser-plan",
+            "browser-host",
+            "browser-control",
+        ] {
+            let result =
+                colony_command().try_get_matches_from(["meerkat-colony", command, "--help"]);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{command}"
+            );
+        }
     }
 
     #[test]

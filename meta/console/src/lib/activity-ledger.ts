@@ -516,6 +516,13 @@ class Ledger implements ActivityLedger {
     this.resolver = resolver;
     this.derived = null;
     this.recordsByName = null;
+    // Keep the first notification deadline for activity arriving during
+    // roster setup. Without data the version stays unchanged, so publish()
+    // cannot interrupt a transcript expansion just to resolve no names.
+    if (!this.identityRecords.size && !this.messages.size && !this.peerNames.size) {
+      this.schedulePublish();
+      return;
+    }
     this.peersVersion += 1;
     this.changed();
   }
@@ -1144,6 +1151,10 @@ class Ledger implements ActivityLedger {
 
   private changed(): void {
     this.version += 1;
+    this.schedulePublish();
+  }
+
+  private schedulePublish(): void {
     if (this.listeners.size === 0 || this.notifyMs === 0) {
       this.publish();
       return;

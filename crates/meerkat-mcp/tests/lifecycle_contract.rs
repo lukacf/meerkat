@@ -674,3 +674,143 @@ async fn a_gated_stage_is_released_with_the_construction_that_staged_it() {
     );
     next.shutdown().await;
 }
+
+#[allow(clippy::expect_used, clippy::panic)]
+async fn apply_and_probe_environment(
+    adapter: &McpRouterAdapter,
+    operation: ToolConfigChangeOperation,
+) -> (u64, String) {
+    adapter.apply_staged().await.expect("apply gated launch");
+    wait_for_adapter_action(
+        adapter,
+        "gated",
+        operation,
+        McpLifecyclePhase::Applied,
+        Duration::from_secs(15),
+    )
+    .await;
+    let meerkat_core::McpOperationObservation::Callable {
+        connection_generation,
+        ..
+    } = adapter.observe_operation("gated", "env_digest").await
+    else {
+        panic!("the fixture must expose env_digest");
+    };
+    let outcome = adapter
+        .dispatch(meerkat_core::ToolCallView {
+            id: "probe",
+            name: "env_digest",
+            args: serde_json::from_str("{}").expect("empty arguments"),
+        })
+        .await
+        .expect("call the fixture's env_digest tool");
+    assert!(!outcome.result.is_error);
+    (connection_generation, outcome.result.text_content())
+}
+
+#[tokio::test]
+#[allow(clippy::expect_used, clippy::panic)]
+async fn gated_stdio_environment_survives_name_only_reload() {
+    use futures::FutureExt;
+
+    const SENTINEL: &str = "MEERKAT_TEST_GATED_STDIO_SENTINEL";
+    const DONE: &str = "gated stdio environment checks finished";
+    let server_path = mcp_test_server::fixture_binary();
+
+    // Give only this test host a synthetic ambient variable. Never change the
+    // shared runner's environment or rely on a platform shell.
+    if std::env::var(SENTINEL).as_deref() != Ok("synthetic") {
+        #[allow(clippy::disallowed_methods)] // Re-exec libtest, not the MCP server.
+        let mut host = tokio::process::Command::new(std::env::current_exe().expect("libtest path"));
+        host.args([
+            "--exact",
+            "gated_stdio_environment_survives_name_only_reload",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(mcp_test_server::FIXTURE_ENV, server_path)
+        .env(SENTINEL, "synthetic")
+        .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(60), host.output())
+            .await
+            .expect("isolated host timed out")
+            .expect("start isolated test host");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+            "isolated test did not complete: {output:?}"
+        );
+        return;
+    }
+
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let bindings = machine
+        .prepare_bindings(meerkat_core::SessionId::new())
+        .await
+        .expect("runtime bindings");
+    bindings
+        .tool_visibility_owner()
+        .replace_tool_grant_gate(meerkat_core::tool_grant::InstalledToolGrantGate {
+            gated_servers: ["gated".to_owned()].into_iter().collect(),
+            ..Default::default()
+        })
+        .expect("install gate");
+    let adapter = McpRouterAdapter::new(
+        McpRouter::new_with_surface_handle_and_stdio_profile(
+            Arc::clone(bindings.external_tool_surface()),
+            meerkat_mcp::McpStdioLaunchProfile::trusted_host(),
+        )
+        .with_surface_ownership(meerkat_mcp::McpSurfaceOwnership::Borrowed),
+    );
+    let checks = std::panic::AssertUnwindSafe(async {
+        let config = McpServerConfig::stdio(
+            "gated",
+            server_path.to_string_lossy().to_string(),
+            vec!["--env-digest".into(), SENTINEL.into()],
+            HashMap::new(),
+        );
+        assert!(
+            adapter
+                .stage_add_gated_without_inherited_env(test_server_config("open", &server_path))
+                .await
+                .is_err()
+        );
+        adapter
+            .stage_add_gated_without_inherited_env(config.clone())
+            .await
+            .expect("stage gated add");
+        let (first, added) =
+            apply_and_probe_environment(&adapter, ToolConfigChangeOperation::Add).await;
+        assert_eq!(added, "absent");
+
+        adapter.stage_reload("gated").await.expect("reload by name");
+        let (second, reloaded) =
+            apply_and_probe_environment(&adapter, ToolConfigChangeOperation::Reload).await;
+        assert_ne!(first, second, "the replacement must serve the probe");
+        assert_eq!(reloaded, "absent");
+
+        // Supplying a fresh payload selects trusted-host defaults again.
+        adapter
+            .stage_reload(config)
+            .await
+            .expect("replace configuration");
+        let (_, ordinary) =
+            apply_and_probe_environment(&adapter, ToolConfigChangeOperation::Reload).await;
+        assert_eq!(ordinary, "46e2e222bd702378"); // fixture FNV-1a of "synthetic"
+    })
+    .catch_unwind()
+    .await;
+    let shutdown = adapter.shutdown_with_report().await;
+    if let Err(failure) = checks {
+        std::panic::resume_unwind(failure);
+    }
+    let meerkat_mcp::McpRouterShutdownObservation::Reported(report) = shutdown else {
+        panic!("gated fixture did not return its shutdown report");
+    };
+    assert!(report.servers().iter().any(|record| {
+        record.server == "gated"
+            && matches!(record.outcome, meerkat_mcp::McpServerCloseOutcome::Stdio(_))
+    }));
+    #[cfg(unix)]
+    assert!(report.is_settled(), "{report:?}");
+    println!("{DONE}");
+}

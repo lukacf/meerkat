@@ -6,8 +6,9 @@ use meerkat_mobkit::{
     UnifiedRuntime,
     identity_first::{AgentIdentity, DeliveryScope, TurnOutcome, TurnOutput, TurnTicket},
 };
+#[cfg(any(not(windows), test))]
+use std::fs;
 use std::{
-    fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
 };
@@ -209,7 +210,7 @@ fn render(
 impl Prompt {
     /// Expose the complete held workflow review as data only. Meta binds its
     /// pending action to this review (including its random ID) and HTML digest.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn browser(self) -> Result<(uuid::Uuid, serde_json::Value)> {
         if !self.workflow {
             return Err("browser delivery requires a workflow proposal".into());
@@ -281,18 +282,38 @@ impl Held {
 fn deliver(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let scope = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     for dir in [scope.parent().ok_or(io::ErrorKind::InvalidInput)?, scope] {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        if let Err(e) = builder.create(dir)
-            && (e.kind() != io::ErrorKind::AlreadyExists || !dir.symlink_metadata()?.is_dir())
+        #[cfg(windows)]
         {
-            return Err(io::Error::other("expected a private release directory"));
+            use forge_windows::storage::{create_private_dir, verify_private_dir};
+            match create_private_dir(dir) {
+                Ok(()) => (),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => verify_private_dir(dir)?,
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            if let Err(e) = builder.create(dir)
+                && (e.kind() != io::ErrorKind::AlreadyExists || !dir.symlink_metadata()?.is_dir())
+            {
+                return Err(io::Error::other("expected a private release directory"));
+            }
         }
     }
+    #[cfg(windows)]
+    let _pins = forge_windows::storage::private_directory(scope)?;
+    #[cfg(windows)]
+    let mut tmp = super::draft::private_temp(scope)?;
+    #[cfg(not(windows))]
     let mut tmp = tempfile::NamedTempFile::new_in(scope)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
+    #[cfg(windows)]
+    forge_windows::storage::publish_file(&tmp.into_temp_path(), target, false)?;
+    #[cfg(not(windows))]
     tmp.persist_noclobber(target).map_err(|err| err.error)?;
     #[cfg(unix)]
     fs::File::open(scope)?.sync_all()?;
@@ -302,7 +323,7 @@ fn deliver(target: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn browser_prompt_keeps_full_text_and_checks_the_held_digests() {
         let id = uuid::Uuid::new_v4();

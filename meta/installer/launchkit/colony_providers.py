@@ -1,28 +1,47 @@
 """Private destination keys for the providers named by one reviewed portable team."""
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
 import hashlib
 import os
 from pathlib import Path
 import re
 import tomllib
 
+from . import provider_settings
 from .local_team import SelectedTeam
 from .meta_host_startup import _json
 from .planner import ENV_KEYS
 from .provider_settings import ProviderSettings, _FILENAME
 
 
-def _lock_directory(directory):
-    # A directory descriptor is not a dedicated byte-range lock file.
+@contextmanager
+def _lock_directory(directory: int | Path):
+    windows = provider_settings._windows
+    if windows is not None:
+        # A stable file keeps the same lock across settings replacement and
+        # removal. The caller holds the private directory against redirection.
+        with windows._pinned_file(directory / "provider.lock", create=True, exclusive=True) as lock:
+            windows._identity(lock, directory=False, private=True)
+            yield
+        return
     try:
         import fcntl
     except ImportError:
         raise ValueError("Saved provider changes require private directory locking.") from None
     fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    yield  # The enclosing directory context closes the descriptor.
 
 
-def _record(directory: int, digest: str, provider: str) -> dict | None:
+def _remove(directory: int | Path):
+    if provider_settings._windows is not None:
+        (directory / _FILENAME).unlink()
+        return
+    os.unlink(_FILENAME, dir_fd=directory)
+    os.fsync(directory)
+
+
+def _record(directory: int | Path, digest: str, provider: str) -> dict | None:
     keys, snapshot = ProviderSettings._read(directory)
     if snapshot is None:
         return None
@@ -39,18 +58,21 @@ def _record(directory: int, digest: str, provider: str) -> dict | None:
 def list_saved(root: Path) -> list[dict]:
     """Include earlier designs and keys saved before a first deployment."""
     rows = []
-    try:
-        paths = sorted(root.iterdir())
-    except FileNotFoundError:
-        return rows
-    for path in paths:
-        match = re.fullmatch(r"colony-([0-9a-f]{64})-([a-z]+)", path.name)
-        if not match or match[2] not in ENV_KEYS:
-            continue
-        with ProviderSettings(path, environ={})._directory() as directory:
-            row = _record(directory, match[1], match[2])
-            if row:
-                rows.append(row)
+    with ExitStack() as held:
+        try:
+            if provider_settings._windows is not None:
+                held.enter_context(provider_settings._windows.hold_private_directory(root, create=False))
+            paths = sorted(root.iterdir())
+        except FileNotFoundError:
+            return rows
+        for path in paths:
+            match = re.fullmatch(r"colony-([0-9a-f]{64})-([a-z]+)", path.name)
+            if not match or match[2] not in ENV_KEYS:
+                continue
+            with ProviderSettings(path, environ={})._directory() as directory:
+                row = _record(directory, match[1], match[2])
+                if row:
+                    rows.append(row)
     return rows
 
 
@@ -78,13 +100,11 @@ def remove_saved(root: Path, *, sha256: str, provider: str, revision: str):
     if not re.fullmatch("[0-9a-f]{64}", sha256) or provider not in ENV_KEYS:
         raise ValueError
     settings = ProviderSettings(root / f"colony-{sha256}-{provider}", environ={})
-    with settings._directory() as directory:
-        _lock_directory(directory)
+    with settings._directory() as directory, _lock_directory(directory):
         row = _record(directory, sha256, provider)
         if not row or row["revision"] != revision:
             raise ValueError
-        os.unlink(_FILENAME, dir_fd=directory)
-        os.fsync(directory)
+        _remove(directory)
 
 
 class ColonyProviders:
@@ -124,16 +144,13 @@ class ColonyProviders:
         settings = ProviderSettings(self._roots[provider], environ=dict(self._env))
         if provider in settings.inherited:
             raise ValueError
-        with settings._directory(create=True) as directory:
-            # Serialize the existing atomic writer and removal across Forge processes.
-            _lock_directory(directory)
+        with settings._directory(create=True) as directory, _lock_directory(directory):
             keys, _ = settings._read(directory)
             if set(keys) - {provider}:
                 raise ValueError
             if remove:
                 if provider in keys:
-                    os.unlink(_FILENAME, dir_fd=directory)
-                    os.fsync(directory)
+                    _remove(directory)
             else:
                 settings.save(provider, api_key)
         return self.selection()[0]

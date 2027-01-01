@@ -6,6 +6,8 @@ use super::{
     ContentDigest, Id, Result, ToolAudience, ToolDef, WriteAuthority, WriteDestination, WriteError,
     WriteProposal, WriteReceipt, WriteRoute, WriteRouteReview, WriteStatus, canonical_json,
 };
+#[cfg(windows)]
+use forge_windows::storage as private;
 use meerkat_mcp::McpAuthResolver;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -73,37 +75,59 @@ fn storage<T>(_: T) -> WriteError {
 #[derive(Clone)]
 pub struct WriteLedger {
     root: PathBuf,
+    // Keep the ledger and all ancestors from being moved during use.
+    #[cfg(windows)]
+    _pins: Arc<Vec<File>>,
 }
 
 impl WriteLedger {
     /// The parent is the trusted deployment's existing private state root.
     pub fn open(root: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        let parent = std::path::absolute(root).map_err(storage)?;
+        #[cfg(not(windows))]
         let parent = root.canonicalize().map_err(storage)?;
         let root = parent.join("connect-write-ledger");
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        match builder.create(&root) {
-            Ok(()) => File::open(&parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(storage)?,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(WriteError::Storage),
-        }
-        let metadata = root.symlink_metadata().map_err(storage)?;
-        if !metadata.is_dir() {
-            return Err(WriteError::Storage);
-        }
-        #[cfg(unix)]
+        #[cfg(windows)]
+        let pins = {
+            match private::create_private_dir(&root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(WriteError::Storage),
+            }
+            private::private_directory(&root).map_err(storage)?
+        };
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.mode() & 0o7777 != 0o700
-                || metadata.uid() != parent.metadata().map_err(storage)?.uid()
-            {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&root) {
+                Ok(()) => File::open(&parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(storage)?,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(WriteError::Storage),
+            }
+            let metadata = root.symlink_metadata().map_err(storage)?;
+            if !metadata.is_dir() {
                 return Err(WriteError::Storage);
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.mode() & 0o7777 != 0o700
+                    || metadata.uid() != parent.metadata().map_err(storage)?.uid()
+                {
+                    return Err(WriteError::Storage);
+                }
+            }
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            #[cfg(windows)]
+            _pins: Arc::new(pins),
+        })
     }
 
     fn read<T: DeserializeOwned + Serialize>(&self, name: &str) -> Result<Option<T>> {
@@ -126,10 +150,13 @@ impl WriteLedger {
                 return Err(WriteError::Storage);
             }
         }
+        #[cfg(windows)]
+        let file =
+            private::open_private_file(&path, File::options().read(true)).map_err(storage)?;
+        #[cfg(not(windows))]
+        let file = File::open(path).map_err(storage)?;
         let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(storage)?
-            .take(MAX_ROW + 1)
+        file.take(MAX_ROW + 1)
             .read_to_end(&mut bytes)
             .map_err(storage)?;
         let value = serde_json::from_slice::<T>(&bytes).map_err(storage)?;
@@ -146,24 +173,52 @@ impl WriteLedger {
         if bytes.len() as u64 > MAX_ROW {
             return Err(WriteError::Storage);
         }
+        #[cfg(windows)]
+        let mut temp = tempfile::Builder::new()
+            .make_in(&self.root, |path| {
+                private::open_private_file(
+                    path,
+                    File::options().read(true).write(true).create_new(true),
+                )
+            })
+            .map_err(storage)?;
+        #[cfg(not(windows))]
         let mut temp = tempfile::NamedTempFile::new_in(&self.root).map_err(storage)?;
         temp.write_all(&bytes).map_err(storage)?;
         temp.as_file().sync_all().map_err(storage)?;
         let path = self.root.join(name);
-        if replace {
-            temp.persist(path).map_err(storage)?;
-        } else {
-            temp.persist_noclobber(path).map_err(|error| {
-                if error.error.kind() == ErrorKind::AlreadyExists {
+        #[cfg(windows)]
+        {
+            // File data is already flushed. Publish in the same private directory
+            // with a write-through move and no replacement for a fresh claim.
+            let mut source = temp.into_temp_path();
+            private::publish_file(&source, &path, replace).map_err(|error| {
+                if !replace && error.kind() == ErrorKind::AlreadyExists {
                     WriteError::Decided
                 } else {
                     WriteError::Storage
                 }
             })?;
+            source.disable_cleanup(true);
+            Ok(())
         }
-        File::open(&self.root)
-            .and_then(|dir| dir.sync_all())
-            .map_err(storage)
+        #[cfg(not(windows))]
+        {
+            if replace {
+                temp.persist(path).map_err(storage)?;
+            } else {
+                temp.persist_noclobber(path).map_err(|error| {
+                    if error.error.kind() == ErrorKind::AlreadyExists {
+                        WriteError::Decided
+                    } else {
+                        WriteError::Storage
+                    }
+                })?;
+            }
+            File::open(&self.root)
+                .and_then(|dir| dir.sync_all())
+                .map_err(storage)
+        }
     }
 
     pub fn routes(&self) -> Result<Vec<Arc<WriteRoute>>> {
@@ -197,6 +252,24 @@ impl WriteLedger {
     /// Only after the operator approves the entire route review. Registration
     /// is immutable and authorizes no service call.
     pub fn register(&self, route: Arc<WriteRoute>) -> Result<()> {
+        // Windows byte-range locks require a regular file. Keep one stable
+        // lock target across registrations, independent of all published rows.
+        #[cfg(windows)]
+        let guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+            private::open_private_file(
+                &self.root.join("registration.lock"),
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .share_mode(SHARE_READ_WRITE),
+            )
+            .map_err(storage)?
+        };
+        #[cfg(not(windows))]
         let guard = File::open(&self.root).map_err(storage)?;
         guard.try_lock().map_err(storage)?;
         let existing = self.routes()?;

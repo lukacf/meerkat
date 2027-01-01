@@ -1,12 +1,8 @@
 //! A pinned, immutable list of installed entries explicitly selected by this
 //! operator. Never derive the list or a receipt pin from directory contents.
-use super::{ContentDigest, Entry, Result, check_dir, read_private};
+use super::{ContentDigest, Entry, Owner, Result, check_dir, publish, read_private};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::File,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 const LIMIT: usize = 1024 * 1024;
 const INVALID: &str =
@@ -39,12 +35,12 @@ fn path(root: &Path, pin: &ContentDigest) -> PathBuf {
 
 pub(in super::super) fn open(
     root: &Path,
-    uid: u32,
+    owner: &Owner,
     digest: &str,
 ) -> Result<Vec<(PathBuf, String)>> {
-    check_dir(root, uid)?;
+    check_dir(root, owner)?;
     let pin = ContentDigest::parse(digest).map_err(|_| INVALID)?;
-    let bytes = read_private(&path(root, &pin), uid, LIMIT).map_err(|_| INVALID)?;
+    let bytes = read_private(&path(root, &pin), owner, LIMIT).map_err(|_| INVALID)?;
     if ContentDigest::of_bytes(&bytes) != pin {
         return Err(INVALID.into());
     }
@@ -65,13 +61,13 @@ pub(in super::super) fn open(
 
 pub(in super::super) fn save<'a>(
     root: &Path,
-    uid: u32,
+    owner: &Owner,
     entries: impl Iterator<Item = &'a Entry>,
 ) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
     }
-    check_dir(root, uid)?;
+    check_dir(root, owner)?;
     let root = root.canonicalize()?;
     let mut rows = Vec::new();
     for entry in entries {
@@ -103,13 +99,11 @@ pub(in super::super) fn save<'a>(
     let digest = ContentDigest::of_bytes(&bytes);
     let target = path(&root, &digest);
     if !target.try_exists()? {
-        let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&target)?;
-        File::open(&root)?.sync_all()?;
+        publish(&root, &target, &bytes)?;
+        #[cfg(unix)]
+        std::fs::File::open(&root)?.sync_all()?;
     }
-    if read_private(&target, uid, LIMIT).map_err(|_| INVALID)? != bytes {
+    if read_private(&target, owner, LIMIT).map_err(|_| INVALID)? != bytes {
         return Err(INVALID.into());
     }
     eprintln!("Retained library SHA-256 {digest}");
@@ -121,14 +115,12 @@ pub(in super::super) fn save<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::storage;
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     #[test]
     fn index_accepts_only_generated_slot_names() {
-        let root = tempfile::tempdir().unwrap();
-        let uid = std::os::unix::fs::MetadataExt::uid(&root.path().metadata().unwrap());
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = storage::private_tempdir("library-", None).unwrap();
+        let owner = storage::owner(root.path()).unwrap();
         for name in [
             "../installed-x",
             "installed-../x",
@@ -147,10 +139,9 @@ mod tests {
             .unwrap();
             let pin = ContentDigest::of_bytes(&bytes);
             let target = path(root.path(), &pin);
-            fs::write(&target, &bytes).unwrap();
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            publish(root.path(), &target, &bytes).unwrap();
             assert_eq!(
-                open(root.path(), uid, pin.as_str()).is_ok(),
+                open(root.path(), &owner, pin.as_str()).is_ok(),
                 name == "installed-aL1"
             );
         }

@@ -15,6 +15,8 @@ const consoleDependencies = [
   "clsx",
   "d3-force",
   "react-markdown",
+  "mdast-util-gfm-table",
+  "micromark-extension-gfm-table",
   "remark-gfm",
   "react",
   "react/jsx-runtime",

@@ -77,10 +77,24 @@ async fn receive(
     let proof = Uuid::new_v4().to_string();
     // Only a private file URL reaches the guarded opener. The two independent
     // values let the page reject a different process reusing an expired port.
-    let mut page = tempfile::Builder::new()
-        .suffix(".html")
-        .tempfile()
-        .map_err(|_| UNAVAILABLE)?;
+    let mut builder = tempfile::Builder::new();
+    builder.suffix(".html");
+    #[cfg(windows)]
+    let directory =
+        forge_windows::temp::private_tempdir("forge-slack-", None).map_err(|_| UNAVAILABLE)?;
+    #[cfg(windows)]
+    let page = builder.make_in(directory.path(), |path| {
+        forge_windows::storage::open_private_file(
+            path,
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true),
+        )
+    });
+    #[cfg(not(windows))]
+    let page = builder.tempfile();
+    let mut page = page.map_err(|_| UNAVAILABLE)?;
     let html = include_str!("prompt.html")
         .replace("@@HOST@@", &host)
         .replace("@@TICKET@@", &ticket)
@@ -93,6 +107,10 @@ async fn receive(
         .replace("@@ACCOUNT@@", app.account());
     page.write_all(html.as_bytes()).map_err(|_| UNAVAILABLE)?;
     let url = url::Url::from_file_path(page.path()).map_err(|_| UNAVAILABLE)?;
+    // A Windows browser may deny write sharing. Close the writer before
+    // launch and retain ownership of the path through admission or expiry.
+    #[cfg(windows)]
+    let page = page.into_temp_path();
     let (sender, mut admitted) = mpsc::channel::<WebSocket>(1);
     let router = Router::new().route("/input", get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
         if !local_file(&headers, &host) {
@@ -160,6 +178,12 @@ mod tests {
                     use std::os::unix::fs::PermissionsExt;
                     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
                 }
+                #[cfg(windows)]
+                {
+                    use forge_windows::storage::{verify_private_dir, verify_private_file};
+                    verify_private_dir(path.parent().unwrap()).unwrap();
+                    verify_private_file(&std::fs::File::open(&path).unwrap()).unwrap();
+                }
                 opened.send(path).unwrap();
                 if failed {
                     Err(std::io::Error::other("opener unavailable"))
@@ -187,6 +211,8 @@ mod tests {
             .await
             .unwrap();
             assert!(!path.exists());
+            #[cfg(windows)]
+            assert!(!path.parent().unwrap().exists());
         }
     }
 

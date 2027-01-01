@@ -745,15 +745,15 @@ async fn roster_managed_edges(
     also_served: &[DurableAgentSpec],
     topology_provider: Option<&dyn TopologyProvider>,
 ) -> Result<Vec<ManagedPeerEdge>, IdentityRuntimeError> {
-    let served = roster
-        .iter()
-        .chain(also_served.iter())
-        .cloned()
-        .collect::<Vec<_>>();
-    let identities: Vec<AgentIdentity> = served.iter().map(|s| s.identity.clone()).collect();
-
-    let topology_context = TopologyContext { roster: served };
     let managed_edges = if let Some(tp) = topology_provider {
+        let served = roster
+            .iter()
+            .chain(also_served.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        let identities: Vec<AgentIdentity> = served.iter().map(|s| s.identity.clone()).collect();
+
+        let topology_context = TopologyContext { roster: served };
         tp.compute_edges(&identities, &topology_context)
             .await
             .map_err(|e| IdentityRuntimeError::Internal(format!("topology: {e}")))?

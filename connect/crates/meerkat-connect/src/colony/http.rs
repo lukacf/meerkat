@@ -3,11 +3,11 @@
 #[cfg(test)]
 mod live_tests;
 pub(super) mod login;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod lookup;
 mod prompt;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) use lookup::{inputs::fields as input_fields, lookup_account};
 
 use super::{DestinationReads, Id, Result};
@@ -50,16 +50,20 @@ fn slack_error(error: SlackError) -> &'static str {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn slack_secret(path: &Path) -> Option<McpOAuthClientSecret> {
     let mut bytes = super::report::private_bytes(path, 4096)?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
+        #[cfg(windows)]
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
     }
     Some(McpOAuthClientSecret::new(String::from_utf8(bytes).ok()?))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn slack_secret(_: &Path) -> Option<McpOAuthClientSecret> {
     None
 }
@@ -151,9 +155,23 @@ impl<'a> Accounts<'a> {
             HostConfinement::resolve(&config.confinement, Some(&std::env::current_dir()?))?;
         let backend = match state {
             None => TokenStoreBackend::Ephemeral,
-            Some(dir) => TokenStoreBackend::File {
-                root: dir.join("mcp-accounts"),
-            },
+            Some(dir) => {
+                let root = dir.join("mcp-accounts");
+                #[cfg(windows)]
+                {
+                    // Core's Windows file store inherits its parent ACL. Verify
+                    // the selected generation and the store before attaching.
+                    use forge_windows::storage::{create_private_dir, verify_private_dir};
+                    verify_private_dir(dir)?;
+                    if let Err(error) = create_private_dir(&root)
+                        && error.kind() != std::io::ErrorKind::AlreadyExists
+                    {
+                        return Err(error.into());
+                    }
+                    verify_private_dir(&root)?;
+                }
+                TokenStoreBackend::File { root }
+            }
         };
         let slack = Arc::new(OnceLock::new());
         let auth = HostAuthService::new(
@@ -201,7 +219,7 @@ impl<'a> Accounts<'a> {
 
     // The operator may explicitly select an optional account for a new
     // reviewed write. Never use the resolver for an account-free endpoint.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn write_resolver(&self) -> Option<Arc<dyn meerkat_mcp::McpAuthResolver>> {
         Some(Arc::new(self.auth.mcp_oauth_authority().ok()?))
     }
@@ -612,12 +630,20 @@ impl<'a> Accounts<'a> {
     }
 }
 
+#[cfg(all(test, windows))]
+fn account_test_root() -> std::io::Result<forge_windows::temp::TempDir> {
+    forge_windows::temp::private_tempdir("forge-account-test-", None)
+}
+
+#[cfg(all(test, not(windows)))]
+use tempfile::tempdir as account_test_root;
+
 #[cfg(test)]
 mod tests {
     use super::super::*;
     use super::AccountAction;
     use meerkat::test_fixtures::mcp_oauth::{
-        ECHO_REPLY, ISSUED_SECRET_CANARIES, McpOAuthFixture, SUBJECT, follow_authorize_url,
+        ISSUED_SECRET_CANARIES, McpOAuthFixture, SUBJECT, follow_authorize_url,
     };
     use serde_json::json;
 
@@ -854,12 +880,24 @@ mod tests {
         assert_eq!(accounts.can_set_slack(&server).await, Ok(false));
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn a_non_directory_cannot_become_the_account_store() {
+        let root = super::account_test_root().unwrap();
+        let path = root.path().join("mcp-accounts");
+        fs::write(&path, b"untouched").unwrap();
+        assert!(http::Accounts::open(PROJECT, Some(root.path()), &Default::default()).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"untouched");
+    }
+
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn slack_login_preparation_requires_private_input_once_and_checks_the_saved_client() {
+        #[cfg(unix)]
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let root = tempfile::tempdir().unwrap();
+        let root = super::account_test_root().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let secret = root.path().canonicalize().unwrap().join("private-client");
         let destination = |client: &str| {
@@ -904,8 +942,13 @@ mod tests {
 
         let input = secret.with_extension("input");
         fs::write(&input, "test-canary\n").unwrap();
-        fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&input, &secret).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+            symlink(&input, &secret).unwrap();
+        }
+        #[cfg(windows)]
+        fs::hard_link(&input, &secret).unwrap();
         assert!(accounts.prepare_login(target).await.is_err());
         fs::remove_file(&secret).unwrap();
         fs::rename(&input, &secret).unwrap();
@@ -915,7 +958,12 @@ mod tests {
             assert!(!message.contains("test-canary"));
             assert!(!message.contains("private-client"));
         }
-        fs::write(&secret, "test-canary\n").unwrap();
+        let line = if cfg!(windows) {
+            "test-canary\r\n"
+        } else {
+            "test-canary\n"
+        };
+        fs::write(&secret, line).unwrap();
         assert_eq!(
             accounts.command(&server, AccountAction::Status).await,
             required
@@ -945,9 +993,15 @@ mod tests {
         let before = restored.status(&server).await.unwrap();
         assert_eq!(before.phase, super::HostMcpAuthPhase::AuthorizationRequired);
         fs::write(&secret, "corrected-canary\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(windows)]
+        fs::hard_link(&secret, &input).unwrap();
         assert_eq!(restored.try_command(&server, reload).await, Err(error));
+        #[cfg(unix)]
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(windows)]
+        fs::remove_file(&input).unwrap();
         let message = restored
             .account(&server, reload, |_| panic!("no browser"))
             .await
@@ -1050,7 +1104,7 @@ mod tests {
         row["account"] = json!(SUBJECT);
         row["raw_operation"] = json!("echo");
         let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
-        let state = tempfile::tempdir().unwrap();
+        let state = super::account_test_root().unwrap();
         let server = Id::new("launch-documents").unwrap();
         let open = |state| {
             let (_, owner) = http::Accounts::attach(&sources, state, &Default::default()).unwrap();
@@ -1241,7 +1295,7 @@ mod tests {
             .arg(binary)
             .arg(peer.mcp_url())
             .arg(SUBJECT)
-            .arg(ECHO_REPLY)
+            .arg(meerkat::test_fixtures::mcp_oauth::ECHO_REPLY)
             .output()
             .unwrap();
         let log = format!(

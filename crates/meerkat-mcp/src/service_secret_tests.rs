@@ -791,3 +791,243 @@ async fn a_resource_read_states_its_connections_launch_record() {
         "the read's target names the write its connection was launched with"
     );
 }
+
+/// Exercise discovery and a fixed tool read with a native fixture, without
+/// relying on a shell or modifying the environment of concurrent tests.
+#[tokio::test]
+async fn direct_clean_launch_keeps_only_explicit_test_values() {
+    const KEY: &str = "MEERKAT_TEST_DIRECT_STDIO_INPUT";
+    const DONE: &str = "direct stdio environment checks completed";
+    let fixture = std::path::absolute(mcp_test_server::fixture_binary()).unwrap();
+    if std::env::var(KEY).as_deref() != Ok("ambient-test-input") {
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::direct_clean_launch_keeps_only_explicit_test_values");
+        #[allow(clippy::disallowed_methods)] // Re-exec libtest with synthetic inputs.
+        let mut host = tokio::process::Command::new(std::env::current_exe().unwrap());
+        host.args(["--exact", &test, "--nocapture", "--test-threads", "1"])
+            .env_clear()
+            .env(mcp_test_server::FIXTURE_ENV, &fixture)
+            .env(KEY, "ambient-test-input")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(60), host.output())
+            .await
+            .expect("isolated test timed out")
+            .expect("start isolated test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+            "isolated direct test did not complete: {output:?}"
+        );
+        return;
+    }
+
+    let ordinary = McpStdioLaunchProfile::trusted_host();
+    let clean = ordinary.clone().without_inherited_env();
+    for (profile, configured, expected) in [
+        (&ordinary, None, digest("ambient-test-input")),
+        (&clean, None, "absent".to_owned()),
+        (
+            &clean,
+            Some("explicit-test-input"),
+            digest("explicit-test-input"),
+        ),
+        (&ordinary, None, digest("ambient-test-input")),
+    ] {
+        let config = McpServerConfig::stdio(
+            "direct-test",
+            fixture.to_string_lossy().into_owned(),
+            vec!["--env-digest".into(), KEY.into()],
+            configured
+                .into_iter()
+                .map(|v| (KEY.to_owned(), v.to_owned()))
+                .collect(),
+        );
+        let conn = McpConnection::connect_within_with_stdio_profile(&config, BOUND, profile)
+            .await
+            .expect("direct fixture handshake");
+        let tools = conn
+            .list_tools("direct-test")
+            .await
+            .expect("direct discovery");
+        assert!(tools.iter().any(|tool| tool.name == "env_digest"));
+        let actual = launched_digest(&conn).await;
+        let closed = conn.close_with_outcome().await;
+        assert_direct_eof(&closed);
+        assert_eq!(actual, expected);
+    }
+    println!("{DONE}");
+}
+
+fn assert_direct_eof(closed: &McpServerCloseOutcome) {
+    let McpServerCloseOutcome::Stdio(receipt) = closed else {
+        panic!("missing direct fixture close receipt: {closed:?}");
+    };
+    assert!(matches!(receipt.leader, McpStdioLeaderOutcome::Reaped(status) if status.success()));
+    #[cfg(any(unix, windows))]
+    {
+        assert_eq!(
+            receipt.witness,
+            McpStdioWitnessOutcome::Closed(McpStdioClosePhase::Eof),
+            "{receipt:?}"
+        );
+        assert!(closed.is_settled());
+    }
+    #[cfg(not(any(unix, windows)))]
+    assert_eq!(
+        closed.is_settled(),
+        matches!(receipt.witness, McpStdioWitnessOutcome::Closed(_))
+    );
+}
+
+#[cfg(any(unix, windows))]
+async fn close_with_inherited_stdout(keep_until_deadline: bool) -> McpServerCloseOutcome {
+    let dir = tempfile::tempdir().unwrap();
+    let holding = dir.path().join("holding");
+    let release = dir.path().join("release");
+    let closed = inherited_stdout_before_release(dir.path(), keep_until_deadline).await;
+    if keep_until_deadline {
+        std::fs::write(&release, b"release").unwrap();
+    }
+    tokio::time::timeout(BOUND, async {
+        while holding.try_exists().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("writer acknowledged release");
+    closed
+}
+
+#[cfg(any(unix, windows))]
+async fn inherited_stdout_before_release(
+    dir: &std::path::Path,
+    keep_until_deadline: bool,
+) -> McpServerCloseOutcome {
+    let holding = dir.join("holding");
+    let release = dir.join("release");
+    let config = McpServerConfig::stdio(
+        "inherited-stdout",
+        std::path::absolute(mcp_test_server::fixture_binary())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        vec![
+            "--inherit-stdout-on-eof".into(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        HashMap::new(),
+    );
+    let profile = McpStdioLaunchProfile::trusted_host().without_inherited_env();
+    let conn = McpConnection::connect_within_with_stdio_profile(&config, BOUND, &profile)
+        .await
+        .expect("direct fixture handshake");
+    let close = conn.close_with_outcome();
+    tokio::pin!(close);
+    tokio::select! {
+        early = &mut close => panic!("close returned before the writer was ready: {early:?}"),
+        () = async {
+            while !holding.try_exists().unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => (),
+        () = tokio::time::sleep(BOUND) => panic!("missing inherited stdout writer"),
+    }
+    // The leader has exited. Keep the writer open across several exit polls.
+    if let Ok(early) = tokio::time::timeout(Duration::from_millis(100), &mut close).await {
+        panic!("close returned with a live writer before its deadline: {early:?}");
+    }
+    if keep_until_deadline {
+        // Advance only the close clock. The real child still holds stdout.
+        tokio::time::pause();
+        tokio::time::advance(McpStdioCloseBounds::DEFAULT.close_bound()).await;
+        tokio::time::resume();
+    } else {
+        std::fs::write(&release, b"release").unwrap();
+    }
+    tokio::time::timeout(BOUND, close)
+        .await
+        .expect("bounded close")
+}
+
+/// The existing deadline test releases the writer before its runtime exits.
+/// Here the outer test owns the release signal so the inner process must exit
+/// with a stdout pipe still open, even after reporting an unsettled close.
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn host_exit_with_open_writer() {
+    const KEY: &str = "MEERKAT_TEST_STDIO_EXIT_DIR";
+    if let Some(dir) = std::env::var_os(KEY) {
+        let path = std::path::PathBuf::from(dir);
+        let closed = inherited_stdout_before_release(&path, true).await;
+        let McpServerCloseOutcome::Stdio(receipt) = &closed else {
+            panic!("missing stdio receipt: {closed:?}");
+        };
+        assert!(
+            matches!(receipt.leader, McpStdioLeaderOutcome::Reaped(status) if status.success())
+        );
+        assert_eq!(receipt.witness, McpStdioWitnessOutcome::StillOpen);
+        assert!(!closed.is_settled());
+        std::fs::write(path.join("observed"), b"unsettled").unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let fixture = std::path::absolute(mcp_test_server::fixture_binary()).unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::host_exit_with_open_writer");
+    #[allow(clippy::disallowed_methods)] // Only re-execute the current test binary.
+    let mut host = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let mut child = host
+        .args(["--exact", &test, "--nocapture", "--test-threads", "1"])
+        .env_clear()
+        .env(mcp_test_server::FIXTURE_ENV, &fixture)
+        .env(KEY, path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let status = tokio::time::timeout(BOUND, child.wait()).await;
+    let holding = path.join("holding");
+    let observed = std::fs::read(path.join("observed")).ok();
+    let still_held = holding.try_exists().unwrap();
+    std::fs::write(path.join("release"), b"release").unwrap();
+    if status.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    }
+    tokio::time::timeout(BOUND, async {
+        while holding.try_exists().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("holder did not release");
+    assert_eq!(observed.as_deref(), Some(b"unsettled".as_slice()));
+    assert!(still_held, "writer disappeared before the exit observation");
+    assert!(
+        status
+            .expect("runtime blocked after close")
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn direct_stdio_close_waits_for_inherited_stdout() {
+    assert_direct_eof(&close_with_inherited_stdout(false).await);
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn direct_stdio_close_refuses_stdout_still_open_at_deadline() {
+    let closed = close_with_inherited_stdout(true).await;
+    let McpServerCloseOutcome::Stdio(receipt) = &closed else {
+        panic!("missing direct fixture close receipt: {closed:?}");
+    };
+    assert!(matches!(receipt.leader, McpStdioLeaderOutcome::Reaped(status) if status.success()));
+    assert_eq!(
+        receipt.witness,
+        McpStdioWitnessOutcome::StillOpen,
+        "{receipt:?}"
+    );
+    assert_eq!(receipt.settled_in, None);
+    assert!(!closed.is_settled());
+}

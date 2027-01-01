@@ -565,6 +565,8 @@ filegroup(
         ],
         allow_empty = True,
     ) + [
+        "//connect/crates/forge-windows:build_file",
+        "//connect/crates/forge-windows:package_runfiles",
         "//connect/crates/meerkat-connect:build_file",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:build_file",
@@ -1166,6 +1168,7 @@ test_suite(
         "//crates/meerkat-machine-codegen:structural_enum_domains_test",
         "//crates/meerkat-machine-codegen:typed_record_artifacts_test",
         "//crates/meerkat-machine-dsl-core:meerkat_machine_dsl_core_unit_test",
+        "//crates/meerkat-machine-dsl-core:seat_guard_audit_test",
         "//crates/meerkat-machine-kernels:content_shape_wire_contract_test",
         "//crates/meerkat-machine-kernels:kernel_typed_round_trip_test",
         "//crates/meerkat-machine-kernels:live_token_debug_redaction_test",

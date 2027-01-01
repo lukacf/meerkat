@@ -9,6 +9,7 @@ async fn same_source(candidate: &Candidate, accounts: &Accounts, routes: &HttpRo
                 return false;
             };
             installed.offer().id() == candidate.offer().id()
+                && installed.staged().check_account_free().is_ok()
                 && matches!(
                     tokio::task::spawn_blocking(move || installed.staged().recheck()).await,
                     Ok(Ok(()))

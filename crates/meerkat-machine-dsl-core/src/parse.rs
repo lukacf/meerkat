@@ -28,6 +28,10 @@ impl Parse for MachineDef {
         let mut version = None;
         let mut rust_crate = None;
         let mut rust_module = None;
+        let mut shared_authority_state = false;
+        let mut batch_guard = None;
+        let mut signal_guard = None;
+        let mut undo_prefix = None;
         let mut state_fields = None;
         let mut init_phase = None;
         let mut init_fields = None;
@@ -60,6 +64,39 @@ impl Parse for MachineDef {
                     rust_crate = Some(crate_name.value());
                     rust_module = Some(module.value());
                     let _: Token![,] = content.parse()?;
+                }
+                "shared_authority_state" => {
+                    if shared_authority_state {
+                        return Err(syn::Error::new(
+                            kw.span(),
+                            "duplicate shared_authority_state",
+                        ));
+                    }
+                    shared_authority_state = true;
+                    let _: Token![,] = content.parse()?;
+                }
+                "batch_guard" | "signal_guard" => {
+                    let slot = if kw == "batch_guard" {
+                        &mut batch_guard
+                    } else {
+                        &mut signal_guard
+                    };
+                    if slot.is_some() {
+                        return Err(syn::Error::new(kw.span(), format!("duplicate {kw}")));
+                    }
+                    let variant: Ident = content.parse()?;
+                    let _: Token![.] = content.parse()?;
+                    let helper: Ident = content.parse()?;
+                    let _: Token![:] = content.parse()?;
+                    let index: Ident = content.parse()?;
+                    let _: Token![,] = content.parse()?;
+                    *slot = Some((variant, helper, index));
+                }
+                "undo_prefix" => {
+                    if undo_prefix.is_some() {
+                        return Err(syn::Error::new(kw.span(), "duplicate undo_prefix"));
+                    }
+                    undo_prefix = Some(content.parse()?);
                 }
                 "state" => {
                     state_fields = Some(parse_state_block(&content)?);
@@ -117,6 +154,10 @@ impl Parse for MachineDef {
             version: version.unwrap_or(1),
             rust_crate: rust_crate.unwrap_or_default(),
             rust_module: rust_module.unwrap_or_default(),
+            shared_authority_state,
+            batch_guard,
+            signal_guard,
+            undo_prefix,
             state_fields: state_fields
                 .ok_or_else(|| syn::Error::new_spanned(&name_str, "missing `state` block"))?,
             init_phase: init_phase
@@ -253,6 +294,77 @@ fn parse_init_block(input: ParseStream) -> Result<(Ident, Vec<InitFieldDef>)> {
         }
     }
     Ok((phase, fields))
+}
+
+impl Parse for UndoPrefix {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let marker = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let callback = input.parse()?;
+        let body;
+        braced!(body in input);
+        let label = |expected: &str| -> Result<()> {
+            let name: Ident = body.parse()?;
+            if name != expected {
+                return Err(syn::Error::new(
+                    name.span(),
+                    format!("expected `{expected}`"),
+                ));
+            }
+            body.parse::<Token![:]>()?;
+            Ok(())
+        };
+        label("key")?;
+        let key = body.parse()?;
+        body.parse::<Token![,]>()?;
+        label("phase")?;
+        let phase = body.parse()?;
+        body.parse::<Token![,]>()?;
+        label("inputs")?;
+        let list;
+        bracketed!(list in body);
+        let inputs = list
+            .parse_terminated(
+                |item| {
+                    let variant = item.parse()?;
+                    let absent = if item.peek(token::Paren) {
+                        let arg;
+                        syn::parenthesized!(arg in item);
+                        let field = arg.parse()?;
+                        arg.parse::<Token![=]>()?;
+                        if arg.parse::<Ident>()? != "None" || !arg.is_empty() {
+                            return Err(arg.error("expected `field = None`"));
+                        }
+                        Some(field)
+                    } else {
+                        None
+                    };
+                    Ok((variant, absent))
+                },
+                Token![,],
+            )?
+            .into_iter()
+            .collect();
+        body.parse::<Token![,]>()?;
+        label("sets")?;
+        let sets = parse_ident_list(&body)?;
+        body.parse::<Token![,]>()?;
+        label("maps")?;
+        let maps = parse_ident_list(&body)?;
+        body.parse::<Option<Token![,]>>()?;
+        if !body.is_empty() {
+            return Err(body.error("unexpected undo_prefix field"));
+        }
+        Ok(Self {
+            marker,
+            callback,
+            key,
+            phase,
+            inputs,
+            sets,
+            maps,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

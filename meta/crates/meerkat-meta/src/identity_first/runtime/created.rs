@@ -44,17 +44,13 @@
 //!
 //! [`SessionBridge::created_identity`]: super::super::bridge::SessionBridge::created_identity
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-
-use tokio::sync::broadcast;
 
 use super::super::bridge::{BridgeError, MemberRuntimeBinding};
 use super::super::first_boot_manifest::{FirstBootRow, FirstBootRowState};
 use super::super::types::{AgentBuildDraft, AgentIdentity, DurableAgentSpec};
-use super::{
-    IDENTITY_EVENT_CHANNEL_CAPACITY, IdentityEntriesWriteGuard, IdentityEntry, IdentityRuntime,
-    IdentityRuntimeError,
-};
+use super::{IdentityEntriesWriteGuard, IdentityEntry, IdentityRuntime, IdentityRuntimeError};
 
 /// What the successor of an identity's member on its own session is seated
 /// with ([`IdentityRuntime::end_incarnation_for_successor_locked`]).
@@ -246,6 +242,48 @@ pub(super) fn binding_is_a_rows(binding: &meerkat_mob::MemberBinding) -> bool {
 }
 
 impl IdentityEntriesWriteGuard<'_> {
+    /// Replace one roster registration and its declaration note in this write.
+    /// Only replacing a created row can remove a profile from the row index.
+    pub(super) fn register_roster(
+        &mut self,
+        spec: DurableAgentSpec,
+        bootstrap_generation: u64,
+        declaration_refused: Option<bool>,
+    ) {
+        use std::collections::btree_map::Entry;
+
+        let mut next = IdentityEntry {
+            spec,
+            bootstrap_generation,
+            wake_refusal: None,
+            last_delivery_error: None,
+            last_reload: None,
+            declaration_refused: declaration_refused.unwrap_or_default(),
+            created: false,
+            roster_listing_superseded: false,
+        };
+        match self.guard.entry(next.spec.identity.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(next);
+            }
+            Entry::Occupied(mut slot) => {
+                let previous = slot.get_mut();
+                let was_created = previous.created;
+                next.wake_refusal = previous.wake_refusal.take();
+                next.declaration_refused =
+                    declaration_refused.unwrap_or(previous.declaration_refused);
+                *previous = next;
+                if was_created {
+                    self.entries
+                        .row_profiles
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(slot.key());
+                }
+            }
+        }
+    }
+
     /// This write made, replaced or dropped `identity`'s registration: the
     /// row profiles follow what the table holds for it now.
     pub(super) fn note_registration(&self, identity: &AgentIdentity) {
@@ -918,7 +956,9 @@ impl IdentityRuntime {
     /// `roster` without the identities this runtime serves from their rows:
     /// a row is its identity's one owner, also while the host's roster
     /// still lists its name, so a pass neither registers nor declares the
-    /// roster's listing of it. No read of Core or of a row.
+    /// roster's listing of it. Return the omitted names from the same table
+    /// read, so the pass need not search the kept roster for each name.
+    /// No read of Core or of a row.
     ///
     /// The listing it leaves out is not silent. Each registration it is
     /// left out for is marked
@@ -926,25 +966,16 @@ impl IdentityRuntime {
     /// status carries), the mark of one `roster` no longer lists is
     /// cleared, and each name is logged once per process
     /// ([`Self::first_note_of_superseded_listing`]).
-    pub(super) async fn roster_without_row_identities(
+    pub(super) async fn roster_without_row_identities<'a>(
         &self,
-        roster: &[DurableAgentSpec],
-    ) -> Vec<DurableAgentSpec> {
+        roster: &'a [DurableAgentSpec],
+    ) -> (Cow<'a, [DurableAgentSpec]>, BTreeSet<AgentIdentity>) {
         let listed = roster
             .iter()
             .map(|spec| &spec.identity)
             .collect::<BTreeSet<_>>();
-        let (kept, superseded, marks_change) = {
+        let (superseded, marks_change) = {
             let entries = self.entries.read().await;
-            let kept = roster
-                .iter()
-                .filter(|spec| {
-                    !entries
-                        .get(&spec.identity)
-                        .is_some_and(|entry| entry.created)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
             let mut superseded = Vec::new();
             let mut marks_change = false;
             for (identity, entry) in entries.iter().filter(|(_, entry)| entry.created) {
@@ -954,7 +985,7 @@ impl IdentityRuntime {
                 }
                 marks_change |= entry.roster_listing_superseded != is_listed;
             }
-            (kept, superseded, marks_change)
+            (superseded, marks_change)
         };
         if marks_change {
             // Taken only when a mark changes: releasing the table's write
@@ -964,8 +995,8 @@ impl IdentityRuntime {
                 entry.roster_listing_superseded = listed.contains(&identity);
             }
         }
-        for identity in superseded {
-            if self.first_note_of_superseded_listing(&identity) {
+        for identity in &superseded {
+            if self.first_note_of_superseded_listing(identity) {
                 tracing::warn!(
                     %identity,
                     "the host's roster lists a name whose agent is served from its record in \
@@ -974,7 +1005,22 @@ impl IdentityRuntime {
                 );
             }
         }
-        kept
+        // The omitted names capture the decision from the original table
+        // read, even if a registration changed before the marks were set.
+        // Only a roster with an omitted listing needs a filtered copy.
+        let superseded = superseded.into_iter().collect::<BTreeSet<_>>();
+        let kept = if superseded.is_empty() {
+            Cow::Borrowed(roster)
+        } else {
+            Cow::Owned(
+                roster
+                    .iter()
+                    .filter(|spec| !superseded.contains(&spec.identity))
+                    .cloned()
+                    .collect(),
+            )
+        };
+        (kept, superseded)
     }
 
     /// Whether this is the first time this process says that the roster's
@@ -1076,7 +1122,7 @@ impl IdentityRuntime {
         &self,
         identity: &AgentIdentity,
     ) -> Result<bool, IdentityRuntimeError> {
-        let Some(row) = self.pending_first_boot_rows_snapshot().remove(identity) else {
+        let Some(row) = self.pending_first_boot_row_snapshot(identity) else {
             return Ok(false);
         };
         if !matches!(row, FirstBootRow::Fresh { .. })
@@ -1366,7 +1412,7 @@ impl IdentityRuntime {
         self.append_changed_instructions_on_registration(&spec)
             .await;
         let identity = spec.identity.clone();
-        let bootstrap_generation = self.identity_bootstrap_status_with_generation().0;
+        let bootstrap_generation = self.current_bootstrap_generation();
         {
             let mut entries = self.entries.write().await;
             let existing = entries.get(&identity);
@@ -1394,7 +1440,7 @@ impl IdentityRuntime {
     /// is taken or needed: nothing is replaced.
     async fn register_created_if_absent(&self, spec: DurableAgentSpec) {
         let identity = spec.identity.clone();
-        let bootstrap_generation = self.identity_bootstrap_status_with_generation().0;
+        let bootstrap_generation = self.current_bootstrap_generation();
         {
             let mut entries = self.entries.write().await;
             entries
@@ -1439,7 +1485,7 @@ impl IdentityRuntime {
             .write()
             .await
             .entry(identity)
-            .or_insert_with(|| broadcast::channel(IDENTITY_EVENT_CHANNEL_CAPACITY).0);
+            .or_default();
     }
 
     /// Forget the registration of `identity`, read from a row Core no

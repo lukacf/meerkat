@@ -66,7 +66,7 @@ test("single cards select, replace and deselect a pending answer without submitt
     assert.deepEqual(answers, []);
     assert.deepEqual(combinations, []);
     assert.equal(question.multiple, false);
-    assert.match(document.body.textContent, /use Send answer below/);
+    assert.match(document.body.textContent, /Choose one or write your own, then send/);
   });
 });
 
@@ -77,7 +77,7 @@ test("an explicit combined answer selects without submitting and requires two ch
     assert.deepEqual(combinations, [true]);
     assert.match(document.body.textContent, /guide will check how it fits together/);
     assert.equal([...document.querySelectorAll("button")].some(item => item.textContent.includes("Continue")), false);
-    assert.match(document.body.textContent, /use Send answer below/);
+    assert.match(document.body.textContent, /then send/);
     assert.equal(canSubmitAnswer(question, selected(), "With separate visibility", true), false);
     await click("Personal context");
     assert.equal(canSubmitAnswer(question, selected(), "With separate visibility", true), false);
@@ -99,11 +99,12 @@ test("published multiple choice does not need the override and blocked controls 
     assert.deepEqual(selected(), ["personal", "shared"]);
     assert.equal(canSubmitAnswer({ ...question, multiple: true }, selected(), ""), true);
     assert.equal([...document.querySelectorAll("button")].some(item => item.textContent.includes("Continue")), false);
-    assert.match(document.body.textContent, /use Send answer below/);
+    assert.match(document.body.textContent, /then send/);
     assert.deepEqual(answers, []);
   });
   await mounted({ disabled: true }, async ({ document, click, answers, combinations }) => {
     assert.ok([...document.querySelectorAll("button")].every(button => button.disabled));
+    assert.doesNotMatch(document.body.textContent, /then send/);
     await click("More than one fits"); await click("Personal context");
     assert.deepEqual(answers, []); assert.deepEqual(combinations, []);
   });

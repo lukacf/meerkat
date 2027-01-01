@@ -70,13 +70,13 @@ impl HostRunnable for Runner {
         let key = invocation.delivery_idempotency_key;
         let id = RunId::for_work_execution(mob.mob_id(), &FlowId::from(name.as_str()), &key);
         request["idempotency_key"] = Value::String(key);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let report = |outcome| {
             if let Some(studio) = &self.flows.studio {
                 studio.delivery(&self.flows.flows.binding, &id, name, outcome);
             }
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let delivery = {
             use super::studio::Delivery;
             use crate::studio::Outcome;
@@ -98,7 +98,7 @@ impl HostRunnable for Runner {
             }
         };
         let result = execute(&runtime, flow, &id, &request).await;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(binding) = delivery {
             let outcome = match result {
                 Ok(()) => binding

@@ -1,8 +1,13 @@
 //! Only after the session's grants and router have closed can this
 //! disposable host remove its sealed artifact directories.
+use super::storage::TempDir;
+#[cfg(unix)]
 use cap_std::fs::Dir;
-use std::{fs::Permissions, io, os::unix::fs::PermissionsExt};
+use std::io;
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
+#[cfg(unix)]
 fn release(dir: Dir) -> io::Result<()> {
     for entry in dir.entries()? {
         let entry = entry?;
@@ -22,8 +27,9 @@ fn release(dir: Dir) -> io::Result<()> {
 
 /// A listing may seal the extraction tree before returning an error. Unseal
 /// it on every exit and let the ordinary session sweep retry if necessary.
-pub(super) struct Scratch(pub(super) tempfile::TempDir);
+pub(super) struct Scratch(pub(super) TempDir);
 
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Ok(dir) = Dir::open_ambient_dir(self.0.path(), cap_std::ambient_authority()) {
@@ -32,7 +38,13 @@ impl Drop for Scratch {
     }
 }
 
-pub(super) fn remove(state: tempfile::TempDir) -> io::Result<()> {
+#[cfg(windows)]
+pub(super) fn remove(state: TempDir) -> io::Result<()> {
+    state.close()
+}
+
+#[cfg(unix)]
+pub(super) fn remove(state: TempDir) -> io::Result<()> {
     let root = Dir::open_ambient_dir(state.path(), cap_std::ambient_authority())?;
     for entry in root.entries()? {
         let entry = entry?;
@@ -45,7 +57,7 @@ pub(super) fn remove(state: tempfile::TempDir) -> io::Result<()> {
     state.close()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

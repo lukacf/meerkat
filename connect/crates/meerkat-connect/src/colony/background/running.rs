@@ -6,7 +6,6 @@ use meerkat_mobkit::{UnifiedRuntime, rpc::IdentityFirstContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -42,8 +41,7 @@ pub(crate) async fn run_browser(
     generation: &std::path::Path,
 ) -> Result<()> {
     let control = inputs.background.ok_or("Missing local colony control")?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+    let shutdown = crate::service::shutdown_request()?;
     let actor = runtime.mob_handle().actor_task_watch();
     let console = console::Server::start(runtime).await?;
     // Scheduler and workflow identity stay fixed. The browser projects new
@@ -67,12 +65,6 @@ pub(crate) async fn run_browser(
                 studio.stop();
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    };
-    let shutdown = async {
-        tokio::select! {
-            signal = interrupt.recv() => signal.ok_or_else(|| "Interrupt listener stopped".into()),
-            signal = terminate.recv() => signal.ok_or_else(|| "Termination listener stopped".into()),
         }
     };
     let mut commands = browser_commands::Commands::default();

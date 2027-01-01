@@ -381,6 +381,12 @@ impl GeminiClient {
         self
     }
 
+    // json! reserializes interpolated values. Move the assembled parts into
+    // their parent instead, keeping the same field order for request provenance.
+    fn content_with_parts(role: &str, parts: Vec<Value>) -> Value {
+        Value::from_iter([("role", Value::from(role)), ("parts", Value::Array(parts))])
+    }
+
     fn content_block_to_gemini_part(block: &ContentBlock) -> Value {
         match block {
             ContentBlock::Text { text } => serde_json::json!({
@@ -511,7 +517,7 @@ impl GeminiClient {
                 ),
             });
         }
-        let mut contents = Vec::new();
+        let mut contents = Vec::with_capacity(request.messages.len());
         let mut system_instruction_parts = Vec::new();
         let mut leading_system_prefix = true;
 
@@ -532,34 +538,27 @@ impl GeminiClient {
                 }
                 Message::SystemNotice(notice) => {
                     leading_system_prefix = false;
-                    contents.push(serde_json::json!({
-                        "role": "user",
-                        "parts": Self::system_notice_gemini_parts(notice)
-                    }));
+                    contents.push(Self::content_with_parts(
+                        "user",
+                        Self::system_notice_gemini_parts(notice),
+                    ));
                 }
                 Message::User(u) => {
                     leading_system_prefix = false;
-                    if meerkat_core::has_non_text_content(&u.content) {
-                        let parts: Vec<Value> = u
-                            .content
+                    let parts = if meerkat_core::has_non_text_content(&u.content) {
+                        u.content
                             .iter()
                             .map(Self::content_block_to_gemini_part)
-                            .collect();
-                        contents.push(serde_json::json!({
-                            "role": "user",
-                            "parts": parts
-                        }));
+                            .collect()
                     } else {
-                        contents.push(serde_json::json!({
-                            "role": "user",
-                            "parts": [{"text": u.text_content()}]
-                        }));
-                    }
+                        vec![Value::from_iter([("text", u.text_content())])]
+                    };
+                    contents.push(Self::content_with_parts("user", parts));
                 }
                 Message::BlockAssistant(a) => {
                     leading_system_prefix = false;
                     // Ordered blocks with ProviderMeta
-                    let mut parts = Vec::new();
+                    let mut parts = Vec::with_capacity(a.blocks.len());
 
                     for block in &a.blocks {
                         match block {
@@ -612,7 +611,8 @@ impl GeminiClient {
                                                     .into(),
                                         })?
                                         .into_value();
-                                let mut part = serde_json::json!({"functionCall": {"name": name, "args": args_value}});
+                                let mut part = json!({"functionCall": {"name": name}});
+                                part["functionCall"]["args"] = args_value;
                                 if let Some(provider_id) = provider_id {
                                     part["functionCall"]["id"] = serde_json::json!(provider_id);
                                 }
@@ -626,16 +626,13 @@ impl GeminiClient {
                         }
                     }
 
-                    contents.push(serde_json::json!({
-                        "role": "model",
-                        "parts": parts
-                    }));
+                    contents.push(Self::content_with_parts("model", parts));
                 }
                 Message::ToolResults { results, .. } => {
                     leading_system_prefix = false;
                     // Per spec section 2.3: thoughtSignature NEVER on functionResponse
                     // Signature belongs on functionCall, not on the response
-                    let mut parts: Vec<Value> = Vec::new();
+                    let mut parts = Vec::with_capacity(results.len());
 
                     for r in results {
                         if r.has_video() {
@@ -658,17 +655,10 @@ impl GeminiClient {
                         // tool's output under "output", or, for a failed call, its
                         // error details under "error". An "error" key on every
                         // result told the model that no call produced output.
-                        let response = if r.is_error {
-                            serde_json::json!({ "error": r.text_content() })
-                        } else {
-                            serde_json::json!({ "output": r.text_content() })
-                        };
-                        let mut part = serde_json::json!({
-                            "functionResponse": {
-                                "name": function_name,
-                                "response": response
-                            }
-                        });
+                        let key = if r.is_error { "error" } else { "output" };
+                        let response = Value::from_iter([(key, r.text_content())]);
+                        let mut part = json!({"functionResponse": {"name": function_name}});
+                        part["functionResponse"]["response"] = response;
                         if let Some(provider_id) = provider_id {
                             part["functionResponse"]["id"] = serde_json::json!(provider_id);
                         }
@@ -699,25 +689,22 @@ impl GeminiClient {
                         }
                     }
 
-                    contents.push(serde_json::json!({
-                        "role": "user",
-                        "parts": parts
-                    }));
+                    contents.push(Self::content_with_parts("user", parts));
                 }
             }
         }
 
-        let mut body = serde_json::json!({
-            "contents": contents,
-            "generationConfig": {
-                "maxOutputTokens": request.max_tokens,
-            }
-        });
+        let mut body = Value::from_iter([
+            ("contents", Value::Array(contents)),
+            (
+                "generationConfig",
+                json!({"maxOutputTokens": request.max_tokens}),
+            ),
+        ]);
 
         if !system_instruction_parts.is_empty() {
-            body["systemInstruction"] = serde_json::json!({
-                "parts": system_instruction_parts,
-            });
+            body["systemInstruction"] =
+                Value::from_iter([("parts", Value::Array(system_instruction_parts))]);
         }
 
         if let Some(temp) = request.temperature
@@ -794,17 +781,17 @@ impl GeminiClient {
                 .iter()
                 .map(|t| {
                     let parameters = normalize_gemini_function_parameters_schema(&t.input_schema)?;
-                    Ok(serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": parameters
-                    }))
+                    let mut declaration = json!({"name": t.name, "description": t.description});
+                    declaration["parameters"] = parameters;
+                    Ok(declaration)
                 })
                 .collect::<Result<Vec<_>, LlmError>>()?;
 
-            body["tools"] = serde_json::json!([{
-                "functionDeclarations": function_declarations
-            }]);
+            let declarations = Value::Array(function_declarations);
+            body["tools"] = Value::Array(vec![Value::from_iter([(
+                "functionDeclarations",
+                declarations,
+            )])]);
         }
 
         // Inject provider-native google_search tool from typed tag.
@@ -2261,8 +2248,9 @@ impl GeminiClient {
         prepared: Option<&'a meerkat_llm_core::PreparedLlmRequest>,
     ) -> LlmStream<'a> {
         let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
-            let mut projected_request = request.clone();
-            projected_request.messages = self.project_replay_messages(&request.messages)?;
+            let mut projected_request = request.clone_with_messages(
+                self.project_replay_messages(&request.messages)?,
+            );
             if prepared.is_some_and(|value| value.authorization().is_some())
                 && self.requires_referenced_video_preparation(&projected_request.messages)
             {
@@ -2666,8 +2654,8 @@ impl LlmClient for GeminiClient {
         &self,
         request: &LlmRequest,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let mut projected_request = request.clone();
-        projected_request.messages = self.project_replay_messages(&request.messages)?;
+        let projected_request =
+            request.clone_with_messages(self.project_replay_messages(&request.messages)?);
         // Google GenAI rewrites gs:// references through an async Files API
         // registration step. A synchronous observer cannot prove the resulting
         // URI bytes, so fail truthfully unavailable instead of reporting a
@@ -2900,6 +2888,47 @@ mod tests {
     /// The User row a text-only prompt steer writes into the running turn.
     fn durable_in_turn_user_row() -> Message {
         Message::User(UserMessage::text("also check the second file"))
+    }
+
+    #[test]
+    fn request_bytes_preserve_field_order_through_tool_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = GeminiClient::new("test-key".into());
+        let mut messages = vec![Message::System(meerkat_core::SystemMessage::new("guide"))];
+        messages.extend(durable_in_turn_transcript_with(durable_in_turn_user_row()));
+        let request = LlmRequest::new("gemini-3.5-flash", messages).with_tools(vec![Arc::new(
+            meerkat_core::ToolDef {
+                audience: Default::default(),
+                name: "lookup".into(),
+                description: "Fetch".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+                provenance: None,
+            },
+        )]);
+        // Use the original json! field sequence, including when serde_json
+        // is built with preserve_order. Value equality alone ignores order.
+        let expected = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "start the job"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {
+                    "name": "lookup", "response": {"output": "lookup result"}
+                }}]},
+                {"role": "user", "parts": [{"text": "also check the second file"}]},
+                {"role": "model", "parts": [{"text": "noted"}]}
+            ],
+            "generationConfig": {"maxOutputTokens": request.max_tokens},
+            "systemInstruction": {"parts": [{"text": "guide"}]},
+            "tools": [{"functionDeclarations": [{
+                "name": "lookup", "description": "Fetch",
+                "parameters": {"type": "object", "properties": {}}
+            }]}],
+        });
+        assert_eq!(
+            serde_json::to_vec(&client.build_request_body(&request)?)?,
+            serde_json::to_vec(&expected)?
+        );
+        Ok(())
     }
 
     #[test]

@@ -82,7 +82,10 @@ pub mod provider_setup;
 mod public_document;
 #[cfg(any(
     feature = "setup",
-    all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos"))
+    all(
+        feature = "remote-mcpb",
+        any(target_os = "linux", target_os = "macos", windows)
+    )
 ))]
 mod public_https;
 #[cfg(feature = "setup")]

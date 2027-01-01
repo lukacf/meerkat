@@ -9,13 +9,7 @@ use meerkat_connect::provisioning::{
     proposal::{BundleLead, Proposal},
     research::registry::PackageListing,
 };
-use std::{
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::Read,
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 // Both components are validated ASCII identifiers. Preserve the distinguishing
 // suffix for long or normalized names without silently aliasing two operations.
@@ -34,10 +28,7 @@ pub(super) fn published_name(server: &Id, operation: &str) -> String {
 // Keep schema text out of terminal input. Multi-line JSON pasted into a
 // line-oriented prompt could otherwise be interpreted as subsequent answers.
 fn read_schema(path: &Path) -> Result<String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
+    let file = super::storage::open_regular(path)?;
     let limit = BundleLead::MAX_SCHEMA_BYTES;
     if !file.metadata()?.is_file() {
         return Err("Expected a regular file for the public input schema".into());
@@ -354,7 +345,7 @@ impl Session<'_> {
         });
         let release = checked_release(proposal, &digest, supplied.as_ref())?;
         let file = if let Some(dir) = &self.options.mirror {
-            File::open(dir.join(format!("{digest}.mcpb")))
+            crate::agent::review_input(&dir.join(format!("{digest}.mcpb")))
                 .map_err(|_| "Mirror archive unavailable")?
         } else {
             tokio::select! {
@@ -587,9 +578,12 @@ mod tests {
         let text = "{\n  \"type\": \"object\"\n}\n";
         std::fs::write(&file, text).unwrap();
         assert_eq!(read_schema(&file).unwrap(), text);
-        let link = dir.path().join("alias.json");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(read_schema(&link).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(read_schema(&link).is_err());
+        }
         assert!(read_schema(dir.path()).is_err());
         std::fs::write(&file, vec![b' '; BundleLead::MAX_SCHEMA_BYTES + 1]).unwrap();
         assert!(read_schema(&file).is_err());

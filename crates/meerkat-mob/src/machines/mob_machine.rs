@@ -2276,6 +2276,9 @@ pub enum MobCoordinationEventKind {
 
 meerkat_machine_schema::mob_catalog_machine_dsl!("meerkat-mob", "machines::mob_machine");
 
+mod local_seat_retry;
+mod owned_projection;
+
 /// Flatten the domain facts into the generated classifier input. This is a
 /// mechanical carrier conversion only: observation versions and write
 /// authority remain in the actor's target-local actuation permit.
@@ -5058,6 +5061,422 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_or_cancelled_commit_cannot_leak_across_authority_forks() {
+        use std::future::{Future, pending};
+        use std::task::{Context, Waker};
+
+        let mut live = MobMachineAuthority::new();
+        let original = live.state().clone();
+        let retained = live.fork();
+        let mut stopped = live.fork();
+        let mut completed = live.fork();
+        let stop = || {
+            [
+                MobMachineInput::BeginPlacedCompletionLifecycleQuiesce {
+                    intent: PlacedCompletionLifecycleIntentKind::Stop,
+                },
+                MobMachineInput::Stop,
+            ]
+        };
+        let mut staged = live.prepare_authority();
+        staged.apply_batch(stop()).expect("prepare the stop");
+        let expected_stop = staged.state().clone();
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut waiting = std::pin::pin!(
+                live.commit_prepared_authority_after(staged, pending::<Result<(), ()>>)
+            );
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for input in stop() {
+                        MobMachineMutator::apply(&mut stopped, input).unwrap();
+                    }
+                });
+                scope.spawn(|| {
+                    for input in [
+                        MobMachineInput::BeginPlacedCompletionLifecycleQuiesce {
+                            intent: PlacedCompletionLifecycleIntentKind::Complete,
+                        },
+                        MobMachineInput::Complete,
+                    ] {
+                        MobMachineMutator::apply(&mut completed, input).unwrap();
+                    }
+                });
+            });
+            assert_eq!(retained.state(), &original);
+            assert_eq!(stopped.state(), &expected_stop);
+            assert_ne!(completed.state(), &original);
+            assert_ne!(completed.state(), stopped.state());
+        }
+        assert_eq!(live.state(), &original);
+        let mut retry = live.prepare_authority();
+        retry.apply_batch(stop()).expect("retry the cancelled stop");
+        live.commit_prepared_authority(retry).unwrap();
+        assert_eq!(live.state(), &expected_stop);
+        assert_eq!(retained.state(), &original);
+    }
+
+    #[test]
+    fn endpoint_replay_keeps_the_first_owner_and_rechecks_each_incarnation() {
+        use MobMachineSignal as S;
+
+        let roster = |name: &str| S::RecoverRosterMember {
+            agent_identity: AgentIdentity(name.into()),
+            agent_runtime_id: AgentRuntimeId(format!("{name}:0")),
+            fence_token: FenceToken(1),
+            generation: Generation(0),
+            profile_name: "worker".into(),
+            runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+            external_addressable: true,
+        };
+        let endpoint = |name: &str, key: u8, generation| S::RecoverSpawnedMemberPeerEndpoint {
+            agent_identity: AgentIdentity(name.into()),
+            agent_runtime_id: AgentRuntimeId(format!("{name}:0")),
+            fence_token: FenceToken(1),
+            generation: Generation(generation),
+            peer_endpoint: test_member_peer_endpoint(name, [key; 32]),
+        };
+        let mut replay = MobMachineAuthority::new();
+        for (name, key) in [("first", 1), ("second", 2)] {
+            replay.apply_signal(roster(name)).expect("member");
+            // The journal fold sends this even for plain Resume seats that
+            // have no identity entry. It must preserve earlier peer owners.
+            replay
+                .apply_signal(S::RecoverMemberSeatBegan {
+                    agent_identity: AgentIdentity(name.into()),
+                })
+                .expect("seat began");
+            replay
+                .apply_signal(endpoint(name, key, 0))
+                .expect("endpoint");
+        }
+        replay.apply_signal(roster("third")).expect("member");
+        let before = replay.snapshot();
+        let mut linear = replay.fork();
+        assert!(replay.signal_guard.is_some());
+        assert!(linear.signal_guard.is_none());
+        let refused = replay.apply_signal(endpoint("third", 1, 0));
+        assert!(refused.is_err());
+        assert_eq!(refused, linear.apply_signal(endpoint("third", 1, 0)));
+        assert_eq!(replay.state(), before.state());
+        assert!(replay.signal_guard.is_none());
+
+        for signal in [
+            endpoint("third", 3, 7),
+            endpoint("first", 1, 0),
+            endpoint("third", 3, 0),
+        ] {
+            assert_eq!(
+                replay.apply_signal(signal.clone()),
+                linear.apply_signal(signal)
+            );
+        }
+        assert_eq!(replay.state(), linear.state());
+        assert_eq!(replay.state().member_peer_endpoints.len(), 3);
+    }
+
+    #[test]
+    fn restored_snapshot_drops_replay_index_even_when_endpoint_count_matches() {
+        use MobMachineSignal as S;
+
+        let mut authority = MobMachineAuthority::new();
+        let mut other = MobMachineAuthority::new();
+        for (machine, key) in [(&mut authority, 1), (&mut other, 2)] {
+            machine
+                .apply_signal(S::RecoverRosterMember {
+                    agent_identity: AgentIdentity("owner".into()),
+                    agent_runtime_id: AgentRuntimeId("owner:0".into()),
+                    fence_token: FenceToken(1),
+                    generation: Generation(0),
+                    profile_name: "worker".into(),
+                    runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                    external_addressable: true,
+                })
+                .expect("member");
+            machine
+                .apply_signal(S::RecoverSpawnedMemberPeerEndpoint {
+                    agent_identity: AgentIdentity("owner".into()),
+                    agent_runtime_id: AgentRuntimeId("owner:0".into()),
+                    fence_token: FenceToken(1),
+                    generation: Generation(0),
+                    peer_endpoint: test_member_peer_endpoint("owner", [key; 32]),
+                })
+                .expect("endpoint");
+        }
+        assert!(authority.signal_guard.is_some());
+        authority.restore_snapshot(other.snapshot());
+        assert!(authority.signal_guard.is_none());
+        assert_eq!(authority.state(), other.state());
+    }
+
+    #[test]
+    fn prepared_authority_shares_read_only_probes_and_isolates_a_guarded_write() {
+        let live = MobMachineAuthority::new();
+        let mut probe = live.fork();
+        let identity = AgentIdentity::from("seat-probe");
+        assert!(!std::sync::Arc::ptr_eq(
+            &live.generated_authority_owner_token(),
+            &probe.generated_authority_owner_token(),
+        ));
+        for input in [
+            MobMachineInput::ComputeRespawnGeneration {
+                agent_identity: identity.clone(),
+            },
+            MobMachineInput::ProbeMemberAdmission {
+                agent_identity: identity,
+                entry_custody: false,
+                created_custody: false,
+            },
+        ] {
+            MobMachineMutator::apply(&mut probe, input).expect("a pure seat probe");
+            assert!(std::ptr::eq(live.state(), probe.state()));
+        }
+        let mut prepared = live.prepare_authority();
+        let begin = MobMachineInput::BeginPlacedCompletionLifecycleQuiesce {
+            intent: PlacedCompletionLifecycleIntentKind::Stop,
+        };
+        assert!(
+            prepared
+                .apply_batch([begin.clone(), MobMachineInput::Complete])
+                .is_err()
+        );
+        assert!(std::ptr::eq(live.state(), prepared.state()));
+        prepared
+            .apply_batch([begin, MobMachineInput::Stop])
+            .expect("the unmodified checkpoint can be retried");
+        assert_eq!(prepared.state().lifecycle_phase, MobPhase::Stopped);
+        assert_eq!(live.state().lifecycle_phase, MobPhase::Running);
+        assert_eq!(live.state(), probe.state());
+    }
+
+    fn retry_seat(name: &str, key: u8) -> [MobMachineInput; 3] {
+        let member = SeatedMember {
+            identity: AgentIdentity::from(name),
+            runtime_id: AgentRuntimeId(format!("{name}:0")),
+            session_id: SessionId(format!("session-{name}")),
+            fence_token: FenceToken(7),
+        };
+        let [authorize, begin] = seat_opening(&member, Generation(0));
+        let mut seat = seat_input(&member, Generation(0), false, false);
+        if let MobMachineInput::CommitDormantSeat {
+            member_peer_endpoint,
+            ..
+        } = &mut seat
+        {
+            *member_peer_endpoint = Some(test_member_peer_endpoint(name, [key; 32]));
+        }
+        [authorize, begin, seat]
+    }
+
+    #[test]
+    fn local_seat_retry_keeps_earlier_successes_and_isolates_siblings() {
+        let mut live = MobMachineAuthority::new();
+        let mut full = live.prepare_authority();
+        let mut retry = live.prepare_authority();
+        let base = live.snapshot();
+        let owner = live.generated_authority_owner_token();
+        for (name, key, accepted) in [
+            ("first", 1, true),
+            ("second", 1, false),
+            ("third", 3, true),
+            ("second", 3, false),
+            ("second", 2, true),
+        ] {
+            let inputs = retry_seat(name, key);
+            let expected = full.apply_batch(inputs.clone());
+            assert_eq!(expected.is_ok(), accepted);
+            let before = std::ptr::from_ref(retry.state());
+            assert_eq!(retry.apply_local_seat_retry(&inputs), expected);
+            assert_eq!(retry.state(), full.state());
+            if name != "first" {
+                assert!(std::ptr::eq(before, retry.state()));
+            }
+            assert_eq!(live.state(), base.state());
+        }
+        let sibling = retry.authority.fork();
+        let inputs = retry_seat("fourth", 2);
+        assert!(retry.apply_local_seat_retry(&inputs).is_err());
+        assert_eq!(retry.state(), sibling.state());
+        assert!(!std::ptr::eq(retry.state(), sibling.state()));
+        retry
+            .apply_local_seat_retry(&retry_seat("fourth", 4))
+            .unwrap();
+        assert_eq!(sibling.state(), full.state());
+        live.commit_prepared_authority(retry).unwrap();
+        assert_eq!(live.state().identity_to_runtime.len(), 4);
+        assert!(std::sync::Arc::ptr_eq(
+            &owner,
+            &live.generated_authority_owner_token()
+        ));
+        assert!(live.commit_prepared_authority(full).is_err());
+    }
+
+    #[test]
+    fn local_seat_retry_returns_the_first_error_and_restores_overwritten_values() {
+        use MobMachineInput as I;
+        let mut live = MobMachineAuthority::new();
+        let mut old = retry_seat("second", 2)[0].clone();
+        if let I::AuthorizeSpawnProfile {
+            model,
+            provider_params_digest,
+            external_addressable,
+            resolved_spec_digest,
+            ..
+        } = &mut old
+        {
+            *model = "saved".into();
+            *provider_params_digest = Some("saved-params".into());
+            *external_addressable = true;
+            *resolved_spec_digest = Some("saved-resolution".into());
+        }
+        live.apply(old).unwrap();
+        let mut prepared = live.prepare_authority();
+        prepared.apply_batch(retry_seat("first", 1)).unwrap();
+        live.commit_prepared_authority(prepared).unwrap();
+        live.apply_signal(MobMachineSignal::RecoverMemberPeerEndpoint {
+            agent_identity: AgentIdentity::from("first"),
+            agent_runtime_id: AgentRuntimeId::from("first:0"),
+            bridge_session_id: SessionId::from("session-first"),
+            peer_endpoint: test_member_peer_endpoint("first", [9; 32]),
+        })
+        .unwrap();
+
+        let refusal = |live: &MobMachineAuthority, inputs: [I; 3], at: usize| {
+            let mut retry = live.prepare_authority();
+            let mut full = live.prepare_authority();
+            let expected = full.apply_batch(inputs.clone());
+            assert!(expected.is_err());
+            assert_eq!(retry.apply_local_seat_retry(&inputs), expected);
+            assert_eq!(retry.state(), live.state());
+            let mut reference = live.fork();
+            for input in &inputs[..at] {
+                reference.apply(input.clone()).unwrap();
+            }
+            assert_eq!(
+                reference.apply(inputs[at].clone()).unwrap_err(),
+                expected.unwrap_err()
+            );
+        };
+        for key in [1, 9] {
+            let mut inputs = retry_seat("second", key);
+            if let I::BeginSpawnExec { entry_custody, .. } = &mut inputs[1] {
+                *entry_custody = true;
+            }
+            refusal(&live, inputs, 2);
+        }
+        let mut invalid = retry_seat("second", 9);
+        if let I::BeginSpawnExec { generation, .. } = &mut invalid[1] {
+            *generation = Generation(7);
+        }
+        refusal(&live, invalid, 1);
+        live.apply(I::BeginPlacedCompletionLifecycleQuiesce {
+            intent: PlacedCompletionLifecycleIntentKind::Stop,
+        })
+        .unwrap();
+        refusal(&live, retry_seat("second", 9), 0);
+    }
+
+    #[test]
+    fn nonlocal_or_mismatched_seat_retries_keep_the_full_checkpoint() {
+        for index in 0..3 {
+            let mut inputs = retry_seat("first", 1);
+            if index == 0 {
+                if let MobMachineInput::BeginSpawnExec { placement, .. } = &mut inputs[1] {
+                    *placement = Some(HostId("remote".into()));
+                }
+            } else {
+                inputs[index] = retry_seat("other", 1)[index].clone();
+            }
+            let live = MobMachineAuthority::new();
+            let mut retry = live.prepare_authority();
+            let expected = live.prepare_authority().apply_batch(inputs.clone());
+            assert!(expected.is_err());
+            assert_eq!(retry.apply_local_seat_retry(&inputs), expected);
+            assert!(std::ptr::eq(live.state(), retry.state()));
+        }
+    }
+
+    #[test]
+    fn prepared_seat_batch_refuses_duplicate_peer_ids_and_restores_its_checkpoint() {
+        let mut authority = MobMachineAuthority::new();
+        let members = ["first", "second", "third"].map(|name| SeatedMember {
+            identity: AgentIdentity::from(name),
+            runtime_id: AgentRuntimeId(format!("{name}:0")),
+            session_id: SessionId(format!("session-{name}")),
+            fence_token: FenceToken(7),
+        });
+        for member in &members {
+            open_seat_ladder(&mut authority, member, Generation(0));
+        }
+        let seat = |member: &SeatedMember, key| {
+            let mut input = seat_input(member, Generation(0), false, false);
+            if let MobMachineInput::CommitDormantSeat {
+                member_peer_endpoint,
+                ..
+            } = &mut input
+            {
+                *member_peer_endpoint =
+                    Some(test_member_peer_endpoint(&member.identity.0, [key; 32]));
+            }
+            input
+        };
+        let [first, second, third] = &members;
+        let mut prepared = authority.prepare_authority();
+        let mut reference = authority.prepare_authority();
+        reference.apply_batch([seat(first, 31)]).unwrap();
+        let checkpoint = reference.state().clone();
+        // The last input conflicts with the owner from the checkpoint.
+        // Also check the fallback after an unrelated input in this batch.
+        for mixed in [false, true] {
+            let mut inputs = vec![seat(second, 32)];
+            if mixed {
+                inputs.push(MobMachineInput::ComputeRespawnGeneration {
+                    agent_identity: AgentIdentity::from("unrelated"),
+                });
+            }
+            inputs.push(seat(third, 31));
+            assert!(matches!(
+                reference.apply_batch(inputs),
+                Err(MobMachineTransitionError::GuardRejected {
+                    trigger: MobMachineTransitionTrigger::Input(
+                        MobMachineInputVariant::CommitDormantSeat
+                    ),
+                    ..
+                })
+            ));
+            assert_eq!(reference.state(), &checkpoint);
+        }
+        reference.apply_batch([seat(second, 32)]).unwrap();
+        reference.apply_batch([seat(third, 33)]).unwrap();
+        let refusal = prepared
+            .apply_batch([seat(first, 31), seat(second, 31), MobMachineInput::Stop])
+            .expect_err("two seats cannot own one peer id");
+        assert!(matches!(
+            refusal,
+            MobMachineTransitionError::GuardRejected {
+                trigger: MobMachineTransitionTrigger::Input(
+                    MobMachineInputVariant::CommitDormantSeat
+                ),
+                ..
+            }
+        ));
+        assert_eq!(prepared.state(), authority.state());
+        prepared
+            .apply_batch([seat(first, 31), seat(second, 32)])
+            .expect("distinct peer ids can retry");
+        let seated = prepared.state().clone();
+        assert!(prepared.apply_batch([seat(third, 31)]).is_err());
+        assert_eq!(prepared.state(), &seated);
+        prepared
+            .apply_batch([seat(third, 33)])
+            .expect("the failed retry cannot reserve the third name");
+        assert_eq!(prepared.state().member_peer_endpoints.len(), 3);
+        assert!(authority.state().member_peer_endpoints.is_empty());
+        assert_eq!(prepared.state(), reference.state());
+    }
+
+    #[test]
     fn commit_prepared_authority_preserves_live_owner_token() {
         let mut authority = MobMachineAuthority::new();
         let owner = authority.generated_authority_owner_token();
@@ -5165,6 +5584,59 @@ mod tests {
             .expect("prepared batch should commit against unchanged live base");
         assert!(authority.state().wiring_edges.contains(&first));
         assert!(authority.state().wiring_edges.contains(&second));
+    }
+
+    #[test]
+    fn prepared_authority_independent_inputs_keep_successes_around_a_refusal() {
+        let mut authority = MobMachineAuthority::new();
+        let [a, b, c] =
+            ["independent-a", "independent-b", "independent-c"].map(AgentIdentity::from);
+        for (member, key) in [(&a, 11), (&b, 12), (&c, 13)] {
+            let runtime = format!("{}:1", member.0);
+            seed_live_member(
+                &mut authority,
+                member,
+                &AgentRuntimeId::from(runtime.as_str()),
+            );
+            register_test_member_peer(&mut authority, member, &member.0, [key; 32]);
+        }
+        let first = WiringEdge::new(a.clone(), b.clone());
+        let second = WiringEdge::new(b.clone(), c.clone());
+        let refused = WiringEdge::new(a, c);
+        let wire = |edge: &WiringEdge| MobMachineInput::WireMembersWithTrust {
+            edge: edge.clone(),
+            a_identity: edge.a.clone(),
+            b_identity: edge.b.clone(),
+        };
+        let inputs = [
+            wire(&first),
+            MobMachineInput::WireMembersWithTrust {
+                edge: refused.clone(),
+                a_identity: b,
+                b_identity: refused.b.clone(),
+            },
+            wire(&second),
+        ];
+        let mut prepared = authority.prepare_authority();
+        let mut sequential = authority.prepare_authority();
+        let results = prepared.apply_independent(inputs.clone());
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok() && results[1].is_err() && results[2].is_ok());
+        for (input, result) in inputs.into_iter().zip(results) {
+            let expected = MobMachineMutator::apply(&mut sequential, input);
+            assert_eq!(result.is_ok(), expected.is_ok());
+            if let (Ok(actual), Ok(expected)) = (result, expected) {
+                assert_eq!(actual.effects(), expected.effects());
+            }
+        }
+        assert_eq!(prepared.state(), sequential.state());
+        assert!(authority.state().wiring_edges.is_empty());
+        authority
+            .commit_prepared_authority(prepared)
+            .expect("unchanged base");
+        let edges = &authority.state().wiring_edges;
+        assert!(edges.contains(&first) && edges.contains(&second));
+        assert!(!edges.contains(&refused));
     }
 
     #[test]
@@ -14204,9 +14676,14 @@ mod tests {
         member: &SeatedMember,
         generation: Generation,
     ) {
+        for input in seat_opening(member, generation) {
+            MobMachineMutator::apply(authority, input).expect("the seat opens the spawn ladder");
+        }
+    }
+
+    fn seat_opening(member: &SeatedMember, generation: Generation) -> [MobMachineInput; 2] {
         let profile_material_digest = "reseat-profile-digest".to_string();
-        MobMachineMutator::apply(
-            authority,
+        [
             MobMachineInput::AuthorizeSpawnProfile {
                 agent_identity: member.identity.clone(),
                 profile_name: "test".to_string(),
@@ -14219,10 +14696,6 @@ mod tests {
                 external_addressable: false,
                 resolved_spec_digest: None,
             },
-        )
-        .expect("the seat's profile is authorized");
-        MobMachineMutator::apply(
-            authority,
             MobMachineInput::BeginSpawnExec {
                 agent_identity: member.identity.clone(),
                 agent_runtime_id: member.runtime_id.clone(),
@@ -14256,8 +14729,7 @@ mod tests {
                 created_custody: false,
                 member_work_orders_required: false,
             },
-        )
-        .expect("the seat opens the spawn ladder");
+        ]
     }
 
     fn seat_input(
@@ -16369,10 +16841,10 @@ mod tests {
             snapshot.state = state;
             authority.restore_snapshot(snapshot);
             let transition = authority
-                .apply_without_invariant_validation(declare_input(
-                    &seated.identity,
-                    Declaration::default(),
-                ))
+                .apply_without_invariant_validation(
+                    declare_input(&seated.identity, Declaration::default()),
+                    None,
+                )
                 .expect("the declared apply answers every declaration");
             let verdict = transition
                 .effects()

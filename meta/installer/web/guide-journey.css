@@ -1,43 +1,95 @@
 /* One orientation area above the continuous post-brief conversation. */
+/* Align the current step, messages, decision and editor on one measure. */
+.setup-journey-active,
+.setup-first-turn {
+  --chat-inset: 24px;
+  --chat-measure: 720px;
+}
+/* Let a short viewport scroll past the header and current step to the editor.
+   Keep the transcript as the guide's scroll target for following new replies. */
+.setup-shell:is(.setup-journey-active, .setup-first-turn) {
+  overflow-y: auto;
+}
+.setup-shell:is(.setup-journey-active, .setup-first-turn) .setup-conversation {
+  min-height: min-content;
+}
+.setup-shell:is(.setup-journey-active, .setup-first-turn) .setup-chat-scroll {
+  min-height: 128px;
+  padding: 20px var(--chat-inset);
+}
+.setup-journey-active .setup-chat-scroll > :not(.setup-response-anchor),
+.setup-first-turn .setup-native-chat {
+  max-width: var(--chat-measure);
+  margin-inline: auto;
+}
+.setup-shell:is(.setup-journey-active, .setup-first-turn) .setup-composer-area {
+  align-self: center;
+  width: 100%;
+  max-width: calc(var(--chat-measure) + 2 * var(--chat-inset));
+  padding-inline: var(--chat-inset);
+  box-sizing: border-box;
+}
 .setup-journey-now {
-  display: flex;
-  align-items: flex-start;
-  gap: 14px;
   flex: 0 0 auto;
-  width: calc(100% - 48px);
-  max-width: 760px;
+  width: calc(100% - 2 * var(--chat-inset));
+  max-width: var(--chat-measure);
   margin: 0 auto;
-  padding: 14px 0;
-  max-height: min(240px, 32dvh);
+  padding: 10px 0;
+  max-height: clamp(120px, 32dvh, 240px);
   overflow: auto;
   border-bottom: 1px solid var(--setup-line);
 }
-.setup-journey-label {
-  flex: 0 0 auto;
-  padding-top: 3px;
-  color: var(--setup-muted);
-  font-size: 10px;
-  font-weight: 650;
-  letter-spacing: .1em;
+.setup-journey-content { min-width: 0; overflow-wrap: anywhere; }
+.setup-journey-question {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 24px;
+  font-size: 13px;
+  line-height: 1.5;
 }
-.setup-journey-content { flex: 1; min-width: 0; }
-.setup-journey-active .setup-chat-scroll > :not(.setup-response-anchor) { max-width: 760px; margin-left: auto; margin-right: auto; }
-.setup-journey-active .setup-composer-area { align-self: center; width: 100%; max-width: 808px; box-sizing: border-box; }
-.setup-shell.setup-journey-active .setup-current-question h1,
-.setup-shell.setup-journey-active .setup-current-question h2 { font-family: inherit; font-size: 22px; font-weight: 600; line-height: 1.35; }
-.setup-shell.setup-journey-active .setup-current-question { padding-top: 16px; }
-.setup-shell.setup-journey-active .setup-interactive-answer { margin-top: 12px; }
-.setup-journey-question > span { display: block; margin-bottom: 3px; color: var(--setup-muted); font-size: 12px; }
-.setup-journey-question > strong,
+.setup-journey-question > span:first-child {
+  color: var(--setup-accent-dark);
+  font-weight: 650;
+}
+.setup-journey-question > strong {
+  border-left: 1px solid var(--setup-line);
+  padding-left: 12px;
+  font-weight: 500;
+}
+.setup-topic-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: #48604d;
+}
+.setup-journey-summary:has(> button) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .setup-journey-summary > strong { display: block; font-size: 14px; font-weight: 600; line-height: 1.45; }
-.setup-journey-now .setup-question-return { margin: 0; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
-.setup-journey-now .setup-question-return > strong { font-size: 14px; line-height: 1.45; }
-.setup-journey-now .setup-question-return > span { font-size: 11px; color: var(--setup-accent-dark); }
-.setup-journey-now .setup-question-return > svg { grid-column: 2; grid-row: 1 / 3; }
+.setup-journey-now .setup-question-return { margin: 0; gap: 4px 10px; }
+.setup-journey-question .setup-question-return {
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+.setup-journey-question .setup-question-return > :is(span, svg) {
+  grid-area: auto;
+  font-size: 12px;
+  color: var(--setup-accent-dark);
+}
+.setup-journey-question .setup-question-return > strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.5;
+}
 .setup-journey-now .setup-journey-design-question { margin-top: 10px; }
 .setup-journey-summary > button {
   display: inline-flex; align-items: center; gap: 8px;
-  padding: 5px 0 0; border: 0; background: none; color: var(--setup-accent-dark);
+  flex: none; min-height: 44px; padding: 0; border: 0; background: none; color: var(--setup-accent-dark);
   font: inherit; font-size: 12px; cursor: pointer;
 }
 .setup-shell .setup-journey-now .setup-current-status {
@@ -50,9 +102,128 @@
 .setup-journey-now .setup-status-options { flex-basis: 100%; padding: 0; font-size: 12px; }
 .setup-journey-now .setup-status-options > summary { cursor: pointer; color: var(--setup-muted); }
 .setup-journey-now .setup-guide-wait { margin: 0; padding: 0; border: 0; border-radius: 0; background: none; }
-.setup-journey-now .setup-guide-wait-heading { flex-wrap: wrap; }
+.setup-guide-wait-heading p, .setup-guide-wait small { min-width: 0; overflow-wrap: anywhere; }
+.setup-guide-wait-heading p { flex: 1; color: var(--setup-ink); font-size: 14px; font-weight: 550; }
+.setup-guide-wait-heading .setup-guide-wait-clock { color: var(--setup-muted); font-size: 12px; }
 .setup-journey-now .setup-guide-wait-clock { white-space: nowrap; }
 .setup-journey-now .setup-response-notice { margin-top: 8px; }
+
+/* Keep the reply and the decision it introduces visually connected. */
+.setup-shell.setup-journey-active .setup-current-question { padding-top: 0; border-top: 0; }
+.setup-shell.setup-journey-active .setup-current-question :is(h1, h2) {
+  margin: 0;
+  font-family: inherit;
+  font-size: clamp(19px, 2vw, 22px);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -.025em;
+  text-wrap: pretty;
+}
+.setup-shell.setup-journey-active .setup-interactive-answer { margin-top: 8px; }
+.setup-shell.setup-journey-active .setup-choice-caption { margin-bottom: 8px; font-size: 13px; line-height: 1.5; color: #68655e; }
+.setup-shell.setup-journey-active .setup-choice small { color: #68655e; }
+.setup-shell.setup-journey-active .setup-choice strong { font-weight: 600; }
+.setup-shell.setup-journey-active .setup-choice-actions { margin-top: 4px; }
+.setup-shell.setup-journey-active .setup-native-chat { margin-bottom: 16px; }
+.setup-saved-guide-status {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--setup-line);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.setup-saved-guide-status strong { color: var(--setup-ink); font-weight: 600; }
+.setup-saved-guide-status p { margin: 0; color: #68655e; }
+.setup-saved-guide-status button {
+  grid-area: 1 / 2 / 3 / 3;
+  padding: 0 8px;
+  min-height: 44px;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  color: var(--setup-accent-dark);
+  cursor: pointer;
+}
+.setup-saved-guide-status button:hover { text-decoration: underline; }
+.setup-saved-guide-status button:disabled { color: #68655e; cursor: progress; }
+@media (max-width: 370px) {
+  .setup-saved-guide-status { grid-template-columns: 1fr; }
+  .setup-saved-guide-status button { grid-area: auto; justify-self: start; padding: 0; }
+}
+.setup-shell .setup-native-chat .cc-message--user {
+  background: #f0eee7;
+  box-shadow: none;
+  border: 0;
+  border-radius: 14px 14px 4px 14px;
+  padding: 10px 14px;
+}
+.setup-native-chat .cc-message--user .cc-message__source { margin-bottom: 3px; }
+.setup-native-chat .cc-message--assistant[tabindex="-1"]:focus-visible {
+  outline: 2px solid var(--setup-accent-dark);
+  outline-offset: 4px;
+}
+.setup-native-chat .cc-message-group.is-assistant:not(.has-identity):has(> .cc-message-group__actions) {
+  padding-right: 34px;
+}
+.setup-native-chat .cc-message-group.is-assistant:not(.has-identity) > .cc-message-group__actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+.setup-native-chat .cc-message-group__actions .cc-message-group__copy {
+  margin: 0;
+  color: var(--setup-muted);
+  background: transparent;
+}
+.setup-shell.setup-journey-active .setup-composer-foot { justify-content: flex-end; }
+.setup-shell.setup-journey-active .setup-composer-area .setup-composer-mode {
+  flex-wrap: nowrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.setup-shell.setup-journey-active .setup-composer-area .setup-composer-mode button {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: inset 0 -2px transparent;
+}
+.setup-shell.setup-journey-active .setup-composer-area .setup-composer-mode button.active {
+  color: var(--setup-accent-dark);
+  box-shadow: inset 0 -2px var(--setup-accent-dark);
+}
+@media (min-width: 761px) {
+  .setup-journey-active .setup-plan-details:not([open]) { margin: 0; }
+  .setup-journey-active .setup-plan-details:not([open]) > summary::before { content: "▸"; color: #536457; }
+  .setup-journey-active .setup-plan-details:not([open]) > summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 60px;
+    padding: 0 16px;
+  }
+}
+
+#setup-help-context, .setup-refine-context, .setup-guide-file-notice {
+  display: block;
+  margin: 6px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #625e54;
+}
+.setup-refine-context { padding-inline: 20px; }
+.setup-past-question { margin: 6px 0 0; font-size: 15px; line-height: 1.55; font-weight: 600; overflow-wrap: anywhere; }
+.setup-plan-changes { margin: 6px 0; font-size: 13px; line-height: 1.5; color: #48604d; }
+.setup-plan-changes ul { margin: 2px 0 8px; padding-left: 20px; }
 
 /* Prose remains visible and ordered. Only a turn's technical work folds away. */
 .setup-guide-turn + .setup-guide-turn { margin-top: 24px; }
@@ -62,12 +233,28 @@
 .setup-guide-turn > .setup-conversation-history[open] > summary { margin-bottom: 12px; }
 
 @media (max-width: 760px) {
-  .setup-journey-now { width: calc(100% - 28px); gap: 10px; padding: 11px 0; }
-  .setup-journey-label { font-size: 9px; }
+  .setup-journey-active, .setup-first-turn { --chat-inset: 16px; }
+  .setup-journey-now { padding: 8px 0; }
+  .setup-journey-now:has(.setup-journey-summary > button) { padding-block: 0; }
+  .setup-journey-summary > button { max-width: 48%; text-align: left; }
+  .setup-journey-question { gap: 4px 8px; }
+  .setup-journey-question .setup-question-return > strong { display: none; }
+  .setup-journey-question .setup-question-return { grid-template-columns: minmax(0, 1fr) auto; }
+  .setup-journey-question > strong { padding-left: 8px; }
+  .setup-topic-count { font-size: 12px; }
+  .setup-shell:is(.setup-first-turn, .setup-journey-active) .setup-chat-top:not(:has(details)) { display: none; }
   .setup-shell.setup-journey-active .setup-composer-area .cc-composer__textarea { min-height: 64px; height: 64px; }
   .setup-shell.setup-journey-active .setup-current-question .setup-question-bubble > p { font-size: 14px; line-height: 1.5; }
   .setup-shell .setup-journey-now .setup-current-status { flex-wrap: wrap; }
-  .setup-shell .setup-journey-now .setup-current-status-copy { flex-basis: 100%; }
   .setup-shell .setup-journey-now .setup-current-status > button,
   .setup-shell .setup-journey-now .setup-current-status > a { min-height: 36px; }
+}
+@media (max-width: 559px) {
+  .setup-shell .setup-journey-now .setup-current-status-copy { flex-basis: 100%; }
+}
+@media (max-height: 480px) {
+  .setup-shell:is(.setup-journey-active, .setup-first-turn) .setup-chat-scroll {
+    min-height: 50dvh;
+    padding-block: 12px;
+  }
 }

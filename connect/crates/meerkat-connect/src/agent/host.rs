@@ -19,9 +19,7 @@ use meerkat_core::{
 };
 use meerkat_mcp::McpRouterShutdownObservation;
 use std::{
-    fs,
     io::{self, IsTerminal},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -38,6 +36,7 @@ mod remote;
 mod retained;
 mod setup;
 mod slack;
+mod storage;
 mod terminal;
 use terminal::Terminal;
 
@@ -111,7 +110,11 @@ pub(crate) struct Options {
 
 fn config(path: &Path) -> Result<Config> {
     // Keep local paths and configuration contents out of terminal diagnostics.
-    let source = fs::read_to_string(path).map_err(|error| match error.kind() {
+    #[cfg(unix)]
+    let source = std::fs::read_to_string(path);
+    #[cfg(windows)]
+    let source = storage::open_regular(path).and_then(io::read_to_string);
+    let source = source.map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => {
             "The --config file was not found. Check the path to your standalone TOML file and retry."
         }
@@ -273,20 +276,26 @@ impl<'a> Session<'a> {
                 &options,
             )?);
         }
-        let uid = std::os::unix::fs::MetadataExt::uid(&root.metadata()?);
+        let owner = storage::owner(root)?;
         let mut selected = options
             .installed
             .chunks_exact(2)
             .map(|pair| (PathBuf::from(&pair[0]), pair[1].clone()))
             .collect::<Vec<_>>();
         for pair in options.library.chunks_exact(2) {
-            selected.extend(retained::library::open(Path::new(&pair[0]), uid, &pair[1])?);
+            selected.extend(retained::library::open(
+                Path::new(&pair[0]),
+                &owner,
+                &pair[1],
+            )?);
         }
         for (path, pin) in selected {
             let node = options.node.clone().ok_or("Missing Node executable")?;
-            let candidate =
-                tokio::task::spawn_blocking(move || Candidate::reopen(&path, uid, pin, &node))
-                    .await??;
+            let entry_owner = owner.to_owned();
+            let candidate = tokio::task::spawn_blocking(move || {
+                Candidate::reopen(&path, &entry_owner, pin, &node)
+            })
+            .await??;
             eprintln!(
                 "Reopened {} for discovery. No access restored.",
                 candidate.offer().server
@@ -295,7 +304,7 @@ impl<'a> Session<'a> {
         }
         let mut accounts = Accounts::open(&grants.machine, &config)?;
         if !options.slack_app.is_empty() {
-            accounts.register_slack(slack::load_app(&options.slack_app, uid)?)?;
+            accounts.register_slack(slack::load_app(&options.slack_app, owner)?)?;
         }
         for pair in options.http_read.chunks_exact(2) {
             let candidate = Candidate::from_review(Path::new(&pair[0]), &pair[1])?;
@@ -718,6 +727,15 @@ impl<'a> Session<'a> {
                     return Ok(());
                 }
                 let installation = local.installed.as_ref().ok_or("Installation unavailable")?;
+                // Consult the same account-free transport policy as
+                // attachment before prompting for launch, marking a
+                // retained entry or recording a positive Core decision.
+                if installation.staged().check_account_free().is_err() {
+                    eprintln!(
+                        "Connect cannot start this package with a cleared environment on this host. No launch or access decision was made."
+                    );
+                    return Ok(());
+                }
                 let node = self
                     .options
                     .node
@@ -735,6 +753,8 @@ impl<'a> Session<'a> {
                     eprintln!("Launch cancelled. No decision made.");
                     return Ok(());
                 };
+                #[cfg(windows)]
+                let _node_guard = forge_windows::storage::trusted_executable_with_parents(node)?;
                 let version = tokio::select! {
                     biased;
                     _ = terminal.interrupted() => return Err("Terminal interrupted".into()),
@@ -821,8 +841,8 @@ impl<'a> Session<'a> {
         if let Some(root) = &self.options.keep_installed {
             let entries = self.candidates.iter().filter_map(Candidate::retained);
             let save = || -> Result<()> {
-                let uid = std::os::unix::fs::MetadataExt::uid(&self.root.metadata()?);
-                retained::library::save(root, uid, entries)
+                let owner = storage::owner(self.root)?;
+                retained::library::save(root, &owner, entries)
             };
             if let Err(err) = save() {
                 eprintln!(
@@ -1070,10 +1090,7 @@ pub(crate) async fn run(mut options: Options) -> Result<()> {
     if let Some(node) = &mut options.node {
         *node = setup::node_executable(node)?;
     }
-    let state = tempfile::Builder::new()
-        .prefix("connect-agent-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let state = storage::private_tempdir("connect-agent-", None)?;
     let terminal = Terminal::new();
     let mut session = Box::pin(Session::start(options, state.path())).await?;
     let outcome = Box::pin(session.interact(&terminal)).await;

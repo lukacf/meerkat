@@ -15232,7 +15232,7 @@ impl MobActor {
                 session_bindings_changed =
                     published.member_session_bindings != state.member_session_bindings;
                 moved_members = feed.changes_between(published, state);
-                published.clone_from(state);
+                published.refresh_owned_projection(state);
             }
             state_changed || roster_changed
         });

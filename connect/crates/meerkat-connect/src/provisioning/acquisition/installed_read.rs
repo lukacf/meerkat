@@ -225,16 +225,20 @@ fn account_free(config: McpServerConfig) -> Result<McpServerConfig, InstalledRea
 }
 
 async fn connect(config: &McpServerConfig) -> Result<McpConnection, InstalledReadError> {
-    McpConnection::connect_within(config, Duration::from_secs(10))
-        .await
-        .map_err(|failure| {
-            // Core also closes any process spawned before a failed handshake.
-            if failure.close.is_some_and(|outcome| !outcome.is_settled()) {
-                InstalledReadError::Close
-            } else {
-                InstalledReadError::Transport
-            }
-        })
+    McpConnection::connect_within_with_stdio_profile(
+        config,
+        Duration::from_secs(10),
+        &meerkat_mcp::McpStdioLaunchProfile::trusted_host().without_inherited_env(),
+    )
+    .await
+    .map_err(|failure| {
+        // Core also closes any process spawned before a failed handshake.
+        if failure.close.is_some_and(|outcome| !outcome.is_settled()) {
+            InstalledReadError::Close
+        } else {
+            InstalledReadError::Transport
+        }
+    })
 }
 
 async fn list(connection: &McpConnection, name: &str) -> Result<Vec<ToolDef>, InstalledReadError> {
@@ -256,6 +260,9 @@ async fn verify_node(node: &Path, expected: &str) -> Result<(), InstalledReadErr
     if tokio::fs::canonicalize(node).await.as_deref().ok() != Some(node) {
         return Err(InstalledReadError::Node);
     }
+    #[cfg(windows)]
+    let _node = forge_windows::storage::trusted_executable_with_parents(node)
+        .map_err(|_| InstalledReadError::Node)?;
     let output = timeout(
         Duration::from_secs(10),
         tokio::process::Command::new(node)
@@ -324,11 +331,15 @@ fn project(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::provisioning::acquisition::{
         ReviewedBundle,
         tests::{fixture_directory, selection},
     };
-    use meerkat_core::{McpAccountDeclaration, types::ToolAudience};
+    #[cfg(unix)]
+    use meerkat_core::McpAccountDeclaration;
+    use meerkat_core::types::ToolAudience;
+    #[cfg(unix)]
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
     fn schema() -> Value {
@@ -342,6 +353,7 @@ mod tests {
         ContentDigest::of_bytes(&canonical_json(&schema()).unwrap())
     }
 
+    #[cfg(unix)]
     fn install(
         node: &Path,
         effect: DeclaredEffect,
@@ -369,6 +381,7 @@ mod tests {
         (root, installation)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn binding_rejects_writes_and_dispatch_rechecks_the_tree_before_launch() {
         // Stand in for a selected executable. None of these checks may launch it.
@@ -536,6 +549,7 @@ mod tests {
         assert_eq!(result["total_bytes"], TEXT_BYTES + 3);
     }
 
+    #[cfg(unix)]
     fn fixture_node() -> (PathBuf, String) {
         let executable = std::env::var_os("CONNECT_FIXTURE_NODE").unwrap_or_else(|| "node".into());
         let output = Command::new(executable)
@@ -547,6 +561,7 @@ mod tests {
         (node, version)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires Node 22.2+"]
     async fn listing_closes_without_invoking_even_on_invalid_discovery() {
@@ -587,6 +602,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires Node 22.2+"]
     async fn installed_read_checks_the_running_fixture_and_returns_its_fixed_read() {

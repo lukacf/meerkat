@@ -22,6 +22,8 @@
 //! `PREFIX<name>`, so two servers of one test serve distinct names. With
 //! `--started-file FILE` the server appends one line to `FILE` when it
 //! starts, so a test can count the processes a launch started.
+//! With `--inherit-stdout-on-eof DIR` a copy of this fixture holds stdout
+//! after the server exits. It signals `DIR/holding` and waits for `DIR/release`.
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
@@ -95,6 +97,23 @@ struct FailArgs {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--hold-stdout") {
+        let dir = std::path::PathBuf::from(std::env::args_os().nth(2).ok_or("missing directory")?);
+        // Only the exiting leader owns the write end of this private pipe.
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+        let holding = dir.join("holding");
+        let release = dir.join("release");
+        std::fs::write(&holding, b"ready")?;
+        let started = std::time::Instant::now();
+        while dir.try_exists()? && !release.try_exists()? {
+            if started.elapsed() >= Duration::from_secs(30) {
+                return Err("stdout holder timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::remove_file(holding)?;
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--form-elicitation") {
         if let Some(path) = std::env::args().nth(2) {
             std::fs::write(path, b"started")?;
@@ -183,6 +202,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         writeln!(stdout, "{response}")?;
         stdout.flush()?;
+    }
+
+    if let Some(dir) = std::env::args_os()
+        .skip_while(|arg| arg != "--inherit-stdout-on-eof")
+        .nth(1)
+    {
+        use std::process::Stdio;
+        #[allow(clippy::disallowed_methods)] // Test-only copy of this fixture.
+        let mut holder = std::process::Command::new(std::env::current_exe()?);
+        // Keep the writer alive through the Unix server group's escalation.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut holder, 0);
+        #[allow(clippy::zombie_processes)] // This descendant must outlive its parent.
+        let _child = holder
+            .arg("--hold-stdout")
+            .arg(dir)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Leave the private pipe open until the OS closes it on leader exit.
+        std::process::exit(0);
     }
 
     Ok(())

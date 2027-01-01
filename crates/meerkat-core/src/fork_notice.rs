@@ -757,10 +757,16 @@ pub(crate) fn project_fork_rows(
             _ => None,
         };
         if let Some(replacement) = replacement {
-            projected.get_or_insert_with(|| rows.to_vec())[index] = replacement;
+            // Copy the unchanged gap only. The replacement already owns
+            // this row, so cloning it from the transcript would be wasted.
+            let output = projected.get_or_insert_with(|| Vec::with_capacity(rows.len()));
+            output.extend_from_slice(&rows[output.len()..index]);
+            output.push(replacement);
         }
     }
-    projected
+    let mut projected = projected?;
+    projected.extend_from_slice(&rows[projected.len()..]);
+    Some(projected)
 }
 
 #[cfg(test)]
@@ -907,6 +913,74 @@ mod tests {
             project_fork_rows(&earlier, &rows, None).is_none(),
             "the notice's own session reads it as written"
         );
+    }
+
+    #[test]
+    fn a_fork_projection_filters_prompts_on_its_one_private_copy() {
+        use crate::digest_observability::{TranscriptPass, transcript_passes_on_this_thread};
+        use crate::types::{
+            ContentBlock, Message, SystemNoticeMessage, SystemPromptKey, SystemPromptVersion,
+            UserMessage,
+        };
+
+        let mut source = crate::Session::new();
+        source.append_system_message("original");
+        for (previous, text) in [
+            (None, "old"),
+            (Some(SystemPromptVersion::INITIAL), "active"),
+        ] {
+            source
+                .update_system_prompt(crate::SystemPromptUpdateRequest {
+                    key: SystemPromptKey::new("primary").unwrap(),
+                    expected_version: previous,
+                    target_message_index: previous.is_none().then_some(0),
+                    content: text.to_string(),
+                    actor: None,
+                    expected_parent_revision: None,
+                })
+                .unwrap();
+        }
+        let mut context = UserMessage::text("turn");
+        context.content.push(ContentBlock::SkillContext {
+            skill_key: skill("private"),
+            text: "skill body".to_string(),
+        });
+        source.push(load_call("call", &named("private")));
+        source.push(load_result("call", "tool body"));
+        source.push(Message::User(context.clone()));
+        let copied = source.messages().len();
+        let mut child = source.fork();
+        let notice = seed(
+            ForkNoticeKind::Transcript,
+            ForkSeedSourceTools::NotRead {
+                reason: ForkToolsNotComparedReason::SourceNotLive,
+            },
+        )
+        .notice(child.id().clone(), &BTreeSet::new(), &BTreeSet::new());
+        child.push(Message::SystemNotice(SystemNoticeMessage::fork_boundary(
+            notice,
+        )));
+        child.push(Message::User(context));
+
+        let snapshot = child.clone();
+        let durable = child.messages().to_vec();
+        let copies = || transcript_passes_on_this_thread(TranscriptPass::BoundaryCopy);
+        let before = copies();
+        let mut view = child.messages_for_model_boundary().unwrap();
+        assert_eq!(copies().since(before).passes, 1);
+        assert_eq!(view.len(), durable.len() - 1);
+        assert_eq!(&view[..2], &durable[1..3], "active prompt and call");
+        let redacted = serde_json::to_string(&view[2..4]).unwrap();
+        assert_eq!(redacted.matches("not carried into this fork").count(), 2);
+        assert!(!redacted.contains("tool body") && !redacted.contains("skill body"));
+        assert_eq!(&view[4..], &durable[copied..], "child's own context stays");
+        assert_eq!(
+            child.messages_for_model_boundary_prefix(copied).unwrap(),
+            view[..4]
+        );
+        view.clear();
+        assert_eq!(child.messages(), durable);
+        assert_eq!(snapshot.messages(), durable);
     }
 
     fn key(name: &str) -> InstructionKeyRef {

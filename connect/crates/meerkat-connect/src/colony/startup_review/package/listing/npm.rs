@@ -188,17 +188,20 @@ impl Selection {
 use meerkat_connect::provisioning::npm as fixture_npm;
 #[cfg(test)]
 #[path = "../../../../../tests/provisioning/fixtures/npm.rs"]
-mod fixture;
+pub(super) mod fixture;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     const TOOL: &str = "connect_live_test_01";
 
     fn preview_fixture(root: &Path) -> Result<(Box<Launch>, Value)> {
-        let node = root.join("node");
+        let node = root.join(format!("node{}", std::env::consts::EXE_SUFFIX));
         fs::write(&node, b"inert test executable")?;
+        #[cfg(unix)]
         fs::set_permissions(&node, fs::Permissions::from_mode(0o700))?;
         let runtime = Runtime::checked(&node, "v22.2.0")?;
         let id = ContentDigest::of_bytes(b"registry record");
@@ -212,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn npm_preview_cannot_launch_with_a_substituted_pin_or_confirmation() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::installed::private_tempdir(None)?;
         let (launch, view) = preview_fixture(root.path())?;
         assert_eq!(view["npm"]["package"], "@example/server");
         assert_eq!(view["npm"]["version"], "1.2.3");
@@ -247,9 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn npm_selection_reuses_the_reviewed_archive_and_installs_offline() -> Result<()> {
-        let root = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+        let root = crate::installed::private_tempdir(None)?;
         let (launch, preview) = preview_fixture(root.path())?;
         let bytes = fixture::bytes();
         let pin = ContentDigest::of_bytes(&bytes);
@@ -291,7 +292,15 @@ mod tests {
             Store::new(root.path()).review(&receipt_pin)?,
             review["software"]
         );
-        crate::installed::unseal_test_dir(root.path())?;
+        let envelope = root
+            .path()
+            .join("installed")
+            .join(receipt_pin.as_str())
+            .join("receipt.json");
+        fs::write(envelope, b"changed")?;
+        assert!(Store::new(root.path()).review(&receipt_pin).is_err());
+        #[cfg(unix)]
+        crate::installed::unseal_attempt(root.path())?;
         Ok(())
     }
 }

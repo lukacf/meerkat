@@ -21,6 +21,7 @@ use meerkat_sandbox::{
 #[derive(Clone)]
 pub struct McpStdioLaunchProfile {
     binding: Arc<LaunchBinding>,
+    pub(crate) clear_env: bool,
 }
 
 enum LaunchBinding {
@@ -57,8 +58,17 @@ impl McpStdioLaunchProfile {
     #[must_use]
     pub fn trusted_host() -> Self {
         Self {
+            clear_env: false,
             binding: Arc::new(LaunchBinding::TrustedHost),
         }
+    }
+
+    /// Start local processes without inheriting ambient variables. Explicit
+    /// server variables still apply. This cannot relax required confinement.
+    #[must_use]
+    pub fn without_inherited_env(mut self) -> Self {
+        self.clear_env = true;
+        self
     }
 
     /// Retain the host's complete mechanical requirement and explicit working
@@ -90,6 +100,7 @@ impl McpStdioLaunchProfile {
             Ok(compiled)
         });
         Self {
+            clear_env: false,
             binding: Arc::new(LaunchBinding::Required {
                 compiled,
                 working_directory,

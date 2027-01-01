@@ -48,7 +48,7 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
   const browser = scenario?.startsWith('browser');
-  const withoutGuide = scenario === 'browser-reopen-without-guide';
+  const withoutGuide = scenario?.startsWith('browser-reopen-without-guide');
   const reopen = scenario === 'browser-reopen' || withoutGuide;
   const guideStatus = withoutGuide ? { available: false, status: 'unavailable', startup_retry_required: false } : { available: true, status: 'ready' };
   const unsupportedColony = scenario === 'terminal-unsupported';
@@ -71,6 +71,12 @@ async function manualExportRecovery(kind, scenario = null) {
     messages: [{ id: 'real-user', role: 'user', text: 'Prepare workshop handovers for our coordinators.' }],
     readiness: { ready: true, decision_blockers: [] }, capabilities: { available: true } });
   const a = guide('manual-export-a', 'Workshop A'), b = guide('manual-export-b', 'Workshop B');
+  if (withoutGuide && scenario.endsWith('-edit')) {
+    const status = scenario.endsWith('-failed-edit') ? 'failed' : 'interrupted';
+    a.operation = { status, version: a.version, request_id: 'e'.repeat(64),
+      request: { action: 'chat', version: a.version, text: 'Add a reviewer.', selected: [] },
+      detail: 'The proposed edit did not finish.' };
+  }
   const serviceHold = scenario === 'service-hold';
   if (serviceHold) {
     a.status = a.stage = 'review';
@@ -335,18 +341,21 @@ async function manualExportRecovery(kind, scenario = null) {
     await act(settle);
     if (browser) {
       const entry = document.querySelector('[aria-label="Local colony setup"]');
-      assert.match(entry.textContent, /Review access before deploying.*existing colony’s status.*Meta Console/);
+      assert.match(entry.textContent, /Review access or reopen Meta Console/);
       assert.match(document.querySelector('.setup-visually-hidden[role="status"]').textContent,
         /Plan saved\. Connect services or manage an existing colony/);
       assert.equal(entry.querySelectorAll('button').length, 1);
       assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Opening a saved plan does not poll the host');
       if (withoutGuide) {
+        if (a.operation) assert.match(document.querySelector('.setup-operation-failure').textContent, /Add a reviewer/);
         const guideSettingsButton = document.querySelector('.setup-provider-model').closest('button');
         assert.equal(guideSettingsButton.disabled, false);
         assert.equal(guideSettingsButton.getAttribute('aria-expanded'), 'false');
         assert.ok(!document.querySelector('[aria-label="Setup guide provider"]'));
         const notice = document.querySelector('.setup-native-chat [role="status"]');
-        assert.match(notice?.textContent ?? '', /Setup guide is unavailable.*You can still review this plan and manage an existing colony/);
+        assert.match(notice?.textContent ?? '', /Guide unavailable.*Reconnect to edit this plan/);
+        assert.ok(notice.classList.contains('setup-saved-guide-status'));
+        assert.equal(notice.querySelector('button').textContent, 'Check guide status');
         assert.ok(!notice.querySelector('button').disabled);
       }
       if (reopen) host = { ...selection, status: 'running', instance: 'existing' };
@@ -724,6 +733,8 @@ test('manual checked-application export recovers a held ZIP body without losing 
 for (const [scenario, outcome] of [
   ['browser-plain', 'deploys the reviewed revision once, recovers a lost reply and confirms stop'],
   ['browser-reopen-without-guide', 'manages an accepted team without opening Guide settings when the Guide is offline'],
+  ['browser-reopen-without-guide-failed-edit', 'keeps the saved colony accessible after a failed Guide edit'],
+  ['browser-reopen-without-guide-interrupted-edit', 'keeps the saved colony accessible after an interrupted Guide edit'],
   ['browser-reopen', 'offers management from a saved plan and reopens an existing colony without starting it again'],
   ['browser-service', 'requires startup services and allows canceling the review before deploy'],
   ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],

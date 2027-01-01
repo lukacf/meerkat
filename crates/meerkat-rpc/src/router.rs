@@ -13517,6 +13517,72 @@ mod tests {
             );
         }
 
+        /// A waiter can be descheduled after it subscribed to one build.
+        /// By its next poll a different request can own the re-staged slot.
+        /// The closed receiver must wake the waiter and let it subscribe to
+        /// that next build under the registration lock.
+        #[tokio::test]
+        async fn a_waiter_rechecks_a_replaced_first_build_before_taking_the_slot() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+            // Neither fallback nor deadline can rescue a lost wake.
+            let fallback = FAILURE_BOUND * 10;
+            router
+                .runtime
+                .set_first_turn_build_wait_for_testing(fallback, fallback);
+            let building = router.runtime.pause_first_turns_before_promotion();
+            let subscribed = router.runtime.pause_waits_for_first_turn_build();
+            let first = turn(&router, &session_id, "first");
+            tokio::time::timeout(FAILURE_BOUND, building.reached())
+                .await
+                .expect("first request owns the slot");
+            let waiter = turn(&router, &session_id, "waiting");
+            tokio::time::timeout(FAILURE_BOUND, subscribed.reached())
+                .await
+                .expect("waiter subscribed before first cleanup");
+            building.release();
+            assert_refused_for_its_level(&answer_of(first, "first").await, "low", "first");
+            assert!(router.runtime.pending_session_exists(&sid).await);
+
+            // The original hold is gone before the waiter polls its receiver.
+            let rebuilding = router.runtime.pause_first_turns_before_promotion();
+            let replacement = turn(&router, &session_id, "replacement");
+            tokio::time::timeout(FAILURE_BOUND, rebuilding.reached())
+                .await
+                .expect("fresh request took the restored capacity");
+            let resubscribed = subscribed.release_and_pause_again();
+            tokio::time::timeout(FAILURE_BOUND, resubscribed.reached())
+                .await
+                .expect("old closure caused a recheck against the new build");
+            assert!(!waiter.is_finished());
+
+            // Let the second hold close before the new receiver is polled, too.
+            rebuilding.release();
+            assert_refused_for_its_level(
+                &answer_of(replacement, "replacement").await,
+                "low",
+                "replacement",
+            );
+            assert!(router.runtime.pending_session_exists(&sid).await);
+            let taking_over = router.runtime.pause_first_turns_before_promotion();
+            resubscribed.release();
+            tokio::time::timeout(FAILURE_BOUND, taking_over.reached())
+                .await
+                .expect("second closure let the waiter start its own build");
+            taking_over.release();
+            assert_refused_for_its_level(&answer_of(waiter, "waiting").await, "low", "waiting");
+            assert!(router.runtime.pending_session_exists(&sid).await);
+        }
+
         /// The session of a create that runs its first turn is listed while
         /// that turn builds it. A `turn/start` sent to it then waits like
         /// one sent to a deferred session. When the create's build is

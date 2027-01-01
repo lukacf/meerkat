@@ -247,11 +247,21 @@ function ownedInput(input, guideId) {
 
 /** Save an explicit button's input ownership locally, never in the API body. */
 export function captureGuideResumeInput(storage, state, input, text, intent = null) {
-  if (intent !== null && (intent.action !== "organization" ||
+  const retry = intent?.action === "retry";
+  if (retry) {
+    const operation = state?.operation;
+    if (!["failed", "interrupted"].includes(operation?.status) ||
+        !["answer", "chat"].includes(operation.request?.action) ||
+        operation.version !== state.version || operation.request.version !== state.version ||
+        typeof operation.request_id !== "string" || !/^[a-f0-9]{64}$/.test(operation.request_id)) return false;
+  } else if (intent !== null && (intent.action !== "organization" ||
       !/^[a-f0-9]{64}$/.test(intent.organization_fingerprint))) return false;
   if (!state?.id || !Number.isSafeInteger(state.version) || input?.key !== inputKey(state) ||
       !ownedInput(input, state.id) || typeof text !== "string" || (!intent && !text.trim())) return false;
-  const marker = { guide_id: state.id, guide_version: state.version, text, request_id: null,
+  // Replaying an ordinary request retains its host ID. Keep the ID alone
+  // instead of copying saved message or attachment details into local storage.
+  const marker = { guide_id: state.id, guide_version: state.version,
+    text: retry ? "" : text, request_id: retry ? state.operation.request_id : null,
     ...(intent ? { intent } : {}),
     input: { key: input.key, draft: input.draft, selected: [...input.selected], mode: input.mode,
       ...combinedInput(state.question, input), ...startingHelpInput(input) } };
@@ -280,13 +290,59 @@ export function recoverMissingGuideSelection(storage, selectedKey, guideId, gate
   return true;
 }
 
+// An observing tab can reload mid-turn. Its writing and completion belong
+// to that tab only. A retry can reuse the same request ID with a new start.
+const observedKey = id => `mobkit-setup-observed-v1:${id}`;
+export function observedGuideInput(tab, state) {
+  let saved;
+  try { saved = JSON.parse(tab.getItem(observedKey(state.id))); } catch { return null; }
+  // Applying a plan increments the guide version but may leave its last
+  // operation in place. Only a running turn can publish a successor here.
+  const sameRevision = saved?.version === state.version ||
+    saved?.running && ["running", "completed"].includes(state.operation?.status) &&
+    state.operation.version === saved.version && state.version === saved.version + 1;
+  return sameRevision && state.operation?.request_id && saved?.requestId === state.operation.request_id &&
+    saved.startedAt === state.operation.started_at && ownedInput(saved.input, state.id) ? saved.input : null;
+}
+export function saveObservedGuideInput(tab, state, input) {
+  tab.setItem(observedKey(state.id), JSON.stringify({ requestId: state.operation.request_id,
+    startedAt: state.operation.started_at, version: state.version, running: state.operation.status === "running", input }));
+}
+
+export function followGuideInput(storage, tab, state, previous) {
+  // A changed question may carry this tab's text, never someone else's
+  // latest writing or choices. Preserve an uncontested migration on disk.
+  const next = guideInputForState(tab, state, previous);
+  if (previous.key !== next.key && !storage.getItem(next.key) &&
+      storage.getItem(`${INPUT_PREFIX}${state.id}:latest`) === JSON.stringify(previous))
+    storage.setItem(next.key, JSON.stringify(next));
+  saveObservedGuideInput(tab, state, next);
+  return next;
+}
+
+export function guideOperationReadKind(watched, current, next) {
+  const operation = next?.operation;
+  if (!watched?.guide_id || current?.id !== watched.guide_id || current.version !== watched.guide_version ||
+      current.operation?.status !== "running" || current.operation.request_id !== watched.request_id ||
+      current.operation.version !== watched.operation_version || current.operation.started_at !== watched.started_at ||
+      next?.id !== watched.guide_id || !Number.isSafeInteger(next.version) || next.version < current.version ||
+      !["running", "completed", "failed", "interrupted"].includes(operation?.status)) return null;
+  if (operation.request_id === watched.request_id && operation.version === watched.operation_version &&
+      operation.started_at === watched.started_at) return "current";
+
+  // The host stores one receipt per guide. A sleeping tab can miss a terminal
+  // receipt entirely. At the same version only a later admission proves a retry.
+  if (!Number.isSafeInteger(operation.version) || operation.version > next.version ||
+      operation.request?.version !== operation.version || typeof operation.request_id !== "string" ||
+      !/^[a-f0-9]{64}$/.test(operation.request_id)) return null;
+  if (operation.version > watched.operation_version ||
+      operation.version === watched.operation_version && Date.parse(operation.started_at) > Date.parse(watched.started_at))
+    return "newer";
+  return null;
+}
+
 export function guideOperationReadMatches(watched, current, next) {
-  return current?.id === watched?.guide_id && current.version === watched.guide_version &&
-    current.operation?.status === "running" && current.operation.request_id === watched.request_id &&
-    current.operation.version === watched.operation_version && next?.id === watched.guide_id &&
-    Number.isSafeInteger(next.version) && next.version >= current.version &&
-    next.operation?.request_id === watched.request_id && next.operation.version === watched.operation_version &&
-    ["running", "completed", "failed", "interrupted"].includes(next.operation.status);
+  return guideOperationReadKind(watched, current, next) === "current";
 }
 
 /** Bind only the returned host operation matching the exact scoped button intent. */
@@ -294,6 +350,13 @@ export function preservedGuideResume(storage, state) {
   let marker;
   try { marker = JSON.parse(storage.getItem(`${RESUME_PREFIX}${state?.id}`)); } catch { return null; }
   const operation = state?.operation, request = operation?.request;
+  if (marker?.intent?.action === "retry") {
+    return marker.guide_id === state?.id && ownedInput(marker.input, state.id) &&
+      Number.isSafeInteger(marker.guide_version) && marker.guide_version === operation?.version &&
+      request?.version === marker.guide_version && ["answer", "chat"].includes(request.action) &&
+      typeof marker.request_id === "string" && /^[a-f0-9]{64}$/.test(marker.request_id) &&
+      operation.request_id === marker.request_id ? marker : null;
+  }
   const organizationIntent = marker?.intent;
   if (organizationIntent && (organizationIntent.action !== "organization" ||
       !/^[a-f0-9]{64}$/.test(organizationIntent.organization_fingerprint) ||
@@ -311,6 +374,16 @@ export function preservedGuideResume(storage, state) {
     try { storage.setItem(`${RESUME_PREFIX}${state.id}`, JSON.stringify(marker)); } catch { return null; }
   }
   return marker;
+}
+
+/** A fresh Send can explicitly submit the same bytes after a retry fails. */
+export function clearGuideRetryInput(storage, state) {
+  const key = `${RESUME_PREFIX}${state.id}`;
+  try {
+    const marker = JSON.parse(storage.getItem(key));
+    if (marker?.intent?.action === "retry" && marker.guide_id === state.id && marker.guide_version === state.version)
+      storage.removeItem(key);
+  } catch {}
 }
 
 /** Preserve live edits and original-question choices across this button's turn. */

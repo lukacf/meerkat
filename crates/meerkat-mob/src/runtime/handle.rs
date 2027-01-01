@@ -21599,6 +21599,24 @@ impl MobHandle {
         }
     }
 
+    // Only the requested members participate. Keep target order, including
+    // repeated ids, and ignore members that left while the caller waited.
+    fn pending_ready_members(
+        roster: &RosterAuthority,
+        machine_state: &mob_dsl::MobMachineState,
+        target_ids: &[AgentIdentity],
+    ) -> Vec<AgentIdentity> {
+        target_ids
+            .iter()
+            .filter(|id| {
+                roster
+                    .get(id)
+                    .is_some_and(|entry| !Self::ready_wait_is_satisfied(entry, machine_state))
+            })
+            .cloned()
+            .collect()
+    }
+
     async fn wait_for_ready_resolution(
         &self,
         target_ids: &[AgentIdentity],
@@ -21613,31 +21631,16 @@ impl MobHandle {
         let mut observed_missing_bridge_sessions = BTreeSet::new();
         loop {
             let machine_state = machine_state_rx.borrow().clone();
-            let entries = {
+            let pending_member_ids = {
                 let roster = self.roster.read().await;
-                roster
-                    .list_all()
-                    .cloned()
-                    .map(|entry| (entry.agent_identity.clone(), entry))
-                    .collect::<HashMap<_, _>>()
+                Self::pending_ready_members(&roster, &machine_state, target_ids)
             };
-
-            let mut pending_member_ids = Vec::new();
-            for id in target_ids {
-                let Some(entry) = entries.get(id) else {
-                    continue;
-                };
-                if !Self::ready_wait_is_satisfied(entry, &machine_state) {
-                    pending_member_ids.push(id.clone());
-                }
-            }
 
             if pending_member_ids.is_empty() {
                 return Ok(());
             }
 
             self.reconcile_missing_ready_wait_bridge_sessions(
-                &entries,
                 &machine_state,
                 &pending_member_ids,
                 &mut observed_missing_bridge_sessions,
@@ -21665,7 +21668,6 @@ impl MobHandle {
 
     async fn reconcile_missing_ready_wait_bridge_sessions(
         &self,
-        entries: &HashMap<AgentIdentity, RosterEntry>,
         machine_state: &mob_dsl::MobMachineState,
         pending_member_ids: &[AgentIdentity],
         observed_missing_bridge_sessions: &mut BTreeSet<(AgentIdentity, String)>,
@@ -21673,10 +21675,7 @@ impl MobHandle {
         let probes = pending_member_ids
             .iter()
             .filter_map(|identity| {
-                let entry = entries.get(identity)?;
-                if entry.runtime_mode != crate::MobRuntimeMode::AutonomousHost {
-                    return None;
-                }
+                // Only autonomous roster entries can be pending.
                 let dsl_identity = mob_dsl::AgentIdentity::from_domain(identity);
                 let lifecycle = machine_state.member_lifecycle_for_identity(&dsl_identity);
                 if lifecycle.status != mob_dsl::MobMemberLifecycleStatus::Active {
@@ -22196,14 +22195,7 @@ impl MobHandle {
             .into_iter()
             .map(|entry| entry.agent_identity)
             .collect::<Vec<_>>();
-        let identities: Vec<AgentIdentity> = target_ids.clone();
-        self.wait_for_ready_resolution(&target_ids, timeout).await?;
-
-        let mut snapshots = Vec::with_capacity(identities.len());
-        for identity in identities {
-            snapshots.push((identity.clone(), self.member_status(&identity).await?));
-        }
-        Ok(snapshots)
+        self.wait_for_members_ready(&target_ids, timeout).await
     }
 
     /// Wait until the given members are startup-ready for orchestration.
@@ -27357,6 +27349,36 @@ mod tests {
     #[test]
     fn default_ready_wait_timeout_is_bounded_for_agent_tool_callers() {
         assert_eq!(DEFAULT_READY_WAIT_TIMEOUT, Duration::from_mins(1));
+    }
+
+    #[test]
+    fn ready_wait_keeps_pending_targets_in_order_and_ignores_missing_and_ready_entries() {
+        let first = AgentIdentity::from("first");
+        let second = AgentIdentity::from("second");
+        let ready = AgentIdentity::from("turn-driven");
+        let roster = Roster::from_projected_entries([
+            ready_wait_test_entry(&first, MobRuntimeMode::AutonomousHost),
+            ready_wait_test_entry(&second, MobRuntimeMode::AutonomousHost),
+            ready_wait_test_entry(&ready, MobRuntimeMode::TurnDriven),
+            ready_wait_test_entry(
+                &AgentIdentity::from("other"),
+                MobRuntimeMode::AutonomousHost,
+            ),
+        ]);
+        let roster = RosterAuthority::from_roster(roster);
+        let authority =
+            seed_ready_wait_machine(&first, mob_dsl::SpawnPolicyRuntimeMode::AutonomousHost);
+        let targets = [
+            second.clone(),
+            AgentIdentity::from("removed"),
+            ready,
+            first.clone(),
+            second.clone(),
+        ];
+        assert_eq!(
+            MobHandle::pending_ready_members(&roster, authority.state(), &targets),
+            vec![second.clone(), first, second]
+        );
     }
 
     #[test]

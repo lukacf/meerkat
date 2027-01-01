@@ -51,30 +51,44 @@ export async function consumeSseResponse<T>(
       if (options.terminal?.(frame)) terminal = true;
     }
   };
-  let pendingCarriageReturn = false;
-  const decodeLines = (chunk: string, final = false) => {
-    if (pendingCarriageReturn) {
-      chunk = "\n" + (chunk.startsWith("\n") ? chunk.slice(1) : chunk);
-      pendingCarriageReturn = false;
-    }
-    if (!final && chunk.endsWith("\r")) {
-      pendingCarriageReturn = true;
-      chunk = chunk.slice(0, -1);
-    }
+  // CR already ends a line. Consume its optional LF even if empty
+  // decoder results arrive between the two halves of a CRLF.
+  let skipLeadingLf = false;
+  const decodeLines = (chunk: string) => {
+    if (!chunk) return "";
+    if (skipLeadingLf && chunk.startsWith("\n")) chunk = chunk.slice(1);
+    skipLeadingLf = chunk.endsWith("\r");
     return chunk.replace(/\r\n|\r/g, "\n");
   };
-  const flush = (final = false) => {
-    let boundary: number;
-    while (!terminal && (boundary = buffer.indexOf("\n\n")) >= 0) {
-      dispatch(buffer.slice(0, boundary + 2));
-      buffer = buffer.slice(boundary + 2);
+  // A network read can end anywhere in a large event. Search only the
+  // new decoded text, carrying one bit for a delimiter split across reads.
+  let trailingLf = false;
+  const feed = (chunk: string, final = false) => {
+    let start = 0;
+    if (trailingLf && chunk.startsWith("\n")) {
+      dispatch(buffer + "\n");
+      buffer = "";
+      start = 1;
     }
-    if (final && !terminal && buffer.trim()) dispatch(buffer);
+    let boundary: number;
+    while (!terminal && (boundary = chunk.indexOf("\n\n", start)) >= 0) {
+      dispatch(buffer + chunk.slice(start, boundary + 2));
+      buffer = "";
+      start = boundary + 2;
+    }
+    if (terminal) return;
+    if (start < chunk.length) {
+      buffer += chunk.slice(start);
+      trailingLf = chunk.endsWith("\n");
+    } else if (start > 0) {
+      trailingLf = false;
+    }
+    if (final && buffer.trim()) dispatch(buffer);
   };
   if (options.signal?.aborted) return collected;
   if (!response.body || typeof response.body.getReader !== "function") {
-    buffer = decodeLines(await response.text(), true);
-    if (!options.signal?.aborted) flush(true);
+    const body = await response.text();
+    if (!options.signal?.aborted) feed(decodeLines(body), true);
     return collected;
   }
   const reader = response.body.getReader();
@@ -85,12 +99,10 @@ export async function consumeSseResponse<T>(
     while (!terminal && !options.signal?.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decodeLines(decoder.decode(value, { stream: true }));
-      flush();
+      feed(decodeLines(decoder.decode(value, { stream: true })));
     }
     if (!terminal && !options.signal?.aborted) {
-      buffer += decodeLines(decoder.decode(), true);
-      flush(true);
+      feed(decodeLines(decoder.decode()), true);
     }
   } finally {
     options.signal?.removeEventListener("abort", abort);

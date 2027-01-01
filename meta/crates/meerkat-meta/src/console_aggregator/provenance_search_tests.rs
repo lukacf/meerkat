@@ -399,7 +399,13 @@ async fn provenance_sqlite_external_append_during_admission_keeps_delegate_histo
     let restricted =
         aggregator.policy_view(Arc::new(HideImplicitDelegateMembersConsoleVisibilityPolicy));
     assert!(
-        !frame_is_visible(&restricted.inner, &persisted, true, &[]).await?,
+        !frame_is_visible(
+            &restricted.inner,
+            &persisted,
+            true,
+            &FrameIdentities::default()
+        )
+        .await?,
         "a retired implicit delegate's newly admitted row must stay hidden after the external append"
     );
     assert_eq!(persisted, outcome.frame);

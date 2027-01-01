@@ -1,39 +1,55 @@
 //! Local process handoff. Only Meta's claim can start a team. A private
-//! Unix socket lets the same operator control that exact process.
+//! local connection lets the same operator control that exact process.
 //! There is no pid file, client-supplied launch command or second calendar.
 mod browser;
 mod running;
+#[cfg(windows)]
+mod windows;
 
-use super::{ContentDigest, Result, operator};
+#[cfg(unix)]
+use super::operator;
+use super::{ContentDigest, Result};
 pub(super) use browser::BrowserControl;
 use browser::{BrowserRequest, Event, ListenerMode, StopReply};
 pub(super) use running::run_browser;
+#[cfg(unix)]
 use std::{
     fs,
-    io::{self, Write},
+    io::Write,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
-    time::Duration,
 };
+use std::{io, path::Path, time::Duration};
+#[cfg(unix)]
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{UnixListener, UnixStream},
+    time::sleep,
+};
+#[cfg(unix)]
+type ServerStream = UnixStream;
+use tokio::{
+    io::AsyncReadExt,
     sync::{Notify, OnceCell},
-    time::{sleep, timeout},
+    time::timeout,
 };
 use uuid::Uuid;
+#[cfg(windows)]
+use windows::{Endpoint, ServerStream};
 
 const SHORT: Duration = Duration::from_secs(3);
 pub(super) const DRAIN: Duration = Duration::from_secs(15 * 60);
+#[cfg(unix)]
 const READY: &str = "Background team ready.";
 
 // Unix socket filenames are short even when the deployment path isn't.
 // Use a private directory, verify ownership on both ends and never follow
 // a pre-existing link. A stale socket cannot attest that a team is running.
+#[cfg(unix)]
 fn directory(state: &Path, team: &ContentDigest, create: bool) -> Result<Option<PathBuf>> {
     let root = state.canonicalize()?;
     let meta = root.metadata()?;
@@ -59,6 +75,7 @@ fn directory(state: &Path, team: &ContentDigest, create: bool) -> Result<Option<
     Ok(Some(dir))
 }
 
+#[cfg(unix)]
 fn verify_peer(stream: &UnixStream) -> io::Result<()> {
     if stream.peer_cred()?.uid() != nix::unistd::Uid::effective().as_raw() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -66,12 +83,14 @@ fn verify_peer(stream: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 struct Endpoint {
     listener: UnixListener,
     path: PathBuf,
     _guard: fs::File,
 }
 
+#[cfg(unix)]
 impl Drop for Endpoint {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -79,24 +98,9 @@ impl Drop for Endpoint {
     }
 }
 
-pub(super) struct Control {
-    endpoint: Endpoint,
-    // The launch ID identifies this handoff. The instance ID is generated
-    // afresh by the child even if the invocation is later repeated.
-    launch: Uuid,
-    instance: Uuid,
-    generation: Uuid,
-    confirmation: OnceCell<(UnixStream, StopReply)>,
-    browser_shutdown: Notify,
-}
-
-impl Control {
-    pub(super) fn bind(
-        state: &Path,
-        team: &ContentDigest,
-        launch: Uuid,
-        generation: Uuid,
-    ) -> Result<Self> {
+#[cfg(unix)]
+impl Endpoint {
+    fn bind(state: &Path, team: &ContentDigest) -> Result<Self> {
         let dir = directory(state, team, true)?.ok_or("Missing control directory")?;
         let guard = fs::File::open(&dir)?;
         guard
@@ -111,11 +115,37 @@ impl Control {
         }
         let listener = UnixListener::bind(&path)?;
         Ok(Self {
-            endpoint: Endpoint {
-                listener,
-                path,
-                _guard: guard,
-            },
+            listener,
+            path,
+            _guard: guard,
+        })
+    }
+
+    async fn accept(&self) -> io::Result<ServerStream> {
+        Ok(self.listener.accept().await?.0)
+    }
+}
+
+pub(super) struct Control {
+    endpoint: Endpoint,
+    // The launch ID identifies this handoff. The instance ID is generated
+    // afresh by the child even if the invocation is later repeated.
+    launch: Uuid,
+    instance: Uuid,
+    generation: Uuid,
+    confirmation: OnceCell<(ServerStream, StopReply)>,
+    browser_shutdown: Notify,
+}
+
+impl Control {
+    pub(super) fn bind(
+        state: &Path,
+        team: &ContentDigest,
+        launch: Uuid,
+        generation: Uuid,
+    ) -> Result<Self> {
+        Ok(Self {
+            endpoint: Endpoint::bind(state, team)?,
             launch,
             instance: Uuid::new_v4(),
             generation,
@@ -124,32 +154,37 @@ impl Control {
         })
     }
 
-    async fn request(&self, stream: &mut UnixStream, mode: ListenerMode) -> io::Result<Event> {
+    async fn request(&self, stream: &mut ServerStream, mode: ListenerMode) -> io::Result<Event> {
+        #[cfg(unix)]
         verify_peer(stream)?;
-        // A nil UUID requests status. Stop must name this exact instance.
         let mut buf = [0; 16];
         stream.read_exact(&mut buf).await?;
         let requested = Uuid::from_bytes(buf);
         if requested == browser::PREFIX {
             return self.browser_request(stream, mode).await;
         }
-        if requested.is_nil() {
-            stream.write_all(self.launch.as_bytes()).await?;
-            stream.write_all(self.instance.as_bytes()).await?;
-            stream.write_all(self.generation.as_bytes()).await?;
-            stream
-                .write_u8(u8::from(mode == ListenerMode::Draining))
-                .await?;
-        }
-        if requested == self.instance && mode != ListenerMode::Draining {
-            return Ok(Event::Stop(StopReply::Terminal));
+        // Only the Unix terminal uses bare UUIDs. Windows requires the
+        // browser prefix and its bounded envelope, even for this instance.
+        #[cfg(unix)]
+        {
+            if requested.is_nil() {
+                stream.write_all(self.launch.as_bytes()).await?;
+                stream.write_all(self.instance.as_bytes()).await?;
+                stream.write_all(self.generation.as_bytes()).await?;
+                stream
+                    .write_u8(u8::from(mode == ListenerMode::Draining))
+                    .await?;
+            }
+            if requested == self.instance && mode != ListenerMode::Draining {
+                return Ok(Event::Stop(StopReply::Terminal));
+            }
         }
         Ok(Event::Handled)
     }
 
     async fn receive(&self, mode: ListenerMode) -> Result<Option<BrowserRequest>> {
         loop {
-            let (mut stream, _) = self.endpoint.listener.accept().await?;
+            let mut stream = self.endpoint.accept().await?;
             // A bad or disconnected client cannot bring down the team.
             match timeout(SHORT, self.request(&mut stream, mode)).await {
                 Ok(Ok(Event::Dispatch(command))) => {
@@ -189,12 +224,12 @@ impl Control {
         let instance = self.instance;
         drop(self);
         if let Some((mut stream, kind)) = reply {
-            let bytes = kind.receipt(instance);
-            let _ = timeout(SHORT, stream.write_all(&bytes)).await;
+            let _ = timeout(SHORT, kind.send(&mut stream, instance)).await;
         }
     }
 }
 
+#[cfg(unix)]
 struct Host {
     launch: Uuid,
     instance: Uuid,
@@ -202,6 +237,7 @@ struct Host {
     draining: bool,
 }
 
+#[cfg(unix)]
 enum Observation {
     Absent,
     Active,
@@ -213,6 +249,7 @@ struct Team<'a> {
     digest: &'a ContentDigest,
 }
 
+#[cfg(unix)]
 impl Team<'_> {
     async fn connect(&self) -> Result<Option<UnixStream>> {
         let Some(dir) = directory(self.state, self.digest, false)? else {
@@ -311,6 +348,7 @@ impl Team<'_> {
     }
 }
 
+#[cfg(unix)]
 pub(super) async fn reopen(state: &Path, digest: &ContentDigest) -> Result<bool> {
     Ok(!matches!(
         Team { state, digest }.inspect(true).await?,
@@ -318,6 +356,7 @@ pub(super) async fn reopen(state: &Path, digest: &ContentDigest) -> Result<bool>
     ))
 }
 
+#[cfg(unix)]
 #[derive(clap::Args)]
 pub(super) struct Inspect {
     state: PathBuf,
@@ -327,6 +366,7 @@ pub(super) struct Inspect {
     stop: bool,
 }
 
+#[cfg(unix)]
 impl Inspect {
     pub(super) async fn run(self) -> Result<()> {
         let digest = ContentDigest::parse(self.team_sha256)?;
@@ -341,12 +381,14 @@ impl Inspect {
     }
 }
 
+#[cfg(unix)]
 pub(super) struct Launch {
     pub state: PathBuf,
     pub team: ContentDigest,
     pub profile: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl Launch {
     // The default state directory is per team. If an operator deliberately
     // shares a root across destinations, reject a collision before closing

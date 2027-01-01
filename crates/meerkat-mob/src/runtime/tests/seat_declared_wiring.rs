@@ -82,11 +82,27 @@ impl WiringMob {
         network_comms: bool,
         policy: Option<MemberRestorePolicy>,
     ) -> Self {
+        Self::build_in(
+            label,
+            definition,
+            network_comms,
+            policy,
+            MobStorage::in_memory(),
+        )
+        .await
+    }
+
+    async fn build_in(
+        label: &str,
+        definition: MobDefinition,
+        network_comms: bool,
+        policy: Option<MemberRestorePolicy>,
+        storage: MobStorage,
+    ) -> Self {
         let keys = tempfile::tempdir().expect("a comms identity root");
         let definition = with_unique_mob_id(definition, label);
         let service = Arc::new(MockSessionService::new());
         let _adapter = service.enable_runtime_adapter();
-        let storage = MobStorage::in_memory();
         let events = storage.events.clone();
         let runtime_metadata = storage.runtime_metadata.clone();
         let builder = MobBuilder::new(definition, storage).with_session_service(service.clone());
@@ -658,6 +674,77 @@ async fn a_seat_step_journals_its_members_and_their_declared_edges_in_one_append
         "the rotation's one append carries the next incarnation and its declared edge"
     );
     assert_eq!(mob.edges(), BTreeSet::from([pair(&member, &helper)]));
+}
+
+/// Staging the plans, wires and permissions on one prepared authority
+/// must leave all three private until the journal accepts the seats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_wired_seat_chunk_publishes_no_edges_or_trust_and_retries_in_order() {
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let storage = MobStorage::with_events_and_runtime_metadata(
+        events.clone(),
+        Arc::new(InMemoryMobRuntimeMetadataStore::new()),
+    );
+    let mob = WiringMob::build_in(
+        "seat-wiring-retry",
+        sample_definition_with_auto_wire(),
+        false,
+        None,
+        storage,
+    )
+    .await;
+    let lead = AgentIdentity::from("seat-lead");
+    mob.handle
+        .spawn_spec(spec("lead", &lead))
+        .await
+        .expect("spawn the orchestrator");
+    let workers = [AgentIdentity::from("seat-z"), AgentIdentity::from("seat-a")];
+    let specs = || {
+        workers
+            .iter()
+            .map(|worker| spec("worker", worker))
+            .collect()
+    };
+    let trusted_before = mob.trusted(&lead).await;
+    let epoch = mob.handle.machine_state_watch_rx.borrow().topology_epoch;
+
+    events.fail_appends_for("MemberSpawned").await;
+    mob.handle
+        .seat_dormant_members(specs())
+        .await
+        .expect_err("the store refused the first row of the prepared chunk");
+    assert_eq!(
+        mob.handle.machine_state_watch_rx.borrow().topology_epoch,
+        epoch
+    );
+    assert!(mob.edges().is_empty());
+    assert!(mob.wired_to(&lead).await.is_empty());
+    assert_eq!(mob.trusted(&lead).await, trusted_before);
+    for worker in &workers {
+        assert_eq!(mob.phase(worker), None);
+        assert_eq!(mob.recorded_peer_id(worker), None);
+    }
+
+    events.allow_appends_for("MemberSpawned").await;
+    mob.seat(specs()).await;
+    let rows: Vec<_> = workers.iter().map(|worker| pair(&lead, worker)).collect();
+    assert_eq!(mob.wired_rows().await, rows);
+    assert_eq!(mob.edges(), rows.into_iter().collect());
+    let trusted = mob.trusted(&lead).await;
+    for worker in &workers {
+        assert_eq!(
+            mob.phase(worker),
+            Some(dsl::MemberMaterializationPhase::Dormant)
+        );
+        assert!(trusted.contains(&mob.recorded_peer_id(worker).expect("a seated endpoint")));
+    }
+    assert!(
+        mob.handle
+            .machine_state_watch_rx
+            .borrow()
+            .owed_edge_repairs
+            .is_empty()
+    );
 }
 
 /// A member the verified pass of a seat chunk records Broken moves the

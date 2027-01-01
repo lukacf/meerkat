@@ -302,25 +302,62 @@ impl Serve {
     }
 }
 
+type ShutdownRequest = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// Register before starting the host. An OS request follows the same drain
+/// path as an explicit stop. The browser control channel remains available
+/// for detached processes, which need not receive console events.
+pub(super) fn shutdown_request() -> io::Result<ShutdownRequest> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    #[cfg(windows)]
+    let (mut interrupt, mut ctrl_break, mut close, mut logoff, mut shutdown) = {
+        use tokio::signal::windows;
+        (
+            windows::ctrl_c()?,
+            windows::ctrl_break()?,
+            windows::ctrl_close()?,
+            windows::ctrl_logoff()?,
+            windows::ctrl_shutdown()?,
+        )
+    };
+    Ok(Box::pin(async move {
+        #[cfg(unix)]
+        let received = tokio::select! {
+            event = interrupt.recv() => event,
+            event = terminate.recv() => event,
+        };
+        #[cfg(windows)]
+        let received = tokio::select! {
+            event = interrupt.recv() => event,
+            event = ctrl_break.recv() => event,
+            event = close.recv() => event,
+            event = logoff.recv() => event,
+            event = shutdown.recv() => event,
+        };
+        #[cfg(not(any(unix, windows)))]
+        let received = Some(tokio::signal::ctrl_c().await?);
+        received.ok_or_else(|| "Termination listener stopped".into())
+    }))
+}
+
 /// Register stop listeners before Core can dispatch an occurrence.
 pub(super) struct Startup {
     calendar: meerkat::ScheduleService,
-    #[cfg(unix)]
-    stop: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
+    stop_request: ShutdownRequest,
 }
 
 impl Startup {
     pub(super) async fn prepare(generation: &Path, review: &operator::Review) -> Result<Self> {
-        #[cfg(unix)]
-        use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             calendar: daily::calendar(generation, Some(review)).await?,
-            #[cfg(unix)]
-            stop: signal(SignalKind::terminate())?,
-            #[cfg(unix)]
-            interrupt: signal(SignalKind::interrupt())?,
+            stop_request: shutdown_request()?,
         })
     }
 
@@ -331,21 +368,7 @@ impl Startup {
         #[cfg(unix)] control: Option<&super::background::Control>,
     ) -> Result<Option<reload::Change>> {
         let mut actor = runtime.mob_handle().actor_task_watch();
-        #[cfg(unix)]
-        let (mut stop, mut interrupt) = (self.stop, self.interrupt);
-        let stop_request = async {
-            #[cfg(unix)]
-            {
-                tokio::select! {
-                    result = interrupt.recv() => result,
-                    result = stop.recv() => result,
-                }
-                .ok_or_else(|| io::Error::other("Termination listener stopped"))
-            }
-            #[cfg(not(unix))]
-            tokio::signal::ctrl_c().await
-        };
-        tokio::pin!(stop_request);
+        let mut stop_request = self.stop_request;
         // A stop received during bootstrap must not start a new worker.
         tokio::select! {
             biased;

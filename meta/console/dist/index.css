@@ -19743,6 +19743,13 @@ button.signal__event:hover .signal__event-label {
   scroll-margin-block: 26px;
   scroll-snap-align: start;
 }
+.conv-turn[data-submitted]::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  width: 1px;
+  height: calc(100% - 24px);
+}
 .conv-turn-rail {
   position: absolute;
   z-index: 100;
@@ -20446,6 +20453,12 @@ button.signal__event:hover .signal__event-label {
   letter-spacing: 0.1em;
   font-size: 10px;
   font-weight: 600;
+}
+@supports (contain-intrinsic-block-size: 200px) {
+  .conv__body .cc-tool-call__pre[data-clipped-lines] {
+    content-visibility: auto;
+    contain-intrinsic-block-size: 200px;
+  }
 }
 .msg--gate .msg__bubble {
   border-color: var(--warn);

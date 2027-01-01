@@ -11,7 +11,7 @@ const HISTORY: &[u8] = include_bytes!("../../../examples/portable_team/launch-br
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_account_is_visible_only_after_commit_and_remains_optional() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = account_test_root()?;
     let team = ContentDigest::of_bytes(TEAM);
     let base = ContentDigest::of_bytes(HISTORY);
     let deployment = LocalDeployment::with_public_reads(
@@ -84,7 +84,7 @@ async fn first_account_is_visible_only_after_commit_and_remains_optional() -> Re
 
 #[tokio::test]
 async fn live_slack_uses_one_reviewed_app_and_restores_it_before_a_member_resumes() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = account_test_root()?;
     let store = SqliteStore::open(root.path().join("selection.sqlite"))?;
     let generation = Uuid::new_v4();
     let team = PortableTeam::parse(PROJECT, TEAM)?;

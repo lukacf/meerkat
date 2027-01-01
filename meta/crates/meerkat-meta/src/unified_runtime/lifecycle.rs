@@ -43,6 +43,7 @@ use meerkat_mob::SpawnMemberSpec;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::watch;
 
+use crate::gateway_composition::streaming_listener;
 use crate::mob_handle_runtime::MobRuntimeError;
 use crate::runtime::RuntimeDecisionState;
 
@@ -202,7 +203,7 @@ impl UnifiedRuntime {
         F: Future<Output = ()> + Send + 'static,
     {
         let app = served_by(&listener, self.build_reference_app_router(decisions));
-        let serve = axum::serve(listener, app)
+        let serve = axum::serve(streaming_listener(listener), app)
             .with_graceful_shutdown(shutdown_signal)
             .into_future();
         let serve_result = self.serve_while_draining(serve).await;
@@ -219,12 +220,12 @@ impl UnifiedRuntime {
         decisions: RuntimeDecisionState,
     ) -> std::io::Result<()> {
         let app = served_by(&listener, self.build_reference_app_router(decisions));
-        self.serve_while_draining(axum::serve(listener, app).into_future())
+        self.serve_while_draining(axum::serve(streaming_listener(listener), app).into_future())
             .await
     }
 
-    /// Drive `serve` to its end while the mob events drain every 25 ms, and
-    /// at once after a drain that left events queued
+    /// Drive `serve` while the mob events drain every 25 ms, earlier on a
+    /// turn's first text, a full router or a drain that left events queued
     /// ([`pause_before_next_drain`]).
     ///
     /// A drain can wait for room in the event log, so it runs beside the
@@ -241,7 +242,7 @@ impl UnifiedRuntime {
         loop {
             tokio::select! {
                 result = &mut serve => return result,
-                () = pause_before_next_drain(more_queued) => {
+                () = pause_before_next_drain(more_queued, &self.first_text_ready) => {
                     let drain = self.drain_mob_agent_events_until(Some(&stopping));
                     tokio::pin!(drain);
                     tokio::select! {
@@ -268,14 +269,13 @@ impl UnifiedRuntime {
     /// server (so [`Self::serve`]'s built-in drain loop isn't running).
     /// Without this task the mob event router fills up, agent turns never
     /// reach the console SSE stream, and event-log consumers miss events.
-    /// It drains every 25 ms, and at once after a drain that took its whole
-    /// backlog and left events queued, so a busy router is drained without
-    /// a tick between router loads.
+    /// It drains every 25 ms, earlier on first text or a full router and
+    /// at once after a drain that left more events queued.
     pub fn spawn_event_drain_task(self: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut more_queued = false;
             loop {
-                pause_before_next_drain(more_queued).await;
+                pause_before_next_drain(more_queued, &self.first_text_ready).await;
                 if self.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
@@ -1156,7 +1156,11 @@ impl UnifiedRuntime {
     /// shutdown signal, or a stalled store keeps that loop from seeing the
     /// signal.
     pub async fn drain_mob_agent_events(&self) -> Result<(), UnifiedRuntimeError> {
-        self.drain_mob_agent_events_until(None).await?;
+        if self.drain_mob_agent_events_until(None).await? == DrainEnd::MoreQueued {
+            // The serving drain may have spent its wake while this request
+            // held the router. Hand the remainder back after releasing it.
+            self.first_text_ready.notify_one();
+        }
         Ok(())
     }
 
@@ -1439,15 +1443,17 @@ enum DrainEnd {
     Done,
 }
 
-/// The background drain loops' pause before their next drain: the 25 ms
-/// tick, or only a yield to the other tasks after a drain that left events
-/// queued. Each call still takes at most the backlog it finds, so a busy
-/// router is drained call after call, without a tick between router loads.
-async fn pause_before_next_drain(more_queued: bool) {
+/// Wake early for first text, a full router or a backlog left by a request.
+/// Keep the tick for ordinary events and as a fallback if a drain is cancelled.
+/// A busy router still only yields between backlogs.
+async fn pause_before_next_drain(more_queued: bool, first_text_ready: &tokio::sync::Notify) {
     if more_queued {
         tokio::task::yield_now().await;
     } else {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::select! {
+            () = first_text_ready.notified() => {}
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
     }
 }
 
@@ -2947,6 +2953,208 @@ mod event_log_intake_tests {
              and the drain takes no event after it"
         );
         assert_eq!(queued(&router), 1, "the second event stays queued");
+        let _ = runtime.shutdown().await;
+    }
+
+    /// The forwarder cannot reach a first text waiting behind a full router.
+    /// The backlog itself wakes the drain, but a partial batch waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn filling_the_router_wakes_the_drain_before_first_text() {
+        use crate::unified_runtime::enqueue_forwarded_member_event;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let wake = tokio::sync::Notify::new();
+        tokio::time::pause();
+        enqueue_forwarded_member_event(&tx, &wake, forwarded("before"), false)
+            .await
+            .expect("admit first");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), wake.notified())
+                .await
+                .is_err()
+        );
+        enqueue_forwarded_member_event(&tx, &wake, forwarded("last"), false)
+            .await
+            .expect("fill router");
+        tokio::time::timeout(Duration::from_millis(1), wake.notified())
+            .await
+            .expect("full backlog wakes the drain");
+        assert_eq!(
+            rx.try_recv().expect("first event queued").envelope.event_id,
+            "before"
+        );
+        assert_eq!(
+            rx.try_recv().expect("last event queued").envelope.event_id,
+            "last"
+        );
+        tokio::time::resume();
+    }
+
+    /// The manual drain holds the router at the module lock. Model the
+    /// serving drain taking its wake and finding the router held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_hands_back_the_wake_for_an_arrival_during_its_drain() {
+        let store = RecordingStore::default();
+        let (runtime, router) = runtime_over(
+            "request-drain-wake",
+            Box::new(store.clone()),
+            Duration::from_millis(200),
+        )
+        .await;
+        let runtime = Arc::new(runtime);
+        queue(&router, "prior", 1).await;
+        let held = runtime.module_runtime.lock().await;
+        let request = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            async move { runtime.drain_mob_agent_events().await }
+        });
+        until("the request took its backlog", || queued(&router) == 0).await;
+        queue(&router, "later", 1).await;
+        runtime.first_text_ready.notify_one();
+        runtime.first_text_ready.notified().await;
+        assert_eq!(
+            runtime
+                .drain_mob_agent_events_until(None)
+                .await
+                .expect("competing drain returns while the router is held"),
+            DrainEnd::Done
+        );
+        drop(held);
+        request
+            .await
+            .expect("request task joins")
+            .expect("request drains its original backlog");
+        assert_eq!(queued(&router), 1);
+        tokio::time::pause();
+        tokio::time::timeout(
+            Duration::from_millis(1),
+            runtime.first_text_ready.notified(),
+        )
+        .await
+        .expect("the request returned the wake");
+        tokio::time::resume();
+        runtime
+            .drain_mob_agent_events()
+            .await
+            .expect("drain the event that arrived during the request");
+        // The log records intake order. The merged view breaks ties on
+        // timestamp by event id, and both test events have timestamp 1.
+        until("the log received both events", || store.ids().len() >= 2).await;
+        assert_eq!(store.ids(), ["prior-0", "later-0"]);
+        assert_eq!(
+            intake_ids(&runtime.module_events().await),
+            ["later-0", "prior-0"]
+        );
+        let _ = runtime.shutdown().await;
+    }
+
+    /// A member's first real text wakes the console before the next tick.
+    /// Prior frames still reach it first and subsequent tokens do not wake
+    /// the drain separately. Use simulated time so scheduler load is immaterial.
+    #[tokio::test(flavor = "current_thread")]
+    async fn first_text_wakes_the_console_drain_in_order_once_per_turn() {
+        use crate::unified_runtime::{
+            ForwardedAgentEvent, TrackedAgentEventStream, attach_member_event_stream,
+            forwarded_member_event,
+        };
+        use futures::stream::{SelectAll, StreamExt};
+        use meerkat_core::event::{AgentEvent, EventSourceIdentity};
+        use meerkat_mob::{
+            AgentIdentity, AgentRuntimeId, AttributedEvent, FenceToken, ProfileName,
+            ids::Generation,
+        };
+
+        let (runtime, router) = runtime_over(
+            "first-text-wake",
+            Box::new(RecordingStore::default()),
+            Duration::from_millis(200),
+        )
+        .await;
+        let runtime = Arc::new(runtime);
+        let console = runtime.console_events();
+        console
+            .register_runtime_identity("worker:0", "worker")
+            .await;
+        let mut events = console.subscribe();
+        let text = |delta: &str| AgentEvent::TextDelta {
+            delta: delta.to_string(),
+            assistant_message_id: None,
+        };
+        let input = [
+            text(""),
+            text("first"),
+            text("second"),
+            AgentEvent::TurnStarted {
+                turn_number: 2,
+                assistant_message_id: None,
+            },
+            text("next"),
+        ];
+        let mut streams = SelectAll::new();
+        let _attachment = attach_member_event_stream(
+            &mut streams,
+            TrackedAgentEventStream {
+                mob_id: "first-text-wake".to_string(),
+                durable_identity: None,
+                member_identity: AgentIdentity::from("worker"),
+                runtime_id: AgentRuntimeId::new(AgentIdentity::from("worker"), Generation::new(0)),
+                fence_token: FenceToken::new(1),
+            },
+            ProfileName::from("worker"),
+            Box::pin(futures::stream::iter((1..).zip(input).map(
+                |(seq, payload)| {
+                    meerkat_core::event::EventEnvelope::new_with_source(
+                        EventSourceIdentity::runtime("test"),
+                        seq,
+                        None,
+                        payload,
+                    )
+                },
+            ))),
+            None,
+            None,
+            None,
+        );
+
+        tokio::time::pause();
+        let task = Arc::clone(&runtime).spawn_event_drain_task();
+        let mut expected_ids = Vec::new();
+        for wake in [false, true, false, false, true] {
+            let Some(ForwardedAgentEvent::Event(event, context)) = streams.next().await else {
+                panic!("missing member event")
+            };
+            assert_eq!(context.first_text, wake);
+            let (source, source_fence_token, role, envelope, _, _) = *event;
+            let forwarded = forwarded_member_event(AttributedEvent {
+                source,
+                source_fence_token,
+                role,
+                envelope,
+            });
+            expected_ids.push(forwarded.envelope.event_id.clone());
+            context
+                .enqueue(&router, &runtime.first_text_ready, forwarded)
+                .await
+                .expect("queue");
+            if wake {
+                for id in expected_ids.drain(..) {
+                    let frame = tokio::time::timeout(Duration::from_millis(5), events.recv())
+                        .await
+                        .expect("projected before the 25 ms tick")
+                        .expect("frame");
+                    assert_eq!(frame.event_id, id);
+                }
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(1), events.recv())
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        task.abort();
+        let _ = task.await;
+        tokio::time::resume();
         let _ = runtime.shutdown().await;
     }
 

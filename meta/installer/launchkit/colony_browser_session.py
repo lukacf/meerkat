@@ -1,7 +1,7 @@
 """A local Forge launch authenticates one browser tab for colony controls.
 
-Only the launcher can request another tab. The Unix socket never carries a
-credential. The OS opener receives only a private file URL.
+Only the launcher can request another tab. Neither the Unix socket nor the
+Windows pipe carries a credential. The OS opener receives only a private file URL.
 """
 
 from __future__ import annotations
@@ -39,6 +39,18 @@ _DESKTOP_ENV = (
 
 
 def require_browser_host():
+    if os.name == "nt":
+        # Probe the same process token and storage APIs used for the private
+        # launcher before importing the server or restoring Guide settings.
+        try:
+            from .windows_launcher_storage import user_sid
+
+            if sys.platform == "win32" and not hasattr(os, "startfile"):
+                raise OSError("The Windows desktop opener is unavailable.")
+            user_sid()
+        except (AttributeError, ImportError, OSError) as exc:
+            raise ValueError("Use a supported Linux or macOS desktop, or Windows with private launcher storage.") from exc
+        return None
     if os.name != "posix" or not hasattr(socket, "AF_UNIX") or not hasattr(asyncio, "start_unix_server"):
         raise ValueError("This host cannot open Forge in a browser. Use a supported Linux or macOS desktop.")
     try:
@@ -85,14 +97,14 @@ def _remove_owned(path, identity):
 
 def reopen_colony_browser(root: Path) -> bool:
     """From an installed launcher, ask the existing host for this home to open Forge."""
+    require_browser_host()
     if os.name == "nt":
         from .windows_launcher import reopen
         try:
             return reopen(root, _REOPEN)
         except OSError as exc:
             # A transport failure never establishes that the home is free.
-            raise ValueError("Forge could not confirm a local browser. Use a supported Linux or macOS desktop.") from exc
-    require_browser_host()
+            raise ValueError("Forge could not confirm the local Windows launcher. Reopen Forge shortly.") from exc
     try:
         folder = _directory(root)
     except FileNotFoundError:
@@ -193,11 +205,7 @@ class ColonyBrowserSession:
     """One local serving loop. Reopening rotates the session on successful exchange."""
 
     def __init__(self, port: int, root: Path):
-        # Both desktop entry points still require a supported browser host.
-        # The transport can also be exercised independently of installation.
-        self._windows = None
-        if os.name != "nt":
-            require_browser_host()
+        require_browser_host()
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Choose a local Forge port.")
         self._root = root
@@ -212,6 +220,17 @@ class ColonyBrowserSession:
         self._lock = None
         self._closed = False
         self._http = None
+        self._windows = None
+        if os.name == "nt":
+            from .windows_launcher import WindowsLauncher
+
+            # Claim the private page directory and first pipe instance before
+            # serving HTTP. Only issue pages after this listener is ready.
+            try:
+                self._windows = WindowsLauncher(root)
+            except OSError as exc:
+                raise ValueError("Forge could not claim the local Windows launcher. Reopen Forge shortly.") from exc
+            self._folder = self._windows.folder
 
     async def open_when_ready(self, http):
         # A port already occupied by another program must never get our ticket.
@@ -220,7 +239,7 @@ class ColonyBrowserSession:
         if self._closed or getattr(http, "should_exit", False):
             return
         self._http = http
-        if os.name == "nt":
+        if self._windows is not None:
             await self._open_windows()
             return
         try:
@@ -243,11 +262,7 @@ class ColonyBrowserSession:
         raise ValueError("Forge could not open a browser. Reopen Forge from the local desktop.")
 
     async def _open_windows(self):
-        from .windows_launcher import WindowsLauncher
-
         try:
-            self._windows = WindowsLauncher(self._root)
-            self._folder = self._windows.folder
             if await self._launch():
                 self._windows.serve(_REOPEN, self._launch, self.request_quit)
                 return
@@ -283,17 +298,25 @@ class ColonyBrowserSession:
         handed_off = False
         try:
             ticket = secrets.token_urlsafe(32)
-            with tempfile.NamedTemporaryFile(mode="w", dir=self._folder, suffix=".html", delete=False) as page:
-                attempt = _LaunchPage(Path(page.name), fstat(page.fileno()), ticket,
-                                      time.monotonic() + _TICKET_SECONDS)
-                page.write('<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
-                           f'<meta http-equiv="refresh" content="0;url={self.origin}/#forge-colony={ticket}">'
-                           '<title>Opening Forge</title>Opening Forge...')
+            content = ('<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+                       f'<meta http-equiv="refresh" content="0;url={self.origin}/#forge-colony={ticket}">'
+                       '<title>Opening Forge</title>Opening Forge...')
+            if sys.platform == "win32":
+                from .windows_private_storage import create_private
+
+                path = self._folder / f"{secrets.token_hex(16)}.html"
+                create_private(path, content.encode("utf-8"))
+                attempt = _LaunchPage(path, path.lstat(), ticket, time.monotonic() + _TICKET_SECONDS)
+            else:
+                with tempfile.NamedTemporaryFile(mode="w", dir=self._folder, suffix=".html", delete=False) as page:
+                    attempt = _LaunchPage(Path(page.name), fstat(page.fileno()), ticket,
+                                          time.monotonic() + _TICKET_SECONDS)
+                    page.write(content)
             self._pending = attempt
             attempt.expiry = asyncio.get_running_loop().call_later(_TICKET_SECONDS, self._expire, attempt)
             handed_off = await _open_file(attempt.path)
             return handed_off and not self._closed
-        except OSError:
+        except (OSError, ValueError):
             return False
         finally:
             self._opening = False

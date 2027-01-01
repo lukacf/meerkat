@@ -206,7 +206,7 @@ impl Target {
     ) -> Result<(ContentDigest, Option<super::TeamSelection>)> {
         if let Some(pin) = base {
             let path = self.state_dir.join("startup.json");
-            ReviewedFile::new(&fs::read(&path)?, pin)
+            ReviewedFile::new(&startup_review::reviewed_bytes(&path)?, pin)
                 .map_err(|_| "Startup service selection changed")?;
             options.destination = Some(path);
             options.destination_sha256 = Some(pin.to_string());
@@ -329,6 +329,15 @@ impl Target {
         if receipt.inputs != inputs {
             return Err(LaunchFailure::Changed.into());
         }
+        // Planning and rejected receipts never create a destination. Pin the
+        // private state path for the lifetime of the approved Windows host.
+        #[cfg(windows)]
+        let _root = {
+            startup_review::ensure_state_root(&self.state_dir)
+                .map_err(|_| LaunchFailure::Destination)?;
+            forge_windows::storage::private_directory(&self.state_dir)
+                .map_err(|_| LaunchFailure::Destination)?
+        };
         if Box::pin(super::run_team(
             &options,
             &config,

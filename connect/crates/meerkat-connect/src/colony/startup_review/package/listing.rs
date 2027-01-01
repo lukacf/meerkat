@@ -1,9 +1,12 @@
 //! The only transition from a package listing to installation is a fresh
 //! ordinary operation review over the same archive and an observed schema.
 use super::*;
+#[cfg(unix)]
 use crate::installed::unseal_attempt;
 use meerkat_connect::provisioning::{acquisition::listing::Archive, download, lead::citation};
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::fs;
 
 pub(crate) mod npm;
 
@@ -154,7 +157,8 @@ impl Discover {
 
 // A private tree has no installation receipt or durable binding. Drop it
 // on success, launch failure and cancellation, including partial extractions.
-struct Scratch(tempfile::TempDir);
+struct Scratch(crate::installed::PrivateTempDir);
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = unseal_attempt(self.0.path());
@@ -173,15 +177,11 @@ impl Launch {
             return Err("Confirm one local launch to list tools.".into());
         }
         let runtime = self.software.runtime.clone();
-        let (scratch, listing) = spawn_blocking(move || -> Result<_> {
-            let scratch = Scratch(
-                tempfile::Builder::new()
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir()?,
-            );
+        let (scratch, listing, _node) = spawn_blocking(move || -> Result<_> {
+            let scratch = Scratch(crate::installed::private_tempdir(None)?);
             let listing = self.archive.prepare(scratch.0.path())?;
-            runtime.recheck()?;
-            Ok((scratch, listing))
+            let node = runtime.recheck()?;
+            Ok((scratch, listing, node))
         })
         .await??;
         let node = &self.software.runtime;
@@ -255,6 +255,7 @@ impl Select {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::installed::test_archive;
 
     #[test]
@@ -276,20 +277,27 @@ mod tests {
 
     #[test]
     fn disposable_trees_are_removed_and_changed_bytes_never_reach_launch() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = crate::installed::private_tempdir(None)?;
+        #[cfg(unix)]
         let source = test_archive(temp.path());
+        #[cfg(windows)]
+        let source = {
+            let source = temp.path().join("fixture.mcpb");
+            fs::write(&source, npm::fixture::bytes())?;
+            source
+        };
         let pin = ContentDigest::of_bytes(&fs::read(&source)?);
         let scratch = || -> Result<Scratch> {
-            Ok(Scratch(
-                tempfile::Builder::new()
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir_in(temp.path())?,
-            ))
+            Ok(Scratch(crate::installed::private_tempdir(Some(
+                temp.path(),
+            ))?))
         };
         let root = scratch()?;
         let path = root.0.path().to_owned();
-        Archive::inspect(File::open(&source)?, &pin)?.prepare(&path)?;
-        assert!(path.join("tree/server.mjs").is_file());
+        let archive = Archive::inspect(File::open(&source)?, &pin)?;
+        let entry = archive.manifest().server.entry_point.clone();
+        archive.prepare(&path)?;
+        assert!(path.join("tree").join(entry).is_file());
         drop(root);
         assert!(!path.exists());
         let root = scratch()?;

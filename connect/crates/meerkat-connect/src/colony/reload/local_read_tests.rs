@@ -55,7 +55,7 @@ fn local_read_survives_preflight_and_only_missing_bindings_can_be_added_live() -
     let inputs = Inputs {
         selection: &selection,
         unattended: false,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         background: None,
         options: &options,
         team: TEAM,

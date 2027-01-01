@@ -24,7 +24,10 @@ lists it for your platform.
 | System | Target |
 | --- | --- |
 | Ubuntu 24.04 on x86-64 | `linux-x86_64` |
+| Linux on ARM64 | `linux-arm64` |
 | macOS 15 on Apple silicon | `macos-arm64` |
+| macOS on Intel | `macos-x86_64` |
+| Windows x64 | `windows-x86_64` |
 
 For a source installation, check out the release tag in Git and follow
 `meta/installer/COLONY.md` in that checkout. The steps below use the
@@ -40,6 +43,54 @@ to verify it.
 - `meerkat-connect-forge-{version}-{target}.tar.gz`
 - `meerkat-connect-forge-{version}-{target}.tar.gz.sha256`
 - `meerkat-connect-forge-{version}-{target}-index.json`
+
+### Windows x64
+
+Use a private local folder and base x64 CPython 3.12 with the Python
+launcher. Keep the archive intact. The included installer creates the
+private folders and permissions Forge needs. Ordinary extraction of the
+whole archive will leave the wrong permissions.
+
+In PowerShell, open the folder with the three downloads. Use the version
+and full source commit from the matching release. The commands verify
+the GitHub attestations, match the index and extract only the installer
+from the verified archive. Stop on any error.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$version = Read-Host 'Release version without v'
+$source = Read-Host 'Full release commit'
+if ($version -notmatch '^\d+\.\d+\.\d+$' -or $source -notmatch '^[0-9a-f]{40}$') { throw 'Check release details' }
+$base = "meerkat-connect-forge-$version-windows-x86_64"
+$archive = (Resolve-Path -LiteralPath "$base.tar.gz").Path
+$workflow = 'lukacf/meerkat/.github/workflows/connect-forge-downloads.yml'
+foreach ($file in @($archive, "$base-index.json", "$archive.sha256")) {
+    gh attestation verify $file --repo lukacf/meerkat --signer-workflow $workflow --source-digest $source
+    if ($LASTEXITCODE) { throw "Cannot verify $file" }
+}
+$index = Get-Content -Raw -LiteralPath "$base-index.json" | ConvertFrom-Json
+$hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($index.commit -ne $source -or $index.version -ne $version -or $index.target -ne 'windows-x86_64' -or
+    $index.archive -ne "$base.tar.gz" -or $index.sha256 -ne $hash) { throw 'Download mismatch' }
+$work = (New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA ([guid]::NewGuid().ToString()))).FullName
+tar.exe -xzf $archive -C $work "$base/unpack-forge-windows.pyz"
+if ($LASTEXITCODE) { throw 'Cannot extract installer' }
+$dest = Join-Path $work 'installed'
+py -3.12 -I -B -S "$work\$base\unpack-forge-windows.pyz" $archive --destination $dest --sha256 $hash
+if ($LASTEXITCODE) { throw 'Private installation failed' }
+$entry = "$dest\$base\launch.py"
+py -3.12 -I -B -S $entry serve --colony --install-shortcut
+if ($LASTEXITCODE) { throw 'Shortcut installation failed' }
+```
+
+Keep the installation folder and Python in place. Open **Meerkat Forge**
+from Start, then [create your colony](#create-and-deploy-a-colony).
+To check the installation later, use `py -3.12 -I -B -S launch.py --version`
+in the installed folder. The default state folder is
+`%LOCALAPPDATA%\Meerkat\forge-colony`. For an upgrade, keep that state
+separate from the new installation and follow [Restart or upgrade](#restart-or-upgrade).
+
+### Linux and macOS
 
 In that directory, set `VERSION` to the version without the leading `v`,
 `TARGET` to the table entry above and `SOURCE_SHA` to the full build commit
@@ -1058,8 +1109,9 @@ the prompt. Forge can be closed.
 
 ## Restart or upgrade
 
-The default Forge home is `~/.local/share/meerkat/forge-colony`. To change
-it, pass `--home` with a private directory you own (mode `0700`) outside
+The default Forge home is `%LOCALAPPDATA%\Meerkat\forge-colony` on Windows
+and `~/.local/share/meerkat/forge-colony` on Linux and macOS. To change
+it, pass `--home` with a private directory you own outside
 the installation. Forge retains reviewed exports under `local-teams` in
 its home. The colony host defaults to `$HOME/.local/state/meerkat/portable-teams/TEAM_SHA256`.
 These directories can contain conversations, account data and grants.

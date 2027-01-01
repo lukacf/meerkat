@@ -11,6 +11,8 @@ homepage.workspace = true
 documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
+# The batch audit reads the sibling machine schema in this workspace.
+exclude = ["tests/seat_guard_audit.rs"]
 
 [features]
 default = []

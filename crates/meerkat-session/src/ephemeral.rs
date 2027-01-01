@@ -10234,6 +10234,12 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .builder
             .build_agent_taking_tools(&mut req, agent_event_tx.clone())
             .await?;
+        // The built agent now owns the restored session. Holding the request's
+        // copy through an eager first turn would make its append copy the
+        // entire transcript. Keep the other options for initial turn metadata.
+        if let Some(build) = req.build.as_mut() {
+            build.resume_session = None;
+        }
         // The restrictions the build actually resolved (a resumed session's
         // restored launch policy and ceiling included), from the agent's own
         // session before it moves into its task.
@@ -16538,6 +16544,44 @@ mod injected_context_turn_tests {
             Arc::new(AttachmentOnlyAuthorization),
             meerkat_core::OperationExecutionScope::Domain,
         )
+    }
+
+    #[tokio::test]
+    async fn eager_resume_releases_request_history_before_the_first_append() {
+        use meerkat_core::types::{Message, UserMessage};
+
+        // A Vec<Message> can grow on append, but moving a message preserves
+        // its content allocation. Copying the transcript would replace it.
+        fn first_content(session: &meerkat_core::Session) -> usize {
+            let Message::User(first) = &session.messages()[0] else {
+                panic!("expected resumed user message");
+            };
+            first.content.as_ptr().addr()
+        }
+
+        let service = EphemeralSessionService::new(
+            InjectedContextProbeBuilder {
+                observed_turns: Arc::new(Mutex::new(Vec::new())),
+                observed_work_contexts: None,
+            },
+            1,
+        );
+        let mut history = meerkat_core::Session::new();
+        history.push(Message::User(UserMessage::text("old")));
+        let original = first_content(&history);
+        let mut request = create_request("next", Vec::new(), InitialTurnPolicy::RunImmediately);
+        request
+            .build
+            .as_mut()
+            .expect("build options")
+            .resume_session = Some(history);
+        let created = service.create_session(request).await.expect("eager resume");
+        let resumed = service
+            .export_session(&created.session_id)
+            .await
+            .expect("resumed session");
+        assert_eq!(resumed.messages().len(), 2);
+        assert_eq!(first_content(&resumed), original);
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ and the coverage exceptions file, as the checkout's commit holds them. So every 
 the check in a made-up checkout (a scratch git repository) whose commit holds made-up pins.
 """
 from pathlib import Path
+from types import SimpleNamespace
 import contextlib
 import hashlib
 import importlib.util
@@ -29,7 +30,7 @@ CHECK = HERE / "release-upload-receipt-check.py"
 WRITE = HERE / "release-upload-receipt-write.py"
 CONVERTER = HERE / "privacy-rules-from-names.py"
 TARGET, OTHER_TARGET = "linux-x86_64", "macos-arm64"
-ADDITIONAL_COMPANIONS = ("linux-arm64", "macos-x86_64")
+ADDITIONAL_COMPANIONS = ("linux-arm64", "macos-x86_64", "windows-x86_64")
 NAME_LIST, RULES = "a1" * 32, "8b" * 32
 PINNED, CURRENT = "b2" * 32, "c3" * 32
 # The default rules file each made-up build reads with.
@@ -1347,6 +1348,99 @@ class ReceiptWrite(Fixture):
                  for target, patterns in names.items()}
         return files, pins, dict(tool=tool, commit=git(tool.parent, "rev-parse", "HEAD"), extra=["--companion"])
 
+    def companion_inputs(self, target):
+        """Local candidate output and matching private reports, without any receipt."""
+        _, _, options = self.companion_checkout()
+        sha = options["commit"]
+        inputs = load("companion_inputs", HERE / "companion-receipt-inputs.py")
+        inputs.writer = load("companion_writer", options["tool"].with_name(WRITE.name))
+        inputs.colony.checkout_version = lambda commit: VERSION
+        folder = self.root / target
+        folder.mkdir()
+        base = f"meerkat-connect-forge-{VERSION}-{target}"
+        archive, index = folder / (base + ".tar.gz"), folder / (base + "-index.json")
+        archive.write_bytes(b"example archive")
+        index.write_text(json.dumps({"schema": 1, "commit": sha, "version": VERSION, "target": target,
+                                     "archive": archive.name, "sha256": sha256(archive.read_bytes()),
+                                     "size": archive.stat().st_size, "python": "3.12"}))
+        checksum = folder / (archive.name + ".sha256")
+        checksum.write_bytes("".join(f"{sha256(p.read_bytes())}  {p.name}\n" for p in (archive, index)).encode())
+        (folder / "provenance.jsonl").write_bytes(b"unverified test bundle")
+        payload = self.payload([archive, index, checksum])
+        candidate = {"check": "candidate", "target": target, "version": VERSION, "commit": sha,
+                     "sha256": {row["name"]: row["sha256"] for row in payload},
+                     "ref": "refs/heads/main", "run_id": 21, "attempt": 1}
+        args = SimpleNamespace(folder=folder, target=target, sha=sha, ref=candidate["ref"], run_id=21, attempt=1,
+                               candidate=self.write("candidate", candidate),
+                               privacy_report=self.write("privacy", dict(self.privacy(), tool_commit=sha, payload=payload)),
+                               credential_report=self.write("credential", dict(self.credential(), tool_commit=sha, payload=payload)))
+        return inputs, args
+
+    def test_companion_inputs_derive_only_observed_digests_even_before_pins_are_committed(self):
+        for target in (TARGET, *ADDITIONAL_COMPANIONS):
+            with self.subTest(target=target):
+                inputs, args = self.companion_inputs(target)
+                before = set(self.root.rglob("*"))
+                review = inputs.compare(args)
+                self.assertEqual(review["observed"], PINS)
+                self.assertCountEqual(review["missing_or_different"], [] if target == TARGET else PINS)
+                self.assertEqual(set(self.root.rglob("*")), before)
+                self.assertNotIn("schema", review)
+                self.assertNotIn("accepted", json.dumps(review))
+                if target == TARGET:
+                    report = json.loads(args.privacy_report.read_text())
+                    report["non_published_list_sha256"] = "0a" * 32
+                    args.privacy_report.write_text(json.dumps(report))
+                    review = inputs.compare(args)
+                    self.assertEqual(review["missing_or_different"], ["non_published_list_sha256"])
+                    self.assertEqual(review["observed"]["non_published_list_sha256"], "0a" * 32)
+
+    def test_companion_inputs_recheck_same_size_replacement_during_scan_read(self):
+        inputs, args = self.companion_inputs(TARGET)
+        read_scans = inputs.writer.read_scans
+
+        def replace_download(*reports, **options):
+            scans = read_scans(*reports, **options)
+            # The replacement is internally consistent, including its index and checksums.
+            archive = next(args.folder.glob("*.tar.gz"))
+            index = next(args.folder.glob("*-index.json"))
+            checksum = next(args.folder.glob("*.sha256"))
+            sizes = {path: path.stat().st_size for path in (archive, index, checksum)}
+            archive.write_bytes(b"changed archive")
+            index.write_text(json.dumps(dict(json.loads(index.read_text()), sha256=sha256(archive.read_bytes()))))
+            checksum.write_bytes("".join(f"{sha256(p.read_bytes())}  {p.name}\n" for p in (archive, index)).encode())
+            self.assertEqual(sizes, {path: path.stat().st_size for path in sizes})
+            return scans
+
+        inputs.writer.read_scans = replace_download
+        with self.assertRaisesRegex(inputs.colony.rc.ProtocolError, "candidate files changed"):
+            inputs.compare(args)
+
+    def test_companion_inputs_reject_mixed_evidence(self):
+        inputs, args = self.companion_inputs(TARGET)
+        for path, field, value in ((args.candidate, "check", "inspect"), (args.candidate, "attempt", True),
+                                   (args.candidate, "run_id", 22), (args.candidate, "sha256", {}),
+                                   (args.privacy_report, "tool_commit", COMMIT),
+                                   (args.privacy_report, "coverage_exceptions.sha256", "1b" * 32),
+                                   (args.credential_report, "generated_at", stamp(90000)),
+                                   (args.credential_report, "payload", self.payload()),
+                                   (args.credential_report, "findings.pending_owner", 1)):
+            with self.subTest(field=field):
+                original = path.read_text()
+                path.write_text(json.dumps(change(json.loads(original), field, value)))
+                with self.assertRaises(inputs.colony.rc.ProtocolError):
+                    inputs.compare(args)
+                path.write_text(original)
+        original = args.privacy_report.read_text()
+        args.privacy_report.write_text('{"status": "FAIL", ' + original[1:])
+        with self.assertRaises(inputs.colony.rc.ProtocolError):
+            inputs.compare(args)
+        args.privacy_report.write_text(original)
+        archive = next(args.folder.glob("*.tar.gz"))
+        archive.write_bytes(b"changed archive")
+        with self.assertRaises(inputs.colony.rc.ProtocolError):
+            inputs.compare(args)
+
     def test_companion_receipts_are_specific_to_the_platform_and_release(self):
         staged, pins, options = self.companion_checkout(*ADDITIONAL_COMPANIONS)
         for target in staged:
@@ -1406,7 +1500,7 @@ class ReceiptWrite(Fixture):
                         self.none_written(*self.written_for(files, [target], **options), reason)
 
     def test_companion_rejects_unknown_platform_even_with_complete_pins(self):
-        target = "windows-x86_64"
+        target = "windows-arm64"
         staged, _, options = self.companion_checkout(target)
         self.none_written(*self.written_for(staged[target], [target], **options), "pins")
 

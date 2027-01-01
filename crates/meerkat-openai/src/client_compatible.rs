@@ -376,10 +376,9 @@ impl OpenAiCompatibleClient {
         format!("{}/chat/completions", self.base_url)
     }
 
-    fn request_with_remote_model(&self, request: &LlmRequest) -> LlmRequest {
+    fn request_with_remote_model(&self, mut request: LlmRequest) -> LlmRequest {
         use meerkat_core::lifecycle::run_primitive::{OpenAiProviderTag, ProviderTag};
-        let mut request = request.clone();
-        request.model = self.remote_model.clone();
+        request.model.clone_from(&self.remote_model);
         let mut tag = match request.provider_params.take() {
             Some(ProviderTag::OpenAi(t)) => t,
             Some(_) => OpenAiProviderTag::default(),
@@ -516,11 +515,14 @@ impl OpenAiCompatibleClient {
         )?;
         let mut body = serde_json::json!({
             "model": self.remote_model,
-            "messages": messages,
+            "messages": null,
             "stream": true,
             "stream_options": { "include_usage": true },
             "max_completion_tokens": request.max_tokens,
         });
+        // Move the already rendered transcript without serializing every
+        // message into a second tree of JSON values.
+        body["messages"] = Value::Array(messages);
 
         if self.supports_temperature
             && let Some(temp) = request.temperature
@@ -538,14 +540,18 @@ impl OpenAiCompatibleClient {
                         tool,
                         self.provider == Provider::SelfHosted,
                     )?;
-                    Ok(serde_json::json!({
+                    let mut function_tool = serde_json::json!({
                         "type": "function",
                         "function": {
                             "name": tool.name,
                             "description": tool.description,
-                            "parameters": parameters
+                            "parameters": null
                         }
-                    }))
+                    });
+                    // Move rewritten schemas and clone borrowed ones directly. Keep
+                    // the field in its original position for ordered JSON maps.
+                    function_tool["function"]["parameters"] = parameters.into_owned();
+                    Ok(function_tool)
                 })
                 .collect::<Result<Vec<Value>, LlmError>>()?;
             body["tools"] = Value::Array(tools);
@@ -976,11 +982,12 @@ impl OpenAiCompatibleClient {
                     return inner;
                 };
                 let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
-                    let mut translated = self.request_with_remote_model(request);
-                    translated.messages = self.project_replay_messages_for(
+                    let messages = self.project_replay_messages_for(
                         &request.messages,
                         self.decided_continuity(prepared).as_ref(),
                     )?;
+                    let translated =
+                        self.request_with_remote_model(request.clone_with_messages(messages));
                     let lowered;
                     let mut stream = if let Some(prepared) = prepared {
                         lowered = prepared.with_lowered_request(translated);
@@ -1013,8 +1020,9 @@ impl OpenAiCompatibleClient {
             }
             OpenAiCompatibleMode::ChatCompletions => {
                 let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
-                    let mut projected_request = request.clone();
-                    projected_request.messages = self.project_replay_messages(&request.messages)?;
+                    let projected_request = request.clone_with_messages(
+                        self.project_replay_messages(&request.messages)?,
+                    );
                     let body = self.build_chat_completions_body(&projected_request)?;
                     let content = meerkat_core::HttpAuthorizationContent {
                         has_images: projected_request.has_images(),
@@ -1696,17 +1704,16 @@ impl OpenAiCompatibleClient {
         request: &LlmRequest,
         prepared: Option<&PreparedLlmRequest>,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let mut projected_request = request.clone();
-        projected_request.messages = self.project_replay_messages_for(
+        let projected_request = request.clone_with_messages(self.project_replay_messages_for(
             &request.messages,
             self.decided_continuity(prepared).as_ref(),
-        )?;
+        )?);
         match self.mode {
             OpenAiCompatibleMode::Responses => {
                 let Some(delegate) = self.responses_delegate.as_ref() else {
                     return Ok(None);
                 };
-                let translated = self.request_with_remote_model(&projected_request);
+                let translated = self.request_with_remote_model(projected_request);
                 let pressure = match prepared {
                     Some(prepared) => delegate
                         .prepared_request_pressure(&prepared.with_lowered_request(translated))?,
@@ -6606,7 +6613,9 @@ mod tests {
             vec![Message::User(UserMessage::text("hello".to_string()))],
         );
 
-        let translated = client.request_with_remote_model(&request);
+        let storage = request.messages.as_ptr();
+        let translated = client.request_with_remote_model(request);
+        assert_eq!(translated.messages.as_ptr(), storage);
 
         assert_eq!(translated.model, "gemma4:e2b");
         let tag = match translated.provider_params.as_ref() {
@@ -6650,7 +6659,7 @@ mod tests {
             tag.reasoning_effort_resolved = true;
         });
         let body = delegate
-            .build_request_body(&client.request_with_remote_model(&resolved))
+            .build_request_body(&client.request_with_remote_model(resolved))
             .expect("a resolved level is not refused by the catalog row");
         assert_eq!(body["reasoning"]["effort"], "max");
 
@@ -6659,7 +6668,7 @@ mod tests {
         });
         assert!(
             matches!(
-                delegate.build_request_body(&client.request_with_remote_model(&raw)),
+                delegate.build_request_body(&client.request_with_remote_model(raw)),
                 Err(LlmError::InvalidRequest { .. })
             ),
             "a raw level is judged by the catalog row as before"

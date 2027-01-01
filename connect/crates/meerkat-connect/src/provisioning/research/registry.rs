@@ -341,7 +341,10 @@ fn package_listing(record: &Value) -> Option<PackageListing> {
 
 // Never take a registry URL, command, credentials or launch arguments
 // from a listing. Acquisition independently resolves the named release.
-#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "remote-mcpb",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 fn npm_listing(record: &Value) -> Option<NpmListing> {
     let (name, version, _) = current_server(record)?;
     let mut entries = record["server"]["packages"]
@@ -606,7 +609,10 @@ impl Registry {
         chain: Continuation,
         page: ResponsePage,
     ) -> Result<RegistryPageWithPackages, &'static str> {
-        #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+        #[cfg(all(
+            feature = "remote-mcpb",
+            any(target_os = "linux", target_os = "macos", windows)
+        ))]
         {
             let npm_packages = Self::remember(
                 &self.npm_packages,
@@ -616,7 +622,10 @@ impl Registry {
             result.npm_packages = npm_packages;
             Ok(result)
         }
-        #[cfg(not(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos"))))]
+        #[cfg(not(all(
+            feature = "remote-mcpb",
+            any(target_os = "linux", target_os = "macos", windows)
+        )))]
         self.page_with_packages(chain, page)
     }
 
@@ -727,7 +736,10 @@ mod tests {
         record
     }
 
-    #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "remote-mcpb",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     fn npm_record() -> Value {
         let mut record = bundle();
         record["server"]["packages"]
@@ -741,7 +753,10 @@ mod tests {
         record
     }
 
-    #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "remote-mcpb",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     #[test]
     fn npm_leads_are_separate_and_preserve_both_versions_without_fetching() {
         let registry = Registry::with_receipt(|| panic!("unexpected request"));
@@ -786,7 +801,10 @@ mod tests {
         assert_eq!(registry.remaining(), LIMIT);
     }
 
-    #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "remote-mcpb",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     #[test]
     fn npm_rejects_ambiguous_or_configurable_launches_without_changing_other_routes() {
         let mut simple = npm_record();

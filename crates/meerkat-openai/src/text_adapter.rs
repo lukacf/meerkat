@@ -176,8 +176,9 @@ impl OpenAiRealtimeTextAdapter {
                     reason: meerkat_llm_core::ToolChoiceRefusal::ProviderHasNoToolChoice,
                 })?;
             }
-            let mut projected_request = request.clone();
-            projected_request.messages = self.project_replay_messages(&request.messages)?;
+            let projected_request = request.clone_with_messages(
+                self.project_replay_messages(&request.messages)?,
+            );
             let request = &projected_request;
             let history_items = convert_messages(&request.messages)?;
             let tools = build_tools(request)?;

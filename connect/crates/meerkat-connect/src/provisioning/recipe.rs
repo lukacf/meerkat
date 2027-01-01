@@ -483,7 +483,12 @@ mod tests {
     fn local_provenance_is_exact_and_bound_to_the_approved_archive() {
         let mut item = recipe();
         let name = format!("{}.mcpb", item.archive_digest);
-        let local = format!("file:///home/example/mirror/{name}");
+        let prefix = if cfg!(windows) {
+            "file:///C:"
+        } else {
+            "file://"
+        };
+        let local = format!("{prefix}/home/example/mirror/{name}");
         item.archive_url = local.clone();
         let docs = item.documents().unwrap();
         assert!(item.requires_mirror());
@@ -500,9 +505,9 @@ mod tests {
             format!("file://elsewhere/{name}"),
             format!("file://localhost/{name}"),
             format!("file:////other/{name}"),
-            format!("file:///a/../{name}"),
-            format!("file:///a%2Fb/{name}"),
-            format!("file:///%00/{name}"),
+            format!("{prefix}/a/../{name}"),
+            format!("{prefix}/a%2Fb/{name}"),
+            format!("{prefix}/%00/{name}"),
             "file:///tmp/other.mcpb".into(),
         ] {
             item.archive_url = url;

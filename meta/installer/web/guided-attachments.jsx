@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createGuideAttachmentStore, guideAttachmentSelectionError, uploadGuideAttachments } from "./guided-attachments.mjs";
 
 export function useGuideAttachments(guideId, inputSurface) {
@@ -154,4 +154,27 @@ export function GuideAttachmentChips({ attachments, preparing = false, inputSurf
       <button type="button" onClick={() => attachments.retry()}>Retry upload</button>}
     {!attachments.persistent && attachments.refs.length > 0 && <p role="status">Uploaded files stay available in this page, but attachment recovery after reload is unavailable.</p>}
   </div>;
+}
+
+export function GuideUploadNotice({ disabled, onDismiss, onChoose }) {
+  const dialog = useRef(null);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  function dismiss() {
+    dialog.current.close();
+    onDismiss();
+  }
+  return <dialog ref={dialog} className="setup-upload-notice" onCancel={onDismiss}
+    aria-labelledby="setup-upload-title" aria-describedby="setup-upload-detail">
+    <h2 id="setup-upload-title">Attach files</h2>
+    <p id="setup-upload-detail">Forge stores the files you choose immediately. Removing a file from your draft leaves the stored copy in Forge.</p>
+    <div>
+      <button type="button" onClick={dismiss}>Cancel</button>
+      <button type="button" disabled={disabled} aria-controls="setup-attachments-picker"
+        onClick={() => { dismiss(); onChoose(); }}>Choose files</button>
+    </div>
+  </dialog>;
 }

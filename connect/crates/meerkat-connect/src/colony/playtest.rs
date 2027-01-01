@@ -187,7 +187,31 @@ fn observe(path: &Path, html: &[u8]) -> io::Result<Presence> {
     Ok(Presence::Exact)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn observe(path: &Path, html: &[u8]) -> io::Result<Presence> {
+    let invalid = || io::Error::other("expected the exact private release");
+    let scope = path.parent().ok_or_else(invalid)?;
+    let releases = scope.parent().ok_or_else(invalid)?;
+    let mut pins = Vec::new();
+    for entry in [releases, scope, path] {
+        // Only an absent directory entry counts as absent. ACL failures,
+        // redirects and changes between inspection and open are inconclusive.
+        match entry.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Presence::Absent),
+            result => result?,
+        };
+        if entry != path {
+            pins.push(forge_windows::storage::private_directory(entry)?);
+        }
+    }
+    let bytes = crate::report::private_bytes(path, 128 * 1024).ok_or_else(invalid)?;
+    if bytes != html {
+        return Err(invalid());
+    }
+    Ok(Presence::Exact)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn observe(_: &Path, _: &[u8]) -> io::Result<Presence> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -243,7 +267,7 @@ fn suggestion(workflow: &Value) -> Option<Vec<Step>> {
 
 /// The local studio requires an affirmative source review with a reproducible
 /// plan. The plan is evidence for the operator, never a browser execution.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn approved_review(workflow: &Value) -> bool {
     let Some(output) = workflow["responses"][0]["output"].as_str() else {
         return false;
@@ -521,6 +545,31 @@ mod tests {
         let duplicate = pass.to_string().replacen('{', r#"{"completed":0,"#, 1);
         assert!(report(duplicate.as_bytes(), &digest, &review, 2).is_none());
         assert!(report(format!("{pass}\n{pass}").as_bytes(), &digest, &review, 2).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_delivery_distinguishes_absence_from_unverified_releases() -> Result<()> {
+        use forge_windows::storage::create_private_dir;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let releases = root.path().canonicalize()?.join("releases");
+        let scope = releases.join("game");
+        let target = scope.join("draft.html");
+        assert_eq!(observe(&target, b"build")?, Presence::Absent);
+        create_private_dir(&releases)?;
+        create_private_dir(&scope)?;
+        assert_eq!(observe(&target, b"build")?, Presence::Absent);
+        crate::draft::save_private(&target, b"build")?;
+        assert_eq!(observe(&target, b"build")?, Presence::Exact);
+        assert!(observe(&target, b"other").is_err());
+        let alias = scope.join("alias");
+        fs::hard_link(&target, &alias)?;
+        assert!(observe(&target, b"build").is_err());
+        fs::remove_file(alias)?;
+        assert_eq!(observe(&target, b"build")?, Presence::Exact);
+        Ok(())
     }
 
     #[cfg(unix)]

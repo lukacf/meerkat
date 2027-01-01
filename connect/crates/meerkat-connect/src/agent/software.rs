@@ -100,7 +100,7 @@ impl Software {
     fn read(path: &Path, pin: &str) -> super::Result<(Vec<u8>, ContentDigest)> {
         let expected = ContentDigest::parse(pin).map_err(|_| SoftwareError::Pin)?;
         let mut bytes = Vec::new();
-        File::open(path)
+        super::review_input(path)
             .and_then(|file| {
                 file.take(ReviewedBundle::MAX_REVIEW_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)
@@ -168,7 +168,7 @@ impl Software {
         };
         let (mirror, root, node) = (mirror.to_owned(), root.to_owned(), node.to_owned());
         let installed = tokio::task::spawn_blocking(move || {
-            let archive = File::open(mirror).map_err(|_| SoftwareError::Mirror)?;
+            let archive = super::review_input(&mirror).map_err(|_| SoftwareError::Mirror)?;
             bundle
                 .stage(archive, &root, &node)
                 .map_err(SoftwareError::from)
@@ -185,7 +185,9 @@ mod tests {
     use meerkat_connect::provisioning::{
         DeclaredEffect, Id, acquisition::Selection, recipe::Recipe,
     };
-    use std::{fs, os::unix::fs::DirBuilderExt};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
     use toolkit_package::canonical_json;
 
     fn inputs() -> (Recipe, Proposal) {
@@ -337,7 +339,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recipe.json");
         let slot = dir.path().join("slot");
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
+        #[cfg(windows)]
+        forge_windows::storage::create_private_dir(&slot).unwrap();
         let (recipe, proposal) = inputs();
         let bytes = canonical_json(&recipe).unwrap();
         fs::write(&path, &bytes).unwrap();

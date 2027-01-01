@@ -623,13 +623,13 @@ def _source_identity(value):
 
 def visualization_examples():
     """Exact bounded scene examples and their renderer, without unrelated scenes."""
-    household = (REFERENCE_ROOT / "household.js").read_text()
-    scenes = (REFERENCE_ROOT / "scenes.js").read_text()
+    household = (REFERENCE_ROOT / "household.js").read_text(encoding="utf-8")
+    scenes = (REFERENCE_ROOT / "scenes.js").read_text(encoding="utf-8")
     household = household[:household.index("  function householdAgent(")]
     organisation = scenes[scenes.index("  function organisation("):scenes.index("  function organisationAgent(")]
     helpers = scenes[scenes.index("  const TAU"):scenes.index("  // Section header")]
     examples = {"household": household, "organisation": helpers + "\n" + organisation,
-                "renderer": (REFERENCE_ROOT / "net.js").read_text()}
+                "renderer": (REFERENCE_ROOT / "net.js").read_text(encoding="utf-8")}
     if sum(len(value) for value in examples.values()) > 160000:
         raise VisualizerUnavailable("The visualization reference bundle exceeds its supported size.")
     return examples

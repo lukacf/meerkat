@@ -92,6 +92,10 @@ async function mounted(scenario, verify, timers = {}, { narrow = false, availabl
       if (method === 'POST') {
         assert.equal(allowSend, true, 'Resume navigation never creates/sends/starts work.');
         if (fresh && url === '/api/guide/start') return response(structuredClone(a));
+        if (browserColony && url === `/api/guide/${a.id}/apply`) {
+          return response({ ...structuredClone(a), version: a.version + 2, status: 'ready',
+            source: 'game_studio', blueprint: starter, question: null });
+        }
         assert.equal(url, `/api/guide/${a.id}/respond`, 'Only the exact existing guide receives the explicit send.');
         if (body.action === 'game_studio') {
           return response({ ...structuredClone(a), version: a.version + 1, stage: 'review', status: 'review',
@@ -299,8 +303,8 @@ test('welcome resumes only an explicitly selected checked saved setup and preser
       assert.ok(card, 'A checked existing setup has an explicit welcome resume affordance.');
       assert.equal(card.querySelector('strong').textContent, 'Existing observing setup', 'Use the first actual server-ordered other row.');
       assert.equal(card.querySelector('small').textContent, scenario === 'ready' ? 'Accepted plan' : scenario === 'review' ? 'Design ready to review' : 'Design in progress');
-      assert.equal(card.querySelector('button').textContent.trim(), 'Open conversation');
-      assert.equal(card.querySelector('button').getAttribute('aria-label'), 'Continue Existing observing setup');
+      assert.equal(card.querySelector('button').textContent.trim(), 'Resume');
+      assert.equal(card.querySelector('button').getAttribute('aria-label'), 'Resume Existing observing setup');
       if (scenario !== 'question') return;
       const raw = ' \tKeep my new idea separate from the saved observing setup.\n\u00e5  ';
       const textarea = document.querySelector('#setup-message');
@@ -407,7 +411,7 @@ test('organization opening drops saved stock context while preserving and sendin
       starting_help: { version: 2, audience_id: 'team', kind_id: 'repetitive' } } });
 });
 
-test('game studio selection opens an editable proposal without sending an answer or accepting the plan', async () => {
+for (const narrow of [false, true]) test(`game studio review offers an optional Guide connection without sending or accepting (${narrow ? 'phone' : 'desktop'})`, async () => {
   await mounted('empty', async ({ document, a, calls, list, finish }) => {
     await finish(list, response({ setups: [] }));
     await click(button(document, 'Review game studio plan'));
@@ -421,7 +425,54 @@ test('game studio selection opens an editable proposal without sending an answer
     assert.ok(button(document, 'Use this plan'));
     assert.ok(document.querySelector('#setup-message'));
     assert.ok(!calls.some(call => call.url === '/api/provider-settings'));
-  }, {}, { browserColony: true, allowSend: true, fresh: true });
+    const connect = document.querySelector('#setup-send');
+    assert.equal(connect.textContent.trim(), 'Connect to chat');
+    assert.equal(document.querySelector('.setup-composer-foot').textContent.trim(), 'Guide optional');
+    assert.equal(connect.disabled, false);
+    const editor = document.querySelector('#setup-message');
+    await act(async () => {
+      editor.dispatchEvent(new document.defaultView.KeyboardEvent('keydown', {
+        key: 'Enter', bubbles: true, cancelable: true,
+      }));
+      await settle();
+    });
+    if (narrow) {
+      assert.equal(document.querySelector('.setup-provider') === null, true, 'Return adds a line on a phone.');
+      await click(connect);
+    }
+    assert.ok(document.querySelector('.setup-provider'));
+    assert.equal(document.querySelector('#setup-send').disabled, false, 'Settings may scroll out of view.');
+    await click(button(document, 'Close'));
+    assert.ok(button(document, 'Use this plan'));
+    assert.equal(calls.filter(call => call.method !== 'GET').length, 2);
+  }, {}, { narrow, browserColony: true, allowSend: true, fresh: true });
+});
+
+for (const narrow of [false, true]) test(`Review proposal brings the card into view before explicit acceptance without a Guide (${narrow ? 'phone' : 'desktop'})`, async () => {
+  await mounted('empty', async ({ document, a, calls, list, finish }) => {
+    await finish(list, response({ setups: [] }));
+    await click(button(document, 'Review game studio plan'));
+    const review = button(document, 'Review proposal');
+    const accept = button(document, 'Use this plan');
+    const card = accept.closest('.setup-review-card');
+    const scroll = card.closest('.setup-chat-scroll');
+    scroll.scrollTop = 100;
+    scroll.getBoundingClientRect = () => ({ top: 190 });
+    card.getBoundingClientRect = () => ({ top: 950 - scroll.scrollTop });
+    scroll.scrollTo = ({ top }) => { scroll.scrollTop = top; };
+    review.focus();
+    await click(review);
+    assert.ok(document.activeElement === card.querySelector('h2'));
+    assert.equal(card.getBoundingClientRect().top, scroll.getBoundingClientRect().top + 16);
+    assert.equal(calls.filter(call => call.method === 'POST').length, 2);
+    await click(accept);
+    assert.deepEqual(calls.filter(call => call.method === 'POST').slice(2), [
+      { url: `/api/guide/${a.id}/apply`, method: 'POST', body: { version: 2 } },
+    ]);
+    assert.ok(button(document, 'Connect services or manage colony'));
+    assert.equal(document.querySelector('#setup-send').textContent.trim(), 'Connect to chat');
+    assert.ok(!calls.some(call => call.url === '/api/provider-settings'));
+  }, {}, { narrow, browserColony: true, allowSend: true, fresh: true });
 });
 
 test('the studio action stays out of ordinary setups and existing idea drafts', async () => {
@@ -432,4 +483,245 @@ test('the studio action stays out of ordinary setups and existing idea drafts', 
       assert.ok(!button(document, 'Review game studio plan'));
     }, {}, { browserColony, startingInput });
   }
+});
+
+test('explicit settings navigation reveals the panel above a resumed transcript and respects newer focus', async () => {
+  const frames = new Map();
+  let nextFrame = 0;
+  const timers = {
+    requestAnimationFrame: callback => { const id = ++nextFrame; frames.set(id, callback); return id; },
+    cancelAnimationFrame: id => frames.delete(id),
+  };
+  const flush = () => act(async () => {
+    const pending = [...frames.values()]; frames.clear();
+    for (const frame of pending) frame();
+  });
+  await mounted('question', async ({ document, b, list, selection, finish }) => {
+    await finish(list, response({ setups: [{ id: b.id, name: 'Saved chat', status: 'question' }] }));
+    await click(document.querySelector('.forge-welcome-resume-conversation'));
+    await finish(selection, response(b));
+    await flush();
+    const scroll = document.querySelector('.setup-chat-scroll');
+    const editor = document.querySelector('#setup-message');
+    const settings = button(document, 'Guide settings');
+    const reveals = [];
+    document.defaultView.HTMLElement.prototype.scrollIntoView = function () { reveals.push(this); };
+    const draft = 'Keep my unsent response';
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, 'value').set.call(editor, draft);
+      editor.dispatchEvent(new document.defaultView.Event('input', { bubbles: true }));
+    });
+    assert.ok(document.querySelector('.setup-provider'), 'Saved questions can have settings open above the transcript.');
+    scroll.scrollTop = 1200;
+    const reveal = document.querySelector('#setup-send');
+    assert.equal(reveal.disabled, false);
+    await act(async () => reveal.focus());
+    await click(reveal);
+    await flush();
+    assert.ok(reveals.at(-1) === document.querySelector('.setup-provider'));
+    assert.ok(document.activeElement === document.querySelector('.setup-provider-heading h2'));
+    assert.equal(editor.value, draft);
+    reveals.length = 0;
+    await act(async () => settings.focus());
+    await click(settings);
+    await flush();
+    assert.ok(reveals.at(-1) === document.querySelector('.setup-provider'));
+    assert.ok(document.activeElement === document.querySelector('.setup-provider-heading h2'));
+    await click(button(document, 'Close'));
+    await flush();
+    assert.ok(document.activeElement === editor);
+    const connect = document.querySelector('#setup-send');
+    assert.equal(connect.textContent.trim(), 'Connect your guide');
+    await click(connect);
+    await flush();
+    assert.ok(document.activeElement === document.querySelector('.setup-provider-heading h2'));
+    assert.equal(reveals.length, 2);
+    assert.equal(editor.value, draft);
+    await act(async () => settings.focus());
+    await click(settings);
+    await act(async () => editor.focus());
+    await flush();
+    assert.ok(document.activeElement === editor);
+    assert.equal(reveals.length, 2, 'A newer focus cancels the scheduled reveal.');
+    await click(button(document, 'Close'));
+    await act(async () => settings.focus());
+    await flush();
+    assert.ok(document.activeElement === settings, 'A pending close cannot steal focus either.');
+  }, timers);
+});
+
+test('question help opens settings offline and keeps the tentative answer unsent', async () => {
+  await mounted('question', async ({ document, b, list, selection, finish, calls }) => {
+    b.question = { ...b.question, stage: 'team', id: 'team', title: 'Who should review it?',
+      options: [{ id: 'me', label: 'I will review it', description: 'Keep it private.' }] };
+    b.stage = 'team';
+    await finish(list, response({ setups: [{ id: b.id, name: 'Saved chat', status: 'question' }] }));
+    await click(document.querySelector('.forge-welcome-resume-conversation'));
+    await finish(selection, response(b));
+    if (document.querySelector('.setup-provider')) await click(button(document, 'Close'));
+    await click(document.querySelector('.setup-choice'));
+    const draft = 'x'.repeat(6000);
+    const editor = document.querySelector('#setup-message');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, 'value').set.call(editor, draft);
+      editor.dispatchEvent(new document.defaultView.Event('input', { bubbles: true }));
+    });
+    assert.doesNotMatch(document.querySelector('.setup-choice-caption').textContent, /then send/);
+    await click(button(document, 'Connect for help'));
+    assert.ok(document.querySelector('.setup-provider'));
+    await click(button(document, 'Close'));
+    assert.equal(editor.value, draft);
+    assert.equal(document.querySelector('.setup-choice').getAttribute('aria-pressed'), 'true');
+    assert.ok(calls.every(call => call.method === 'GET'));
+  });
+});
+
+test('mobile conversation and new setup navigation leave the previous team tab only on selection', async () => {
+  await mounted('question', async ({ document, a, b, list, selection, finish, values }) => {
+    await finish(list, response({ setups: [{ id: b.id, name: 'Saved chat', status: 'question' }] }));
+    await click(document.querySelector('.forge-welcome-resume-conversation'));
+    await finish(selection, response(b));
+    const team = () => document.querySelector('.setup-mobile-tabs button:last-child');
+    const history = async () => {
+      await click(document.querySelector('.setup-mobile-menu-toggle'));
+      await click(button(document, 'Your setups'));
+    };
+    await click(team());
+    assert.equal(team().getAttribute('aria-pressed'), 'true');
+    await history();
+    await click(document.querySelector('.setup-history-conversation'));
+    assert.equal(values.get(GUIDE_KEY), a.id);
+    assert.equal(team().getAttribute('aria-pressed'), 'false');
+    await click(document.querySelector('.forge-welcome-resume-conversation'));
+    await click(team());
+    await history();
+    await click(document.querySelector('.setup-history-new'));
+    assert.ok(document.querySelector('.setup-welcome.setup-mobile-chat'));
+  }, {}, { narrow: true, available: true, fresh: true });
+});
+
+for (const moveFocus of [false, true]) test(`Resume keeps keyboard focus on the ${moveFocus ? 'newer target' : 'conversation'} during a delayed read`, async () => {
+  await mounted('question', async ({ document, b, list, selection, finish }) => {
+    await finish(list, response({ setups: [{ id: b.id, name: 'Saved chat', status: 'question' }] }));
+    const resume = document.querySelector('.forge-welcome-resume-conversation');
+    const conversation = document.querySelector('.setup-conversation');
+    resume.focus();
+    await click(resume);
+    assert.ok(!resume.isConnected && document.activeElement === conversation);
+    const target = moveFocus ? document.querySelector('.forge-learn') : conversation;
+    if (moveFocus) target.focus();
+    await finish(selection, response(b));
+    assert.ok(document.activeElement === target);
+  }, {}, { narrow: true, available: true });
+});
+
+test('tabbing from the narrow menu to Resume reveals the focused setup without selecting it', async () => {
+  await mounted('question', async ({ document, list, finish, b, calls }) => {
+    await finish(list, response({ setups: [{ id: b.id, name: 'Saved chat', status: 'question' }] }));
+    const menu = document.querySelector('.setup-mobile-menu-toggle');
+    const advanced = document.querySelector('.setup-advanced-tools > summary');
+    const resume = document.querySelector('.forge-welcome-resume-conversation');
+    await click(menu);
+    await act(async () => advanced.focus());
+    assert.equal(menu.getAttribute('aria-expanded'), 'true');
+    await act(async () => resume.focus());
+    assert.equal(menu.getAttribute('aria-expanded'), 'false');
+    assert.ok(document.activeElement === resume);
+    assert.ok(!calls.some(call => call.url === `/api/guide/${b.id}`));
+  }, {}, { narrow: true, browserColony: true });
+});
+
+test('Escape closes Advanced first and then its enclosing narrow menu', async () => {
+  await mounted('empty', async ({ document, list, finish }) => {
+    await finish(list, response({ setups: [] }));
+    const menu = document.querySelector('.setup-mobile-menu-toggle');
+    const advanced = document.querySelector('.setup-advanced-tools');
+    const summary = advanced.querySelector('summary');
+    const escape = () => act(async () => document.activeElement.dispatchEvent(
+      new document.defaultView.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    await click(menu);
+    await act(async () => { summary.focus(); summary.click(); await settle(); });
+    assert.equal(advanced.open, true);
+    await escape();
+    assert.equal(advanced.open, false);
+    assert.equal(menu.getAttribute('aria-expanded'), 'true');
+    assert.ok(document.activeElement === summary);
+    await escape();
+    assert.equal(menu.getAttribute('aria-expanded'), 'false');
+    assert.ok(document.activeElement === menu);
+  }, {}, { narrow: true });
+});
+
+for (const narrow of [true, false]) test(`dismissing Quit Forge returns to ${narrow ? 'Menu' : 'Quit Forge'} without quitting`, async () => {
+  await mounted('empty', async ({ document, list, finish }) => {
+    await finish(list, response({ setups: [] }));
+    const view = document.defaultView;
+    view.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.querySelector('button').focus(); };
+    view.HTMLDialogElement.prototype.close = function () { this.open = false; };
+    const menu = document.querySelector('.setup-mobile-menu-toggle');
+    const quit = document.querySelector('.quit-forge');
+    for (const action of ['Escape', 'Keep Forge open']) {
+      if (narrow) await click(menu);
+      await act(async () => quit.focus());
+      await click(quit);
+      const dialog = document.querySelector('.quit-confirmation');
+      assert.ok(dialog.open && dialog.contains(document.activeElement));
+      if (action === 'Escape') await act(async () => dialog.dispatchEvent(new view.Event('cancel', { cancelable: true })));
+      else await click(button(document, action));
+      assert.ok(!dialog.isConnected);
+      assert.equal(menu.getAttribute('aria-expanded'), 'false');
+      assert.ok(document.activeElement === (narrow ? menu : quit));
+    }
+  }, {}, { narrow, browserColony: true });
+});
+
+test('Learn opens to the current step and leaves the idea, guide and requests alone', async () => {
+  await mounted('empty', async ({ document, calls, list, finish, values }) => {
+    await finish(list, response({ setups: [] }));
+    // JSDOM lacks the native dialog methods.
+    const view = document.defaultView;
+    view.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    view.HTMLDialogElement.prototype.close = function () {
+      this.open = false;
+      // Browsers can dispatch close after a rapid reopen.
+    };
+    const learn = document.querySelector('.forge-learn');
+    const before = [...values], count = calls.length;
+    assert.ok(document.querySelector('.forge-lessons') === null);
+    await click(learn);
+    const dialog = document.querySelector('.forge-lessons');
+    assert.equal(dialog.open, true);
+    const topics = [...dialog.querySelectorAll('h3 button')];
+    assert.equal(topics.length, 5);
+    assert.equal(topics[0].getAttribute('aria-expanded'), 'true');
+    await click(topics[2]);
+    for (const topic of topics) {
+      const panel = document.getElementById(topic.getAttribute('aria-controls'));
+      assert.equal(panel.hidden, topic !== topics[2]);
+      assert.equal(topic.getAttribute('aria-expanded'), String(!panel.hidden));
+    }
+    assert.match(document.getElementById(topics[2].getAttribute('aria-controls')).textContent, /Keep passwords and keys out of chat/);
+    await click(dialog.querySelector('.forge-lessons__heading button'));
+    assert.ok(document.querySelector('.forge-lessons') === null);
+    assert.ok(document.activeElement === learn);
+    const menu = document.querySelector('.setup-mobile-menu-toggle');
+    await click(menu);
+    await click(learn);
+    const reopened = document.querySelector('.forge-lessons');
+    await act(async () => dialog.dispatchEvent(new view.Event('close')));
+    assert.ok(reopened.open && reopened.isConnected);
+    const escape = new view.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(async () => reopened.querySelector('button').dispatchEvent(escape));
+    assert.equal(escape.defaultPrevented, false, 'Escape reaches native dialog cancellation.');
+    assert.equal(menu.getAttribute('aria-expanded'), 'true');
+    await act(async () => reopened.dispatchEvent(new view.Event('cancel', { cancelable: true })));
+    assert.ok(document.querySelector('.forge-lessons') === null);
+    assert.ok(document.activeElement === learn);
+    await act(async () => learn.dispatchEvent(new view.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    assert.equal(menu.getAttribute('aria-expanded'), 'false');
+    assert.ok(document.activeElement === menu);
+    assert.equal(document.querySelector('#setup-message').value, 'My weekly briefing');
+    assert.deepEqual([...values], before);
+    assert.equal(calls.length, count);
+  }, {}, { narrow: true, available: true, startingInput: { draft: 'My weekly briefing', selected: [], mode: 'answer' } });
 });

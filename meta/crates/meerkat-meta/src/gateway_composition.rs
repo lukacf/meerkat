@@ -551,6 +551,20 @@ fn normalized_host_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+// A small SSE frame arriving while the previous write awaits an ACK can
+// otherwise sit in the send buffer until the client's delayed ACK timer fires.
+pub(crate) fn streaming_listener(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr> {
+    use axum::serve::ListenerExt;
+
+    listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::debug!(%error, "Could not enable TCP_NODELAY on HTTP connection");
+        }
+    })
+}
+
 /// A bound gateway HTTP listener plus the two base URLs it can be reached at:
 /// the same-host form ([`http_base_url`](Self::http_base_url)) and, when the
 /// launch declared one, the proxy-facing form
@@ -648,7 +662,7 @@ impl GatewayHttpBinding {
             self.advertised_base_url.as_deref(),
         )));
         let task = tokio::spawn(async move {
-            axum::serve(self.listener, app)
+            axum::serve(streaming_listener(self.listener), app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.changed().await;
                 })
@@ -4961,6 +4975,18 @@ default_binding = "local"
         let mut state = closed_console_without_keys();
         state.trusted_oidc.jwks_json = ONE_KEY_JWKS.to_string();
         state
+    }
+
+    #[tokio::test]
+    async fn streaming_listener_disables_nagle() -> std::io::Result<()> {
+        use axum::serve::Listener;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut listener = super::streaming_listener(listener);
+        let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await;
+        assert!(socket.nodelay()?);
+        Ok(())
     }
 
     /// The default constructor must stay byte-identical to every earlier

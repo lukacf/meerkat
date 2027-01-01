@@ -140,8 +140,10 @@ it("starts a new read after an access change and ignores the previous visit's re
   await reply("active", "Original");
   fireEvent.click(screen.getAllByTestId("schedules-view:list")[0]);
   expect(screen.getAllByTestId("schedules-phase:test")).toHaveLength(2);
-  fireEvent.click(screen.getAllByTestId("schedules-refresh")[1]);
-  await waitFor(() => expect(commands()).toHaveLength(2));
+  // Flush async command dispatch before checking the mock. The interval
+  // clock is frozen and starting this read need not mutate the DOM.
+  await act(async () => { fireEvent.click(screen.getAllByTestId("schedules-refresh")[1]); });
+  expect(commands()).toHaveLength(2);
   await revokeAdmin();
   expect(screen.queryAllByTestId("schedules-phase:test")).toHaveLength(0);
   expect(commands()).toEqual(["listSchedules", "listSchedules", "listSchedules"]);

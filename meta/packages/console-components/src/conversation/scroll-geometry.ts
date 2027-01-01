@@ -45,12 +45,13 @@ export function captureConversationAnchor(rows: readonly ConversationRowGeometry
   let index = rows.findIndex((row) => row.bottom > 0);
   if (index < 0) index = rows.length - 1;
   const row = rows[index];
+  // Read offsets only for retained neighbors. A parked row may need layout.
   const neighbors = rows
-    .map((candidate, candidateIndex) => ({ rowId: candidate.id, offset: candidate.top, distance: Math.abs(candidateIndex - index) }))
-    .filter((candidate) => candidate.rowId !== row.id)
+    .map((candidate, candidateIndex) => ({ candidate, distance: Math.abs(candidateIndex - index) }))
+    .filter(({ candidate }) => candidate.id !== row.id)
     .sort((a, b) => a.distance - b.distance)
     .slice(0, 6)
-    .map(({ rowId, offset }) => ({ rowId, offset }));
+    .map(({ candidate }) => ({ rowId: candidate.id, offset: candidate.top }));
   return { rowId: row.id, offset: row.top, neighbors };
 }
 

@@ -5,6 +5,7 @@ directory handle open without delete sharing while using a child path.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, ExitStack, nullcontext
 import ctypes as c
 from ctypes.wintypes import DWORD, FILETIME, HANDLE
@@ -103,6 +104,18 @@ def validate_owned(path: Path, *, directory: bool) -> _Identity:
 
 def read_private(path: Path, *, limit: int) -> tuple[bytes, _Identity]:
     """Check owner and protected ACL on the same handle as the bounded read."""
+    data = bytearray()
+    with stream_private(path, limit=limit, consume=data.extend) as identity:
+        return bytes(data), identity
+
+
+@contextmanager
+def stream_private(path: Path, *, limit: int, consume: Callable[[bytes], None]) -> Iterator[_Identity]:
+    """Consume the file on entry, then hold its verified handle and ancestors.
+
+    The observer must not publish results until the final handle check succeeds.
+    The caller may use the verified name until context exit.
+    """
     if type(limit) is not int or limit < 0:
         raise ValueError("A nonnegative file size limit is required.")
     with _parents(path), _open_file(path, read=True) as handle:
@@ -110,20 +123,21 @@ def read_private(path: Path, *, limit: int) -> tuple[bytes, _Identity]:
         size = identity[2]
         if size > limit:
             raise ValueError("Private file exceeds the size limit.")
-        data = bytearray()
+        total = 0
         buffer = c.create_string_buffer(min(_CHUNK, size + 1))
         count = DWORD()
         while True:
-            request = min(len(buffer), size + 1 - len(data))
+            request = min(len(buffer), size + 1 - total)
             win._check(win._api().ReadFile(handle, buffer, request, c.byref(count), None))
             if not count.value:
                 break
-            if count.value > request or len(data) + count.value > size:
+            if count.value > request or total + count.value > size:
                 raise ValueError("Private file grew during read.")
-            data.extend(buffer.raw[:count.value])
-        if len(data) != size or _identity(handle, directory=False, private=True) != identity:
+            consume(buffer.raw[:count.value])
+            total += count.value
+        if total != size or _identity(handle, directory=False, private=True) != identity:
             raise ValueError("Private file changed during read.")
-        return bytes(data), identity
+        yield identity
 
 
 def create_private(path: Path, content: bytes) -> None:

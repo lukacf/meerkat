@@ -12,6 +12,31 @@ macro_rules! mob_catalog_machine_dsl {
     machine MobMachine {
         version: 2,
         rust: $rust_crate / $rust_module,
+        batch_guard CommitDormantSeat.mob_machine_member_peer_id_available_for_identity: SeatPeerOwners,
+        // Every field is a value. Large rosters can share read-only forks
+        // and prepared bases until their first guarded write.
+        shared_authority_state,
+        signal_guard RecoverSpawnedMemberPeerEndpoint.mob_machine_member_peer_id_available_for_identity: ReplayedPeerOwners,
+        // The retry implementation matches this exact shape and receives
+        // the map names and value types from the checked prefix writes.
+        undo_prefix LOCAL_SEAT_UNDO_SUPPORTED: local_seat_undo_maps {
+            key: agent_identity,
+            phase: lifecycle_phase,
+            inputs: [AuthorizeSpawnProfile, BeginSpawnExec(placement = None), CommitDormantSeat],
+            sets: [spawn_exec_entry_custody, spawn_exec_created_custody],
+            maps: [
+                spawn_profile_authority_profile_names,
+                spawn_profile_authority_models,
+                spawn_profile_authority_material_digests,
+                spawn_profile_authority_tool_config_digests,
+                spawn_profile_authority_skills_digests,
+                spawn_profile_authority_provider_params_digests,
+                spawn_profile_authority_output_schema_digests,
+                spawn_profile_authority_external_addressable,
+                spawn_profile_authority_resolved_spec_digests,
+                spawn_exec_phase,
+            ],
+        }
 
         state {
             lifecycle_phase: MobPhase,
@@ -42861,6 +42886,183 @@ macro_rules! mob_catalog_machine_dsl {
             }
         }
 
+        }
+
+        // A cache only for uninterrupted, append-only journal recovery.
+        // Start from an empty projection. A nonempty preexisting roster, a
+        // prior endpoint, a replacement or any unsupported event takes the
+        // ordinary ownership guard. This is never part of machine state.
+        #[derive(Default)]
+        struct ReplayedPeerOwners {
+            current: std::collections::HashMap<PeerId, AgentIdentity>,
+        }
+
+        impl ReplayedPeerOwners {
+            fn keep_input(input: &MobMachineInput) -> bool {
+                matches!(input, MobMachineInput::SetExternalMemberRebindCapability { .. })
+            }
+
+            fn prepare(
+                cache: &mut Option<Box<Self>>,
+                state: &MobMachineState,
+                signal: &MobMachineSignal,
+            ) -> Option<AgentIdentity> {
+                match signal {
+                    MobMachineSignal::RecoverRosterMember { .. }
+                    | MobMachineSignal::RecoverMemberSeatBegan { .. }
+                    | MobMachineSignal::RecoverMemberSessionBinding { .. }
+                    | MobMachineSignal::RecoverMemberSeatSession { .. }
+                    | MobMachineSignal::RecoverRosterWiring { .. } => None,
+                    MobMachineSignal::RecoverSpawnedMemberPeerEndpoint { agent_identity, .. } => {
+                        if !state.member_prior_peer_endpoints.is_empty()
+                            || state.member_peer_endpoints.contains_key(agent_identity)
+                        {
+                            *cache = None;
+                            return None;
+                        }
+                        if state.member_peer_endpoints.is_empty() {
+                            *cache = Some(Box::default());
+                        }
+                        let owners = cache.as_ref()?;
+                        if owners.current.len() != state.member_peer_endpoints.len() {
+                            *cache = None;
+                            return None;
+                        }
+                        Some(agent_identity.clone())
+                    }
+                    _ => {
+                        *cache = None;
+                        None
+                    }
+                }
+            }
+
+            // Read the actual inserted endpoint after the full signal,
+            // including its incarnation guards and invariant checks, succeeds.
+            fn finish(
+                mut cache: Option<Box<Self>>,
+                state: &MobMachineState,
+                added: Option<AgentIdentity>,
+            ) -> Option<Box<Self>> {
+                if let Some(owner) = added {
+                    let owners = cache.as_mut()?;
+                    let endpoint = state.member_peer_endpoints.get(&owner)?;
+                    if owners.current.len() + 1 != state.member_peer_endpoints.len()
+                        || owners.current.insert(endpoint.peer_id.clone(), owner).is_some()
+                    {
+                        return None;
+                    }
+                }
+                cache
+            }
+
+            fn mob_machine_member_peer_id_available_for_identity(
+                &self,
+                current: &std::collections::BTreeMap<AgentIdentity, MemberPeerEndpoint>,
+                prior: &std::collections::BTreeMap<AgentIdentity, std::collections::BTreeSet<MemberPeerEndpoint>>,
+                candidate: &AgentIdentity,
+                endpoint: &MemberPeerEndpoint,
+            ) -> bool {
+                let allowed = self.current.get(&endpoint.peer_id).is_none_or(|other| other == candidate);
+                debug_assert_eq!(
+                    allowed,
+                    MobMachineAuthority::mob_machine_member_peer_id_available_for_identity(
+                        current, prior, candidate, endpoint,
+                    )
+                );
+                allowed
+            }
+        }
+
+        // An apply_batch-local view of current endpoint owners. Build it
+        // from the rollback checkpoint only for multiple endpoint checks.
+        // The next input is observed only after its predecessor succeeded.
+        // Any other kind of transition disables the index for this batch.
+        struct SeatPeerOwners<'a> {
+            initial: &'a std::collections::BTreeMap<AgentIdentity, MemberPeerEndpoint>,
+            owners: Option<std::collections::HashMap<&'a PeerId, &'a AgentIdentity>>,
+            additions: std::collections::HashMap<PeerId, AgentIdentity>,
+            pending: Option<(PeerId, AgentIdentity)>,
+            disabled: bool,
+        }
+
+        impl<'a> SeatPeerOwners<'a> {
+            fn new(state: &'a MobMachineState) -> Self {
+                Self {
+                    initial: &state.member_peer_endpoints,
+                    owners: None,
+                    additions: std::collections::HashMap::new(),
+                    pending: None,
+                    disabled: false,
+                }
+            }
+
+            fn observe(&mut self, input: &MobMachineInput) {
+                if self.disabled {
+                    return;
+                }
+                if let Some((peer, owner)) = self.pending.take() {
+                    self.additions.insert(peer, owner);
+                }
+                match input {
+                    MobMachineInput::AuthorizeSpawnProfile { .. }
+                    | MobMachineInput::BeginSpawnExec { .. }
+                    | MobMachineInput::ResolveMemberHostPreparation { .. }
+                    | MobMachineInput::CommitDormantSeat { member_peer_endpoint: None, .. } => {}
+                    MobMachineInput::CommitDormantSeat {
+                        agent_identity, member_peer_endpoint: Some(endpoint), ..
+                    } => {
+                        // A refused chunk retries each seat alone. Use the normal
+                        // scan for the first endpoint so each retry avoids building
+                        // an index over the entire roster.
+                        if self.owners.is_none() && !self.additions.is_empty() {
+                            let mut owners = std::collections::HashMap::with_capacity(self.initial.len());
+                            for (owner, current) in self.initial {
+                                if owners.insert(&current.peer_id, owner).is_some() {
+                                    // Invalid ownership is still evaluated by the original guard.
+                                    self.disabled = true;
+                                    return;
+                                }
+                            }
+                            self.owners = Some(owners);
+                        }
+                        // CommitDormantSeat guards that the member did not
+                        // have an endpoint before inserting this one.
+                        self.pending = Some((endpoint.peer_id.clone(), agent_identity.clone()));
+                    }
+                    _ => self.disabled = true,
+                }
+            }
+
+            fn mob_machine_member_peer_id_available_for_identity(
+                &self,
+                current: &std::collections::BTreeMap<AgentIdentity, MemberPeerEndpoint>,
+                prior: &std::collections::BTreeMap<AgentIdentity, std::collections::BTreeSet<MemberPeerEndpoint>>,
+                candidate: &AgentIdentity,
+                endpoint: &MemberPeerEndpoint,
+            ) -> bool {
+                if let Some(owners) = &self.owners
+                    && !self.disabled
+                    && owners.len() + self.additions.len() == current.len()
+                {
+                    let peer = &endpoint.peer_id;
+                    let allowed = owners.get(peer).is_none_or(|owner| *owner == candidate)
+                        && self.additions.get(peer).is_none_or(|owner| owner == candidate)
+                        && prior.iter().all(|(other, endpoints)| {
+                            other == candidate || endpoints.iter().all(|old| old.peer_id != *peer)
+                        });
+                    debug_assert_eq!(
+                        allowed,
+                        MobMachineAuthority::mob_machine_member_peer_id_available_for_identity(
+                            current, prior, candidate, endpoint,
+                        )
+                    );
+                    return allowed;
+                }
+                MobMachineAuthority::mob_machine_member_peer_id_available_for_identity(
+                    current, prior, candidate, endpoint,
+                )
+            }
         }
 
         impl MobMachineState {

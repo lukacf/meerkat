@@ -623,8 +623,31 @@ fn confirm_and_save(
     save_private(path, bytes)
 }
 
+// The ACL must be in place before the first byte is written, including
+// when an interrupted publication leaves the temporary file behind.
+#[cfg(windows)]
+pub(super) fn private_temp(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().make_in(dir, |path| {
+        forge_windows::storage::open_private_file(
+            path,
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true),
+        )
+    })
+}
+
+#[cfg(not(windows))]
+pub(super) fn private_temp(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(dir)
+}
+
 pub(super) fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("expected a file path")?)?;
+    let dir = path.parent().ok_or("expected a file path")?;
+    #[cfg(windows)]
+    let _pins = forge_windows::storage::private_directory(&std::env::current_dir()?.join(dir))?;
+    let mut temp = private_temp(dir)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
@@ -637,6 +660,17 @@ mod tests {
     use super::*;
     use meerkat_connect::embedded::Id;
     use std::fs;
+
+    fn destination(root: &Path, name: &str) -> std::path::PathBuf {
+        #[cfg(windows)]
+        {
+            let dir = root.join("private");
+            forge_windows::storage::create_private_dir(&dir).unwrap();
+            dir.join(name)
+        }
+        #[cfg(not(windows))]
+        root.join(name)
+    }
 
     const MIXED: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
 
@@ -715,7 +749,7 @@ mod tests {
         let records = catalog(&team, Some(&bytes)).unwrap();
         assert_eq!(records.http_reads().len(), 1);
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mixed.json");
+        let path = destination(dir.path(), "mixed.json");
         assert!(save_startup(&path, &bytes, &mut "release_calendar\n".as_bytes()).is_err());
         assert!(!path.exists());
         save_startup(&path, &bytes, &mut input).unwrap();
@@ -737,7 +771,7 @@ mod tests {
             1
         );
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hosted.json");
+        let path = destination(dir.path(), "hosted.json");
         save_startup(&path, &bytes, &mut "launch-brief\n".as_bytes()).unwrap();
         assert_eq!(fs::read(path).unwrap(), bytes);
 
@@ -938,7 +972,7 @@ mod tests {
         assert_eq!(file["snapshots"][1]["member"], "research:main");
         assert_eq!(file["snapshots"][1]["data"]["text"], "Thursday");
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("startup.json");
+        let path = destination(dir.path(), "startup.json");
         for answer in [
             "",
             "\n",
@@ -1002,7 +1036,7 @@ mod tests {
             })
         );
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("decision.json");
+        let path = destination(dir.path(), "decision.json");
         for incomplete in ["", "\n", "read_minutes", "other\n", "read_minutes \n"] {
             assert!(save(&path, &bytes, &mut incomplete.as_bytes()).is_err());
             assert!(!path.exists());

@@ -1141,10 +1141,10 @@ where
                     &dsl_identity,
                     "resume_peer_only_trust_overlay",
                 )?;
-                let wiring_edges = ctx.authority.state().wiring_edges.clone();
+                let state = ctx.authority.state();
                 if !recovered_peer_only_overlay_allows_trust_reconcile(
-                    ctx.authority.state(),
-                    &wiring_edges,
+                    state,
+                    &state.wiring_edges,
                     &dsl_identity,
                 ) {
                     return Err(ResumeTopologyAuthorityError::Stale(format!(
@@ -1189,12 +1189,13 @@ where
     for edge in &state.external_peer_edges {
         identities.insert(edge.local.clone());
     }
-    let members = identities
+    let mut members = identities
         .into_iter()
         .map(|identity| {
             let domain_identity = crate::ids::AgentIdentity::from(identity.0.as_str());
+            let retiring = recovered_endpoint_runtime_is_retiring(state, &identity);
             let observation = ResumeTopologyMemberObservation {
-                retiring: recovered_endpoint_runtime_is_retiring(state, &identity),
+                retiring,
                 broken: state.member_restore_failures.contains_key(&identity),
                 host_owned: crate::runtime::member_runtime_is_host_owned(state, &domain_identity),
                 dormant: crate::runtime::boot_plan::member_is_dormant(state, &identity),
@@ -1204,24 +1205,31 @@ where
                     .get(&identity)
                     .cloned()
                     .unwrap_or_default(),
-                peer_only_overlay_allowed: recovered_peer_only_overlay_allows_trust_reconcile(
-                    state,
-                    &state.wiring_edges,
-                    &identity,
-                ),
+                peer_only_overlay_allowed: !retiring,
             };
             (identity, observation)
         })
         .collect::<BTreeMap<_, _>>();
-    let member_edges = state
-        .wiring_edges
-        .iter()
-        .map(|edge| ResumeTopologyEdgeObservation {
+    // A peer-only overlay replaces all trust at once. A single edge under
+    // retirement blocks both endpoints. Apply that veto while observing each
+    // edge instead of searching the whole graph once per member. Authority
+    // rechecks eligibility against the current state when asked to grant it.
+    let mut member_edges = Vec::with_capacity(state.wiring_edges.len());
+    for edge in &state.wiring_edges {
+        let allows_trust_repair = recovered_member_edge_allows_trust_repair(state, edge);
+        if !allows_trust_repair {
+            for endpoint in [&edge.a, &edge.b] {
+                if let Some(member) = members.get_mut(endpoint) {
+                    member.peer_only_overlay_allowed = false;
+                }
+            }
+        }
+        member_edges.push(ResumeTopologyEdgeObservation {
             edge: edge.clone(),
             trust_desired: crate::runtime::recovery_member_edge_trust_is_desired(state, edge),
-            allows_trust_repair: recovered_member_edge_allows_trust_repair(state, edge),
-        })
-        .collect::<Vec<_>>();
+            allows_trust_repair,
+        });
+    }
     let external_peer_edges = state
         .external_peer_edges
         .iter()
@@ -3739,6 +3747,57 @@ mod tests {
                     reply_tx,
                 },
             }
+        }
+    }
+
+    #[test]
+    fn observed_overlay_eligibility_matches_live_checks_on_every_incident_edge() {
+        let mut fixture = WiredMachineFixture::new();
+        let c = mob_dsl::AgentIdentity::from("member-c");
+        seed_live_machine_member(
+            &mut fixture.authority,
+            &c,
+            &mob_dsl::AgentRuntimeId::from("member-c:0"),
+        );
+        let edge = mob_dsl::WiringEdge::new(fixture.edge.b.clone(), c.clone());
+        mob_dsl::MobMachineMutator::apply(
+            &mut fixture.authority,
+            mob_dsl::MobMachineInput::WireMembersWithTrust {
+                a_identity: edge.a.clone(),
+                b_identity: edge.b.clone(),
+                edge,
+            },
+        )
+        .expect("wire b to c");
+        for retiring in [false, true] {
+            if retiring {
+                fixture.retire_member_a();
+            }
+            let plan = observe_resume_topology_plan(&fixture.context()).expect("observe plan");
+            let state = fixture.authority.state();
+            assert_eq!(plan.members.len(), 3);
+            assert_eq!(plan.member_edges.len(), 2);
+            for (identity, member) in &plan.members {
+                assert_eq!(
+                    member.peer_only_overlay_allowed,
+                    recovered_peer_only_overlay_allows_trust_reconcile(
+                        state,
+                        &state.wiring_edges,
+                        identity,
+                    ),
+                );
+            }
+            // The healthy b-c edge cannot lift the veto on b, and c has
+            // no direct edge to the retiring member.
+            assert_eq!(
+                plan.member(&fixture.edge.a).peer_only_overlay_allowed,
+                !retiring
+            );
+            assert_eq!(
+                plan.member(&fixture.edge.b).peer_only_overlay_allowed,
+                !retiring
+            );
+            assert!(plan.member(&c).peer_only_overlay_allowed);
         }
     }
 

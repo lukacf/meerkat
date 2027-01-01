@@ -128,6 +128,57 @@ pub(super) fn committed(
     }
 }
 
+/// One peer held by two seats refuses the whole store-owned change, even
+/// when the individual retries before and after that conflict succeeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_seat_retries_refuse_the_entire_store_owned_change() {
+    let mob = StoreOwnedMob::new("create-retry-conflict").await;
+    let shared = meerkat_comms::Keypair::generate();
+    for name in ["alpha", "beta"] {
+        let session = crate::runtime::dormant_seat::fresh_seat_session_id(
+            mob.handle.mob_id(),
+            mob.handle.incarnation(),
+            &id(name),
+            crate::ids::Generation::INITIAL,
+        );
+        shared
+            .save(&mob.keys.path().join(session.to_string()))
+            .await
+            .unwrap();
+    }
+    let before = mob.journal().await.len();
+    let names = ["alpha", "beta", "gamma"];
+    let result = mob.create(host_create("collision", &names), ALLOW).await;
+    assert!(
+        matches!(
+            &result,
+            Err(MobError::MobMachineRejected {
+                context: "dormant_seat",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(mob.journal().await.len(), before);
+    assert!(mob.rows().await.is_empty());
+    assert!(
+        mob.handle
+            .ordered_identity_receipt(operation("collision"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for name in names {
+        assert!(!mob.is_member(name).await);
+    }
+    committed(
+        mob.create(host_create("retry", &["alpha", "gamma"]), ALLOW)
+            .await,
+    );
+    assert!(mob.seated_dormant("alpha") && mob.seated_dormant("gamma"));
+    assert!(!mob.is_member("beta").await);
+}
+
 /// A running mob over the mock durable session service, with session-scoped
 /// member comms identities, over in-memory storage or the storage a row
 /// gives. A restart resumes the same storage over a cold-restarted session

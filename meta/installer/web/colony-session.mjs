@@ -5,6 +5,9 @@ const valid = value => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(v
 const local = () => window.location.protocol === "http:" && window.location.hostname === "127.0.0.1";
 const reopen = "Reopen Forge from your local launcher to use colony controls.";
 let session;
+// Only the host's confirmed Quit ends this page. A lost session can still leave Forge running.
+const shutdown = new AbortController();
+export const hostShutdown = shutdown.signal;
 
 function remember(value) {
   try {
@@ -62,6 +65,7 @@ export async function quitForge() {
   const response = await protectedRequest("/api/colony/session/quit", {});
   if (response?.quitting !== true) throw new Error("Quit was not confirmed.");
   session = remember(null);
+  shutdown.abort();
 }
 
 // Before the runtime starts, architect.status can contain a provider default

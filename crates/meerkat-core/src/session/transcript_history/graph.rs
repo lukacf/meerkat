@@ -1949,14 +1949,20 @@ impl TranscriptHistoryState {
                     .to_string(),
             ));
         }
-        let graph_prefix = TranscriptGraphPrefixAccumulator::from_graph(&anchor, &edges)
+        // Fold the full retained anchor once. Check the physical graph head
+        // before allocating the chain, then start its per-edge prefixes from
+        // that same anchor. The independent state validator still follows.
+        let anchor_prefix = TranscriptGraphPrefixAccumulator::from_anchor(&anchor)
             .map_err(|error| TranscriptEditError::HistoryStateMalformed(error.to_string()))?;
+        let graph_prefix =
+            TranscriptGraphPrefixAccumulator::extend_all(anchor_prefix.clone(), &edges)
+                .map_err(|error| TranscriptEditError::HistoryStateMalformed(error.to_string()))?;
         if &graph_prefix != expected_graph_prefix {
             return Err(TranscriptEditError::HistoryStateMalformed(
                 "store-replayed compact graph prefix differs from the physical head".to_string(),
             ));
         }
-        let persistent_edges = PersistentTranscriptEdges::from_vec(&anchor, edges)
+        let persistent_edges = PersistentTranscriptEdges::from_vec_after(anchor_prefix, edges)
             .map_err(|error| TranscriptEditError::HistoryStateMalformed(error.to_string()))?;
         let state = Self {
             format: TRANSCRIPT_HISTORY_FORMAT_CURRENT,
@@ -4308,6 +4314,72 @@ mod tests {
             matches!(error, TranscriptEditError::HistoryStateMalformed(_)),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn compact_store_replay_matches_each_freshly_folded_graph_prefix() {
+        for records in [rewrite_chain(1), rewrite_chain(8), recurrence_chain()] {
+            let expected = rebuild(&records);
+            let anchor = expected.anchor();
+            let edges = expected
+                .edges()
+                .iter()
+                .map(|edge| edge.as_ref().clone())
+                .collect::<Vec<_>>();
+            let replayed = TranscriptHistoryState::from_store_replayed_compact_graph(
+                anchor.revision.clone(),
+                anchor.messages.clone(),
+                anchor.row_prefix.clone(),
+                edges.clone(),
+                expected.rewrite_prefix(),
+                expected.graph_prefix(),
+            )
+            .expect("bound graph replays");
+            assert_same_graph(&replayed, &expected);
+            for count in 1..=edges.len() {
+                let fresh = TranscriptGraphPrefixAccumulator::from_graph(anchor, &edges[..count])
+                    .expect("reference graph prefix");
+                assert_eq!(replayed.edges.graph_prefix_at(count), Some(&fresh));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_store_replay_still_rejects_unbound_and_invalid_graphs() {
+        let expected = rebuild(&rewrite_chain(3));
+        let anchor = expected.anchor();
+        let edges = expected
+            .edges()
+            .iter()
+            .map(|edge| edge.as_ref().clone())
+            .collect::<Vec<_>>();
+        let replay = |anchor: &TranscriptRevisionAnchor,
+                      edges: Vec<TranscriptRevisionEdge>,
+                      prefix: &TranscriptGraphPrefixAccumulator| {
+            TranscriptHistoryState::from_store_replayed_compact_graph(
+                anchor.revision.clone(),
+                anchor.messages.clone(),
+                anchor.row_prefix.clone(),
+                edges,
+                expected.rewrite_prefix(),
+                prefix,
+            )
+        };
+        assert!(replay(anchor, Vec::new(), expected.graph_prefix()).is_err());
+        let shorter = TranscriptGraphPrefixAccumulator::from_graph(anchor, &edges[..2])
+            .expect("shorter graph prefix");
+        assert!(matches!(replay(anchor, edges.clone(), &shorter),
+            Err(TranscriptEditError::HistoryStateMalformed(reason)) if reason.contains("prefix differs from the physical head")));
+
+        // A matching graph commitment cannot vouch for a false semantic revision.
+        let mut changed = anchor.clone();
+        changed.messages[1] = message("altered row");
+        changed.row_prefix = SessionMessageRowPrefixAccumulator::from_messages(&changed.messages)
+            .expect("changed row prefix");
+        let matching = TranscriptGraphPrefixAccumulator::from_graph(&changed, &edges)
+            .expect("changed graph prefix");
+        assert!(matches!(replay(&changed, edges, &matching),
+            Err(TranscriptEditError::HistoryStateMalformed(reason)) if reason.contains("has digest")));
     }
 
     #[test]

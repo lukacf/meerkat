@@ -155,12 +155,91 @@ impl CutMember {
 pub(super) struct FrameVisibilityRead {
     pub(super) identities: HashMap<(String, String), CachedIdentityVisibility>,
     cuts: HashMap<String, Arc<MemberCut>>,
+    last_frame_members: Option<FrameMembers>,
+    recent_frame_members: VecDeque<FrameMembers>,
+    #[cfg(test)]
+    pub(super) reused_member_searches: usize,
     /// [`council::council_frames_of_source`] of each (runtime key, captured
     /// source mob) the read decided.
     council_sources: HashMap<(String, String), council::CouncilFrames>,
 }
 
+/// Candidate positions in the two immutable member lists for one frame.
+/// These positions are valid only for this exact cut, identity and session.
+struct FrameMembers {
+    cut: Arc<MemberCut>,
+    identity: String,
+    session_id: Option<String>,
+    positions: Option<Vec<usize>>,
+}
+
+impl FrameMembers {
+    fn matches(&self, frame: &ConsoleFrame) -> bool {
+        self.identity == frame.identity && self.session_id == frame.session_id
+    }
+
+    // Only look at lists already read. On small rosters searching and
+    // updating a long queue can cost more than rescanning the members.
+    fn recent_limit(&self) -> usize {
+        let listed = self.cut.primary.get().map_or(0, Vec::len)
+            + self.cut.delegates.get().map_or(0, Vec::len);
+        (listed / 16).min(15)
+    }
+
+    // Cap the extra allocation even for long scans of hidden frames, large
+    // names and names shared by many members. A partial scan has no positions.
+    fn small_complete_search(&self) -> bool {
+        self.positions.as_ref().is_some_and(|p| p.capacity() <= 32)
+            && self.identity.capacity() + self.session_id.as_ref().map_or(0, String::capacity)
+                <= 512
+    }
+}
+
 impl FrameVisibilityRead {
+    /// Keep the current turn inline. When turns interleave, retain up to
+    /// 15 other small searches in the same cut. Revisit matching members
+    /// in roster order and still run the per-frame policy.
+    pub(super) async fn frame_matches_hidden_member(
+        &mut self,
+        cut: &Arc<MemberCut>,
+        frame: &ConsoleFrame,
+    ) -> bool {
+        let recent = &mut self.recent_frame_members;
+        let previous = &mut self.last_frame_members;
+        if let Some(last) = previous {
+            if !Arc::ptr_eq(&last.cut, cut) {
+                recent.clear();
+                *previous = None;
+            } else if !last.matches(frame) {
+                let limit = last.recent_limit();
+                let next = recent
+                    .iter()
+                    .position(|entry| entry.matches(frame))
+                    .and_then(|index| recent.remove(index));
+                if let Some(old) = std::mem::replace(previous, next)
+                    && limit != 0
+                    && old.small_complete_search()
+                {
+                    if recent.len() == limit {
+                        recent.pop_back();
+                    }
+                    recent.push_front(old);
+                }
+            }
+        }
+        let last = previous.get_or_insert_with(|| FrameMembers {
+            cut: Arc::clone(cut),
+            identity: frame.identity.clone(),
+            session_id: frame.session_id.clone(),
+            positions: None,
+        });
+        #[cfg(test)]
+        if last.positions.is_some() {
+            self.reused_member_searches += 1;
+        }
+        check_frame_members(cut, frame, &mut last.positions).await
+    }
+
     /// Whether the stored `frame` of `entry`'s runtime, with its captured
     /// `provenance`, was written by a council participant. The frame's
     /// source mob is decided once per read.
@@ -343,6 +422,11 @@ pub(super) async fn live_record_shadowed_by_hidden_durable_binding_in(
     false
 }
 
+#[cfg(test)]
+pub(super) async fn frame_matches_hidden_member_in(cut: &MemberCut, frame: &ConsoleFrame) -> bool {
+    check_frame_members(cut, frame, &mut None).await
+}
+
 /// Whether `frame` belongs to a member the read's `cut` lists hidden and
 /// none it lists visible: the members it names by session, runtime member
 /// id or identity. A frame that sits under a bare name and was written by a
@@ -350,14 +434,30 @@ pub(super) async fn live_record_shadowed_by_hidden_durable_binding_in(
 /// while no primary member has the name) is a hidden member's too: a nested
 /// member is named by its mob and name, so such a frame predates that and
 /// its bare name names a primary member only.
-pub(super) async fn frame_matches_hidden_member_in(cut: &MemberCut, frame: &ConsoleFrame) -> bool {
+async fn check_frame_members(
+    cut: &MemberCut,
+    frame: &ConsoleFrame,
+    positions: &mut Option<Vec<usize>>,
+) -> bool {
     let runtime_member_id = strip_namespace(&frame.identity, &cut.entry.identity_namespace)
         .unwrap_or_else(|| frame.identity.clone());
     let frame_session_id = frame.session_id.as_deref();
     let mut saw_hidden = false;
     let mut saw_visible = false;
     let mut named_bare_by_a_nested_member = false;
-    for member in cut.members().await {
+    let primary = cut.primary().await;
+    let delegates = cut.delegates().await;
+    let mut found = Vec::new();
+    let count = positions
+        .as_ref()
+        .map_or(primary.len() + delegates.len(), Vec::len);
+    for offset in 0..count {
+        let index = positions.as_ref().map_or(offset, |known| known[offset]);
+        let member = if index < primary.len() {
+            &primary[index]
+        } else {
+            &delegates[index - primary.len()]
+        };
         let Some(record) = member.record().await else {
             continue;
         };
@@ -368,8 +468,14 @@ pub(super) async fn frame_matches_hidden_member_in(cut: &MemberCut, frame: &Cons
         if !session_matches && !runtime_matches && !identity_matches {
             if member.resolved.nested() && member.resolved.runtime_identity == runtime_member_id {
                 named_bare_by_a_nested_member = true;
+                if positions.is_none() {
+                    found.push(index);
+                }
             }
             continue;
+        }
+        if positions.is_none() {
+            found.push(index);
         }
         if session_matches && !raw_resolved_member_visible(&member.resolved, record) {
             return true;
@@ -383,6 +489,9 @@ pub(super) async fn frame_matches_hidden_member_in(cut: &MemberCut, frame: &Cons
             saw_hidden = true;
         }
     }
+    // An early denial above may have left some records unread. Only a
+    // completed scan can supply positions for another frame.
+    positions.get_or_insert(found);
     (saw_hidden || named_bare_by_a_nested_member) && !saw_visible
 }
 

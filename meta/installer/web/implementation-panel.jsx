@@ -1,3 +1,4 @@
+import { GuideRequestButton } from "./guide-request-button.jsx";
 import { RequiredServiceChecks } from "./required-service-checks.jsx";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { captureGuideSelection, guideSelectionAvailable, guideSelectionEvents } from "./guide-selection.mjs";
@@ -494,11 +495,11 @@ export function ImplementationPanel({ state, plan, toolPlanExport, designBusy, p
     {packageReason && <div className="implementation-warning" role="status">
       <strong>New package preparation is pending</strong><p>{packageReason}</p>
       {retainedContinuation && <p>You can continue this saved application. Rebuilding it with the current runtime still needs support for this design.</p>}
-      {onRevise && <button className="implementation-link" disabled={selectionBlocked || designBusy || pendingManual || submitting}
+      {onRevise && <GuideRequestButton className="implementation-link" disabled={selectionBlocked || designBusy || pendingManual || submitting}
         onClick={() => {
           if (guideSelectionAvailable(selectionScope, state, selectionToken) && latest.current?.version === state.version && packagePreparationReason(latest.current))
             onRevise(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version });
-        }}>Revise with guide</button>}
+        }}>Revise with guide</GuideRequestButton>}
     </div>}
     {repairHalt && <div className="implementation-warning implementation-repair-halt" role="status" aria-live="polite">
       <strong>Automatic repair paused</strong><p>{repairHalt.message}</p><p>{repairHalt.next}</p>

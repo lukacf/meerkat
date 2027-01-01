@@ -33,11 +33,13 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // The Rust sources mounted with `include!`, as paths from the repository
-// root. Both are mounted by crates/meerkat-machine-codegen/src/lib.rs; the
-// first also by crates/xtask/src/private_machine_codegen.rs.
+// root. The codegen crate mounts the artifacts files, and xtask also
+// mounts artifacts.rs. The seat guard audit uses the DSL parser and AST.
 export const INCLUDED_SOURCES = [
   "crates/meerkat-machine-codegen/src/artifacts.rs",
   "crates/meerkat-machine-codegen/src/artifacts_tests.rs",
+  "crates/meerkat-machine-dsl-core/src/ast.rs",
+  "crates/meerkat-machine-dsl-core/src/parse.rs",
 ];
 
 const SKIPPED_DIRECTORIES = new Set([".git", "node_modules", "target"]);

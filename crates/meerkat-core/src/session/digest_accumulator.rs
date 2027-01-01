@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use sha2::{Digest, Sha256};
 
 use crate::agent::compact::AssistantRowsPressure;
-use crate::session_store::SessionMessageRowPrefixAccumulator;
+use crate::session_store::{SessionMessageRowPrefixAccumulator, SessionStoreError};
 use crate::types::Message;
 
 /// Bounded ring of retained prefix midstates, keyed by covered message count.
@@ -157,6 +157,9 @@ struct AccumulatorState {
     stream_a: Option<Midstate>,
     /// Retained prefix midstates at previously witnessed boundaries.
     boundaries: VecDeque<Midstate>,
+    /// Flat serialization of a prefix of these typed messages. Never a
+    /// witness for stored bytes or for lineage through a splice.
+    flat_rows: FlatRows,
     /// Exact audited-graph endpoint retained across ordinary appends and
     /// store-boundary acknowledgements.
     exact_row_anchor: Option<SessionMessageRowPrefixAccumulator>,
@@ -188,6 +191,16 @@ struct AccumulatorState {
     /// What the pressure estimates of this buffer's assistant rows add up
     /// to ([`KeptAssistantRowsPressure`]).
     assistant_rows: KeptAssistantRowsPressure,
+}
+
+/// A projection read must not expose a new digest in debug output.
+#[derive(Clone, Default)]
+struct FlatRows(Option<SessionMessageRowPrefixAccumulator>);
+
+impl std::fmt::Debug for FlatRows {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FlatRows(..)")
+    }
 }
 
 /// The sums a pressure estimate takes of the assistant rows among the
@@ -383,6 +396,7 @@ impl TranscriptDigestAccumulator {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         state.stream_a = None;
         state.boundaries.clear();
+        state.flat_rows = FlatRows::default();
         state.exact_row_anchor = None;
         state.exact_row_committed = None;
         state.exact_row_current = None;
@@ -489,6 +503,7 @@ impl TranscriptDigestAccumulator {
         state.parked = None;
         if state.stream_a.is_none()
             && state.boundaries.is_empty()
+            && state.flat_rows.0.is_none()
             && state.exact_row_anchor.is_none()
             && state.exact_row_committed.is_none()
             && state.exact_row_current.is_none()
@@ -501,6 +516,7 @@ impl TranscriptDigestAccumulator {
         let witnesses = AccumulatorState {
             stream_a: state.stream_a.take(),
             boundaries: std::mem::take(&mut state.boundaries),
+            flat_rows: std::mem::take(&mut state.flat_rows),
             exact_row_anchor: state.exact_row_anchor.take(),
             exact_row_committed: state.exact_row_committed.take(),
             exact_row_current: state.exact_row_current.take(),
@@ -561,6 +577,7 @@ impl TranscriptDigestAccumulator {
             if lowest_mutated_index.is_some() {
                 state.stream_a = None;
                 state.boundaries.clear();
+                state.flat_rows = FlatRows::default();
                 state.exact_row_anchor = None;
                 state.exact_row_committed = None;
                 state.exact_row_current = None;
@@ -604,6 +621,7 @@ impl TranscriptDigestAccumulator {
         }
         state.stream_a = parked.stream_a;
         state.boundaries = parked.boundaries;
+        state.flat_rows = parked.flat_rows;
         state.exact_row_anchor = parked.exact_row_anchor;
         state.exact_row_committed = parked.exact_row_committed;
         state.exact_row_current = parked.exact_row_current;
@@ -953,6 +971,29 @@ impl TranscriptMessages {
             .record_verified_entry_rows(count.min(self.messages.len()));
     }
 
+    /// The prefix obtained by serializing all current messages in order.
+    /// Appends preserve the covered rows and the next projection extends
+    /// them lazily. All other mutations invalidate or park the projection.
+    /// Physical rows can have older encodings and operation lineage can
+    /// include splices, so neither is a source for this flat projection.
+    pub(crate) fn flat_row_prefix(
+        &self,
+    ) -> Result<SessionMessageRowPrefixAccumulator, SessionStoreError> {
+        let previous = self.accumulator.locked().flat_rows.0.clone();
+        let prefix = match previous {
+            Some(prefix) if prefix.row_count() == self.messages.len() as u64 => return Ok(prefix),
+            Some(prefix) if prefix.row_count() < self.messages.len() as u64 => {
+                prefix.extend_messages(&self.messages[prefix.row_count() as usize..])?
+            }
+            _ => SessionMessageRowPrefixAccumulator::from_messages(&self.messages)?,
+        };
+        let mut state = self.accumulator.locked();
+        if state.parked.is_none() {
+            state.flat_rows.0 = Some(prefix.clone());
+        }
+        Ok(prefix)
+    }
+
     /// Exact durable-row prefix witnessed at `row_count`, if it is either the
     /// last installed authority or that authority extended only by appends.
     pub(crate) fn exact_row_prefix_at(
@@ -1144,6 +1185,90 @@ mod tests {
 
     fn transcript(count: usize) -> Vec<Message> {
         (0..count).map(|i| user(&format!("m{i}"))).collect()
+    }
+
+    #[test]
+    fn flat_row_projection_tracks_only_the_unchanged_typed_prefix() {
+        fn check(messages: &TranscriptMessages) {
+            let rows = messages
+                .iter()
+                .map(serde_json::to_vec)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let expected = SessionMessageRowPrefixAccumulator::from_serialized_rows(&rows).unwrap();
+            assert_eq!(messages.flat_row_prefix().unwrap(), expected);
+            assert_eq!(messages.flat_row_prefix().unwrap(), expected);
+        }
+        let mut messages = TranscriptMessages::from_vec(transcript(3));
+        check(&messages);
+        let original = messages.clone();
+        messages.push(user("append"));
+        messages.extend_batch(transcript(3));
+        assert_eq!(
+            messages
+                .accumulator
+                .locked()
+                .flat_rows
+                .0
+                .as_ref()
+                .unwrap()
+                .row_count(),
+            3
+        );
+        check(&messages);
+        check(&original);
+        let _ = messages.begin_in_place_scan();
+        messages.finish_in_place_scan(None);
+        assert!(messages.accumulator.locked().flat_rows.0.is_some());
+        messages.begin_in_place_scan()[1] = user("mutated");
+        messages.finish_in_place_scan(Some(1));
+        assert!(messages.accumulator.locked().flat_rows.0.is_none());
+        check(&messages);
+        messages.begin_in_place_scan_from(2)[2] = user("abandoned");
+        check(&messages);
+        assert!(messages.accumulator.locked().flat_rows.0.is_none());
+        let _ = messages.begin_in_place_scan();
+        messages.finish_in_place_scan(None);
+        check(&messages);
+        assert!(messages.remove_row(0).is_some());
+        check(&messages);
+        messages.mutate_in_place().reverse();
+        check(&messages);
+        messages.replace(transcript(5));
+        check(&messages);
+    }
+
+    #[test]
+    fn flat_row_projection_never_borrows_or_replaces_durable_authority() {
+        use crate::session_store::{SessionHead, TranscriptStrandId};
+        let mut session = crate::Session::new();
+        session.push(user("text"));
+        let row = serde_json::to_vec(&session.messages()[0]).unwrap();
+        let flat =
+            SessionMessageRowPrefixAccumulator::from_serialized_rows(std::slice::from_ref(&row))
+                .unwrap();
+        let mut older = row;
+        older.push(b' ');
+        let stored = SessionMessageRowPrefixAccumulator::from_serialized_rows(&[older]).unwrap();
+        assert_ne!(flat, stored);
+        assert!(
+            session
+                .messages
+                .install_exact_row_lineage(stored.clone(), stored.clone())
+        );
+        let typed = SessionHead::from_session(&session, TranscriptStrandId::root(), 0).unwrap();
+        assert_eq!(typed.message_row_prefix.as_ref(), Some(&flat));
+        let restored = SessionHead::from_session_with_proved_inline_storage_authority(
+            &session,
+            TranscriptStrandId::root(),
+            Default::default(),
+            stored.clone(),
+        )
+        .unwrap();
+        let anchor = restored.row_lineage_anchor.as_ref().unwrap();
+        assert_eq!(anchor.materialized_prefix(), &flat);
+        assert_eq!(anchor.prefix(), &stored);
+        assert_eq!(session.messages.exact_row_prefix_at(1), Some(stored));
     }
 
     /// The accumulator folds per-message canonical bytes; that is only the
@@ -1952,6 +2077,16 @@ mod tests {
                 messages.digest().unwrap(),
                 super::super::transcript_messages_digest(&messages).unwrap(),
                 "step {step}"
+            );
+            let rows = messages
+                .iter()
+                .map(serde_json::to_vec)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                messages.flat_row_prefix().unwrap(),
+                SessionMessageRowPrefixAccumulator::from_serialized_rows(&rows).unwrap(),
+                "typed rows at step {step}"
             );
             let count = messages.len();
             if count > 1 {

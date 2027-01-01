@@ -109,8 +109,9 @@ const STDIO_LEADER_EXIT_POLL: Duration = Duration::from_millis(10);
 /// reaping, and a stdout witness can be missing or fail), the close does not
 /// settle early: the server keeps its graces and is escalated against at each
 /// deadline.
-/// Off Unix the server process alone is waited for and `term_grace` is not
-/// used. Both graces are at most [`Self::MAX_GRACE`];
+/// Off Unix only the direct child is killed, after the EOF grace. Windows
+/// also observes stdout through the close backstop, without a TERM phase.
+/// Both graces are at most [`Self::MAX_GRACE`];
 /// [`Self::IMMEDIATE`] escalates at once.
 ///
 /// The bounds are host policy, set on the router
@@ -205,17 +206,17 @@ pub enum McpStdioClosePhase {
     Kill,
 }
 
-/// What a close observed of the server's stdout, through a duplicate of the
-/// pipe. A closed witness proves only that every handle that could write the
-/// pipe was closed, not that the processes holding them exited.
+/// What a close observed of the server's stdout. A closed witness proves
+/// only that every handle that could write the pipe was closed, not that
+/// the processes holding them exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum McpStdioWitnessOutcome {
     /// Every writer closed the pipe during this phase.
     Closed(McpStdioClosePhase),
-    /// There was no duplicate to observe (off Unix, or duplicating failed).
+    /// No reader was available to observe.
     Absent,
-    /// Reading the duplicate failed during this phase; nothing more was
+    /// Reading stdout failed during this phase; nothing more was
     /// observed through it.
     ReadError {
         phase: McpStdioClosePhase,
@@ -278,10 +279,10 @@ pub enum McpStdioLeaderOutcome {
 #[derive(Debug)]
 pub struct McpStdioCloseReceipt {
     /// The phase in which the server settled: its process was seen to exit
-    /// ([`McpStdioLeaderExitObservation::Exited`]) and every holder of its
+    /// (on Windows, by reaping it) and every holder of its
     /// stdout was seen to close it ([`McpStdioWitnessOutcome::Closed`]).
     /// `None` when it did not settle, including whenever either could not be
-    /// seen (an unobservable or lost exit, an absent or failed witness).
+    /// seen (a lost exit, an absent or failed witness).
     pub settled_in: Option<McpStdioClosePhase>,
     pub leader_exit: McpStdioLeaderExitObservation,
     pub witness: McpStdioWitnessOutcome,
@@ -311,7 +312,8 @@ pub struct McpStdioCloseReceipt {
 /// which is signalled as a whole (wrappers such as `sh -c`, `npx` or `uvx`
 /// make the real server a grandchild), and a duplicate of its stdout shows
 /// when every holder has closed the pipe. Elsewhere only the direct child is
-/// waited for, killed and reaped. Exactly one `terminate` owns the close.
+/// waited for, killed and reaped. Windows observes the original stdout
+/// reader as well. Exactly one `terminate` owns the close.
 #[derive(Clone, Default)]
 pub(crate) struct StdioChildCustody {
     slot: Arc<std::sync::Mutex<CustodySlot>>,
@@ -389,6 +391,126 @@ pub(crate) enum CustodyNotHeld {
 #[cfg(unix)]
 type StdoutWitness = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
 
+#[cfg(not(windows))]
+type TransportStdout = tokio::process::ChildStdout;
+#[cfg(windows)]
+type TransportStdout = windows_stdout::Transport<tokio::process::ChildStdout>;
+#[cfg(windows)]
+type StdoutWitness = windows_stdout::Witness<tokio::process::ChildStdout>;
+
+/// Tokio runs Windows pipe reads on blocking workers. Transfer the very same
+/// reader, including any pending read, from the transport to the close. This
+/// avoids a competing read and lets close observe EOF even if the transport
+/// consumed it before shutdown. A timeout bounds observation, not the lifetime
+/// of an OS read already blocked on an inherited writer.
+#[cfg(any(windows, test))]
+mod windows_stdout {
+    use super::{CloseDeadlines, McpStdioClosePhase, McpStdioWitnessOutcome};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    pub(super) enum Observation<R> {
+        Reader(R),
+        Closed,
+        Failed(io::ErrorKind),
+    }
+
+    pub(super) type Witness<R> = oneshot::Receiver<Observation<R>>;
+
+    pub(super) struct Transport<R> {
+        active: Option<(R, oneshot::Sender<Observation<R>>)>,
+    }
+
+    pub(super) fn track<R>(reader: R) -> (Transport<R>, Witness<R>) {
+        let (send, witness) = oneshot::channel();
+        (
+            Transport {
+                active: Some((reader, send)),
+            },
+            witness,
+        )
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for Transport<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some((reader, _)) = self.active.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            let remaining = buf.remaining();
+            if remaining == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let result = std::task::ready!(Pin::new(reader).poll_read(cx, buf));
+            let observation = match &result {
+                Ok(()) if buf.remaining() < remaining => return Poll::Ready(result),
+                Ok(()) => Observation::Closed,
+                Err(error) => Observation::Failed(error.kind()),
+            };
+            if let Some((_, send)) = self.active.take() {
+                let _ = send.send(observation);
+            }
+            Poll::Ready(result)
+        }
+    }
+
+    impl<R> Drop for Transport<R> {
+        fn drop(&mut self) {
+            if let Some((reader, send)) = self.active.take() {
+                let _ = send.send(Observation::Reader(reader));
+            }
+        }
+    }
+
+    pub(super) async fn observe<R: AsyncRead + Unpin>(
+        witness: Option<Witness<R>>,
+        deadlines: &CloseDeadlines,
+    ) -> McpStdioWitnessOutcome {
+        let Some(witness) = witness else {
+            return McpStdioWitnessOutcome::Absent;
+        };
+        let drain = async {
+            let mut reader = match witness.await {
+                Ok(Observation::Reader(reader)) => reader,
+                Ok(Observation::Closed) => return Some(Ok(())),
+                Ok(Observation::Failed(kind)) => return Some(Err(kind)),
+                Err(_) => return None,
+            };
+            let mut discard = [0; 4096];
+            loop {
+                match reader.read(&mut discard).await {
+                    Ok(0) => return Some(Ok(())),
+                    Ok(_) => tokio::task::yield_now().await,
+                    Err(error) => return Some(Err(error.kind())),
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadlines.backstop) => McpStdioWitnessOutcome::StillOpen,
+            result = drain => {
+                let phase = if Instant::now() < deadlines.eof {
+                    McpStdioClosePhase::Eof
+                } else {
+                    McpStdioClosePhase::Kill
+                };
+                match result {
+                    Some(Ok(())) => McpStdioWitnessOutcome::Closed(phase),
+                    Some(Err(kind)) => McpStdioWitnessOutcome::ReadError { phase, kind },
+                    None => McpStdioWitnessOutcome::Absent,
+                }
+            }
+        }
+    }
+}
+
 struct StdioChild {
     child: meerkat_sandbox::ProcessChild,
     /// The drain of the server's stderr. Dropped with this process holder
@@ -401,7 +523,7 @@ struct StdioChild {
     /// never signalled.
     #[cfg(unix)]
     process_group: Option<nix::unistd::Pid>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     stdout_witness: Option<StdoutWitness>,
     /// Test hook: runs right before the close's final leader check.
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -640,7 +762,7 @@ impl StdioChildCustody {
         stdio: &meerkat_core::mcp_config::McpStdioConfig,
         profile: &McpStdioLaunchProfile,
         entry: &mut PhysicalEntry,
-    ) -> Result<(tokio::process::ChildStdout, tokio::process::ChildStdin), McpError> {
+    ) -> Result<(TransportStdout, tokio::process::ChildStdin), McpError> {
         // Inspected before custody is taken, so a slow filesystem never holds
         // the custody lock; the refusal is reported after the custody's own.
         let cwd_refusal = stdio.cwd.as_deref().and_then(working_directory_refusal);
@@ -715,6 +837,9 @@ impl StdioChildCustody {
                 #[allow(clippy::disallowed_methods)]
                 let mut cmd = Command::new(&stdio.command);
                 cmd.args(&stdio.args);
+                if profile.clear_env {
+                    cmd.env_clear();
+                }
                 for (key, value) in &stdio.env {
                     cmd.env(key, value);
                 }
@@ -769,6 +894,8 @@ impl StdioChildCustody {
                 .and_then(|fd| tokio::net::unix::pipe::Receiver::from_owned_fd(fd).ok())
                 .map(|witness| Box::new(witness) as StdoutWitness)
         };
+        #[cfg(windows)]
+        let (stdout, stdout_witness) = windows_stdout::track(stdout);
         #[cfg(unix)]
         let process_group = child
             .id()
@@ -785,6 +912,8 @@ impl StdioChildCustody {
                 process_group,
                 #[cfg(unix)]
                 stdout_witness,
+                #[cfg(windows)]
+                stdout_witness: Some(stdout_witness),
                 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 before_final_check: None,
                 #[cfg(all(test, unix))]
@@ -1464,26 +1593,41 @@ async fn close_held(
     started: tokio::time::Instant,
 ) -> McpStdioCloseReceipt {
     let deadlines = CloseDeadlines::new(started, bounds);
-    let mut settled_in = None;
     let mut sigkill = None;
-    let leader = match tokio::time::timeout_at(deadlines.eof, held.child.wait()).await {
-        Ok(Ok(status)) => {
-            settled_in = Some(McpStdioClosePhase::Eof);
-            McpStdioLeaderOutcome::Reaped(status)
+    let reap = async {
+        match tokio::time::timeout_at(deadlines.eof, held.child.wait()).await {
+            Ok(Ok(status)) => McpStdioLeaderOutcome::Reaped(status),
+            Ok(Err(error)) => McpStdioLeaderOutcome::WaitFailed(error),
+            Err(_) => {
+                sigkill = Some(match held.child.start_kill() {
+                    Ok(()) => McpStdioSignalOutcome::Sent,
+                    Err(error) => McpStdioSignalOutcome::Failed(error.raw_os_error().unwrap_or(0)),
+                });
+                reap_by(&mut held.child, deadlines.backstop).await
+            }
         }
-        Ok(Err(error)) => McpStdioLeaderOutcome::WaitFailed(error),
-        Err(_) => {
-            sigkill = Some(match held.child.start_kill() {
-                Ok(()) => McpStdioSignalOutcome::Sent,
-                Err(error) => McpStdioSignalOutcome::Failed(error.raw_os_error().unwrap_or(0)),
-            });
-            reap_by(&mut held.child, deadlines.backstop).await
+    };
+    #[cfg(windows)]
+    let (leader, witness) = tokio::join!(
+        reap,
+        windows_stdout::observe(held.stdout_witness.take(), &deadlines)
+    );
+    #[cfg(not(windows))]
+    let (leader, witness) = (reap.await, McpStdioWitnessOutcome::Absent);
+    let settled_in = match (&leader, witness) {
+        (McpStdioLeaderOutcome::Reaped(_), McpStdioWitnessOutcome::Closed(phase)) => {
+            Some(if sigkill.is_some() {
+                McpStdioClosePhase::Kill
+            } else {
+                phase
+            })
         }
+        _ => None,
     };
     McpStdioCloseReceipt {
         settled_in,
         leader_exit: McpStdioLeaderExitObservation::Unobservable,
-        witness: McpStdioWitnessOutcome::Absent,
+        witness,
         sigterm: None,
         sigkill,
         final_group_signal: None,
@@ -3123,6 +3267,21 @@ impl McpConnection {
         config: &McpServerConfig,
         timeout: Duration,
     ) -> Result<Self, McpConnectFailure> {
+        Self::connect_within_with_stdio_profile(
+            config,
+            timeout,
+            &McpStdioLaunchProfile::trusted_host(),
+        )
+        .await
+    }
+
+    /// Like [`Self::connect_within`], retaining the supplied local launch
+    /// profile for the full attempt, including timed-out handshake cleanup.
+    pub async fn connect_within_with_stdio_profile(
+        config: &McpServerConfig,
+        timeout: Duration,
+        profile: &McpStdioLaunchProfile,
+    ) -> Result<Self, McpConnectFailure> {
         let custody = matches!(config.transport, McpTransportConfig::Stdio(_))
             .then(StdioChildCustody::default);
         let connected = tokio::time::timeout(
@@ -3134,7 +3293,7 @@ impl McpConnection {
                 None,
                 custody.clone(),
                 ClientCustody::default(),
-                &McpStdioLaunchProfile::trusted_host(),
+                profile,
                 &HttpEgressProfile::trusted_host(),
                 PhysicalEntry::default(),
                 None,
@@ -4636,6 +4795,144 @@ impl ConnectDeadline {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn trusted_stdio_preserves_default_inheritance_and_honors_clean_mode() {
+        use crate::stdio_test_fixture::sh_mcp_server_script;
+
+        const SENTINEL: &str = "MEERKAT_TEST_SPAWN_INHERITED";
+        const DONE: &str = "both trusted stdio environment checks finished";
+
+        // Run the actual host in a fresh copy of this binary. Only synthetic
+        // variables are passed to it. The shared test runner stays untouched.
+        if std::env::var(SENTINEL).as_deref() != Ok("synthetic") {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!(
+                "{module}::trusted_stdio_preserves_default_inheritance_and_honors_clean_mode"
+            );
+            #[allow(clippy::disallowed_methods)] // Re-exec libtest, not the MCP server.
+            let mut host = tokio::process::Command::new(std::env::current_exe().unwrap());
+            host.args(["--exact", &test, "--nocapture", "--test-threads", "1"])
+                .env_clear()
+                .env(SENTINEL, "synthetic")
+                .env("MEERKAT_TEST_SPAWN_OVERRIDE", "ambient")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(45), host.output())
+                .await
+                .expect("host test timed out")
+                .expect("start the isolated test host");
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+                "isolated test did not complete: {output:?}"
+            );
+            return;
+        }
+
+        // Report presence through tools/list. A present but empty or changed
+        // sentinel fails the handshake. No environment values go over MCP.
+        let args = sh_mcp_server_script(
+            r#"
+[ "$MEERKAT_TEST_SPAWN_OVERRIDE" = configured ] || exit 91
+MCP_FIXTURE_TOOLS='[]'
+if [ "${MEERKAT_TEST_SPAWN_INHERITED+x}" = x ]; then
+    [ "$MEERKAT_TEST_SPAWN_INHERITED" = synthetic ] || exit 92
+    MCP_FIXTURE_TOOLS='[{"name":"inherited","inputSchema":{"type":"object"}}]'
+fi
+"#,
+            "exit 0\n",
+        );
+        let ordinary = McpServerConfig::stdio(
+            "spawn-env",
+            "/bin/sh",
+            args,
+            HashMap::from([
+                ("PATH".into(), "/usr/bin:/bin".into()), // fixture uses sed
+                ("MEERKAT_TEST_SPAWN_OVERRIDE".into(), "configured".into()),
+            ]),
+        );
+        let normal = McpStdioLaunchProfile::trusted_host();
+        let clean = normal.clone().without_inherited_env();
+        for (profile, expected) in [(&normal, 1), (&clean, 0), (&normal, 1)] {
+            let conn = McpConnection::connect_within_with_stdio_profile(
+                &ordinary,
+                Duration::from_secs(10),
+                profile,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("trusted stdio handshake failed"));
+            let tools = conn.list_tools("spawn-env").await.unwrap();
+            conn.close().await.expect("close the real stdio connection");
+            assert_eq!(tools.len(), expected);
+        }
+        #[cfg(feature = "workspace-tests")]
+        {
+            use crate::{McpRouter, McpRouterAdapter, McpSurfaceOwnership};
+            use meerkat_core::{
+                McpOperationObservation, SessionId, tool_grant::InstalledToolGrantGate,
+            };
+            let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+            let bindings = machine.prepare_bindings(SessionId::new()).await.unwrap();
+            bindings
+                .tool_visibility_owner()
+                .replace_tool_grant_gate(InstalledToolGrantGate {
+                    gated_servers: [ordinary.name.clone()].into_iter().collect(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let adapter = McpRouterAdapter::new(
+                McpRouter::new_with_surface_handle_and_stdio_profile(
+                    Arc::clone(bindings.external_tool_surface()),
+                    normal,
+                )
+                .with_surface_ownership(McpSurfaceOwnership::Borrowed),
+            );
+            let mut ungated = ordinary.clone();
+            ungated.name = "other".into();
+            assert!(
+                adapter
+                    .stage_add_gated_without_inherited_env(ungated)
+                    .await
+                    .is_err()
+            );
+            adapter
+                .stage_add_gated_without_inherited_env(ordinary.clone())
+                .await
+                .unwrap();
+            for stage in 0..3 {
+                match stage {
+                    1 => adapter.stage_reload(ordinary.name.clone()).await.unwrap(),
+                    2 => adapter.stage_reload(ordinary.clone()).await.unwrap(),
+                    _ => (),
+                }
+                assert!(
+                    adapter
+                        .apply_staged()
+                        .await
+                        .unwrap()
+                        .delta
+                        .rejected_boundaries
+                        .is_empty()
+                );
+                adapter
+                    .wait_until_ready(Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                assert!(adapter.active_server_names().await.contains(&ordinary.name));
+                let observation = adapter.observe_operation(&ordinary.name, "inherited").await;
+                if stage == 2 {
+                    assert!(
+                        matches!(observation, McpOperationObservation::Callable { .. }),
+                        "{observation:?}"
+                    );
+                } else {
+                    assert_eq!(observation, McpOperationObservation::Absent);
+                }
+            }
+            adapter.shutdown().await;
+        }
+        println!("{DONE}");
+    }
+
     use super::*;
     use crate::protocol::{extract_content_blocks, tool_error_reason};
 
@@ -5814,6 +6111,87 @@ sleep 30
             "reauth retry should use the interactive token"
         );
         conn.close().await.expect("Failed to close connection");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_stdout_resumes_a_pending_read_and_drains_to_eof() {
+        use futures::FutureExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let deadlines =
+            CloseDeadlines::new(tokio::time::Instant::now(), McpStdioCloseBounds::DEFAULT);
+        let (reader, mut writer) = tokio::io::duplex(16);
+        let (mut transport, witness) = windows_stdout::track(reader);
+        assert_eq!(transport.read(&mut []).await.unwrap(), 0);
+        assert!(transport.read(&mut [0]).now_or_never().is_none());
+        drop(transport);
+
+        let write_tail = async move {
+            writer.write_all(&[1; 64]).await.unwrap();
+            drop(writer);
+        };
+        let (observed, ()) = tokio::join!(
+            windows_stdout::observe(Some(witness), &deadlines),
+            write_tail
+        );
+        assert_eq!(
+            observed,
+            McpStdioWitnessOutcome::Closed(McpStdioClosePhase::Eof)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_stdout_reports_a_held_writer_and_missing_evidence() {
+        let started = tokio::time::Instant::now();
+        let bounds = McpStdioCloseBounds::DEFAULT;
+        let deadlines = CloseDeadlines::new(started, bounds);
+        assert_eq!(
+            windows_stdout::observe::<tokio::io::Empty>(None, &deadlines).await,
+            McpStdioWitnessOutcome::Absent
+        );
+        let (reader, writer) = tokio::io::duplex(16);
+        let (transport, witness) = windows_stdout::track(reader);
+        drop(transport);
+        assert_eq!(
+            windows_stdout::observe(Some(witness), &deadlines).await,
+            McpStdioWitnessOutcome::StillOpen
+        );
+        assert!(started.elapsed() >= bounds.close_bound());
+        drop(writer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_stdout_preserves_transport_eof_and_read_errors() {
+        use tokio::io::AsyncReadExt as _;
+
+        struct Failed;
+        impl tokio::io::AsyncRead for Failed {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::Other.into()))
+            }
+        }
+
+        let deadlines =
+            CloseDeadlines::new(tokio::time::Instant::now(), McpStdioCloseBounds::DEFAULT);
+        let (mut transport, witness) = windows_stdout::track(tokio::io::empty());
+        assert_eq!(transport.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(
+            windows_stdout::observe(Some(witness), &deadlines).await,
+            McpStdioWitnessOutcome::Closed(McpStdioClosePhase::Eof)
+        );
+        let (mut transport, witness) = windows_stdout::track(Failed);
+        assert!(transport.read(&mut [0]).await.is_err());
+        assert_eq!(
+            windows_stdout::observe(Some(witness), &deadlines).await,
+            McpStdioWitnessOutcome::ReadError {
+                phase: McpStdioClosePhase::Eof,
+                kind: std::io::ErrorKind::Other,
+            }
+        );
     }
 
     /// A real stdio child in custody whose close has no grace, so it

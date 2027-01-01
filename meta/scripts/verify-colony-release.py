@@ -18,7 +18,7 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = ("linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64")
+TARGETS = ("linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64", "windows-x86_64")
 BUNDLE = "provenance.jsonl"
 CHECK = ROOT / "connect/scripts/release-upload-receipt-check.py"
 

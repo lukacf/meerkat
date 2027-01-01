@@ -114,9 +114,8 @@ class GuideTimeline:
         response.raise_for_status()
         return response.json()
 
-    async def _backfill(self, client, state):
+    async def _backfill(self, client, state, user_ids):
         identity = state["id"]
-        user_ids = {message["id"] for message in state["messages"] if message.get("role") == "user"}
         async with self.backfill_lock:
             if user_ids <= self.backfilled.get(identity, set()):
                 return
@@ -141,17 +140,18 @@ class GuideTimeline:
         if after is not None:
             cursor_number(after)
         bindings = await asyncio.to_thread(self.store.interactions, identity)
-        has_history = any(message.get("role") == "user" for message in state["messages"])
-        if not bindings and not has_history:
+        # Choosing a starter and accepting a plan both record local user
+        # messages. Keep real bindings and unmarked legacy turns eligible.
+        user_ids = {message["id"] for message in state["messages"]
+                    if message.get("role") == "user" and message.get("action") not in ("game_studio", "apply")}
+        if not bindings and not user_ids:
             return {"available": False, "frames": [], "bindings": [], "next_cursor": after, "exhausted": True}
         await self.architect.start()
         import httpx
         async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
             bound_messages = {binding["user_message_id"] for binding in bindings}
-            unbound_messages = {message["id"] for message in state["messages"]
-                                if message.get("role") == "user" and message.get("id") not in bound_messages}
-            if unbound_messages - self.backfilled.get(identity, set()):
-                await self._backfill(client, state)
+            if user_ids - bound_messages - self.backfilled.get(identity, set()):
+                await self._backfill(client, state, user_ids)
                 bindings = await asyncio.to_thread(self.store.interactions, identity)
             if not bindings:
                 return {"available": True, "frames": [], "bindings": [], "next_cursor": after, "exhausted": True}

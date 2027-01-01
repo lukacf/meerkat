@@ -32,7 +32,9 @@ use meerkat_connect::{
 use meerkat_core::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+#[cfg(any(test, unix))]
+use std::fs;
+use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -385,14 +387,58 @@ enum Directory {
     Existing,
 }
 
+#[cfg(unix)]
+pub(super) fn reviewed_bytes(path: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read(path)?)
+}
+
+#[cfg(windows)]
+pub(super) fn reviewed_bytes(path: &Path) -> Result<Vec<u8>> {
+    // The startup document is created by this host. Preserve its exact bytes
+    // and require private ownership on every reopen, including a crash retry.
+    report::private_bytes(path, u64::MAX)
+        .ok_or_else(|| "Expected a private startup or service file.".into())
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_state_root(root: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    Ok(fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?)
+}
+
+#[cfg(windows)]
+pub(super) fn ensure_state_root(root: &Path) -> Result<()> {
+    use forge_windows::storage::{create_private_dir, verify_private_dir};
+    let mut missing = Vec::new();
+    for path in root.ancestors() {
+        if path.try_exists()? {
+            break;
+        }
+        missing.push(path);
+    }
+    for path in missing.into_iter().rev() {
+        if let Err(error) = create_private_dir(path)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+        verify_private_dir(path)?;
+    }
+    Ok(verify_private_dir(root)?)
+}
+
 async fn directory(root: &Path, project: &str, team: &ContentDigest) -> Result<Directory> {
-    use std::os::unix::fs::MetadataExt;
-    let parent = match root.symlink_metadata() {
+    let _parent = match root.symlink_metadata() {
         Ok(meta) if meta.is_dir() => meta,
         Ok(_) => return Err("Expected a private destination directory.".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Directory::Empty),
         Err(error) => return Err(error.into()),
     };
+    #[cfg(windows)]
+    forge_windows::storage::verify_private_dir(root)?;
     let mut project_dir = false;
     let mut startup = None;
     for entry in root.read_dir()? {
@@ -400,6 +446,8 @@ async fn directory(root: &Path, project: &str, team: &ContentDigest) -> Result<D
         if entry.file_name() == "startup.json" && entry.file_type()?.is_file() {
             startup = Some(entry);
         } else if entry.file_type()?.is_dir() && !project_dir {
+            #[cfg(windows)]
+            forge_windows::storage::verify_private_dir(&entry.path())?;
             project_dir = true;
         } else {
             // Additional state (including retained reads) needs a real selection.
@@ -416,20 +464,28 @@ async fn directory(root: &Path, project: &str, team: &ContentDigest) -> Result<D
             Ok(Directory::Existing)
         };
     };
-    let meta = file.metadata()?;
-    let owner = nix::unistd::geteuid().as_raw();
-    if meta.mode() & 0o7777 != 0o600
-        || meta.uid() != owner
-        || meta.nlink() != 1
-        || parent.uid() != owner
-        || parent.mode() & 0o7777 != 0o700
+    #[cfg(unix)]
     {
-        return Ok(Directory::Existing);
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        let owner = nix::unistd::geteuid().as_raw();
+        if meta.mode() & 0o7777 != 0o600
+            || meta.uid() != owner
+            || meta.nlink() != 1
+            || _parent.uid() != owner
+            || _parent.mode() & 0o7777 != 0o700
+        {
+            return Ok(Directory::Existing);
+        }
     }
+    #[cfg(windows)]
+    let startup = reviewed_bytes(&file.path())?;
     if project_dir {
         // This digest only identifies a candidate directory. Approval still
         // requires the operator to reproduce and confirm the exact bytes.
-        let candidate = ContentDigest::of_bytes(&fs::read(file.path())?);
+        #[cfg(unix)]
+        let startup = reviewed_bytes(&file.path())?;
+        let candidate = ContentDigest::of_bytes(&startup);
         if !awaiting_first_selection(root, project, team, Some(&candidate)).await? {
             return Ok(Directory::Existing);
         }
@@ -499,17 +555,22 @@ fn select_node(
     // Runtime::checked_digest still verifies the file before any probe.
     if let Some(selected) = selected {
         let file = Path::new(selected);
+        #[cfg(windows)]
+        return crate::installed::canonical_node(file).ok();
+        #[cfg(unix)]
         return (file.is_absolute()
             && file.is_file()
             && file.canonicalize().ok()?.as_os_str() == selected)
             .then(|| file.to_owned());
     }
-    std::env::split_paths(path?)
+    let file = std::env::split_paths(path?)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("node"))
-        .find(|path| path.is_file())?
-        .canonicalize()
-        .ok()
+        .map(|dir| dir.join(format!("node{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| path.is_file())?;
+    #[cfg(windows)]
+    return crate::installed::canonical_node(&file).ok();
+    #[cfg(unix)]
+    file.canonicalize().ok()
 }
 
 impl Review {
@@ -733,7 +794,7 @@ impl Review {
             "ready":self.ready(), "authorized":!matches!(self.state, State::Choosing(_)),
             "destination_sha256":self.destination_sha256(), "required":required, "optional":optional, "servers":servers,
             "interrupted":self.interrupted,
-            "accounts":accounts, "account_targets":account_targets, "allow_public":public, "allow_report":cfg!(unix),
+            "accounts":accounts, "account_targets":account_targets, "allow_public":public, "allow_report":report::source().is_some(),
             "hosted":http::candidates()?, "profiles":profiles,
         });
         if let Some(report) = &self.studio_report {
@@ -1049,14 +1110,10 @@ impl Review {
                 .await?;
                 let path = root.join("startup.json");
                 if self.interrupted {
-                    ReviewedFile::new(&fs::read(path)?, &proposal.digest)
+                    ReviewedFile::new(&reviewed_bytes(&path)?, &proposal.digest)
                         .map_err(|_| "These choices differ from the interrupted setup. Re-enter the exact original choices.")?;
                 } else {
-                    let mut dirs = fs::DirBuilder::new();
-                    dirs.recursive(true);
-                    #[cfg(unix)]
-                    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-                    dirs.create(root)?;
+                    ensure_state_root(root)?;
                     draft::save_private(&path, &proposal.bytes)?;
                 }
                 self.interrupted = false;

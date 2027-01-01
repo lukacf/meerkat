@@ -22,8 +22,19 @@ function highlightRow(body: HTMLElement, rowId: string, query: string, onJump?: 
   // needed, without scrolling a parent pane or the host document.
   const first = ranges[0];
   if (!first) return () => {};
-  const rect = first.getBoundingClientRect?.();
+  let rect = first.getBoundingClientRect?.();
   if (rect?.height) {
+    // A tool result scrolls independently. Its clipped text can be thousands
+    // of pixels outside the box. Reveal it there first, then measure again
+    // after the browser clamps the inner scroll at either end.
+    const tool = first.startContainer.parentElement?.closest<HTMLElement>("pre.cc-tool-call__pre");
+    if (tool && tool.clientHeight && tool.scrollHeight > tool.clientHeight) {
+      const top = tool.getBoundingClientRect().top + tool.clientTop;
+      if (rect.top < top || rect.bottom > top + tool.clientHeight) {
+        tool.scrollTop += rect.top - top - Math.max(0, (tool.clientHeight - rect.height) / 2);
+        rect = first.getBoundingClientRect();
+      }
+    }
     const viewport = body.getBoundingClientRect();
     if (rect.top < viewport.top || rect.bottom > viewport.bottom) {
       const centre = Math.max(0, (viewport.height - rect.height) / 2);

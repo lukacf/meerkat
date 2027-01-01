@@ -33,13 +33,24 @@ node scripts/machine-posters/generate-machine-posters.mjs
 Regenerate after machine/schema/spec changes so the posters stay aligned with
 the canonical formal machine definitions.
 
+## Preview changes
+
+For a read-only comparison of the checked-in HTML with a fresh render, run
+
+```bash
+node scripts/machine-posters/generate-machine-posters.mjs --check-freshness
+```
+
+Ordinary pull requests use this check to warn about stale or missing posters.
+The full gate also checks coverage and content against the compiled alphabet.
+
 ## Drift Gate
 
 ```bash
 make verify-machine-poster-coverage
 ```
 
-Runs two checks against `canonical_machine_schemas()`:
+Checks the rendered HTML for freshness and runs two checks against `canonical_machine_schemas()`:
 
 1. **Coverage** — every canonical machine is either postered or listed in the
    shrink-only `POSTER_COVERAGE_KNOWN_GAPS` allow-list.

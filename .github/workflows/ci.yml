@@ -182,7 +182,7 @@ on:
   # (`--candidate-only`, scripts/ci-cargo-lanes.mjs): only the jobs that run
   # on every event run (the classification, Format +
   # governance, the three planner self-tests, the ratchets job, whose checks
-  # are all conditional, and the gate), and local validation carries the
+  # include targeted early warnings, and the gate), and local validation carries the
   # change. A candidate's pull request gets the pull-request plan. The xtask
   # row only_a_release_candidate_starts_ci_and_meta_ci pins all of it. A
   # manual dispatch is not filtered.
@@ -384,6 +384,9 @@ jobs:
       rust_changed: ${{ steps.plan.outputs.rust_changed }}
       mode: ${{ steps.plan.outputs.mode }}
       reason: ${{ steps.plan.outputs.reason }}
+      warn_sdk: ${{ steps.plan.outputs.warn_sdk }}
+      warn_decorators: ${{ steps.plan.outputs.warn_decorators }}
+      warn_posters: ${{ steps.plan.outputs.warn_posters }}
       generated_contract: ${{ steps.plan.outputs.generated_contract }}
       machine_authority: ${{ steps.plan.outputs.machine_authority }}
       machine_posters: ${{ steps.plan.outputs.machine_posters }}
@@ -934,6 +937,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        # On PRs only, include the first parent for the advisory.
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - name: Report affected assertions to the author
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        env:
+          PLAN_MODE: ${{ needs.changes.outputs.mode }}
+        run: |
+          args=()
+          if [[ "$PLAN_MODE" != none ]]; then args+=(--preview); fi
+          timeout 15s python3 -IB scripts/ci-author-feedback.py --base HEAD^1 "${args[@]}" --annotate ||
+            echo "::warning title=Author check unavailable::Review the change manually. See Generation ratchets."
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust-ci
@@ -975,6 +993,26 @@ jobs:
           echo "generated contract paths changed: ${GENERATED_CONTRACT}"
           echo "machine authority paths changed: ${MACHINE_AUTHORITY}"
           echo "machine poster inputs changed: ${MACHINE_POSTERS}"
+
+      # Ordinary PRs only. Report each issue independently without starting
+      # build lanes. Candidate checks below and in Meta CI remain authoritative.
+      - name: Check committed SDK output on ordinary PRs
+        if: ${{ needs.changes.outputs.warn_sdk == 'true' }}
+        run: |
+          make verify-sdk-codegen-freshness ||
+            echo "::warning title=SDK freshness::Check failed. Review the generator diagnostics above."
+
+      - name: Check Meta forwarding on ordinary PRs
+        if: ${{ needs.changes.outputs.warn_decorators == 'true' }}
+        run: |
+          CARGO="$PWD/scripts/repo-cargo" python3 meta/scripts/verify-session-service-decorators.py ||
+            echo "::warning title=Meta decorators::Check failed. Review the trait and wrapper diagnostics above."
+
+      - name: Check rendered machine posters on ordinary PRs
+        if: ${{ needs.changes.outputs.warn_posters == 'true' }}
+        run: |
+          node scripts/machine-posters/generate-machine-posters.mjs --check-freshness ||
+            echo "::warning title=Machine posters::Check failed. Review the render diagnostics above."
 
       - name: Verify schema freshness
         if: ${{ needs.changes.outputs.generated_contract == 'true' }}

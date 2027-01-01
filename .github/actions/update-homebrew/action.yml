@@ -1,5 +1,5 @@
 name: Update Homebrew tap
-description: Update the rkat formula from published release checksums
+description: Update the rkat bundle and individual formulae from published release checksums
 
 inputs:
   release_tag:
@@ -70,7 +70,8 @@ runs:
         fi
         echo "path=${resolved}" >> "${GITHUB_OUTPUT}"
 
-    - name: Generate updated formula
+    - name: Generate Homebrew formulae
+      id: render
       if: steps.latest_guard.outputs.skip != 'true'
       shell: bash
       env:
@@ -78,8 +79,24 @@ runs:
         VERSION: ${{ inputs.release_tag }}
       run: |
         set -euo pipefail
+        # Assets-only recovery can use newer helpers on an older release.
+        # Keep the original bundle writer until the first stable split tag.
+        split=$(python3 - "$VERSION" <<'PYTHON'
+        import re
+        import sys
+        match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", sys.argv[1])
+        if not match:
+            raise SystemExit("Expected a stable release tag")
+        print("true" if tuple(map(int, match.groups())) >= (0, 9, 44) else "false")
+        PYTHON
+        )
+        echo "split=$split" >> "$GITHUB_OUTPUT"
+        if [[ "$split" == true ]]; then
+          python3 "$GITHUB_ACTION_PATH/generate.py" "$VERSION" "$CHECKSUMS_PATH" homebrew-meerkat
+          exit 0
+        fi
         VERSION="${VERSION#v}"
-        TAG="${{ inputs.release_tag }}"
+        TAG="v$VERSION"
         BASE="https://github.com/lukacf/meerkat/releases/download/${TAG}"
 
         get_sha() {
@@ -156,20 +173,33 @@ runs:
           echo 'end'
         } > homebrew-meerkat/rkat.rb
 
-    - name: Commit and push formula
+    - name: Commit and push formulae
       if: steps.latest_guard.outputs.skip != 'true'
       shell: bash
       working-directory: homebrew-meerkat
       env:
+        SPLIT: ${{ steps.render.outputs.split }}
+        GH_TOKEN: ${{ inputs.github_token }}
         VERSION: ${{ inputs.release_tag }}
       run: |
         set -euo pipefail
-        if git diff --quiet -- rkat.rb; then
-          echo "Homebrew formula already up to date"
+        latest=$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName)
+        if [[ "$latest" != "$VERSION" ]]; then
+          echo "target $VERSION is no longer latest ($latest); leaving the tap untouched"
+          exit 0
+        fi
+        formulae=(rkat.rb)
+        case "$SPLIT" in
+          true) formulae+=(rkat-cli.rb rkat-rpc.rb rkat-rest.rb rkat-mcp.rb) ;;
+          false) ;;
+          *) echo "Missing formula selection" >&2; exit 1 ;;
+        esac
+        git add -- "${formulae[@]}"
+        if git diff --cached --quiet -- "${formulae[@]}"; then
+          echo "Homebrew formulae already up to date"
           exit 0
         fi
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add rkat.rb
-        git commit -m "Update rkat to ${VERSION#v}"
+        git commit --only -m "Update rkat to ${VERSION#v}" -- "${formulae[@]}"
         git push

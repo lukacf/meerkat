@@ -10,9 +10,9 @@ Meerkat publishes one source project across several consumer surfaces:
 |----------|----------|--------------|
 | Rust crates | Rust library users and surface binaries | crates.io |
 | `rkat` | CLI users | Homebrew tap for macOS/Linux, GitHub Release binary, Rust crate binary |
-| `rkat-rpc` | SDK backends and JSON-RPC hosts | GitHub Release binary |
-| `rkat-rest` | HTTP/SSE service hosts | GitHub Release binary |
-| `rkat-mcp` | MCP host integrations | GitHub Release binary |
+| `rkat-rpc` | SDK backends and JSON-RPC hosts | GitHub Release binary, Homebrew tap |
+| `rkat-rest` | HTTP/SSE service hosts | GitHub Release binary, Homebrew tap |
+| `rkat-mcp` | MCP host integrations | GitHub Release binary, Homebrew tap |
 | Python SDK | Python applications | `meerkat-sdk` on PyPI |
 | TypeScript SDK | Node applications | `@rkat/sdk` on npm |
 | Web SDK | Browser applications | `@rkat/web` on npm |
@@ -501,22 +501,30 @@ recovery (`VERSION=vX.Y.Z make release-packages`).
 
 ## Homebrew Tap
 
-The featured CLI install path is the Homebrew tap:
+On macOS or Linux, choose the bundle or individual binaries, not both.
+The `rkat` formula installs all four executables together:
 
 ```bash
 brew install lukacf/meerkat/rkat
 ```
 
-The generated formula supports both macOS and Linux release assets. Linux users
-should install Homebrew from the official
-[Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux) instructions before
-using the same tap command.
+**Need just one binary?** The 0.9.43 tap has only the bundle. For 0.9.44
+and later, run `brew update` and check the [tap](https://github.com/lukacf/homebrew-meerkat)
+for the formula and version you need before using the commands below.
 
-The formula installs `rkat` plus the companion binaries:
+| Use | Install instead of the bundle | Executable |
+| --- | --- | --- |
+| Command line | `brew install lukacf/meerkat/rkat-cli` | `rkat` |
+| Python, TypeScript or JSON-RPC | `brew install lukacf/meerkat/rkat-rpc` | `rkat-rpc` |
+| HTTP and SSE | `brew install lukacf/meerkat/rkat-rest` | `rkat-rest` |
+| MCP server | `brew install lukacf/meerkat/rkat-mcp` | `rkat-mcp` |
 
-- `rkat-rpc`
-- `rkat-rest`
-- `rkat-mcp`
+Individual formulas can coexist. Each conflicts with the bundle because
+both install the same executable. If you already have the bundle, keep it
+unless you want to change the set of binaries. The CLI alone does not
+include the RPC server. Match `rkat-rpc --version` to your SDK version.
+
+For Linux setup, see [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux).
 
 Reduced distributions are source builds of the same crates with a narrower
 feature set, not separate public binaries.

@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [1d9aa6f184d4](https://github.com/lukacf/meerkat/commit/1d9aa6f184d4e8e8adee0b878ec029930fd7e821) on 2027-01-01; Meta version 0.9.43 at that commit.*
+*Mirrored from Meerkat Meta main at [ea48ca39430a](https://github.com/lukacf/meerkat/commit/ea48ca39430a00e8d72b9029178aeca98bad6c09) on 2027-01-01; Meta version 0.9.43 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 

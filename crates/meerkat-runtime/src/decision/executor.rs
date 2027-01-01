@@ -471,7 +471,7 @@ impl DecisionExecutorLoop {
                     // select another attempt. New notices run on the next pass.
                     match executor_step(&released) {
                         Ok(ExecutorStep::SeekAuthorization) => {
-                            self.execute(executor.as_ref(), &released, pass).await
+                            self.execute(executor.as_ref(), &released, pass).await;
                         }
                         Ok(ExecutorStep::Idle | ExecutorStep::DeliverNotice) => {}
                         Ok(ExecutorStep::InspectReceipt) => pass.record(
@@ -481,16 +481,16 @@ impl DecisionExecutorLoop {
                             )),
                         ),
                         Err(error) => {
-                            pass.record(&row.decision_id, DecisionPassOutcome::Failed(error))
+                            pass.record(&row.decision_id, DecisionPassOutcome::Failed(error));
                         }
                     }
                 }
             }
             Ok(ExecutorStep::SeekAuthorization) => {
-                self.execute(executor.as_ref(), &row, pass).await
+                self.execute(executor.as_ref(), &row, pass).await;
             }
             Ok(ExecutorStep::DeliverNotice) => {
-                self.deliver_notice(executor.as_ref(), &row, pass).await
+                self.deliver_notice(executor.as_ref(), &row, pass).await;
             }
             Ok(ExecutorStep::Idle) => {}
             Err(error) => pass.record(&row.decision_id, DecisionPassOutcome::Failed(error)),

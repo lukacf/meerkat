@@ -1,85 +1,186 @@
 ---
-title: "Forge reference"
-description: "Look up colony controls, launcher options, standalone package commands, blueprint fields and limits."
+title: "Reference"
+sidebarTitle: "Reference"
+description: "Find the browser controls for a colony, check your release or look up standalone package commands and blueprint fields."
 icon: "book"
 ---
 
-## Releases
-
-Starting with 0.9.44, Connect and Forge share a release and version. Look
-for the matching `colony-v<version>` tag and check whether it lists your
-platform. The [quickstart](/meta/forge/quickstart) covers setup.
-
-| Installation | How to identify it | How to open it |
-| --- | --- | --- |
-| Connect and Forge companion | A `meerkat-connect-forge-{version}-{target}.tar.gz` archive with matching index and checksum. The `colony-v` tag identifies the paired Core and Meta release. | Use **Meerkat Forge** after installing the shortcut. The companion needs matching-architecture CPython 3.12. Use only targets listed for your release. |
-| Source checkout | A clean Git revision with `meta/installer/COLONY.md`. Building the launcher on Linux or macOS requires Python 3.11+, Rust and Node.js 20+ with npm. | Follow the checkout guide, then run `./meta/installer/meta-forge serve --colony --install-shortcut` from the repository root. Open **Meerkat Forge**. |
-| Standalone installer ZIP | A separate application installer with `standalone-manifest.json`. Older ZIPs used their own versions and runtime selections. | Run [`bash start.sh`](#forge-launcher) in the extracted installer folder. This launcher does not offer `--colony`. |
-
-### Standalone ZIP versions
-
-These are historical standalone packages. For an existing ZIP, follow the
-included `README.md` and check its runtime selections.
-
-| Archive | Guide Core and Meta | Agent team Meta | Application Meta and Toolkit |
-| --- | --- | --- | --- |
-| `meta-installer-0.3.2-linux-x86_64.zip` | 0.9.32 | 0.9.32 | 0.9.10 |
-| `meta-forge-0.3.0-macos-arm64.zip` | 0.9.3 | 0.9.6 | 0.9.4 |
-
-The Linux ZIP records [`pairing`](#version-and-runtimes) in
-`standalone-manifest.json`. The Apple silicon 0.3.0 ZIP lacks that field.
-Check `launchkit/public_meta_runtime.py` for its agent team version.
-
 ## Colony controls
 
-Open **Meerkat Forge** on the desktop to authenticate the browser tab.
-From an accepted plan, choose **Connect services or manage colony**.
-For an existing colony, open **My deployments** → **Manage colony**.
-If you see **Open and manage**, match the revision and team fingerprint
-before choosing a deployment.
+Open **Meerkat Forge** from the desktop shortcut to give this browser tab
+access to the local host.
+
+- For an **accepted plan**, choose **Connect services or manage colony**.
+- For an **existing team**, choose **My deployments** → **Manage colony**. If you see
+  **Open and manage**, match the revision and team fingerprint first.
 
 | Goal | Browser controls |
 | --- | --- |
-| Start the team | Check **Model access on this computer** → **Review team and services**. Review any required sources, then choose **Deploy**. Wait for **Your colony is running**. |
-| Talk to the team | Choose **Open in Meta Console**. The host admits the browser to this running colony. Reopen Forge to manage the deployment. |
-| Grant an optional read | In **Service access**, check the account and sign in if required. Choose **Review 10-minute grant** → **Grant access**. When offered, **Longer grants for unattended work** allows 1, 8 or 24 hours. |
-| End a grant | Choose **Review revocation**, verify the member, read and grant ID, then **Revoke access**. Other grants may still apply. The account stays signed in. |
-| Run once | Under **Run a workflow once**, select the workflow and inputs. Choose **Review one-time run** → **Run once**. Keep the run ID. |
-| Repeat daily | Under **Daily schedules**, choose a workflow, local time, time zone and inputs. Choose **Review daily schedule** → **Schedule daily run**. To cancel, choose **Review removal** → **Remove schedule**. |
-| Check results | Choose **Refresh** → **Recent workflow runs**. Expand **Steps and run ID** for progress or **View results** for completed output. Use **Find a run by ID** for older runs. |
-| Decide on one write | In **Service writes**, check the destination and choose **Review proposed write** → **Approve one write**. To decline, choose **Review rejection** → **Reject proposal**. Cancelling review leaves the proposal pending. |
-| Stop the team | Choose **Stop colony**, check active work and the saved revision, then choose **Confirm stop**. **Quit Forge** only closes the setup application. |
-| Start again | Choose **Review restart** or **Resume setup review**. Check the team and services again, then choose **Deploy**. |
+| Start in the background | **Review team and services** → review required sources → **Deploy** |
+| Talk to the team | **Open in Meta Console** once you see **Your colony is running** |
+| Stop background work | **Stop colony** → check active work, schedules and revision → **Confirm stop** |
+| Start again | **Review restart** or **Resume setup review** → review the team and services → **Deploy** |
 
-Every workflow step receives the run inputs. Dependent steps also receive
-their predecessors' full outputs. Review recipients and the host's effective
-values before confirming. Quote long IDs as JSON strings and keep secrets
-out of inputs. Daily runs reuse the same inputs, can overlap and may incur
-model charges. Scheduling never renews a grant.
+Closing the tab or choosing **Quit Forge** leaves the colony running.
+Return to Forge to manage it.
+
+<AccordionGroup>
+<Accordion title="Set up models and required services">
+
+1. Under **Model access on this computer**, check each member's model.
+   Save missing keys in the dedicated fields. The team has separate
+   model access from the Guide.
+2. Choose **Review team and services**. For each required source, verify
+   the member, account, operation and data the model can see.
+3. If prompted, choose **Review service access**, enter the project name
+   and choose **Approve service setup**. Complete any required sign-in.
+   Approved sources can persist even if you cancel deployment.
+   **Deploy** starts the team and can resume saved schedules.
+
+</Accordion>
+<Accordion title="Grant or revoke a member's read access">
+
+Under **Service access**, check the account and sign in if required.
+Signing in alone grants no access.
+
+- To grant access, choose **Review 10-minute grant**. If available, **Longer
+  grants for unattended work** offers 1, 8 or 24 hours. Check the member,
+  read and duration, then confirm the grant with **Grant access** or the
+  button showing the selected duration. Any turn by that member can use
+  the read while the grant is active and the tool is available.
+- To end access, choose **Review revocation**, verify the member, read and
+  grant ID, then **Revoke access**. Other grants may still apply. The
+  account stays signed in.
+
+A schedule never grants or renews access. Check the expiry against the next run.
+
+</Accordion>
+<Accordion title="Run once, schedule daily or cancel a schedule">
+
+Choose the workflow and inputs. Every step receives the inputs, and each
+dependent step receives its predecessors' full outputs. Review the
+recipients and the host's effective values before confirming. Keep secrets
+out of inputs and quote long IDs as JSON strings.
+
+| Task | Controls |
+| --- | --- |
+| Run once | **Run a workflow once** → **Review one-time run** → **Run once**. Save the run ID. |
+| Run daily | **Daily schedules** → set local time and time zone → **Review daily schedule** → **Schedule daily run** |
+| Cancel | **Review removal** → **Remove schedule** |
+
+Daily runs need a running host, reuse the same inputs and can overlap.
+Model calls can incur charges. Removing a schedule leaves grants in place.
+
+</Accordion>
+<Accordion title="Check progress and find results">
+
+Choose **Refresh** → **Recent workflow runs**. Expand **Steps and run ID**
+to check progress or **View results** for completed output. For older
+runs, choose **Find a run by ID** and paste the ID from the start receipt.
+If the start was interrupted, check for a run before trying again.
+
+</Accordion>
+<Accordion title="Approve or reject one proposed write">
+
+In **Service writes**, choose **Review proposed write**. Check the run,
+member, destination, account and arguments, including recipients.
+
+- **Approve one write** lets the host send that call once.
+- **Review rejection** → **Reject proposal** declines it permanently.
+- Cancelling the review leaves the proposal pending.
+
+If the outcome is uncertain, check the destination before trying again.
+Repeating the workflow can duplicate a successful change.
+
+</Accordion>
+</AccordionGroup>
+
+See the [quickstart](/meta/forge/quickstart) for a walkthrough or
+[troubleshooting](/meta/forge/troubleshooting#local-colonies) for recovery.
 
 ### Colony files
 
-Keep the Forge home and the colony host's state private. The companion's
-default Forge home is `~/.local/share/meerkat/forge-colony` on Linux and
-macOS or `%LOCALAPPDATA%\Meerkat\forge-colony` on Windows. A source checkout
-defaults to `meta/installer/.studio`. A shortcut remembers the selected home.
-Forge keeps reviewed exports under `local-teams` there.
+<Accordion title="Where Forge saves teams and what to back up">
 
-The host normally stores team state under
-`$HOME/.local/state/meerkat/portable-teams/TEAM_SHA256`. Before upgrading,
-stop the hosts and back up both locations, the exact exports and the
-reviewed model settings. Run only one host per state directory. Check the
-release's upgrade instructions before reusing state.
+| Location | Default path |
+| --- | --- |
+| Forge home on Linux and macOS | `~/.local/share/meerkat/forge-colony` |
+| Forge home on Windows | `%LOCALAPPDATA%\Meerkat\forge-colony` |
+| Forge home in a source checkout | `meta/installer/.studio` |
+| Reviewed exports | `local-teams` under the selected Forge home |
+| Host state | `$HOME/.local/state/meerkat/portable-teams/TEAM_SHA256` |
+
+The shortcut remembers the selected home. Keep both Forge home and host
+state private. Run only one host per state directory.
+
+Before upgrading, stop the hosts and back up both locations, the exact
+exports and the reviewed model settings. Check the release's upgrade
+instructions before reusing state.
+
+</Accordion>
+
+## Releases
+
+Starting with 0.9.44, Connect and Forge ship together. Match the
+`colony-v<version>` tag to Core and Meta and check that it lists your
+platform. Use the [quickstart](/meta/forge/quickstart) to install the shortcut.
+
+<AccordionGroup>
+<Accordion title="Identify a Connect and Forge download">
+
+Look for `meerkat-connect-forge-{version}-{target}.tar.gz` with a
+matching index and checksum. Use CPython 3.12 for the same architecture.
+After installing the shortcut, open **Meerkat Forge**.
+
+</Accordion>
+<Accordion title="Run from a source checkout on Linux or macOS">
+
+Follow `meta/installer/COLONY.md` in a clean Git checkout. Building the
+launcher requires Python 3.11+, Rust and Node.js 20+ with npm.
+From the repository root, install the shortcut, then open **Meerkat Forge**.
+
+```sh
+./meta/installer/meta-forge serve --colony --install-shortcut
+```
+
+</Accordion>
+<Accordion title="Check historical standalone ZIP versions" id="standalone-zip-versions">
+
+A standalone application installer includes `standalone-manifest.json`.
+Use its `README.md` and [launcher](#forge-launcher). These ZIPs have their
+own runtime selections and lack `--colony`.
+
+| Runtime | Linux x86_64 | Apple silicon |
+| --- | --- | --- |
+| Installer | 0.3.2 | 0.3.0 |
+| Guide Core and Meta | 0.9.32 | 0.9.3 |
+| Agent team Meta | 0.9.32 | 0.9.6 |
+| Application Meta and Toolkit | 0.9.10 | 0.9.4 |
+
+- `meta-installer-0.3.2-linux-x86_64.zip` records [runtime pairing](#version-and-runtimes)
+  in `standalone-manifest.json`.
+- `meta-forge-0.3.0-macos-arm64.zip` omits that field. Check
+  `launchkit/public_meta_runtime.py` for the agent team version.
+
+</Accordion>
+</AccordionGroup>
 
 ## Forge launcher
+
+The remaining sections apply to **standalone ZIPs**. For a local colony,
+use the [desktop controls](#colony-controls).
+
+Skip to [terminal commands](#terminal-commands), [generated packages](#generated-package-commands)
+or [blueprint fields](#blueprint-fields).
+
+Run this from the extracted ZIP folder. Press Ctrl+C to stop Forge.
 
 ```sh
 bash start.sh [--prepare-only]
 ```
 
-Run this command from the **standalone ZIP** folder. The remaining sections
-describe that installer and the packages it generates. For a local colony,
-use the [desktop shortcut](#colony-controls).
+<AccordionGroup>
+<Accordion title="Startup checks and prepare-only mode">
 
 The launcher checks the port and selects `PYTHON_BIN`, an existing
 `.venv/bin/python` or `python3`, in that order. It checks the manifest,
@@ -94,9 +195,8 @@ the following confirmation.
 Meta Forge preparation is complete. The web server and native runtime were not started.
 ```
 
-Press Ctrl+C to stop a running Forge.
-
-### Settings
+</Accordion>
+<Accordion title="Launcher settings and model providers" id="settings">
 
 Set these in the environment before running `start.sh`.
 
@@ -115,6 +215,17 @@ explicitly, set `MOBKIT_ARCHITECT_MODEL` to its provider ID.
 | `MOBKIT_VISUALIZER_MODEL` | The setup team's model | Model of the animation programmer. |
 | `MOBKIT_VISUALIZER_REASONING` | `medium` | Set the OpenAI animation programmer's reasoning effort to `low`, `medium` or `high`. |
 | `MOBKIT_IMPLEMENTATION_MODEL` | As for the setup team | Model of the application builder. |
+
+`MOBKIT_GATEWAY_BIN` is refused by the release packages, which select their
+bundled Meta runtime.
+
+</Accordion>
+<Accordion title="Organization, SSH, Toolkit and application settings">
+
+Set these variables before running `start.sh`.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
 | `META_FORGE_ORGANIZATION` | none | Entry-point name of an installed [organization plugin](#organization-plugins). |
 | `META_FORGE_SSH_PROFILES` | none | Absolute path to an [SSH profile file](#ssh-profiles) for remote Linux destinations. |
 | `MOBKIT_TOOLKIT_CATALOG_CONFIG` | none | Host configuration for an optional, hash-pinned Toolkit catalog that the integration specialist can search. Without it, ordinary registry discovery stays available. |
@@ -122,10 +233,8 @@ explicitly, set `MOBKIT_ARCHITECT_MODEL` to its provider ID.
 | `MOBKIT_TOOLKIT_SAVED_REQUEST_CONFIG`, `MOBKIT_TOOLKIT_SAVED_REQUEST_ARCHIVE` | none | Both together enable the **Saved tools** panel, which reviews a connection from a Toolkit recovery file. |
 | `META_FORGE_APPLICATION_HOST_FACTORY` | none | An importable `module:factory` that selects a host-managed Meta and Toolkit application runtime. An invalid selection stops startup. |
 
-`MOBKIT_GATEWAY_BIN` is refused by the release packages, which select their
-bundled Meta runtime.
-
-### Prepare the application checker
+</Accordion>
+<Accordion title="Prepare the application checker" id="prepare-the-application-checker">
 
 ```sh
 .venv/bin/python -m launchkit.checker_runtime
@@ -139,22 +248,36 @@ or newer and kernel 4.18 or newer. It does not replace the system Node.js. On
 success it prints `Verified private Node.js 25.9.0 checker:` and the path.
 Otherwise it prints `Checker preparation needs attention:` and the reason.
 
+</Accordion>
+</AccordionGroup>
+
 ### Version and runtimes
+
+For the Linux 0.3.2 ZIP, compare the running server with the package manifest.
+
+<AccordionGroup>
+<Accordion title="Check the running server">
 
 ```sh
 curl -s http://127.0.0.1:8787/api/capabilities
 ```
 
-In the Linux 0.3.2 ZIP, the local
-`GET /api/capabilities` endpoint reports Forge's release as `version`,
-the public Meta release that agent teams install as
-`agent_team_runtime`, the Meta and Core release selected for Forge's own
-setup team as `guide_runtime`, and the Meta runtime and gateway selected for
-ordinary applications as `ordinary_runtime`.
-`guide_runtime` holds `sdk`, `version`, `core_version` and `gateway_sha256`,
-the digest of the selected gateway file (`null` for a selection that is no
-gateway file). It is `null` when the launcher selected no runtime for the
-setup team, and it never names a path.
+The local `GET /api/capabilities` response identifies four releases.
+
+| Field | What it identifies |
+| --- | --- |
+| `version` | Forge itself |
+| `guide_runtime` | Meta and Core for Forge's setup team |
+| `agent_team_runtime` | Public Meta release installed by agent teams |
+| `ordinary_runtime` | Meta runtime and gateway for ordinary applications |
+
+`guide_runtime` is `null` if the launcher selected no setup runtime.
+Otherwise it reports `sdk`, `version`, `core_version` and `gateway_sha256`.
+The digest is `null` when there is no gateway file. The response omits
+the gateway path.
+
+</Accordion>
+<Accordion title="Read the pairing record before startup">
 
 You can check the Linux ZIP's runtimes before starting Forge. The packager
 writes the following fields to `pairing` in `standalone-manifest.json` at
@@ -173,15 +296,17 @@ The manifest pins the files independently. Forge reconstructs the record
 from those pins and its own code at startup. If the two differ, see
 [The package and its runtimes do not match](/meta/forge/troubleshooting#the-package-and-its-runtimes-do-not-match).
 
+</Accordion>
+</AccordionGroup>
+
 ## Terminal commands
 
-```sh
-./meta-forge COMMAND [options]
-```
+When included, `./meta-forge COMMAND [options]` shares the browser’s
+saved records, version checks and approvals. Use a private computer. Other
+local users can reach the installer’s port.
 
-Where included, the standalone `meta-forge` client drives Forge's local API.
-It shares the browser's saved records, version checks and approvals. Use a
-private computer. Other local users can reach this installer's port.
+<AccordionGroup>
+<Accordion title="Start the server and install a first team">
 
 Run the client from the Forge folder or by its path. A folder name containing
 `:` causes exit code 86. If `.venv` is missing, the client runs
@@ -210,6 +335,9 @@ fits. Enter provider keys in the browser's **Guide settings**. For SSH,
 forward the port with `ssh -L 8787:127.0.0.1:8787 HOST` and open
 `http://127.0.0.1:8787` on your computer.
 
+</Accordion>
+<Accordion title="Server, provider and Guide commands">
+
 | Command | What it does |
 | --- | --- |
 | `serve` | Runs `start.sh` with optional `--port N` and `--prepare-only`. The client withholds shell credentials unless you pass `--inherit-provider-env`. Other local users could use forwarded keys through the installer. |
@@ -217,6 +345,25 @@ forward the port with `ssh -L 8787:127.0.0.1:8787 HOST` and open
 | `version` | This folder's Forge and the running server's, each as its Forge release, agent team runtime and guide runtime, and whether the two are one build. It refuses nothing. |
 | `provider status` | Which model providers Forge's own agents can use. It never shows a key. |
 | `guide status`, `guide start`, `guide stop` | Forge's setup team. `start` waits until it is ready. |
+
+The client checks the Forge release, agent team runtime and Guide runtime
+against `/api/capabilities`. A mismatch stops commands with exit code 80.
+Use the client from the server's own folder. The `version` command reports
+mismatches and `doctor` marks them as failed checks. An older server may
+omit the Guide runtime. In that case the client warns and skips that check.
+In JSON output, `version` reports `compatible`, `differs` and `unreported`
+under `result.server`.
+
+</Accordion>
+<Accordion title="Setups, chat and plans">
+
+`SETUP` is a full setup ID, a unique prefix of at least 8 of its hex digits,
+or `last`, the most recently updated setup. Commands that change a setup take
+`--version N`, the version you read. When the setup has changed since, they
+stop with exit code 82.
+
+| Command | What it does |
+| --- | --- |
 | `setup list`, `setup show SETUP` | Lists setups (`--all` for more than the newest 100) or shows one setup's status, open question, readiness and plan. |
 | `setup new` | Creates a setup and prints its request ID first. `setup new --request-id ID` with the same ID returns the same setup. |
 | `setup send SETUP` | Sends one turn with `--answer ID` (an option's ID or number, repeatable), `--combine`, `--text TEXT` or `--text-file FILE`, and `--attach FILE` (up to 4). With `--wait` it prints the guide's answer. |
@@ -230,6 +377,17 @@ forward the port with `ssh -L 8787:127.0.0.1:8787 HOST` and open
 | `plan export SETUP` | The blueprint as JSON, or into a new file with `--out FILE`. |
 | `plan validate FILE` | Validates a blueprint file without a model. |
 | `plan package SETUP --out FILE` | Downloads the accepted plan's agent team package. |
+
+</Accordion>
+<Accordion title="Installation and management commands">
+
+`SETUP` is a full setup ID, a unique prefix of at least 8 of its hex digits,
+or `last`, the most recently updated setup. Commands that change a setup take
+`--version N`, the version you read. When the setup has changed since, they
+stop with exit code 82.
+
+| Command | What it does |
+| --- | --- |
 | `install SETUP --team --folder DIR` | Installs and starts the accepted agent team on this computer, like **Install agent team**. Use `--port N` (the Console port), `--mode interactive` (the default, runs while Forge runs) or `--mode background` (an operating-system user service), `--reuse-forge-keys`, `--set NAME=VALUE` for a non-secret setting the package declares, and `--dry-run`. |
 | `installation status SETUP` | Status, phase, health, checks and links. |
 | `installation start SETUP` (or `stop`, `restart`, `retry`, `cleanup`) | Operates the installation. `start` applies to a stopped installation. `cleanup` stops an installation that runs while Forge runs and verifies its cleanup after a failed or interrupted start. |
@@ -239,20 +397,8 @@ forward the port with `ssh -L 8787:127.0.0.1:8787 HOST` and open
 | `installation settings show SETUP` | The private settings' names and whether each is set, never a value. Forge reads them while the installation is stopped. |
 | `installation export SETUP --out FILE` | Downloads the installed package, without private settings. |
 
-`SETUP` is a full setup ID, a unique prefix of at least 8 of its hex digits,
-or `last`, the most recently updated setup. Commands that change a setup take
-`--version N`, the version you read. When the setup has changed since, they
-stop with exit code 82.
-
-The client checks the Forge release, agent team runtime and Guide runtime
-against `/api/capabilities`. A mismatch stops commands with exit code 80.
-Use the client from the server's own folder. The `version` command reports
-mismatches and `doctor` marks them as failed checks. An older server may
-omit the Guide runtime. In that case the client warns and skips that check.
-In JSON output, `version` reports `compatible`, `differs` and `unreported`
-under `result.server`.
-
-### Global options
+</Accordion>
+<Accordion title="Global options" id="global-options">
 
 These options go before or after the command name. When one is given in more
 than one place, `--approve` digests and `-v` add up. For the others the last
@@ -270,7 +416,8 @@ one wins. Every option is written out in full. A shortened name such as
 | `--approve DIGEST` | Approves the review with this digest. Repeatable. |
 | `-v`, `-q` | More or less progress detail. |
 
-### Output and exit codes
+</Accordion>
+<Accordion title="Output and exit codes" id="output-and-exit-codes">
 
 Text mode sends results to standard output and progress, prompts and
 next commands to standard error. It escapes control characters such as
@@ -299,7 +446,8 @@ next commands to standard error. It escapes control characters such as
 | 87 | `wait_timeout` | `--timeout` elapsed. The work continues in Forge. |
 | 130 | `interrupted` | Ctrl+C stopped waiting. The work continues in Forge. |
 
-### Approvals
+</Accordion>
+<Accordion title="Approvals" id="approvals">
 
 Accepting a plan, adopting workplace guidance, installing, and starting,
 restarting or retrying an installation need a person's approval, as in the
@@ -315,7 +463,8 @@ port or the mode, the digest changes and the command stops again with exit
 code 84. `install --dry-run` prints the review and its digest and changes
 nothing.
 
-### Secrets
+</Accordion>
+<Accordion title="Secrets" id="secrets">
 
 Enter provider keys in **Guide settings**. The commands `provider status`
 and `installation settings show` report only whether a value is set.
@@ -334,7 +483,8 @@ argument error names the option and never repeats the value given, and an
 unknown option is reported without its name, in case a secret was typed in its
 place.
 
-### Interrupted and lost steps
+</Accordion>
+<Accordion title="Interrupted and lost steps" id="interrupted-and-lost-steps">
 
 Ctrl+C and `--timeout` stop waiting while Forge continues the work. The
 client checks saved records after a lost response. It counts an installation
@@ -346,7 +496,12 @@ as complete only when that request changed the installation record.
 - For a new setup, repeat `setup new --request-id ID` with the original ID.
   It returns the existing setup or creates it if the request never arrived.
 
+</Accordion>
+</AccordionGroup>
+
 ## Forge folder
+
+<Accordion title="Standalone installer files and saved setups">
 
 | Path | Contents |
 | --- | --- |
@@ -365,9 +520,14 @@ as complete only when that request changed the installation record.
 | `.studio/` | Saved setups, provider settings and the setup team's state (or the folder `META_FORGE_HOME` names). |
 | `.tools/` | Private Node.js checker installed by **Prepare app checks**. |
 
+</Accordion>
+
 ## Installed application folder
 
-Packages installed by Forge or from a terminal have this structure.
+Back up the complete project folder while the application is stopped,
+including `.mobkit/`, `data/`, `workspace/` and private configuration.
+
+<Accordion title="Installed files and private state">
 
 | Path | Contents |
 | --- | --- |
@@ -389,16 +549,17 @@ Packages installed by Forge or from a terminal have this structure.
 | `.mobkit/state/` | Native sessions, memory, events, flow run state and blobs. |
 | `.mobkit/home` | The agents' communication identity keys. |
 
-Back up the complete project folder while the application is stopped,
-including `.mobkit/`, `data/`, `workspace/` and private configuration.
+</Accordion>
 
 ## Generated package commands
 
 These commands apply to agent team packages and other packages that install
-from a terminal. A custom application built on a selected Meta and Toolkit
-runtime refuses them. Use its saved setup in Forge.
+from a terminal. For custom applications built on a selected Meta and
+Toolkit runtime, use the saved setup in Forge. Those applications refuse
+these commands.
 
-### install.sh
+<AccordionGroup>
+<Accordion title="install.sh — Dependencies and private settings" id="installsh">
 
 ```sh
 bash install.sh [--non-interactive]
@@ -422,7 +583,8 @@ required values and saves atomically. Run `bash install.sh` again from the same
 folder after correcting a reported problem. It keeps `.venv`, `.env`,
 `workspace`, `data` and `.mobkit`.
 
-### start.sh
+</Accordion>
+<Accordion title="start.sh — Startup, checks and flows" id="startsh">
 
 ```sh
 bash start.sh [option]
@@ -454,7 +616,8 @@ bash start.sh --list-flows
 bash start.sh --run-flow briefing --params '{"topic":"Your research question"}'
 ```
 
-### Service and cloud scripts
+</Accordion>
+<Accordion title="Linux services and Google Cloud scripts" id="service-and-cloud-scripts">
 
 | Command | What it does |
 | --- | --- |
@@ -469,7 +632,8 @@ bash start.sh --run-flow briefing --params '{"topic":"Your research question"}'
 A package for a local destination ships `deploy/deploy-gcp.sh` and
 `deploy/tunnel-gcp.sh` as scripts that refuse.
 
-### Knowledge helper
+</Accordion>
+<Accordion title="Knowledge service commands" id="knowledge-helper">
 
 When a knowledge service is selected, `.venv/bin/python knowledge/manage.py`
 takes `setup`, `renew`, `up`, `stop`, `verify`, `search QUERY` and
@@ -477,7 +641,12 @@ takes `setup`, `renew`, `up`, `stop`, `verify`, `search QUERY` and
 with `verify`. The package's `knowledge/README.md` describes the
 prerequisites.
 
+</Accordion>
+</AccordionGroup>
+
 ## Optional application files
+
+<Accordion title="Integration hooks, configuration and trial cases">
 
 A custom application can declare these files. Forge reads them from the exact
 checked or installed source.
@@ -499,7 +668,11 @@ A minimal `application/trial.json` can contain one sample job.
 {"cases": [{"label": "A plain-language job", "request": "A realistic request", "fixtures": {}}]}
 ```
 
+</Accordion>
+
 ### Console sign-in
+
+<Accordion title="Local accounts, shared passwords and OIDC">
 
 In `application/console.json`, set `authentication` to the selected method.
 
@@ -514,9 +687,13 @@ provider. Set `CONSOLE_USER_ID` to the operator's email and optionally
 list up to 100 additional people in `CONSOLE_ALLOWED_EMAILS`. Both settings
 are non-secret. Keep the client secret out of source.
 
+</Accordion>
+
 ## Blueprint fields
 
-`blueprint.json` uses schema version 2. Unknown fields are rejected.
+`blueprint.json` uses schema version 2. Forge rejects unknown fields. See [limits](#limits) for maximum sizes.
+
+<Accordion title="Project, model, destination and team fields">
 
 | Field | Values |
 | --- | --- |
@@ -535,7 +712,12 @@ are non-secret. Keep the client secret out of source.
 | `knowledge` | The [knowledge service](#knowledge) |
 | `acquisition` | Optional connection setup helper identity and its capability ceiling (`preparation`, `inert_acquisition` or `checked_installation`) |
 
+</Accordion>
+
 ### Agent class
+
+<AccordionGroup>
+<Accordion title="Class fields and identity names">
 
 | Field | Values |
 | --- | --- |
@@ -550,7 +732,8 @@ are non-secret. Keep the client secret out of source.
 Identities are `ID:main` for one unnamed instance, `ID:1` to `ID:N` for
 several, and `ID:KEY` for named members.
 
-Each class can declare the following tool grants.
+</Accordion>
+<Accordion title="Tool grants and defaults">
 
 | Grant | Default | Meaning |
 | --- | --- | --- |
@@ -563,7 +746,12 @@ Each class can declare the following tool grants.
 | `read_only` | `false` | Allows only tools declared read-only |
 | `rust_bundles` | none | Native tool bundle names that the selected host must register |
 
+</Accordion>
+</AccordionGroup>
+
 ### MCP connection
+
+<Accordion title="Transport, credentials and setup inputs">
 
 | Field | Values |
 | --- | --- |
@@ -576,7 +764,11 @@ Each class can declare the following tool grants.
 | `setup_inputs` | Each setting declares `name`, `description`, `secret` (default `true`), `required` (default `true`), `default` (not allowed for secrets) |
 | `description`, `required_environment`, `optional_args`, `tool_evidence` | Description, required variable names, indexes of optional arguments, and the publisher evidence for the tool names |
 
+</Accordion>
+
 ### Topology
+
+<Accordion title="Routing modes, entrypoint and edges">
 
 | Field | Values |
 | --- | --- |
@@ -584,14 +776,22 @@ Each class can declare the following tool grants.
 | `entrypoint` | An existing identity, the team's front door |
 | `edges` | For `manual`, unique pairs `a` and `b` of two different identities |
 
+</Accordion>
+
 ### Flow
+
+<Accordion title="Step dependencies, prompts and timeouts">
 
 | Field | Values |
 | --- | --- |
 | `id`, `name`, `description` | Flow ID, a 1 to 100 character name and a description |
 | `steps` | 1 to 1,024 steps, each with an `id`, a target identity `agent`, a `prompt` (up to 12,000 characters), `depends_on` (step IDs) and `timeout_ms` (1,000 to 1,800,000, default 120,000). Dependencies must exist and form no cycle. |
 
+</Accordion>
+
 ### Knowledge
+
+<Accordion title="Local and remote service settings">
 
 | Field | Values |
 | --- | --- |
@@ -603,7 +803,11 @@ Each class can declare the following tool grants.
 A local knowledge service on a new Google Cloud VM needs `e2-standard-8` or
 larger and at least 100 GB of disk.
 
+</Accordion>
+
 ## Limits
+
+<Accordion title="Team size, workflows, attachments and trials">
 
 | Limit | Value |
 | --- | --- |
@@ -618,9 +822,13 @@ larger and at least 100 GB of disk.
 | PDF attachments | 100 pages, one million extracted characters |
 | Trials | 10 turns, 5 minutes waiting for a follow-up, 10 minutes in total |
 
-The blueprint limits are validation bounds, not performance guarantees.
+Forge checks these bounds during validation. Performance depends on the deployment.
+
+</Accordion>
 
 ## Organization plugins
+
+<Accordion title="Plugin fields and installation example">
 
 An organization plugin is an installed Python package that registers an entry
 point in the group `meerkat_forge.organizations.v1`. Forge loads the one named
@@ -645,7 +853,11 @@ environment, then select it at startup.
 META_FORGE_ORGANIZATION=workplace bash start.sh
 ```
 
+</Accordion>
+
 ## SSH profiles
+
+<Accordion title="Profile format and file permissions for Linux destinations">
 
 For an existing Linux destination, Forge uses this computer's default SSH
 identities or SSH agent and trusted host files, and does not read
@@ -672,3 +884,5 @@ their paths. The identity must work without an SSH agent or password prompt,
 and the host key must come from an independently verified entry. A file can
 select at most 32 endpoints, and host, login and port must match exactly.
 Correct or rotate these files while Forge is stopped.
+
+</Accordion>

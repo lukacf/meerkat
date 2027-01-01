@@ -1,0 +1,59 @@
+---
+title: "Install Forge"
+sidebarTitle: "Install"
+description: "Install the desktop shortcut once. Each time you open it, Forge starts a private browser session on your computer."
+icon: "download"
+---
+
+Already have **Meerkat Forge** in your applications? [Open the game studio walkthrough →](/meta/forge/quickstart#explore-the-game-studio)
+
+## Choose your computer
+
+Use a private computer with **CPython 3.12** for your processor and the **GitHub CLI** with `gh attestation verify` support. The download includes the Meerkat runtime.
+
+<Tabs>
+  <Tab title="Windows" icon="windows">
+    On Windows x64, look for **windows-x86_64**.
+
+    1. Find the matching [Connect and Forge release](https://github.com/lukacf/meerkat/releases).
+    2. Save the archive, checksum and index for Windows together.
+    3. [Verify the files and run the private installer](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#windows-x64).
+
+    Open **Meerkat Forge** from **Start**.
+  </Tab>
+  <Tab title="macOS" icon="apple">
+    On macOS 15 with Apple silicon, look for **macos-arm64**. On Intel, use **macos-x86_64**.
+
+    1. Find the matching [Connect and Forge release](https://github.com/lukacf/meerkat/releases).
+    2. Save the archive, checksum and index for your processor together.
+    3. [Verify the files and install the shortcut](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#linux-and-macos).
+
+    Open **Meerkat Forge** in `~/Applications`.
+  </Tab>
+  <Tab title="Linux" icon="linux">
+    On Ubuntu 24.04 x86-64, look for **linux-x86_64**. On ARM64, use **linux-arm64**.
+
+    1. Find the matching [Connect and Forge release](https://github.com/lukacf/meerkat/releases).
+    2. Save the archive, checksum and index for your processor together.
+    3. [Verify the files and install the shortcut](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#linux-and-macos).
+
+    Open **Meerkat Forge** from **Applications**.
+  </Tab>
+</Tabs>
+
+Look for `colony-v<version>` on the release page. From 0.9.44 on, choose the same version as Core and Meta. Check the version even if another download has the **Latest** badge.
+
+<AccordionGroup>
+  <Accordion title="Which files do I keep?">
+    Keep the original archive (`.tar.gz`), checksum (`.tar.gz.sha256`) and index (`-index.json`) together with their names intact. Leave Python and the installation folder in place after setup.
+  </Accordion>
+  <Accordion title="I can’t find my platform or version">
+    Avoid mixing releases. On Linux and macOS you can [prepare a matching source checkout](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout) and [install the shortcut from source](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#start-a-colony-with-forge).
+
+    If you have an older application ZIP with `start.sh`, use the [standalone guide](/meta/forge/standalone).
+  </Accordion>
+</AccordionGroup>
+
+<Card title="Start your first colony" icon="play" href="/meta/forge/quickstart">
+  Preview a game studio before connecting a model.
+</Card>

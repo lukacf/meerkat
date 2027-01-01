@@ -6,10 +6,8 @@ repository. The Mintlify project for docs.rkat.ai deploys from this
 repository's docs/, so this script creates the namespaced snapshot consumed by
 the Meta product navigation (docs/meta/** and docs/docs.json).
 
-The mirror tracks main. Documentation carries no version tag: every push to
-main that changes meta/docs regenerates this snapshot (see
-.github/workflows/publish-meta-docs.yml), and releases do not publish docs.
-The generated manifest records the exact source commit, the docs path and the
+The mirror tracks main. Keep publication details in _source.json, not in
+page content. The manifest records the source commit, docs path and
 Meta version at that commit (meta/crates/meerkat-meta/Cargo.toml) as
 information, not as an identity. A standalone meerkat-meta checkout (the
 repository Meta lived in before the monorepo) still renders, with that
@@ -297,46 +295,11 @@ def frontmatter_close(text: str, page_id: str) -> int:
 
 
 def ensure_page_icon(text: str, page_id: str) -> str:
+    end = frontmatter_close(text, page_id)
     icon = REQUIRED_PAGE_ICONS.get(page_id)
     if icon is None or re.search(r"(?m)^icon\s*:", text):
         return text
-    end = frontmatter_close(text, page_id)
     return f'{text[:end]}\nicon: "{icon}"{text[end:]}'
-
-
-def version_stamp(
-    source_version: str,
-    source_ref: str,
-    source_commit: str,
-    source_date: str,
-    source_repository: str = SOURCE_REPOSITORY,
-) -> str:
-    """Return the one-line provenance stamp every mirrored page carries.
-
-    docs.rkat.ai serves this snapshot until the next publication succeeds. The
-    stamp names the exact commit the page was rendered from and the Meta
-    version at that commit, so a reader can tell how current the page is and
-    which version it was written against. The commit is the identity; the
-    version is information.
-    """
-    commit = f"[{source_commit[:12]}]({source_repository}/commit/{source_commit})"
-    return (
-        f"*Mirrored from Meerkat Meta {source_ref} at {commit} on {source_date}; "
-        f"Meta version {source_version} at that commit.*"
-    )
-
-
-def stamp_page(text: str, stamp: str, page_id: str) -> str:
-    """Insert the version stamp as the first body line under the frontmatter."""
-    end = frontmatter_close(text, page_id)
-    close = end + len("\n---")
-    newline = text.find("\n", close)
-    if newline == -1:
-        head, body = text + "\n", ""
-    else:
-        head, body = text[: newline + 1], text[newline + 1 :]
-    body = body.lstrip("\n")
-    return f"{head}\n{stamp}\n\n{body}"
 
 
 def tree_digest(root: Path) -> str:
@@ -431,7 +394,6 @@ def build_snapshot(
 
     source_commit = git_output(source, "rev-parse", "HEAD")
     source_date = git_output(source, "show", "-s", "--format=%cs", "HEAD")
-    stamp = version_stamp(source_version, source_ref, source_commit, source_date, source_repository)
     corrections = released_anchor_corrections(source_docs)
 
     destination.mkdir(parents=True, exist_ok=True)
@@ -443,7 +405,6 @@ def build_snapshot(
         destination_page.parent.mkdir(parents=True, exist_ok=True)
         rendered = source_page.read_text(encoding="utf-8")
         rendered = ensure_page_icon(rendered, page_id)
-        rendered = stamp_page(rendered, stamp, page_id)
         rendered = normalize_released_heading(rendered, page_id, corrections)
         rendered = normalize_released_anchors(rendered, corrections)
         rendered = rewrite_root_links(rendered)

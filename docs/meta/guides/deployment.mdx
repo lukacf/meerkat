@@ -4,8 +4,6 @@ description: "Why the gateways bind loopback, how to publish them behind a rever
 icon: "server"
 ---
 
-*Mirrored from Meerkat Meta main at [ea48ca39430a](https://github.com/lukacf/meerkat/commit/ea48ca39430a00e8d72b9029178aeca98bad6c09) on 2027-01-01; Meta version 0.9.43 at that commit.*
-
 Both bundled gateways, the console/admin `meta_gateway` and the SDK-facing
 `rpc_gateway`, bind `127.0.0.1` on an ephemeral port unless the launch selects
 another address. This page explains the posture, the three shipped ways to

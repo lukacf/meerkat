@@ -1938,7 +1938,32 @@ def floor_cpu_usage(html: str) -> list:
     return []
 
 
-def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
+def floor_unit_selection(units: list) -> str | None:
+    """Compare Cargo's reported units across builds, independent of scheduling.
+
+    Keep duplicates. These rows describe targets and their enabled features,
+    not dependency edges, compiler flags or a key for reusing build results.
+    """
+    selected = []
+    for unit in units:
+        if not isinstance(unit, dict):
+            return None
+        identity = [unit.get(key) for key in ("name", "version", "target")]
+        features = unit.get("features")
+        if not all(isinstance(part, str) for part in identity):
+            return None
+        if not isinstance(features, list) or not all(isinstance(f, str) for f in features):
+            return None
+        selected.append([*identity, sorted(features)])
+    if not selected:
+        return None
+    encoded = json.dumps(sorted(selected), separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def report_floor_timings(
+    target: pathlib.Path, in_repo: set[str], *, resolved_lock_sha256: str | None = None
+) -> None:
     """Log each in-repo unit and slow dependency separately, even for repeated crates.
 
     Cargo's HTML is diagnostic only. A change to its format must not change
@@ -1952,6 +1977,12 @@ def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
         units, _ = json.JSONDecoder().raw_decode(html, marker.end())
         if not isinstance(units, list):
             raise ValueError("unexpected Cargo unit data")
+        if resolved_lock_sha256 is not None:
+            print("floor cargo inputs " + json.dumps({
+                "resolved_lock_sha256": resolved_lock_sha256,
+                "unit_count": len(units),
+                "unit_selection_sha256": floor_unit_selection(units),
+            }))
         fields = ("name", "version", "target", "start", "duration", "sections")
         cpu = floor_cpu_usage(html)
         limits = re.search(r"\(jobs=([0-9]{1,6}) ncpu=([0-9]{1,6})\)", html)
@@ -1973,6 +2004,31 @@ def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
                 print("floor cargo unit (seconds) " + json.dumps(row))
     except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
         print("floor cargo timings unavailable")
+
+
+def floor_build_clock() -> tuple[float, float, float] | None:
+    """Linux elapsed time and cumulative CPU used by children this process waited for."""
+    if sys.platform != "linux":
+        return None
+    try:
+        times = os.times()
+    except (OSError, OverflowError):
+        return None
+    return times.elapsed, times.children_user, times.children_system
+
+
+def report_floor_build_clock(before: tuple[float, float, float] | None) -> None:
+    # The standalone driver waits for one Cargo command in this interval.
+    # Its child CPU includes concurrent compilers. It cannot identify a
+    # particular rustc phase or account for work in a separate cache server.
+    after = floor_build_clock()
+    if before is None or after is None:
+        return
+    elapsed, user, system = (end - start for start, end in zip(before, after))
+    if elapsed > 0 and user >= 0 and system >= 0:
+        print("floor cargo process (seconds) " + json.dumps({
+            "elapsed": round(elapsed, 3), "children_user": round(user, 3), "children_system": round(system, 3),
+        }))
 
 
 def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, allow_dirty: bool,
@@ -2081,9 +2137,15 @@ def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, a
     timed = product_name == "meta" and mode == "release"
     if timed:
         command.append("--timings")
+    before = floor_build_clock() if timed else None
     rc, output = run(command, ws, env, logs / "build.log")
     if timed:
-        report_floor_timings(out / "target", set(in_repo))
+        if rc == 0:
+            report_floor_build_clock(before)
+        # A failed build can leave only a prefix of the unit selection.
+        report_floor_timings(
+            out / "target", set(in_repo), resolved_lock_sha256=report["lock_sha256"] if rc == 0 else None
+        )
     if rc != 0:
         errors = [line for line in output.splitlines() if line.startswith("error")][:10]
         return finish("build", [f"`{' '.join(command[1:])}` against the published dependencies fails", *errors])

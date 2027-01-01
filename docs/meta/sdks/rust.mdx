@@ -1,10 +1,11 @@
 ---
 title: "Rust SDK"
-description: "Use Meta as a Rust library: bootstrap runtimes, route module calls, and manage operational subsystems programmatically."
+description: "Run Meta inside your Rust application without a separate gateway."
 icon: "code"
 ---
 
-The Rust crate `meerkat-meta` is the primary interface for Meta. All other interfaces (JSON-RPC, SDKs, console) are built on top of it.
+Use `meerkat-meta` to start a runtime in your process. You can check that
+it starts without configuring a model or connecting any external tools.
 
 ## Installation
 
@@ -21,9 +22,10 @@ serde_json = "1"
 
 ## Quick start
 
-Host-supplied modules are optional. This runnable baseline starts no module
-processes; add module declarations only for executables or MCP transports your
-host actually supplies.
+For a complete `src/main.rs`, follow the [Rust status check](/meta/quickstart#bootstrap-a-runtime).
+The excerpt below belongs inside a function that returns a `Result`. It
+starts Meta without any modules. Add modules only for programs or MCP
+services that your application can start.
 
 ```rust
 use meerkat_meta::{start_meta_runtime, DiscoverySpec, MetaConfig};

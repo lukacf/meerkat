@@ -1,23 +1,25 @@
 ---
 title: "Quickstart"
-description: "Start a Meta application runtime with a matching gateway and SDK, then add agents and the console."
+description: "Start Meta locally, check that it is running and shut it down without making a model call."
 icon: "rocket"
 ---
 
-This guide starts with the Meta application runtime. If you only need to run an
-agent or a mob, [Core's quickstart](https://docs.rkat.ai/quickstart) is enough.
-[Component choice](https://docs.rkat.ai/introduction#before-you-install) explains the optional pieces.
+Choose one path. You do not need an API key, an agent team or a server
+already running.
+
+- **Python or TypeScript:** [Install the SDK and gateway](#use-a-release).
+  The SDK starts the gateway for you.
+- **Rust:** [Add Meta to your project](#embed-meta-in-rust). You can skip
+  the gateway download because Meta runs inside your program.
+
+Then [run the status check](#bootstrap-a-runtime) for your language.
 
 ## Prepare a matching SDK and gateway
-
-For a first status check, choose Python, Node.js or Rust. You do not need
-a model key, a roster or a running server. The Python and TypeScript SDKs
-start `rpc_gateway` as a child process. The Rust example embeds Meta.
 
 ### Use a release
 
 1. Find the [Meta release](https://github.com/lukacf/meerkat/releases) with
-   the `meta-v` tag matching your Core version. Download the
+   the `meta-v` tag. If you already use Core, match its version. Download the
    `meta-rpc-gateway` archive for your OS and CPU, not `meta-gateway` or
    `rkat-rpc`. Verify it against the release checksums before unpacking.
    Check `index.json` and `checksums.sha256` for Linux x86-64, Linux Arm64
@@ -64,9 +66,6 @@ not yet on crates.io, keep your current pins until the full set is available.
 meerkat-meta = "=0.9.43"
 ```
 
-See the [native Google authentication findings for the inspected Meta 0.9.18 Linux x86-64 `meta_gateway` archive](https://docs.rkat.ai/guides/auth#native-google-authentication-in-the-meta-gateway-archive).
-The other Meta 0.9.18 gateway archives, including `rpc_gateway`, were not inspected.
-
 ## Bootstrap a runtime
 
 These examples start an empty runtime, read its status and stop it. A
@@ -74,6 +73,9 @@ successful check does not test a provider or grant access to the console.
 
 <Tabs>
   <Tab title="Rust">
+    Save as `src/main.rs` and run `cargo run`. Expect `Loaded modules: []`
+    because this example starts without any modules.
+
     ```rust
     use meerkat_meta::{
         start_meta_runtime, DiscoverySpec, EventEnvelope, MetaConfig,
@@ -146,6 +148,11 @@ successful check does not test a provider or grant access to the console.
     ```
   </Tab>
 </Tabs>
+
+The check stops Meta before the program exits. To send a first message,
+continue with the [Python SDK](/meta/sdks/python#quick-start) or
+[TypeScript SDK](/meta/sdks/typescript#quick-start). Those examples use a model
+and may incur charges.
 
 ## Use the unified runtime
 

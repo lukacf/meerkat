@@ -254,10 +254,12 @@
                 "group": "Meta Forge",
                 "pages": [
                   "meta/forge/introduction",
+                  "meta/forge/install",
                   "meta/forge/quickstart",
                   "meta/forge/concepts",
                   "meta/forge/reference",
-                  "meta/forge/troubleshooting"
+                  "meta/forge/troubleshooting",
+                  "meta/forge/standalone"
                 ]
               },
               {

@@ -1,321 +1,296 @@
 ---
-title: "Forge concepts"
-description: "How a saved plan becomes a running colony or an installed application, what you approve and where the state lives."
+title: "Concepts"
+sidebarTitle: "Concepts"
+description: "What the game studio can do after you save a plan, approve access and start the team."
 icon: "diagram-project"
 ---
 
-A **setup** records the conversation and design. A **deployment** runs a
-particular version of that design. Open **Your setups** to revise a plan
-or **My deployments** to check what is actually running.
-
 ## Local colonies
 
-A colony is a team that runs on your computer in the background. The
-[Connect and Forge launcher](/meta/forge/quickstart#run-a-local-colony) opens
-an authenticated browser session. Forge shows the choices. The destination
-host checks the team and starts it, and Core enforces access when members
-use tools.
+In the [game studio](/meta/forge/quickstart#explore-the-game-studio), a producer
+makes games and a reviewer checks them. Open **Your setups** to edit
+the plan. Open **My deployments** to see the **colony**, the team
+running on your computer.
 
-| Decision | What changes |
+| Your choice | What changes |
 | --- | --- |
-| **Use this plan** | Saves the proposal without starting a team or granting permissions. |
-| **Connect services or manage colony** | Review the team's own model access. A working Guide key alone does not configure team members. |
-| **Review team and services** | Check each member, source, operation and arguments. A required read must be ready for startup. To change that requirement, ask the Guide to revise the plan before accepting it. |
-| **Approve service setup** | Saves the reviewed service choices. Complete any required sign-in with the approved account. Optional reads still need a member grant after deployment. |
-| **Deploy** | Authorizes this host to start the reviewed team. Members can use approved startup reads immediately. Saved schedules can resume and model calls can incur charges. |
-| **Open in Meta Console** | Opens the running team's Console. Talk to a member there and check the result of a real task. |
+| **Use this plan** | Forge records your acceptance. Saving starts no agents and grants no access. |
+| **Approve service setup** | Forge saves the sources you reviewed, even if you cancel deployment. |
+| **Deploy** | You authorize this computer to start the team in the background. Saved schedules can resume and model calls can cost money. |
+| **Open in Meta Console** | Talk to the running team. Ask the producer for a game idea and the reviewer how to test it. |
 
-For example, an editor may need a project update on every run and Slack
-history only for occasional follow-up. Make Slack optional so the team can
-start without it. A grant lets that member use the read on any turn while
-the grant is active and the tool is available. Its clock starts at approval.
-A schedule neither grants access nor extends it.
+## Who can read or publish?
+
+The studio asks for **Game studio usage** at startup. Once you approve it
+and deploy, the producer and its model can see play counts and the selected
+game’s source code from the first turn.
+
+For an **optional** source, signing in connects the account. After
+deployment, you decide whether to give a member a **grant**, permission
+to read specific data for a limited time.
+
+**Publishing needs separate approval.** You can see **Your colony is running**
+and **Game studio · Stopped** together. The team is ready to work and
+automatic publishing is off.
+
+<AccordionGroup>
+  <Accordion title="What if I want to start without sharing a source?">
+    A **required** read must be ready before the host will start the team.
+    Choose **Ask Guide to make optional** before accepting the plan.
+    Check the revised proposal. Replacing an approved startup source
+    requires a separate project.
+
+    In **Service access**, check the member, account, operation, arguments
+    and duration before granting access. The host checks the team at
+    startup and Core enforces access when a member uses a tool.
+  </Accordion>
+  <Accordion title="Does a daily schedule give the producer access?">
+    A schedule sets when to run. A 10-minute grant approved at 9:00
+    expires at 9:10, even if the first scheduled run is at 9:15.
+
+    Any turn by that member can use the read while the grant is active
+    and the tool is available. Scheduling never renews access. To end
+    a grant early, [review and revoke it](/meta/forge/reference#colony-controls).
+  </Accordion>
+  <Accordion title="Why does the team need model access if the Guide works?">
+    The Guide helps design the team. Each member needs model access of
+    its own. Check **Model access on this computer** before deployment.
+    Prompts and tool results can reach the model provider. Keep credentials
+    in the dedicated setup fields and out of chat and workflow inputs.
+  </Accordion>
+</AccordionGroup>
+
+## Stop and restart
 
 Closing the tab or choosing **Quit Forge** leaves the colony running.
-Stopping the colony prevents scheduled work while stopped. It keeps saved
-schedules and does not revoke grants. Before stopping, check the saved plan
-revision. Forge cannot restart an earlier revision once the setup changes.
-A different team can have separate state.
+Open **My deployments** → **Manage colony** to choose what stops.
 
-See [colony controls](/meta/forge/reference#colony-controls) for runs, access
-and restarts. The [standalone ZIP](/meta/forge/quickstart#choose-a-standalone-zip)
-has its own installation and background options for application packages.
+- **Stop studio** turns off the player and automatic publishing. Games
+  and metrics stay saved. Schedules can still run and incur charges.
+- **Stop colony** lets you review active work before **Confirm stop**.
+  The team stops and schedules pause. Grants keep their original expiry.
 
-## Setups and the guide
+<Warning>
+  **Check the saved plan before stopping.** Once you save a newer revision,
+  Forge cannot restart the older one. A changed team can have its own
+  separate history.
+</Warning>
 
-After your first message, Forge saves the conversation in **Your setups**.
-Unsent text and selected choices stay in the browser profile as drafts.
-If you leave during a long turn, the Guide can keep working. Reopen the
-saved setup and check for a reply before sending anything again.
+After a stop or reboot, choose **Review restart**, check the team and
+services, then choose **Deploy**. Review studio access again before
+expecting automatic publishing to resume.
 
-The **Guide** runs on Meta. Its setup team includes the deployment
-architect, integration specialist, systems reviewer and visualization
-programmer. The architect publishes plan and interview changes. Where
-available, **Guide console** opens the setup team's own Console. To reach a
-deployed colony, choose **Open in Meta Console** in **Manage colony**.
+[Look up colony controls](/meta/forge/reference#colony-controls) or
+[check an interrupted stop or restart](/meta/forge/troubleshooting#local-colonies).
 
-The Guide first explores the job, its audience and scale, how people will
-interact with it, operational reliability and deployment. It narrows down
-tools and connectors once that context is clear, and it keeps undecided
-choices labeled as undecided.
+## What Forge saves
 
-Use **Attach files** to send notes, skills, reference data or documents.
+<AccordionGroup>
+  <Accordion title="Conversation, drafts and attachments">
+    After your first message, reopen **Your setups** to find the
+    conversation. The Guide can finish a reply while the tab is closed.
+    Check for that reply before sending again. Unsent text and choices
+    stay in the original browser profile.
 
-- Attach up to four files per message, at most 8 MiB each and 16 MiB together.
-- Use UTF-8 text, Markdown, CSV, JSON, PNG, JPEG, WebP or GIF.
-- When PDF is offered, use unencrypted files with extractable text, at most
-  100 pages and one million extracted characters. PDF reading does not
-  perform OCR.
+    **Attach files** accepts up to four files per message, 8 MiB each
+    and 16 MiB together. Use UTF-8 text, Markdown, CSV, JSON, PNG, JPEG,
+    WebP or GIF. Where available, PDF support requires unencrypted files
+    with extractable text, up to 100 pages and one million extracted
+    characters. Forge does no OCR.
 
-The application builder and independent reviewer can read the original
-attachments. If an application should keep any material, request that
-explicitly. Attaching a file alone does not include it in the application.
+    The application builder and independent reviewer can read the
+    originals. Ask explicitly if an application should keep a file.
+  </Accordion>
+  <Accordion title="The Guide, proposal and animation">
+    The Guide asks about the job, audience, scale, reliability and
+    destination before narrowing down tools. Its Meta team includes an
+    architect who updates the proposal, an integration specialist, a
+    systems reviewer and a visualization programmer. **Guide console**
+    opens that setup team. **Open in Meta Console** opens your colony.
 
-## The proposal and its animation
+    The animation illustrates the proposed work in an isolated worker
+    with network access blocked. Select an agent or **Explore identities**
+    to inspect responsibilities, collaborators and grants. Check the
+    actual workflow and access in the plan.
 
-The animation shows proposed agents, messages along workflow dependencies,
-parallel work, tool access and shared knowledge.
-Select an agent to inspect its responsibilities, exact grants and
-collaborators, or use **Explore identities** to browse a large team.
+    **Refine animation** changes the illustration. **Adjust details** and
+    the **Advanced editor** change the design. Submit edits for Guide
+    review. **Use this plan** accepts the proposal and its defaults once
+    all required decisions are settled.
+  </Accordion>
+  <Accordion title="The blueprint behind the plan">
+    Forge records each design as a versioned blueprint. Application
+    packages include it as `blueprint.json`.
 
-The animation is a program that the visualization programmer writes for the
-current proposal. It runs in an isolated worker with network access blocked.
-It illustrates the design without running it. Check the actual workflow
-and grants in the plan. **Refine animation** asks for
-a clearer drawing of the same proposal.
+    - **Roles** specify instructions, models, tools and the number of
+      members. One producer gets `producer:main`. Two get `producer:1`
+      and `producer:2`. A named member can be `producer:alice`. Zero
+      keeps the role available for later.
+    - **Connections** specify who can talk to whom and which member
+      receives the first message. **Workflows** assign steps, inputs,
+      dependencies and timeouts to specific members.
+    - **Tool grants** apply to fresh and resumed sessions. They can
+      cover files, notes, knowledge, memory, shell, WorkGraph, schedules
+      and selected MCP tools. Unassigned MCP connections stay off.
+      Secrets stay in local environment references.
 
-For direct control, **Adjust details** and the **Advanced editor** edit the
-design itself. Submit your changes for Guide review before accepting the
-revised proposal.
+    See [blueprint fields and limits](/meta/forge/reference#blueprint-fields)
+    for supported connections, destinations and workflow options.
+  </Accordion>
+  <Accordion title="Where to find your data and what to back up">
+    The desktop shortcut remembers your private Forge home. It contains
+    saved setups, provider settings and the Guide’s state. The host keeps
+    team state separately. Before upgrading, stop the hosts and back up
+    both locations, the reviewed exports and model settings.
+    See [colony files](/meta/forge/reference#colony-files).
 
-## The blueprint
+    A standalone ZIP defaults to `.studio` in the Forge folder unless
+    you set `META_FORGE_HOME`. Back up installed projects separately.
+  </Accordion>
+  <Accordion title="Organization examples and context">
+    An operator can select an installed Python plugin with
+    `META_FORGE_ORGANIZATION`. Its examples replace the opening suggestions.
+    Choosing one fills an editable draft.
 
-Forge saves the design as a versioned blueprint. Application packages include
-it as `blueprint.json`.
-
-| Part | Meaning |
-| --- | --- |
-| Agent classes | Reusable roles with instructions, a provider and model, an instance count and tool grants. Classes compile into exact instance profiles and a durable identity roster. |
-| Named members | Give each person, domain or entity a stable key and individual instructions. |
-| Tool grants | Workspace file reading, SQLite notes (none, read or write), knowledge access, MCP connections with optional exact tool allowlists, builtins, shell, memory, WorkGraph and scheduling. Every fresh or resumed session receives its class's grants. |
-| MCP connections | stdio or Streamable HTTP servers, found through live search of the official MCP Registry or imported from standard `mcpServers` JSON. Secrets stay in local environment references. Unassigned connections are never started. |
-| Topology | A hub, mesh, pipeline or selected edges define who can talk to whom, with one entrypoint identity. |
-| Workflows | Steps target exact identities with prompts, dependencies, parallel branches and timeouts. Forge validates the dependency graph. The native flow engine runs it. |
-| Knowledge | An existing endpoint or a local service the package sets up. |
-| Destination | `mac`, `linux` or `gcp`. |
-
-For a `writer` class, one instance gets the identity `writer:main`. Three
-instances get `writer:1` to `writer:3`. A named member can be `writer:alice`.
-A class with zero instances keeps a reusable profile with no initial
-identity. See [blueprint fields and limits](/meta/forge/reference#blueprint-fields).
-
-## Accepting the plan
-
-When the design fits and no necessary decisions remain open, **Use this plan**
-records your explicit acceptance of the current proposal and its proposed
-defaults. Accepting creates no infrastructure, and remaining implementation or
-connection work stays visible.
-
-For a colony, continue with **Connect services or manage colony**. For a
-standalone application, Forge checks package availability separately. If
-the design needs a setup helper or tool bundle that Forge cannot package,
-you may see **Accepted design - package preparation pending**. You can keep
-the design for later or **Revise with guide** and review a new proposal.
-
-## Agent teams and custom applications
-
-### Agent team
-
-An agent team package contains the compiled agents, the native Console, the
-configured tools and permitted notes. Forge compiles it directly, without an
-application builder.
-
-The package pins a Meta release. It checks the `meerkat-meta` SDK from
-PyPI against its fixed SHA-256 and the official `meta-rpc-gateway` and
-`meta-gateway` archives against the release checksums. If a model is missing
-from that runtime's catalog, Forge names alternatives before export or
-installation.
-
-An installed agent team keeps the definition it was installed with. To change
-instructions, classes or flows, build the changed team and install it into a
-new folder. That folder starts its own state. Connector prerequisites, such as
-the commands a stdio MCP server needs, must already exist on the destination.
-
-### Custom application
-
-A custom application adds ordinary application code to the generated host.
-The builder works in a separate private project. Compiler-owned host,
-configuration and deployment files are read-only to it, and it cannot deploy,
-read Forge's credentials, access your files, install dependencies or control
-devices. Its Python modules live in `application/` and `tests/`, and extra
-dependencies go in an optional `requirements.application.txt`.
-
-Executable checks run on a fresh snapshot in a scrubbed environment, inside
-macOS `sandbox-exec` or verified Linux bubblewrap isolation, with network and
-home-folder access denied. At least one executed, non-skipped test and all
-passing checks are required for a host-signed receipt bound to the exact
-source bytes.
-
-An independent reviewer then reads the original brief and the frozen source,
-writes protected counterexample tests outside the builder's workspace and
-assesses each requested outcome. Its findings can trigger up to two automatic
-repair rounds. A completed review, passing protected tests and current
-source-bound acceptance are required before a checked package can be
-installed.
-
-Feedback continues in a new build without overwriting earlier source or
-history. Changes to the proposal or the source invalidate the previous
-package's download until a new build is checked. Editing the conversation
-alone leaves the package available.
-
-## Runtimes
-
-Starting with 0.9.44, Connect and Forge share a release and version. The
-companion’s `colony-v` tag identifies the paired Core and Meta version. A
-source launcher builds from its Git revision.
-
-For a standalone ZIP, [check the package's runtime selections](/meta/forge/reference#version-and-runtimes).
-The Guide, compiled agent teams and custom applications can use different
-Meta versions. The package's `README.md` lists its selections. Connect
-applications use the Toolkit gateway, even without a connection setup
-helper. Ordinary applications use the bundled Meta RPC gateway. Updating
-Forge leaves the installed application and gateway unchanged.
-
-## Trials
-
-For a standalone package, open **Try with sample data (optional)**.
-
-- An **Agent design** trial starts the exact proposed identities, roles and
-  peer edges in separate native state. Granted workspace and notes tools use
-  only the sample data you supply. External services, application adapters,
-  shell and hardware are unavailable.
-- A **Built application** trial runs the checked application's actual
-  callbacks in a separate offline sandbox. Suggested sample jobs come from the
-  package's `application/trial.json`.
-
-A conversation trial stays open for follow-ups through **Continue this trial**
-and ends with **End trial**. A trial allows at most ten turns, five minutes
-waiting for a follow-up and ten minutes in total. **Fix this trial** and
-**Improve from this trial** send recorded failures or your feedback back to
-the builder, and the result needs fresh checks and independent acceptance.
-
-## Installations
-
-The standalone installer can install a package on this computer when the
-destination matches. For another destination, check the package's supported
-installation methods.
-
-**Private settings.** Choose a project folder and Console port. Enter
-provider keys and connector credentials in the installation form. Reusing
-Forge's provider keys requires an explicit choice. The installer writes
-secret values to the installation's private `.env` (mode 600). Keep them
-out of prompts and source files.
-
-**Console access.** If asked for a **Console user** and **Console password**,
-enter the local operator's credentials for this installation. For named
-accounts, the operator adds a separate account per person on the deployment
-computer. Older shared passwords allow chat without approval authority.
-A checked update can move eligible applications to named accounts when
-the new build declares them. Older ordinary applications and the MobKit
-runtime retain their existing sign-in method.
-
-**Readiness.** Forge checks startup, expected identities and the loopback
-Console. Verify a real task separately, including each live integration.
-
-**Product applications.** A custom application built on the release's
-selected Meta and Toolkit runtime installs with **Install application**,
-which verifies the runtime and leaves the application stopped for its own
-setup. When offered, choose **Prepare application setup** and then **Set up
-and start application**. After a clean stop, use **Start installed
-application**. Its exported `install.sh` and `start.sh`
-refuse to run, so install, update and recover it only through Forge.
-
-**Interactive or background.** With the default **While Forge is
-open**, closing the browser leaves the application running. Stopping Forge
-stops the application. When the installation supports
-it, **Run in the background** installs an owned macOS LaunchAgent or Linux
-systemd user service that survives closing Forge, and a new Forge process
-reconnects to it. On macOS it runs after login and stops at logout, and it is
-unavailable while the Forge folder or the installation folder is in Desktop,
-Documents, Downloads, iCloud Drive, a cloud storage folder or another volume.
-On Linux, operation after logout depends on user lingering.
-
-**Folders and backups.** An installation's native state is in its project
-folder's `.mobkit/state`, and its agents' communication identity keys are in
-`.mobkit/home`. Back up the complete stopped project folder, including
-`.mobkit/`, `data/` and `workspace/`. **Download installed package** keeps a
-copy of the exact installed package, without private settings or application
-records.
-
-**Using it.** **Use your application** shows the installed application's
-links and first-task suggestions. Use the application's own interface for
-everyday work when it has one. Otherwise open the native Console, sign in if
-asked and select the conversation owner Forge names.
+    Each setup keeps its initial context. The builder passes that context
+    to the application agent, which may share it with Connect’s setup
+    agent. The plugin installs nothing and grants no access.
+    See the [plugin contract](/meta/forge/reference#organization-plugins).
+  </Accordion>
+</AccordionGroup>
 
 ## Updates and recovery
 
-Use a checked build to update a custom application.
+For a local colony, use [Stop and restart](#stop-and-restart). The
+following details apply to the [standalone ZIP](/meta/forge/standalone#choose-a-standalone-zip)
+for installable teams and custom applications.
 
-1. **Stage accepted update** compares the independently accepted package with
-   the installed source before changing anything, and shows why an update is
-   blocked.
-2. Stop the application when prompted and wait for confirmed cleanup, then
-   choose **Apply and verify update** and wait for its checks.
-3. If the application stays stopped, choose **Start installed application**.
-   If that start fails, **Restore previous application** returns to the
-   previous source when offered. If **Recover this application** appears, use
-   **Retry current application** or **Recover previous application** only when
-   offered, and wait for the checked result before an ordinary start.
+<AccordionGroup>
+  <Accordion title="Choose an agent team or a custom application">
+    **Agent team** packages contain the compiled agents, native Console,
+    configured tools and permitted notes. Forge builds these directly.
+    Install any prerequisites for stdio MCP servers on the destination.
 
-After Forge restarts, use **Continue setup** or **Start installed application**
-once before you stage or apply an update. Updates keep the project folder,
-private settings and native history.
-Changes to native definitions, session instructions, arbitrary dependencies,
-protected host files or private setup fields need a supported migration and
-stay blocked. Install such a build into a new empty folder.
-**Preview update compatibility** explains compatibility without changing the
-installation.
+    **Custom applications** add code for your own screens or logic. The
+    builder writes Python in `application/` and `tests/` and lists extra
+    dependencies in `requirements.application.txt`. It works in a private
+    project and cannot change the generated host, access your files or
+    Forge credentials, install dependencies, control devices or deploy.
 
-A stopped local background application can also offer **Review update** and
-**Apply support update** under **Installation support**. They refresh only the
-service support files and keep the application stopped. Do this before you
-stage an application update.
+    **Accepted design - package preparation pending** means Forge may
+    lack a required helper or tool bundle. Keep the design for later or
+    choose **Revise with guide**.
+  </Accordion>
+  <Accordion title="Check runtime versions and build results">
+    The Guide, agent team and custom application may use different Meta
+    versions. Check the package’s `README.md` and
+    [runtime selections](/meta/forge/reference#version-and-runtimes).
+    Connect applications use the Toolkit gateway. Ordinary applications
+    use the bundled Meta RPC gateway. Updating Forge leaves installed
+    applications and gateways unchanged.
 
-To change an installed agent team's definition or Meta version, install
-the changed package into a new empty folder. Unpacking a different release
-over an installed team can replace its SDK and gateways. Startup will
-refuse the mismatched storage marker and preserve the existing state.
-Restore the original team's package and run its `install.sh` to reinstall
-the correct SDK and gateways.
+    Agent team packages pin the Meta SDK and gateway releases and check
+    their SHA-256 digests. Forge suggests alternatives for models missing
+    from that runtime’s catalog.
 
-Moving an application from before Meta 0.9.4 to that release or later
-requires a one-way offline migration. Forge blocks that update without
-changing the installation. See [Upgrading to Meta 0.9.4](/meta/guides/upgrading-to-0-9-4).
+    For custom code, Forge checks a fresh snapshot in macOS `sandbox-exec`
+    or verified Linux bubblewrap isolation without network or home-folder
+    access. The host signs a receipt for the exact source only after all
+    checks pass and at least one test runs.
 
-## Organization context
+    An independent reviewer reads the brief and frozen source, writes
+    protected tests and checks each requested outcome. It can trigger up
+    to two repair rounds. Installation needs passing protected tests and
+    acceptance of the current source. A changed proposal or source needs
+    a new checked build. Conversation edits alone keep the download
+    available. Earlier builds retain their history.
+  </Accordion>
+  <Accordion title="Try the design or application with sample data">
+    Under **Try with sample data (optional)**, choose **Agent design**
+    to test identities, roles and messaging in separate state. Workspace
+    and notes tools see only your samples. External services, application
+    adapters, shell and hardware stay unavailable.
 
-An operator can install a Python plugin that supplies starting examples and
-guide context for an organization, and select it with
-`META_FORGE_ORGANIZATION`. The examples replace the stock opening
-suggestions, and choosing one only fills an editable draft. Each new setup
-keeps a copy of the context it started with, and the builder passes it on to
-the application agent, which can hand it to Connect's setup agent when it
-needs a connection. The plugin installs nothing, grants no access and is not
-an authorization boundary. See the
-[plugin contract](/meta/forge/reference#organization-plugins).
+    **Built application** runs the checked callbacks in an offline
+    sandbox. Suggested jobs come from `application/trial.json`.
 
-## Where Forge keeps its data
+    Choose **Continue this trial** or **End trial**. Trials allow ten
+    turns, five minutes between turns and ten minutes overall. **Fix this
+    trial** and **Improve from this trial** send failures or feedback to
+    the builder for a new build and review.
+  </Accordion>
+  <Accordion title="Install, sign in and try a real task">
+    Match the package destination to this computer or check the package’s
+    supported remote installation methods. Choose a project folder and
+    Console port. Enter credentials in the setup form. Reusing Forge’s
+    provider keys requires explicit consent. The installer stores secrets
+    in a private `.env` with mode `600`.
 
-Keep the same private Forge home when you return. It holds saved setups,
-provider settings and the Guide's state. Unsent browser drafts may only be
-available in the original browser profile.
+    If prompted, set **Console user** and **Console password** for the
+    local operator. Add individual named accounts on the deployment
+    computer. Older shared passwords allow chat without approval
+    authority. A checked build can move eligible applications to named
+    accounts. Older ordinary applications and MobKit keep their sign-in
+    method.
 
-- For a colony, the launcher remembers the selected home. The host keeps
-  team state separately. Preserve both when upgrading. See
-  [colony controls](/meta/forge/reference#colony-controls).
-- For the standalone installer, the default home is `.studio` in the Forge
-  folder. You can set `META_FORGE_HOME` to another directory. Back up each
-  stopped application's complete project folder separately.
+    For applications that require the selected Meta and Toolkit runtime,
+    **Install application** verifies the runtime and leaves the app
+    stopped. Follow **Prepare application setup** and **Set up and start
+    application** when offered. After a clean stop, use **Start installed
+    application**. Use Forge for installation, updates and recovery.
+    Exported `install.sh` and `start.sh` refuse to run for these apps.
 
-Model calls can send prompts and tool results to the provider. Check what
-each member and connected service receives before sharing private data.
+    Forge checks startup, identities and the local Console. Open **Use
+    your application** and try a real task with each integration. If the
+    app has no interface of its own, use the Console and select the
+    conversation owner Forge names.
+  </Accordion>
+  <Accordion title="Run an installed application in the background">
+    **While Forge is open** keeps the application running when you close
+    the browser and stops it when you quit Forge.
+
+    Where offered, **Run in the background** lets the app keep running
+    after Forge quits. Reopen Forge to reconnect.
+
+    - On macOS, a LaunchAgent runs from login to logout. Keep both
+      folders on the system volume outside Desktop, Documents, Downloads,
+      iCloud Drive and other cloud storage.
+    - On Linux, a systemd user service runs the app. Operation after
+      logout depends on user lingering.
+  </Accordion>
+  <Accordion title="Back up or replace an installed team">
+    Stop the application and copy the whole project folder, including
+    `.mobkit/state`, identity keys in `.mobkit/home`, `data/` and
+    `workspace/`. **Download installed package** saves the exact package
+    without private settings or application records.
+
+    To change an agent team’s definition or Meta version, install the
+    new package in an empty folder. It starts with separate state.
+    Unpacking over an installed team can replace its SDK and gateways.
+    If startup refuses a mismatched storage marker, restore the original
+    team package and run its `install.sh` to reinstall matching versions.
+  </Accordion>
+  <Accordion title="Update or recover a custom application">
+    After restarting Forge, use **Continue setup** or **Start installed
+    application** once. For a stopped background app, apply any needed
+    support update first under **Installation support** → **Review
+    update** → **Apply support update**. This refreshes service files
+    and leaves the app stopped.
+
+    1. Choose **Stage accepted update** to compare the reviewed package
+       with installed source. **Preview update compatibility** also
+       explains blockers without changing the installation.
+    2. Stop when prompted. Wait for confirmed cleanup, choose **Apply
+       and verify update** and wait for checks.
+    3. If still stopped, choose **Start installed application**. If that
+       fails, use **Restore previous application** when offered. Under
+       **Recover this application**, choose an available retry or recovery
+       option and wait for verification before starting again.
+
+    Updates preserve the project folder, private settings and history.
+    Changes to native definitions, session instructions, dependencies,
+    protected host files or private setup fields can require a migration.
+    Install incompatible builds in a new empty folder. Crossing the Meta
+    0.9.4 boundary requires a [one-way offline migration](/meta/guides/upgrading-to-0-9-4).
+  </Accordion>
+</AccordionGroup>

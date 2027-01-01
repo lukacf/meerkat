@@ -1,7 +1,10 @@
 use super::*;
+#[cfg(unix)]
 use crate::installed::{test_archive, unseal_test_dir};
+#[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
+#[cfg(unix)]
 const CONFIRM: &str = "install and allow launch";
 const SCHEMA: &str = r##"{ "type":"object", "properties":{"channel":{"enum":["#launch"],"type":"string"}}, "required":["channel"], "additionalProperties":false }"##;
 
@@ -84,6 +87,7 @@ fn an_invalid_local_upload_never_selects_a_download() {
     assert!(serde_json::from_value::<Inspect>(oversized).is_err());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn offline_review_binds_the_unchanged_file_and_runtime_to_one_approval() -> Result<()> {
     let root = tempfile::Builder::new()

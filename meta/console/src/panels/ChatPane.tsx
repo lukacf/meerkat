@@ -8,7 +8,7 @@ import { JumpToLatest } from "../../../packages/console-components/src/conversat
 import { ConversationApprovals, pendingApprovalTurns, renderRowsWithReceipts, useConversationReceipts, type RowReceipts, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
 import type { ConsoleQuoteSelection } from "../../../packages/console-components/src/conversation/context-selection";
 import type { MarkdownUrlPolicy } from "../../../packages/console-components/src/conversation/conversation-markdown";
-import { CompletedToolDisclosure, groupRoutineToolRows, ConversationPresentationProvider, ConversationRowStateScope, RowDetails, type ConversationDisplayLabels } from "../../../packages/console-components/src/conversation/presentation-policy";
+import { CompletedToolDisclosure, groupRoutineToolRows, isCompletedRoutineTool, ConversationPresentationProvider, ConversationRowStateScope, RowDetails, type ConversationDisplayLabels } from "../../../packages/console-components/src/conversation/presentation-policy";
 import { ConversationBlobReaderProvider, type ConversationBlobReader } from "../../../packages/console-components/src/conversation/blob-image";
 import React from "react";
 import type {
@@ -375,6 +375,77 @@ export const TURN_RAIL_MAX_TICKS = 48;
 /// rail, so a tail window is used instead of a measured virtual list.
 export const TRANSCRIPT_WINDOW_TURNS = 120;
 export const TRANSCRIPT_WINDOW_STEP = 120;
+
+// Measuring a new window requires mounting every unmeasured turn, including
+// parsing its Markdown. Give the latest replies a paint first, then let
+// React interrupt the rest for typing or navigation.
+const MAX_FIRST_PAINT_TURNS = 4;
+const HISTORY_TRIGGER_PX = 32;
+
+// Keep a predecessor for ordinary replies. A very long reply can fill
+// several screens on its own. Layout checks the fit before paint.
+// Keep routine tools in the opening range because their initial disclosure
+// state depends on whether the reader is already scrolling when they mount.
+function initialTailSize(turns: ChatTurn[]): number {
+  let chars = 0;
+  let size = 0;
+  let required = 1;
+  for (let distance = 1; distance <= MAX_FIRST_PAINT_TURNS; distance += 1) {
+    for (const message of turns[turns.length - distance].messages) {
+      for (const block of message.blocks ?? []) {
+        if (block.type === "markdown") {
+          chars += block.source.length;
+          if (!size && chars >= 1024) size = distance;
+        }
+        if (distance > required && isCompletedRoutineTool(block)) required = distance;
+      }
+    }
+    if (distance === 1 && chars < 4096) required = 2;
+  }
+  return size ? Math.max(required, size) : 0;
+}
+
+function useOpeningTranscript(
+  identity: string,
+  turns: ChatTurn[],
+  enabled: boolean,
+  bodyRef: React.RefObject<HTMLDivElement | null>,
+): number {
+  // Zero means the normal window. Remember the chosen suffix on commit:
+  // updates to the same page must never shrink it under focus or selection.
+  const [expanded, setExpanded] = React.useState<{ identity: string; size: number } | null>(null);
+  const firstPage = React.useRef<{ identity: string; count: number; size: number } | null>(null);
+  const page = firstPage.current;
+  const count = turns.length;
+  let size = 0;
+  if (enabled && count > MAX_FIRST_PAINT_TURNS
+      && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+      && (page?.identity !== identity || page.count === count)) {
+    size = page?.identity === identity ? page.size : initialTailSize(turns);
+    if (size && expanded?.identity === identity) size = expanded.size;
+  }
+  React.useLayoutEffect(() => {
+    if (!count) return;
+    firstPage.current = { identity, count, size };
+    if (!size) return;
+    // Allow a page of upward scrolling. If the smaller tail falls short,
+    // try the usual four turns before paint, then the normal window if
+    // those still leave the reader inside the history trigger.
+    const body = bodyRef.current;
+    const height = body?.clientHeight ?? 0;
+    const reduced = size < MAX_FIRST_PAINT_TURNS;
+    const minimumHeight = (reduced ? 2 : 1) * height + HISTORY_TRIGGER_PX;
+    if (body && height && body.scrollHeight <= minimumHeight) {
+      setExpanded({ identity, size: reduced ? MAX_FIRST_PAINT_TURNS : 0 });
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      React.startTransition(() => setExpanded({ identity, size: 0 }));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [identity, count, size, bodyRef]);
+  return size;
+}
 
 /// Where the reader revealed to: the first mounted turn's id, and how many
 /// turns were mounted at that moment. The id survives older-history
@@ -1481,6 +1552,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   approvalInteractionIds,
   receipts,
   setSize,
+  submitted,
   parkedHeight,
 }: {
   turn: ChatTurn;
@@ -1498,6 +1570,8 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   receipts?: RowReceipts;
   /** Turns in the feed, or -1 while earlier turns can still load. */
   setSize: number;
+  /** Earlier history has no active submission. */
+  submitted?: boolean;
   /** Set while parked outside the transcript window: in the DOM for
    * find-in-page, laid out at this measured height. */
   parkedHeight?: number;
@@ -1549,6 +1623,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
       aria-posinset={turnIndex + 1}
       aria-setsize={setSize}
       className="conv-turn"
+      data-submitted={submitted || undefined}
       data-chat-turn-index={turnIndex}
       data-conversation-turn-id={turn.id}
       data-testid={`chat-turn:${identity}:${turnIndex}`}
@@ -1640,6 +1715,7 @@ const TranscriptView = React.memo(function TranscriptView({
   onBrowseEarlier,
   windowStart,
   windowedTurns,
+  submittedRowId,
   approvalInteractions,
   previousDays,
   onRevealEarlier,
@@ -1668,6 +1744,7 @@ const TranscriptView = React.memo(function TranscriptView({
   onBrowseEarlier?: () => void;
   windowStart: number;
   windowedTurns: ChatTurn[];
+  submittedRowId?: string | null;
   approvalInteractions: ReadonlyMap<number, string[]>;
   previousDays: (string | null)[];
   onRevealEarlier: () => void;
@@ -1707,6 +1784,7 @@ const TranscriptView = React.memo(function TranscriptView({
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset: number, parkedHeight?: number) => {
     const turn = windowedTurns[offset];
+    const prompt = turn?.messages[0];
     return turn ? (
       <TranscriptTurn
         key={turn.id}
@@ -1724,6 +1802,8 @@ const TranscriptView = React.memo(function TranscriptView({
         approvalInteractionIds={approvalInteractions.get(offset) ?? NO_INTERACTIONS}
         receipts={receipts.bySection.get(turn)}
         setSize={setSize}
+        submitted={offset === windowedTurns.length - 1 && prompt?.kind === "user"
+          && !!submittedRowId && prompt.sourceEntryId === submittedRowId}
         parkedHeight={parkedHeight}
       />
     ) : null;
@@ -2260,11 +2340,21 @@ export function ChatPane({
     ({ identity: string } & TranscriptWindowAnchor) | null
   >(null);
   const windowAnchor = revealedFrom && revealedFrom.identity === identity ? revealedFrom : null;
-  const windowStart = transcriptWindowStart(
+  const fullWindowStart = transcriptWindowStart(
     turns.length,
     windowAnchor,
     (id) => turns.findIndex(turn => turn.id === id),
   );
+  // Explicit navigation, submissions and pending decisions must be reachable
+  // even on the first frame. The complete transcript still backs Find and Copy.
+  const approvalRequests = approvalSnapshot?.requests;
+  const pendingHere = React.useMemo(
+    () => approvalRequests?.some(request => request.origin?.identity === identity),
+    [approvalRequests, identity],
+  );
+  const opening = useOpeningTranscript(identity, turns,
+    windowed && !windowAnchor && !submittedRowId && !pendingHere, bodyRef);
+  const windowStart = opening ? turns.length - opening : fullWindowStart;
   // Of the revealed turns, only those near the viewport are mounted.
   const revealedTurns = React.useMemo(() => (windowStart > 0 ? turns.slice(windowStart) : turns), [turns, windowStart]);
   // A turn renders by its content and the day it follows (the day separator).
@@ -2278,7 +2368,6 @@ export function ChatPane({
   // Use one placement for both window pins and the rendered cards. Keep
   // IDs stable so a streamed token doesn't invalidate earlier turns.
   const approvalIdsRef = React.useRef(new Map<string, string[]>());
-  const approvalRequests = approvalSnapshot?.requests;
   const { approvalInteractions, actionableTurnIds } = React.useMemo(() => {
     const byTurn = pendingApprovalTurns(
       revealedTurns, turn => turn.messages.map(message => message.interactionId),
@@ -2323,8 +2412,8 @@ export function ChatPane({
     [identity, turns, scroll.captureBeforePrepend],
   );
   const revealEarlier = React.useCallback(() => {
-    revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
-  }, [revealTurnsFrom, windowStart]);
+    revealTurnsFrom(fullWindowStart - TRANSCRIPT_WINDOW_STEP);
+  }, [revealTurnsFrom, fullWindowStart]);
 
   // Restoration uses stable row IDs, while the host retains its bounded
   // turn window. Revealing a saved anchor is an explicit navigation request.
@@ -2333,8 +2422,9 @@ export function ChatPane({
     if (index < 0) return false;
     // Revealed but outside the mounted window: mount it where it is.
     if (index >= windowStart) return turnWindow.mount(index - windowStart);
-    const turnId = index === 0 ? "" : turns[index]?.id ?? "";
-    setRevealedFrom({ identity, turnId, mountedTurns: turns.length - index });
+    const target = Math.min(index, fullWindowStart);
+    const turnId = target === 0 ? "" : turns[target]?.id ?? "";
+    setRevealedFrom({ identity, turnId, mountedTurns: turns.length - target });
     return true;
   };
 
@@ -2435,7 +2525,7 @@ export function ChatPane({
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
       }
-      if (event.currentTarget.scrollTop > 32) return;
+      if (event.currentTarget.scrollTop > HISTORY_TRIGGER_PX) return;
       if (windowStartRef.current > 0) {
         revealEarlierRef.current();
         return;
@@ -2828,6 +2918,7 @@ export function ChatPane({
         onBrowseEarlier={earlierHistory?.atLimit ? browseEarlier : undefined}
         windowStart={windowStart}
         windowedTurns={revealedTurns}
+        submittedRowId={submittedRowId}
         approvalInteractions={approvalInteractions}
         previousDays={previousDays}
         onRevealEarlier={revealEarlier}

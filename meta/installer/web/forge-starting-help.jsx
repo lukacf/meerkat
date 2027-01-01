@@ -174,17 +174,14 @@ function ForgeStartingConversation({ draft = "", disabled = false, composerId, a
     aria-label="Help with your first idea" onKeyDown={event => {
       if (open && event.key === "Escape" && !disabled) { event.preventDefault(); event.stopPropagation(); cancel(); }
     }}>
-    <p className="forge-starting-conversation__lead">Two ways to begin. Switch any time - your words are kept.</p>
     <div className="forge-starting-conversation__invitation" role="group" aria-label="How would you like to start?">
       <button type="button" disabled={disabled} aria-pressed={route === "write"} aria-controls={composerId || undefined}
         onClick={returnToTyping}>
-        <span className="forge-starting-conversation__route-label">Write</span>
-        <strong>In my own words</strong><small>Describe a task or a rough idea</small>
+        <strong>In my own words</strong>
       </button>
       <button type="button" disabled={disabled} aria-pressed={route === "choose"} aria-expanded={details && !open ? undefined : open} aria-controls={details && !open ? composerId ? `${composerId}-starting-context` : undefined : `${id}-content`}
         onClick={() => { if (!open) { if (details) reviewAnswers(); else begin(); } }}>
-        <span className="forge-starting-conversation__route-label">Choose</span>
-        <strong>{details && !open ? "Your two answers" : "Answer two questions"}</strong><small>{details && !open ? `${details.audience.label} / ${details.kind.label}` : "Pick who it helps and what kind of work"}</small>
+        <strong>{details && !open ? "Your two answers" : "Answer two questions"}</strong>{details && !open && <small>{details.audience.label} / {details.kind.label}</small>}
       </button>
     </div>
     <div id={`${id}-content`} hidden={!open} className="forge-starting-conversation__content">

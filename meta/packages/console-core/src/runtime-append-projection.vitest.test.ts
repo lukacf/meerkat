@@ -366,3 +366,36 @@ describe("a tag is an own key of its table, never an inherited name", () => {
     });
   }
 });
+
+describe("source order on ordinary history pages", () => {
+  const row = (id: string, offset: string): ConsoleFrame => ({
+    id, event: "text_complete", sourceKind: "session_history", runtimeKey: RUNTIME,
+    sessionId: SESSION, sourceCursor: `${SESSION}:${offset}`, data: {},
+  });
+
+  test("returns a fresh array and keeps each occurrence at equal offsets", () => {
+    const a = row("a", "2"), b = row("b", "02"), c = row("c", "10");
+    const page = Object.freeze([a, b, a, c]);
+    const ordered = reconcileRuntimeAppendFrames(page);
+    expect(ordered).not.toBe(page);
+    page.forEach((frame, i) => expect(ordered[i]).toBe(frame));
+  });
+
+  test("a late inversion or subposition still reorders the complete page", () => {
+    const a = row("a", "8"), b = row("b", "10"), c = row("c", "9");
+    expect(reconcileRuntimeAppendFrames([a, b, c])).toEqual([a, c, b]);
+    const d = row("d", "8:part:2"), e = row("e", "8:part:1");
+    expect(reconcileRuntimeAppendFrames([a, d, e, b])).toEqual([a, e, d, b]);
+  });
+
+  test("a trailing position image takes precedence over ascending source offsets", () => {
+    const a = { ...row("a", "2"), cursor: "console:1" };
+    const b = { ...row("b", "3"), cursor: "console:2" };
+    const image = snapshot([]);
+    image.data = { ...image.data as object, history_positions: [
+      { frame_id: "a", source_cursor: `${SESSION}:4` },
+      { frame_id: "b", source_cursor: `${SESSION}:1` },
+    ] };
+    expect(reconcileRuntimeAppendFrames([a, b, image])).toEqual([b, a]);
+  });
+});

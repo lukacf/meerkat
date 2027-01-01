@@ -66,7 +66,32 @@ pub fn generate(def: &MachineDef) -> TokenStream {
         (quote! { #[derive(Debug, Clone, PartialEq, Eq)] }, quote! {})
     };
 
+    // Let the consumer project every field of a shared value machine
+    // without hand-maintaining a second copy of its field list.
+    let projection = def.shared_authority_state.then(|| {
+        let callback = quote::format_ident!("{}_projection_fields", state_name);
+        let mut maps = Vec::new();
+        let mut sets = Vec::new();
+        let mut others = Vec::new();
+        for field in &def.state_fields {
+            match &field.ty {
+                TypeDef::Map(..) => maps.push(&field.name),
+                TypeDef::Set(..) => sets.push(&field.name),
+                _ => others.push(&field.name),
+            }
+        }
+        quote! {
+            #[allow(unused_macros)]
+            macro_rules! #callback {
+                ($consumer:ident) => {
+                    $consumer! { [#(#maps,)*] [#(#sets,)*] [#(#others,)*] }
+                };
+            }
+        }
+    });
+
     quote! {
+        #projection
         #derive
         pub struct #state_name {
             #(#fields),*

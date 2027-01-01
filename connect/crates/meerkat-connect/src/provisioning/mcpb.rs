@@ -8,10 +8,11 @@ use meerkat_core::{
 };
 use std::{
     ffi::OsStr,
-    fs::{self, File},
-    os::unix::fs::MetadataExt,
+    fs::File,
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::{fs, os::unix::fs::MetadataExt};
 use toolkit_package::{
     ActivationManifest, ContentDigest, Id, IntegrationPackage, McpbInstallPlan, ValidatedManifest,
     ValidationError,
@@ -31,7 +32,7 @@ pub struct McpbInputs<'a> {
     pub configuration: (&'a [u8], &'a ContentDigest),
     pub component: &'a Id,
     pub archive: File,
-    /// Absolute, empty directory with mode 0700 dedicated to this attempt.
+    /// Absolute, empty private directory dedicated to this attempt (0700 on Unix).
     pub root: &'a Path,
     /// Absolute path to a trusted Node executable. Staging never runs it.
     pub node: &'a Path,
@@ -90,6 +91,13 @@ impl StagedMcpb {
     /// blocking check cannot replace exclusive directory custody through use.
     pub fn recheck(&self) -> Result<(), StageError> {
         self.verification.recheck()
+    }
+
+    /// Check the same account-free transport policy used by live attachment
+    /// before asking for a grant. This does not authorize a later launch.
+    #[cfg(feature = "local-live")]
+    pub fn check_account_free(&self) -> Result<(), StageError> {
+        account_free(self.server.clone()).map(drop)
     }
 
     #[cfg(feature = "local-live")]
@@ -151,7 +159,7 @@ pub enum StageError {
 
 /// Use the same empty process environment for discovery and every
 /// account-free launch. This does not restrict filesystem or network access.
-#[cfg(feature = "local-live")]
+#[cfg(all(feature = "local-live", unix))]
 pub(super) fn account_free(mut config: McpServerConfig) -> Result<McpServerConfig, StageError> {
     use meerkat_core::{McpAccountDeclaration, mcp_config::McpTransportConfig};
     let McpTransportConfig::Stdio(stdio) = &mut config.transport else {
@@ -172,6 +180,13 @@ pub(super) fn account_free(mut config: McpServerConfig) -> Result<McpServerConfi
     Ok(config)
 }
 
+// The Windows trusted-host transport currently inherits the host environment.
+// Do not claim a no-account launch until Core can clear it before spawning.
+#[cfg(all(feature = "local-live", windows))]
+pub(super) fn account_free(_config: McpServerConfig) -> Result<McpServerConfig, StageError> {
+    Err(StageError::Launch)
+}
+
 fn document<T: serde::de::DeserializeOwned>(
     name: &'static str,
     bytes: &[u8],
@@ -184,11 +199,18 @@ fn private_root(path: &Path, expected_child: Option<&str>) -> Result<(PathBuf, D
     if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(StageError::Root);
     }
+    #[cfg(windows)]
+    let _pinned = forge_windows::storage::private_directory(path).map_err(|_| StageError::Root)?;
     let path = path.canonicalize().map_err(|_| StageError::Root)?;
+    if path.to_str().is_none() {
+        return Err(StageError::Root);
+    }
     let dir =
         Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map_err(|_| StageError::Root)?;
+    #[cfg(unix)]
     let metadata = dir.dir_metadata().map_err(|_| StageError::Root)?;
-    if path.to_str().is_none() || cap_std::fs::MetadataExt::mode(&metadata) & 0o777 != 0o700 {
+    #[cfg(unix)]
+    if cap_std::fs::MetadataExt::mode(&metadata) & 0o777 != 0o700 {
         return Err(StageError::Root);
     }
     let mut entries = dir.entries().map_err(|_| StageError::Root)?;
@@ -312,12 +334,24 @@ impl<'a> Review<'a> {
         if !node.is_absolute() {
             return Err(StageError::Node);
         }
+        #[cfg(windows)]
+        let _runtime = forge_windows::storage::trusted_executable_with_parents(node)
+            .map_err(|_| StageError::Node)?;
         let node = node.canonicalize().map_err(|_| StageError::Node)?;
-        let metadata = fs::metadata(&node).map_err(|_| StageError::Node)?;
-        if !metadata.is_file()
-            || metadata.mode() & 0o111 == 0
-            || node.as_os_str().as_encoded_bytes().contains(&b'=')
+        if node.as_os_str().as_encoded_bytes().contains(&b'=') {
+            return Err(StageError::Node);
+        }
+        #[cfg(windows)]
+        if !node
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         {
+            return Err(StageError::Node);
+        }
+        #[cfg(unix)]
+        let metadata = fs::metadata(&node).map_err(|_| StageError::Node)?;
+        #[cfg(unix)]
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
             return Err(StageError::Node);
         }
         let command = node
@@ -379,13 +413,26 @@ impl<'a> Review<'a> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const PACKAGE: &[u8] =
         include_bytes!("../../../toolkit-package/tests/fixtures/node-install/package.json");
     const CONFIGURATION: &[u8] = b"{}";
 
-    #[cfg(feature = "local-live")]
+    #[cfg(all(feature = "local-live", windows))]
+    #[test]
+    fn account_free_requires_pre_spawn_environment_clearing() {
+        let server = McpServerConfig::stdio(
+            "research",
+            r"C:\Program Files\nodejs\node.exe",
+            vec![r"C:\team\main.js".into()],
+            Default::default(),
+        );
+        assert!(matches!(account_free(server), Err(StageError::Launch)));
+    }
+
+    #[cfg(all(feature = "local-live", unix))]
     #[test]
     fn account_free_launch_keeps_arguments_and_discards_the_ambient_environment() {
         use meerkat_core::{McpAccountDeclaration, mcp_config::McpTransportConfig};
@@ -438,10 +485,22 @@ mod tests {
         assert!(root.path().read_dir().unwrap().next().is_none());
     }
 
+    fn attempt_root(parent: &Path) -> PathBuf {
+        let root = parent.join("attempt");
+        #[cfg(unix)]
+        {
+            fs::create_dir(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        forge_windows::storage::create_private_dir(&root).unwrap();
+        root
+    }
+
     #[test]
     fn restricted_selection_and_operation_mapping_are_required_before_preparation() {
-        let root = tempfile::tempdir().unwrap();
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let root = attempt_root(parent.path());
         let mut selection: Value = serde_json::from_slice(include_bytes!(
             "../../../toolkit-package/tests/fixtures/node-install/activation.json"
         ))
@@ -456,7 +515,7 @@ mod tests {
                 configuration: (CONFIGURATION, &ContentDigest::of_bytes(CONFIGURATION)),
                 component: &Id::new("node-server").unwrap(),
                 archive: tempfile::tempfile().unwrap(),
-                root: root.path(),
+                root: &root,
                 node,
             })
         };
@@ -475,21 +534,32 @@ mod tests {
             attempt(&selection, relative),
             Err(StageError::Node)
         ));
-        assert!(root.path().read_dir().unwrap().next().is_none());
+        assert!(root.read_dir().unwrap().next().is_none());
 
         // The test executable stands in for a host-selected path. Nothing is launched.
+        #[cfg(unix)]
         let executable = std::env::current_exe().unwrap();
+        #[cfg(windows)]
+        let executable = {
+            // The build's test executable can have multiple hard links.
+            let runtime = parent.path().join("runtime");
+            forge_windows::storage::create_private_dir(&runtime).unwrap();
+            let node = runtime.join("node.exe");
+            std::fs::write(&node, b"inert fixture").unwrap();
+            node
+        };
         assert!(matches!(
             attempt(&selection, &executable),
             Err(StageError::Preparation(PreparationError::DigestMismatch))
         ));
-        assert!(!root.path().join("prepared").exists());
+        assert!(!root.join("prepared").exists());
         assert!(matches!(
             attempt(&selection, &executable),
             Err(StageError::Root)
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn staging_refuses_shared_directories_and_symlinks() {
         let parent = tempfile::tempdir().unwrap();
@@ -506,17 +576,14 @@ mod tests {
 
     #[test]
     fn recovery_requires_the_original_prepared_directory_alone() {
-        let root = tempfile::tempdir().unwrap();
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let recover = || private_root(root.path(), Some("prepared"));
+        let parent = tempfile::tempdir().unwrap();
+        let root = attempt_root(parent.path());
+        let recover = || private_root(&root, Some("prepared"));
         assert!(matches!(recover(), Err(StageError::Root)));
-        fs::create_dir(root.path().join("prepared")).unwrap();
+        std::fs::create_dir(root.join("prepared")).unwrap();
         assert!(recover().is_ok());
-        assert!(matches!(
-            private_root(root.path(), None),
-            Err(StageError::Root)
-        ));
-        fs::create_dir(root.path().join("incomplete")).unwrap();
+        assert!(matches!(private_root(&root, None), Err(StageError::Root)));
+        std::fs::create_dir(root.join("incomplete")).unwrap();
         assert!(matches!(recover(), Err(StageError::Root)));
     }
 }

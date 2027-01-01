@@ -24976,9 +24976,10 @@ function attemptKey(scope, runId, inputId) {
   return JSON.stringify([scope, runId, inputId]);
 }
 function noticeSnapshot(frame2) {
+  if (frame2.event !== "runtime_notice_snapshot" || frame2.sourceKind !== "session_history") return null;
   const data = record5(frame2.data), scope = scopeOf(frame2);
   const cursor = consoleCursor(frame2.cursor), observedThrough = consoleCursor(data?.observed_through);
-  if (frame2.event !== "runtime_notice_snapshot" || frame2.sourceKind !== "session_history" || !scope || data?.session_id !== frame2.sessionId || data.complete !== true || cursor === null || observedThrough === null || observedThrough >= cursor || !Array.isArray(data.notices) || !Array.isArray(data.settled_attempts)) return null;
+  if (!scope || data?.session_id !== frame2.sessionId || data.complete !== true || cursor === null || observedThrough === null || observedThrough >= cursor || !Array.isArray(data.notices) || !Array.isArray(data.settled_attempts)) return null;
   const notices = [];
   const offsets = /* @__PURE__ */ new Set(), identities = /* @__PURE__ */ new Set();
   for (const value of data.notices) {
@@ -25081,7 +25082,8 @@ function reconcileAssistantHistoryPositions(frames) {
   const assistants = /* @__PURE__ */ new Map();
   const positions = [];
   for (const frame2 of frames) {
-    const assistant = assistantHistorySnapshot(frame2), cursor = assistantMessageCursorSequence(frame2.cursor);
+    const assistant = assistantHistorySnapshot(frame2);
+    const cursor = assistant && assistantMessageCursorSequence(frame2.cursor);
     if (assistant && cursor !== void 0) {
       const key = scope(frame2), prior = assistants.get(key);
       if (!prior || cursor > prior.cursor) assistants.set(key, { cursor, observedThrough: assistant.observedThrough, ids: assistant.assistantMessageIds, conflict: false });
@@ -25090,6 +25092,7 @@ function reconcileAssistantHistoryPositions(frames) {
     const position3 = noticeSnapshot(frame2);
     if (position3?.historyPositions) positions.push(position3);
   }
+  if (!positions.length || !assistants.size) return frames.slice();
   const images = historyPositionImages(
     positions,
     scope,
@@ -25248,7 +25251,18 @@ function loadedTimelineStartMs(frames) {
   }
   return start2;
 }
+function isOrderedHistory(frames) {
+  let previous3 = -1;
+  for (const frame2 of frames) {
+    if (frame2.sourceKind !== "session_history" || frame2.event !== "user_input" && frame2.event !== "assistant_message" && frame2.event !== "text_complete" && frame2.event !== "tool_call_requested" && frame2.event !== "tool_execution_completed") return false;
+    const position3 = canonicalPosition(frame2);
+    if (position3?.length !== 1 || typeof position3[0] !== "number" || position3[0] < previous3) return false;
+    previous3 = position3[0];
+  }
+  return true;
+}
 function reconcileRuntimeAppendFrames(frames, options = {}) {
+  if (isOrderedHistory(frames)) return frames.slice();
   const snapshots = /* @__PURE__ */ new Map();
   const positionSnapshots = [];
   for (const frame2 of frames) {
@@ -25557,12 +25571,23 @@ function privateReplyText(frame2) {
 }
 
 // packages/console-core/src/adapters.ts
+var USER_IDENTITY = {
+  id: "user",
+  label: "You",
+  role: "user"
+};
 var SYSTEM_IDENTITY = {
   id: "system",
   label: "System",
   role: "system",
   presentation: "system",
   showLabel: true
+};
+var COMMS_IDENTITY = {
+  id: "comms",
+  label: "",
+  role: "system",
+  showLabel: false
 };
 var HIDDEN_EVENTS = /* @__PURE__ */ new Set([
   "subscribed",
@@ -25605,6 +25630,124 @@ function isoFromTimestampMs(timestampMs) {
 }
 function ownerContextsConflict(left, right) {
   return ["runtimeKey", "identity", "sessionId"].some((key) => Boolean(left[key] && right[key] && left[key] !== right[key]));
+}
+function normalizeComparableText(value) {
+  return value.replace(/\s+/g, " ").trim();
+}
+function conversationEntryVisibleText(entry) {
+  if (entry.kind !== "message") return "";
+  if ("text" in entry && typeof entry.text === "string") return entry.text;
+  if (!("blocks" in entry) || !Array.isArray(entry.blocks)) return "";
+  return entry.blocks.map((block) => {
+    if (!block || typeof block !== "object") return "";
+    const record15 = block;
+    if (record15.type === "thinking") return "";
+    if (record15.type === "markdown" && typeof record15.source === "string") return record15.source;
+    if (typeof record15.text === "string") return record15.text;
+    if (typeof record15.peerBody === "string") return record15.peerBody;
+    return "";
+  }).filter(Boolean).join("\n");
+}
+var UUID_FORM2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var DIRECT_REPLAY_SCAN = 8;
+function replayUuid(interactionId) {
+  const id = interactionId?.trim();
+  return id && UUID_FORM2.test(id) ? id.toLowerCase() : "";
+}
+function rememberReply(keys2, row3) {
+  const text24 = normalizeComparableText(conversationEntryVisibleText(row3));
+  if (!text24) return;
+  let replies = keys2.get(row3.identity.id);
+  if (!replies) {
+    replies = /* @__PURE__ */ new Map();
+    keys2.set(row3.identity.id, replies);
+  }
+  const match = replies.get(text24);
+  if (!match) {
+    replies.set(text24, { latest: row3 });
+    return;
+  }
+  const previous3 = match.latest;
+  match.latest = row3;
+  const uuid5 = replayUuid(previous3.interactionId);
+  if (uuid5) {
+    (match.uuids ?? (match.uuids = /* @__PURE__ */ new Set())).add(uuid5);
+  } else {
+    match.legacy = previous3;
+    match.uuids = void 0;
+  }
+}
+function replayTimeMatches(entryTs, prior) {
+  const priorTs = Date.parse(String(prior.createdAt || ""));
+  return !Number.isFinite(entryTs) || !Number.isFinite(priorTs) || Math.abs(entryTs - priorTs) <= 15e3;
+}
+function extendReplayPrefix(prefix2, entries, end, protectedIds) {
+  let start2 = end;
+  while (start2 > prefix2.end) {
+    const row3 = entries[start2 - 1];
+    if (row3.kind === "message" && row3.identity.id === USER_IDENTITY.id && !protectedIds.has(row3.id) && conversationEntryVisibleText(row3).trim()) {
+      prefix2.keys.clear();
+      break;
+    }
+    start2--;
+  }
+  for (let i2 = start2; i2 < end; i2++) {
+    const row3 = entries[i2];
+    if (row3.kind !== "message" || protectedIds.has(row3.id)) continue;
+    if (row3.identity.id === USER_IDENTITY.id || row3.identity.id === SYSTEM_IDENTITY.id || row3.identity.id === COMMS_IDENTITY.id) continue;
+    if (prefix2.keys instanceof Set) {
+      if (row3.runId?.trim()) prefix2.keys.add(row3.id);
+    } else if (!row3.runId?.trim()) {
+      rememberReply(prefix2.keys, row3);
+    }
+  }
+  prefix2.end = end;
+}
+function shouldSuppressRepeatedAssistantEntry(entry, priorEntries, protectedEntryIds, replayIndex) {
+  if (entry.kind !== "message" || protectedEntryIds.has(entry.id)) return false;
+  if (entry.identity.id === USER_IDENTITY.id || entry.identity.id === COMMS_IDENTITY.id || entry.identity.id === SYSTEM_IDENTITY.id) {
+    return false;
+  }
+  let signature;
+  const entryRun = entry.runId?.trim() || "";
+  const entryUuid = entryRun ? "" : replayUuid(entry.interactionId);
+  const entryTs = Date.parse(String(entry.createdAt || ""));
+  for (let index3 = priorEntries.length - 1; index3 >= 0; index3--) {
+    if (replayIndex && index3 === priorEntries.length - 1 - DIRECT_REPLAY_SCAN) {
+      if (!entryRun) {
+        signature ?? (signature = normalizeComparableText(conversationEntryVisibleText(entry)));
+        if (!signature) return false;
+        const prefix3 = replayIndex.byText ?? (replayIndex.byText = { end: 0, keys: /* @__PURE__ */ new Map() });
+        extendReplayPrefix(prefix3, priorEntries, index3 + 1, protectedEntryIds);
+        const match = prefix3.keys.get(entry.identity.id)?.get(signature);
+        if (!match) return false;
+        const latestUuid = entryUuid && replayUuid(match.latest.interactionId);
+        if (!latestUuid) return replayTimeMatches(entryTs, match.latest);
+        if (latestUuid === entryUuid || match.uuids?.has(entryUuid)) return true;
+        return !!match.legacy && replayTimeMatches(entryTs, match.legacy);
+      }
+      const prefix2 = replayIndex.byId ?? (replayIndex.byId = { end: 0, keys: /* @__PURE__ */ new Set() });
+      extendReplayPrefix(prefix2, priorEntries, index3 + 1, protectedEntryIds);
+      if (!prefix2.keys.has(entry.id)) return false;
+    }
+    const prior = priorEntries[index3];
+    if (prior.kind !== "message" || protectedEntryIds.has(prior.id)) continue;
+    if (prior.identity.id === USER_IDENTITY.id) {
+      if (conversationEntryVisibleText(prior).trim()) return false;
+      continue;
+    }
+    if (prior.identity.id !== entry.identity.id) continue;
+    const priorRun = prior.runId?.trim() || "";
+    if ((entryRun || priorRun) && (entryRun !== priorRun || entry.id !== prior.id)) continue;
+    const priorUuid = entryUuid && replayUuid(prior.interactionId);
+    if (priorUuid && priorUuid !== entryUuid) continue;
+    signature ?? (signature = normalizeComparableText(conversationEntryVisibleText(entry)));
+    if (!signature) return false;
+    if (normalizeComparableText(conversationEntryVisibleText(prior)) !== signature) continue;
+    if (entryRun || priorUuid) return true;
+    return replayTimeMatches(entryTs, prior);
+  }
+  return false;
 }
 function hasDeliveryRecord(frame2, field) {
   const data = frame2.data;
@@ -26433,30 +26576,40 @@ async function consumeSseResponse(response, options) {
       if (options.terminal?.(frame2)) terminal = true;
     }
   };
-  let pendingCarriageReturn = false;
-  const decodeLines = (chunk, final = false) => {
-    if (pendingCarriageReturn) {
-      chunk = "\n" + (chunk.startsWith("\n") ? chunk.slice(1) : chunk);
-      pendingCarriageReturn = false;
-    }
-    if (!final && chunk.endsWith("\r")) {
-      pendingCarriageReturn = true;
-      chunk = chunk.slice(0, -1);
-    }
+  let skipLeadingLf = false;
+  const decodeLines = (chunk) => {
+    if (!chunk) return "";
+    if (skipLeadingLf && chunk.startsWith("\n")) chunk = chunk.slice(1);
+    skipLeadingLf = chunk.endsWith("\r");
     return chunk.replace(/\r\n|\r/g, "\n");
   };
-  const flush = (final = false) => {
-    let boundary;
-    while (!terminal && (boundary = buffer.indexOf("\n\n")) >= 0) {
-      dispatch2(buffer.slice(0, boundary + 2));
-      buffer = buffer.slice(boundary + 2);
+  let trailingLf = false;
+  const feed = (chunk, final = false) => {
+    let start2 = 0;
+    if (trailingLf && chunk.startsWith("\n")) {
+      dispatch2(buffer + "\n");
+      buffer = "";
+      start2 = 1;
     }
-    if (final && !terminal && buffer.trim()) dispatch2(buffer);
+    let boundary;
+    while (!terminal && (boundary = chunk.indexOf("\n\n", start2)) >= 0) {
+      dispatch2(buffer + chunk.slice(start2, boundary + 2));
+      buffer = "";
+      start2 = boundary + 2;
+    }
+    if (terminal) return;
+    if (start2 < chunk.length) {
+      buffer += chunk.slice(start2);
+      trailingLf = chunk.endsWith("\n");
+    } else if (start2 > 0) {
+      trailingLf = false;
+    }
+    if (final && buffer.trim()) dispatch2(buffer);
   };
   if (options.signal?.aborted) return collected;
   if (!response.body || typeof response.body.getReader !== "function") {
-    buffer = decodeLines(await response.text(), true);
-    if (!options.signal?.aborted) flush(true);
+    const body = await response.text();
+    if (!options.signal?.aborted) feed(decodeLines(body), true);
     return collected;
   }
   const reader = response.body.getReader();
@@ -26470,12 +26623,10 @@ async function consumeSseResponse(response, options) {
     while (!terminal && !options.signal?.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decodeLines(decoder.decode(value, { stream: true }));
-      flush();
+      feed(decodeLines(decoder.decode(value, { stream: true })));
     }
     if (!terminal && !options.signal?.aborted) {
-      buffer += decodeLines(decoder.decode(), true);
-      flush(true);
+      feed(decodeLines(decoder.decode()), true);
     }
   } finally {
     options.signal?.removeEventListener("abort", abort);
@@ -36924,7 +37075,7 @@ function captureConversationAnchor(rows2) {
   let index3 = rows2.findIndex((row4) => row4.bottom > 0);
   if (index3 < 0) index3 = rows2.length - 1;
   const row3 = rows2[index3];
-  const neighbors = rows2.map((candidate, candidateIndex) => ({ rowId: candidate.id, offset: candidate.top, distance: Math.abs(candidateIndex - index3) })).filter((candidate) => candidate.rowId !== row3.id).sort((a2, b2) => a2.distance - b2.distance).slice(0, 6).map(({ rowId, offset }) => ({ rowId, offset }));
+  const neighbors = rows2.map((candidate, candidateIndex) => ({ candidate, distance: Math.abs(candidateIndex - index3) })).filter(({ candidate }) => candidate.id !== row3.id).sort((a2, b2) => a2.distance - b2.distance).slice(0, 6).map(({ candidate }) => ({ rowId: candidate.id, offset: candidate.top }));
   return { rowId: row3.id, offset: row3.top, neighbors };
 }
 function restoreConversationAnchor(anchor, rows2, scrollTop, maxScroll) {
@@ -36991,18 +37142,29 @@ function rowGeometry(viewport) {
   const rows2 = [];
   for (const row3 of Array.from(viewport.querySelectorAll(ROW_SELECTOR))) {
     if (row3.closest("details:not([open])")) continue;
-    const rect = row3.getBoundingClientRect();
-    let bottom = rect.bottom;
+    const id = row3.dataset.conversationRowId;
     const parked = row3.closest("[hidden]");
-    if (parked && viewport.contains(parked)) {
-      let end = placeholderEnds.get(parked);
-      if (end === void 0) {
-        end = parked.getBoundingClientRect().bottom;
-        placeholderEnds.set(parked, end);
-      }
-      bottom = Math.min(bottom, end);
+    if (!parked || !viewport.contains(parked)) {
+      const rect2 = row3.getBoundingClientRect();
+      rows2.push({ id, top: rect2.top - top, bottom: rect2.bottom - top });
+      continue;
     }
-    rows2.push({ id: row3.dataset.conversationRowId, top: rect.top - top, bottom: bottom - top });
+    let rect;
+    const bounds = () => rect ?? (rect = row3.getBoundingClientRect());
+    rows2.push({
+      id,
+      get top() {
+        return bounds().top - top;
+      },
+      get bottom() {
+        let end = placeholderEnds.get(parked);
+        if (end === void 0) {
+          end = parked.getBoundingClientRect().bottom;
+          placeholderEnds.set(parked, end);
+        }
+        return (end <= top ? end : Math.min(bounds().bottom, end)) - top;
+      }
+    });
   }
   return rows2;
 }
@@ -49122,447 +49284,508 @@ function defaultUrlTransform(value) {
   return "";
 }
 
-// console/node_modules/ccount/index.js
-function ccount(value, character) {
-  const source = String(value);
-  if (typeof character !== "string") {
-    throw new TypeError("Expected character");
+// console/node_modules/micromark-extension-gfm-table/lib/edit-map.js
+var EditMap = class {
+  /**
+   * Create a new edit map.
+   */
+  constructor() {
+    this.map = [];
+    this.index = /* @__PURE__ */ new Map();
   }
-  let count6 = 0;
-  let index3 = source.indexOf(character);
-  while (index3 !== -1) {
-    count6++;
-    index3 = source.indexOf(character, index3 + character.length);
+  /**
+   * Create an edit: a remove and/or add at a certain place.
+   *
+   * @param {number} index
+   *   Index at which to apply the edit.
+   * @param {number} remove
+   *   Count of items to remove at the index.
+   * @param {Array<Event>} add
+   *   Items to add at the index.
+   * @returns {undefined}
+   *   Nothing.
+   */
+  add(index3, remove, add2) {
+    addImplementation(this, index3, remove, add2);
   }
-  return count6;
+  // To do: add this when moving to `micromark`.
+  // /**
+  //  * Create an edit: but insert `add` before existing additions.
+  //  *
+  //  * @param {number} index
+  //  * @param {number} remove
+  //  * @param {Array<Event>} add
+  //  * @returns {undefined}
+  //  */
+  // addBefore(index, remove, add) {
+  //   addImplementation(this, index, remove, add, true)
+  // }
+  /**
+   * Done, change the events.
+   *
+   * @param {Array<Event>} events
+   *   List of events to apply the edits to.
+   * @returns {undefined}
+   *   Nothing.
+   */
+  consume(events) {
+    this.map.sort(function(a2, b2) {
+      return a2[0] - b2[0];
+    });
+    if (this.map.length === 0) {
+      return;
+    }
+    let index3 = this.map.length;
+    const vecs = [];
+    while (index3 > 0) {
+      index3 -= 1;
+      vecs.push(events.slice(this.map[index3][0] + this.map[index3][1]), this.map[index3][2]);
+      events.length = this.map[index3][0];
+    }
+    vecs.push(events.slice());
+    events.length = 0;
+    let slice = vecs.pop();
+    while (slice) {
+      for (const element2 of slice) {
+        events.push(element2);
+      }
+      slice = vecs.pop();
+    }
+    this.map.length = 0;
+    this.index.clear();
+  }
+};
+function addImplementation(editMap, at, remove, add2) {
+  if (remove === 0 && add2.length === 0) {
+    return;
+  }
+  const existing = editMap.index.get(at);
+  if (existing) {
+    existing[1] += remove;
+    existing[2].push(...add2);
+    return;
+  }
+  const change = [at, remove, add2];
+  editMap.map.push(change);
+  editMap.index.set(at, change);
 }
 
-// console/node_modules/escape-string-regexp/index.js
-function escapeStringRegexp(string7) {
-  if (typeof string7 !== "string") {
-    throw new TypeError("Expected a string");
-  }
-  return string7.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&").replace(/-/g, "\\x2d");
-}
-
-// console/node_modules/mdast-util-find-and-replace/lib/index.js
-function findAndReplace(tree, list5, options) {
-  const settings = options || {};
-  const ignored = convert(settings.ignore || []);
-  const pairs = toPairs(list5);
-  let pairIndex = -1;
-  while (++pairIndex < pairs.length) {
-    visitParents(tree, "text", visitor);
-  }
-  function visitor(node2, parents) {
-    let index3 = -1;
-    let grandparent;
-    while (++index3 < parents.length) {
-      const parent = parents[index3];
-      const siblings = grandparent ? grandparent.children : void 0;
-      if (ignored(
-        parent,
-        siblings ? siblings.indexOf(parent) : void 0,
-        grandparent
-      )) {
-        return;
-      }
-      grandparent = parent;
-    }
-    if (grandparent) {
-      return handler(node2, parents);
-    }
-  }
-  function handler(node2, parents) {
-    const parent = parents[parents.length - 1];
-    const find3 = pairs[pairIndex][0];
-    const replace2 = pairs[pairIndex][1];
-    let start2 = 0;
-    const siblings = parent.children;
-    const index3 = siblings.indexOf(node2);
-    let change = false;
-    let nodes = [];
-    find3.lastIndex = 0;
-    let match = find3.exec(node2.value);
-    while (match) {
-      const position3 = match.index;
-      const matchObject = {
-        index: match.index,
-        input: match.input,
-        stack: [...parents, node2]
-      };
-      let value = replace2(...match, matchObject);
-      if (typeof value === "string") {
-        value = value.length > 0 ? { type: "text", value } : void 0;
-      }
-      if (value === false) {
-        find3.lastIndex = position3 + 1;
-      } else {
-        if (start2 !== position3) {
-          nodes.push({
-            type: "text",
-            value: node2.value.slice(start2, position3)
-          });
+// console/node_modules/micromark-extension-gfm-table/lib/infer.js
+function gfmTableAlign(events, index3) {
+  let inDelimiterRow = false;
+  const align = [];
+  while (index3 < events.length) {
+    const event = events[index3];
+    if (inDelimiterRow) {
+      if (event[0] === "enter") {
+        if (event[1].type === "tableContent") {
+          align.push(events[index3 + 1][1].type === "tableDelimiterMarker" ? "left" : "none");
         }
-        if (Array.isArray(value)) {
-          nodes.push(...value);
-        } else if (value) {
-          nodes.push(value);
+      } else if (event[1].type === "tableContent") {
+        if (events[index3 - 1][1].type === "tableDelimiterMarker") {
+          const alignIndex = align.length - 1;
+          align[alignIndex] = align[alignIndex] === "left" ? "center" : "right";
         }
-        start2 = position3 + match[0].length;
-        change = true;
-      }
-      if (!find3.global) {
+      } else if (event[1].type === "tableDelimiterRow") {
         break;
       }
-      match = find3.exec(node2.value);
+    } else if (event[0] === "enter" && event[1].type === "tableDelimiterRow") {
+      inDelimiterRow = true;
     }
-    if (change) {
-      if (start2 < node2.value.length) {
-        nodes.push({ type: "text", value: node2.value.slice(start2) });
+    index3 += 1;
+  }
+  return align;
+}
+
+// console/node_modules/micromark-extension-gfm-table/lib/syntax.js
+function gfmTable() {
+  return {
+    flow: {
+      null: {
+        name: "table",
+        tokenize: tokenizeTable,
+        resolveAll: resolveTable
       }
-      parent.children.splice(index3, 1, ...nodes);
-    } else {
-      nodes = [node2];
     }
-    return index3 + nodes.length;
+  };
+}
+function tokenizeTable(effects, ok3, nok) {
+  const self2 = this;
+  let size2 = 0;
+  let sizeB = 0;
+  let seen;
+  return start2;
+  function start2(code4) {
+    let index3 = self2.events.length - 1;
+    while (index3 > -1) {
+      const {
+        type
+      } = self2.events[index3][1];
+      if (type === "lineEnding" || // Note: markdown-rs uses `whitespace` instead of `linePrefix`
+      type === "linePrefix") {
+        index3--;
+      } else {
+        break;
+      }
+    }
+    const tail = index3 > -1 ? self2.events[index3][1].type : null;
+    const next = tail === "tableHead" || tail === "tableRow" ? bodyRowStart : headRowBefore;
+    if (next === bodyRowStart && self2.parser.lazy[self2.now().line]) {
+      return nok(code4);
+    }
+    return next(code4);
+  }
+  function headRowBefore(code4) {
+    effects.enter("tableHead");
+    effects.enter("tableRow");
+    return headRowStart(code4);
+  }
+  function headRowStart(code4) {
+    if (code4 === 124) {
+      return headRowBreak(code4);
+    }
+    seen = true;
+    sizeB += 1;
+    return headRowBreak(code4);
+  }
+  function headRowBreak(code4) {
+    if (code4 === null) {
+      return nok(code4);
+    }
+    if (markdownLineEnding(code4)) {
+      if (sizeB > 1) {
+        sizeB = 0;
+        self2.interrupt = true;
+        effects.exit("tableRow");
+        effects.enter("lineEnding");
+        effects.consume(code4);
+        effects.exit("lineEnding");
+        return headDelimiterStart;
+      }
+      return nok(code4);
+    }
+    if (markdownSpace(code4)) {
+      return factorySpace(effects, headRowBreak, "whitespace")(code4);
+    }
+    sizeB += 1;
+    if (seen) {
+      seen = false;
+      size2 += 1;
+    }
+    if (code4 === 124) {
+      effects.enter("tableCellDivider");
+      effects.consume(code4);
+      effects.exit("tableCellDivider");
+      seen = true;
+      return headRowBreak;
+    }
+    effects.enter("data");
+    return headRowData(code4);
+  }
+  function headRowData(code4) {
+    if (code4 === null || code4 === 124 || markdownLineEndingOrSpace(code4)) {
+      effects.exit("data");
+      return headRowBreak(code4);
+    }
+    effects.consume(code4);
+    return code4 === 92 ? headRowEscape : headRowData;
+  }
+  function headRowEscape(code4) {
+    if (code4 === 92 || code4 === 124) {
+      effects.consume(code4);
+      return headRowData;
+    }
+    return headRowData(code4);
+  }
+  function headDelimiterStart(code4) {
+    self2.interrupt = false;
+    if (self2.parser.lazy[self2.now().line]) {
+      return nok(code4);
+    }
+    effects.enter("tableDelimiterRow");
+    seen = false;
+    if (markdownSpace(code4)) {
+      return factorySpace(effects, headDelimiterBefore, "linePrefix", self2.parser.constructs.disable.null.includes("codeIndented") ? void 0 : 4)(code4);
+    }
+    return headDelimiterBefore(code4);
+  }
+  function headDelimiterBefore(code4) {
+    if (code4 === 45 || code4 === 58) {
+      return headDelimiterValueBefore(code4);
+    }
+    if (code4 === 124) {
+      seen = true;
+      effects.enter("tableCellDivider");
+      effects.consume(code4);
+      effects.exit("tableCellDivider");
+      return headDelimiterCellBefore;
+    }
+    return headDelimiterNok(code4);
+  }
+  function headDelimiterCellBefore(code4) {
+    if (markdownSpace(code4)) {
+      return factorySpace(effects, headDelimiterValueBefore, "whitespace")(code4);
+    }
+    return headDelimiterValueBefore(code4);
+  }
+  function headDelimiterValueBefore(code4) {
+    if (code4 === 58) {
+      sizeB += 1;
+      seen = true;
+      effects.enter("tableDelimiterMarker");
+      effects.consume(code4);
+      effects.exit("tableDelimiterMarker");
+      return headDelimiterLeftAlignmentAfter;
+    }
+    if (code4 === 45) {
+      sizeB += 1;
+      return headDelimiterLeftAlignmentAfter(code4);
+    }
+    if (code4 === null || markdownLineEnding(code4)) {
+      return headDelimiterCellAfter(code4);
+    }
+    return headDelimiterNok(code4);
+  }
+  function headDelimiterLeftAlignmentAfter(code4) {
+    if (code4 === 45) {
+      effects.enter("tableDelimiterFiller");
+      return headDelimiterFiller(code4);
+    }
+    return headDelimiterNok(code4);
+  }
+  function headDelimiterFiller(code4) {
+    if (code4 === 45) {
+      effects.consume(code4);
+      return headDelimiterFiller;
+    }
+    if (code4 === 58) {
+      seen = true;
+      effects.exit("tableDelimiterFiller");
+      effects.enter("tableDelimiterMarker");
+      effects.consume(code4);
+      effects.exit("tableDelimiterMarker");
+      return headDelimiterRightAlignmentAfter;
+    }
+    effects.exit("tableDelimiterFiller");
+    return headDelimiterRightAlignmentAfter(code4);
+  }
+  function headDelimiterRightAlignmentAfter(code4) {
+    if (markdownSpace(code4)) {
+      return factorySpace(effects, headDelimiterCellAfter, "whitespace")(code4);
+    }
+    return headDelimiterCellAfter(code4);
+  }
+  function headDelimiterCellAfter(code4) {
+    if (code4 === 124) {
+      return headDelimiterBefore(code4);
+    }
+    if (code4 === null || markdownLineEnding(code4)) {
+      if (!seen || size2 !== sizeB) {
+        return headDelimiterNok(code4);
+      }
+      effects.exit("tableDelimiterRow");
+      effects.exit("tableHead");
+      return ok3(code4);
+    }
+    return headDelimiterNok(code4);
+  }
+  function headDelimiterNok(code4) {
+    return nok(code4);
+  }
+  function bodyRowStart(code4) {
+    effects.enter("tableRow");
+    return bodyRowBreak(code4);
+  }
+  function bodyRowBreak(code4) {
+    if (code4 === 124) {
+      effects.enter("tableCellDivider");
+      effects.consume(code4);
+      effects.exit("tableCellDivider");
+      return bodyRowBreak;
+    }
+    if (code4 === null || markdownLineEnding(code4)) {
+      effects.exit("tableRow");
+      return ok3(code4);
+    }
+    if (markdownSpace(code4)) {
+      return factorySpace(effects, bodyRowBreak, "whitespace")(code4);
+    }
+    effects.enter("data");
+    return bodyRowData(code4);
+  }
+  function bodyRowData(code4) {
+    if (code4 === null || code4 === 124 || markdownLineEndingOrSpace(code4)) {
+      effects.exit("data");
+      return bodyRowBreak(code4);
+    }
+    effects.consume(code4);
+    return code4 === 92 ? bodyRowEscape : bodyRowData;
+  }
+  function bodyRowEscape(code4) {
+    if (code4 === 92 || code4 === 124) {
+      effects.consume(code4);
+      return bodyRowData;
+    }
+    return bodyRowData(code4);
   }
 }
-function toPairs(tupleOrList) {
-  const result = [];
-  if (!Array.isArray(tupleOrList)) {
-    throw new TypeError("Expected find and replace tuple or list of tuples");
-  }
-  const list5 = !tupleOrList[0] || Array.isArray(tupleOrList[0]) ? tupleOrList : [tupleOrList];
+function resolveTable(events, context) {
   let index3 = -1;
-  while (++index3 < list5.length) {
-    const tuple2 = list5[index3];
-    result.push([toExpression(tuple2[0]), toFunction(tuple2[1])]);
-  }
-  return result;
-}
-function toExpression(find3) {
-  return typeof find3 === "string" ? new RegExp(escapeStringRegexp(find3), "g") : find3;
-}
-function toFunction(replace2) {
-  return typeof replace2 === "function" ? replace2 : function() {
-    return replace2;
-  };
-}
-
-// console/node_modules/mdast-util-gfm-autolink-literal/lib/index.js
-var inConstruct = "phrasing";
-var notInConstruct = ["autolink", "link", "image", "label"];
-function gfmAutolinkLiteralFromMarkdown() {
-  return {
-    transforms: [transformGfmAutolinkLiterals],
-    enter: {
-      literalAutolink: enterLiteralAutolink,
-      literalAutolinkEmail: enterLiteralAutolinkValue,
-      literalAutolinkHttp: enterLiteralAutolinkValue,
-      literalAutolinkWww: enterLiteralAutolinkValue
-    },
-    exit: {
-      literalAutolink: exitLiteralAutolink,
-      literalAutolinkEmail: exitLiteralAutolinkEmail,
-      literalAutolinkHttp: exitLiteralAutolinkHttp,
-      literalAutolinkWww: exitLiteralAutolinkWww
-    }
-  };
-}
-function gfmAutolinkLiteralToMarkdown() {
-  return {
-    unsafe: [
-      {
-        character: "@",
-        before: "[+\\-.\\w]",
-        after: "[\\-.\\w]",
-        inConstruct,
-        notInConstruct
-      },
-      {
-        character: ".",
-        before: "[Ww]",
-        after: "[\\-.\\w]",
-        inConstruct,
-        notInConstruct
-      },
-      {
-        character: ":",
-        before: "[ps]",
-        after: "\\/",
-        inConstruct,
-        notInConstruct
+  let inFirstCellAwaitingPipe = true;
+  let rowKind = 0;
+  let lastCell = [0, 0, 0, 0];
+  let cell = [0, 0, 0, 0];
+  let afterHeadAwaitingFirstBodyRow = false;
+  let lastTableEnd = 0;
+  let currentTable;
+  let currentBody;
+  let currentCell;
+  const map4 = new EditMap();
+  while (++index3 < events.length) {
+    const event = events[index3];
+    const token = event[1];
+    if (event[0] === "enter") {
+      if (token.type === "tableHead") {
+        afterHeadAwaitingFirstBodyRow = false;
+        if (lastTableEnd !== 0) {
+          flushTableEnd(map4, context, lastTableEnd, currentTable, currentBody);
+          currentBody = void 0;
+          lastTableEnd = 0;
+        }
+        currentTable = {
+          type: "table",
+          start: Object.assign({}, token.start),
+          // Note: correct end is set later.
+          end: Object.assign({}, token.end)
+        };
+        map4.add(index3, 0, [["enter", currentTable, context]]);
+      } else if (token.type === "tableRow" || token.type === "tableDelimiterRow") {
+        inFirstCellAwaitingPipe = true;
+        currentCell = void 0;
+        lastCell = [0, 0, 0, 0];
+        cell = [0, index3 + 1, 0, 0];
+        if (afterHeadAwaitingFirstBodyRow) {
+          afterHeadAwaitingFirstBodyRow = false;
+          currentBody = {
+            type: "tableBody",
+            start: Object.assign({}, token.start),
+            // Note: correct end is set later.
+            end: Object.assign({}, token.end)
+          };
+          map4.add(index3, 0, [["enter", currentBody, context]]);
+        }
+        rowKind = token.type === "tableDelimiterRow" ? 2 : currentBody ? 3 : 1;
+      } else if (rowKind && (token.type === "data" || token.type === "tableDelimiterMarker" || token.type === "tableDelimiterFiller")) {
+        inFirstCellAwaitingPipe = false;
+        if (cell[2] === 0) {
+          if (lastCell[1] !== 0) {
+            cell[0] = cell[1];
+            currentCell = flushCell(map4, context, lastCell, rowKind, void 0, currentCell);
+            lastCell = [0, 0, 0, 0];
+          }
+          cell[2] = index3;
+        }
+      } else if (token.type === "tableCellDivider") {
+        if (inFirstCellAwaitingPipe) {
+          inFirstCellAwaitingPipe = false;
+        } else {
+          if (lastCell[1] !== 0) {
+            cell[0] = cell[1];
+            currentCell = flushCell(map4, context, lastCell, rowKind, void 0, currentCell);
+          }
+          lastCell = cell;
+          cell = [lastCell[1], index3, 0, 0];
+        }
       }
-    ]
-  };
-}
-function enterLiteralAutolink(token) {
-  this.enter({ type: "link", title: null, url: "", children: [] }, token);
-}
-function enterLiteralAutolinkValue(token) {
-  this.config.enter.autolinkProtocol.call(this, token);
-}
-function exitLiteralAutolinkHttp(token) {
-  this.config.exit.autolinkProtocol.call(this, token);
-}
-function exitLiteralAutolinkWww(token) {
-  this.config.exit.data.call(this, token);
-  const node2 = this.stack[this.stack.length - 1];
-  ok(node2.type === "link");
-  node2.url = "http://" + this.sliceSerialize(token);
-}
-function exitLiteralAutolinkEmail(token) {
-  this.config.exit.autolinkEmail.call(this, token);
-}
-function exitLiteralAutolink(token) {
-  this.exit(token);
-}
-function transformGfmAutolinkLiterals(tree) {
-  findAndReplace(
-    tree,
-    [
-      [/(https?:\/\/|www(?=\.))([-.\w]+)([^ \t\r\n]*)/gi, findUrl],
-      [/(?<=^|\s|\p{P}|\p{S})([-.\w+]+)@([-\w]+(?:\.[-\w]+)+)/gu, findEmail]
-    ],
-    { ignore: ["link", "linkReference"] }
-  );
-}
-function findUrl(_2, protocol, domain3, path2, match) {
-  let prefix2 = "";
-  if (!previous2(match)) {
-    return false;
-  }
-  if (/^w/i.test(protocol)) {
-    domain3 = protocol + domain3;
-    protocol = "";
-    prefix2 = "http://";
-  }
-  if (!isCorrectDomain(domain3)) {
-    return false;
-  }
-  const parts = splitUrl(domain3 + path2);
-  if (!parts[0]) return false;
-  const result = {
-    type: "link",
-    title: null,
-    url: prefix2 + protocol + parts[0],
-    children: [{ type: "text", value: protocol + parts[0] }]
-  };
-  if (parts[1]) {
-    return [result, { type: "text", value: parts[1] }];
-  }
-  return result;
-}
-function findEmail(_2, atext, label2, match) {
-  if (
-    // Not an expected previous character.
-    !previous2(match, true) || // Label ends in not allowed character.
-    /[-\d_]$/.test(label2)
-  ) {
-    return false;
-  }
-  return {
-    type: "link",
-    title: null,
-    url: "mailto:" + atext + "@" + label2,
-    children: [{ type: "text", value: atext + "@" + label2 }]
-  };
-}
-function isCorrectDomain(domain3) {
-  const parts = domain3.split(".");
-  if (parts.length < 2 || parts[parts.length - 1] && (/_/.test(parts[parts.length - 1]) || !/[a-zA-Z\d]/.test(parts[parts.length - 1])) || parts[parts.length - 2] && (/_/.test(parts[parts.length - 2]) || !/[a-zA-Z\d]/.test(parts[parts.length - 2]))) {
-    return false;
-  }
-  return true;
-}
-function splitUrl(url2) {
-  const trailExec = /[!"&'),.:;<>?\]}]+$/.exec(url2);
-  if (!trailExec) {
-    return [url2, void 0];
-  }
-  url2 = url2.slice(0, trailExec.index);
-  let trail2 = trailExec[0];
-  let closingParenIndex = trail2.indexOf(")");
-  const openingParens = ccount(url2, "(");
-  let closingParens = ccount(url2, ")");
-  while (closingParenIndex !== -1 && openingParens > closingParens) {
-    url2 += trail2.slice(0, closingParenIndex + 1);
-    trail2 = trail2.slice(closingParenIndex + 1);
-    closingParenIndex = trail2.indexOf(")");
-    closingParens++;
-  }
-  return [url2, trail2];
-}
-function previous2(match, email3) {
-  const code4 = match.input.charCodeAt(match.index - 1);
-  return (match.index === 0 || unicodeWhitespace(code4) || unicodePunctuation(code4)) && // If it’s an email, the previous character should not be a slash.
-  (!email3 || code4 !== 47);
-}
-
-// console/node_modules/mdast-util-gfm-footnote/lib/index.js
-footnoteReference2.peek = footnoteReferencePeek;
-function enterFootnoteCallString() {
-  this.buffer();
-}
-function enterFootnoteCall(token) {
-  this.enter({ type: "footnoteReference", identifier: "", label: "" }, token);
-}
-function enterFootnoteDefinitionLabelString() {
-  this.buffer();
-}
-function enterFootnoteDefinition(token) {
-  this.enter(
-    { type: "footnoteDefinition", identifier: "", label: "", children: [] },
-    token
-  );
-}
-function exitFootnoteCallString(token) {
-  const label2 = this.resume();
-  const node2 = this.stack[this.stack.length - 1];
-  ok(node2.type === "footnoteReference");
-  node2.identifier = normalizeIdentifier(
-    this.sliceSerialize(token)
-  ).toLowerCase();
-  node2.label = label2;
-}
-function exitFootnoteCall(token) {
-  this.exit(token);
-}
-function exitFootnoteDefinitionLabelString(token) {
-  const label2 = this.resume();
-  const node2 = this.stack[this.stack.length - 1];
-  ok(node2.type === "footnoteDefinition");
-  node2.identifier = normalizeIdentifier(
-    this.sliceSerialize(token)
-  ).toLowerCase();
-  node2.label = label2;
-}
-function exitFootnoteDefinition(token) {
-  this.exit(token);
-}
-function footnoteReferencePeek() {
-  return "[";
-}
-function footnoteReference2(node2, _2, state, info) {
-  const tracker = state.createTracker(info);
-  let value = tracker.move("[^");
-  const exit3 = state.enter("footnoteReference");
-  const subexit = state.enter("reference");
-  value += tracker.move(
-    state.safe(state.associationId(node2), { after: "]", before: value })
-  );
-  subexit();
-  exit3();
-  value += tracker.move("]");
-  return value;
-}
-function gfmFootnoteFromMarkdown() {
-  return {
-    enter: {
-      gfmFootnoteCallString: enterFootnoteCallString,
-      gfmFootnoteCall: enterFootnoteCall,
-      gfmFootnoteDefinitionLabelString: enterFootnoteDefinitionLabelString,
-      gfmFootnoteDefinition: enterFootnoteDefinition
-    },
-    exit: {
-      gfmFootnoteCallString: exitFootnoteCallString,
-      gfmFootnoteCall: exitFootnoteCall,
-      gfmFootnoteDefinitionLabelString: exitFootnoteDefinitionLabelString,
-      gfmFootnoteDefinition: exitFootnoteDefinition
-    }
-  };
-}
-function gfmFootnoteToMarkdown(options) {
-  let firstLineBlank = false;
-  if (options && options.firstLineBlank) {
-    firstLineBlank = true;
-  }
-  return {
-    handlers: { footnoteDefinition, footnoteReference: footnoteReference2 },
-    // This is on by default already.
-    unsafe: [{ character: "[", inConstruct: ["label", "phrasing", "reference"] }]
-  };
-  function footnoteDefinition(node2, _2, state, info) {
-    const tracker = state.createTracker(info);
-    let value = tracker.move("[^");
-    const exit3 = state.enter("footnoteDefinition");
-    const subexit = state.enter("label");
-    value += tracker.move(
-      state.safe(state.associationId(node2), { before: value, after: "]" })
-    );
-    subexit();
-    value += tracker.move("]:");
-    if (node2.children && node2.children.length > 0) {
-      tracker.shift(4);
-      value += tracker.move(
-        (firstLineBlank ? "\n" : " ") + state.indentLines(
-          state.containerFlow(node2, tracker.current()),
-          firstLineBlank ? mapAll : mapExceptFirst
-        )
-      );
-    }
-    exit3();
-    return value;
-  }
-}
-function mapExceptFirst(line, index3, blank) {
-  return index3 === 0 ? line : mapAll(line, index3, blank);
-}
-function mapAll(line, index3, blank) {
-  return (blank ? "" : "    ") + line;
-}
-
-// console/node_modules/mdast-util-gfm-strikethrough/lib/index.js
-var constructsWithoutStrikethrough = [
-  "autolink",
-  "destinationLiteral",
-  "destinationRaw",
-  "reference",
-  "titleQuote",
-  "titleApostrophe"
-];
-handleDelete.peek = peekDelete;
-function gfmStrikethroughFromMarkdown() {
-  return {
-    canContainEols: ["delete"],
-    enter: { strikethrough: enterStrikethrough },
-    exit: { strikethrough: exitStrikethrough }
-  };
-}
-function gfmStrikethroughToMarkdown() {
-  return {
-    unsafe: [
-      {
-        character: "~",
-        inConstruct: "phrasing",
-        notInConstruct: constructsWithoutStrikethrough
+    } else if (token.type === "tableHead") {
+      afterHeadAwaitingFirstBodyRow = true;
+      lastTableEnd = index3;
+    } else if (token.type === "tableRow" || token.type === "tableDelimiterRow") {
+      lastTableEnd = index3;
+      if (lastCell[1] !== 0) {
+        cell[0] = cell[1];
+        currentCell = flushCell(map4, context, lastCell, rowKind, index3, currentCell);
+      } else if (cell[1] !== 0) {
+        currentCell = flushCell(map4, context, cell, rowKind, index3, currentCell);
       }
-    ],
-    handlers: { delete: handleDelete }
+      rowKind = 0;
+    } else if (rowKind && (token.type === "data" || token.type === "tableDelimiterMarker" || token.type === "tableDelimiterFiller")) {
+      cell[3] = index3;
+    }
+  }
+  if (lastTableEnd !== 0) {
+    flushTableEnd(map4, context, lastTableEnd, currentTable, currentBody);
+  }
+  map4.consume(context.events);
+  index3 = -1;
+  while (++index3 < context.events.length) {
+    const event = context.events[index3];
+    if (event[0] === "enter" && event[1].type === "table") {
+      event[1]._align = gfmTableAlign(context.events, index3);
+    }
+  }
+  return events;
+}
+function flushCell(map4, context, range, rowKind, rowEnd, previousCell) {
+  const groupName = rowKind === 1 ? "tableHeader" : rowKind === 2 ? "tableDelimiter" : "tableData";
+  const valueName = "tableContent";
+  if (range[0] !== 0) {
+    previousCell.end = Object.assign({}, getPoint(context.events, range[0]));
+    map4.add(range[0], 0, [["exit", previousCell, context]]);
+  }
+  const now3 = getPoint(context.events, range[1]);
+  previousCell = {
+    type: groupName,
+    start: Object.assign({}, now3),
+    // Note: correct end is set later.
+    end: Object.assign({}, now3)
   };
+  map4.add(range[1], 0, [["enter", previousCell, context]]);
+  if (range[2] !== 0) {
+    const relatedStart = getPoint(context.events, range[2]);
+    const relatedEnd = getPoint(context.events, range[3]);
+    const valueToken = {
+      type: valueName,
+      start: Object.assign({}, relatedStart),
+      end: Object.assign({}, relatedEnd)
+    };
+    map4.add(range[2], 0, [["enter", valueToken, context]]);
+    if (rowKind !== 2) {
+      const start2 = context.events[range[2]];
+      const end = context.events[range[3]];
+      start2[1].end = Object.assign({}, end[1].end);
+      start2[1].type = "chunkText";
+      start2[1].contentType = "text";
+      if (range[3] > range[2] + 1) {
+        const a2 = range[2] + 1;
+        const b2 = range[3] - range[2] - 1;
+        map4.add(a2, b2, []);
+      }
+    }
+    map4.add(range[3] + 1, 0, [["exit", valueToken, context]]);
+  }
+  if (rowEnd !== void 0) {
+    previousCell.end = Object.assign({}, getPoint(context.events, rowEnd));
+    map4.add(rowEnd, 0, [["exit", previousCell, context]]);
+    previousCell = void 0;
+  }
+  return previousCell;
 }
-function enterStrikethrough(token) {
-  this.enter({ type: "delete", children: [] }, token);
+function flushTableEnd(map4, context, index3, table4, tableBody) {
+  const exits = [];
+  const related = getPoint(context.events, index3);
+  if (tableBody) {
+    tableBody.end = Object.assign({}, related);
+    exits.push(["exit", tableBody, context]);
+  }
+  table4.end = Object.assign({}, related);
+  exits.push(["exit", table4, context]);
+  map4.add(index3 + 1, 0, exits);
 }
-function exitStrikethrough(token) {
-  this.exit(token);
-}
-function handleDelete(node2, _2, state, info) {
-  const tracker = state.createTracker(info);
-  const exit3 = state.enter("strikethrough");
-  let value = tracker.move("~~");
-  value += state.containerPhrasing(node2, {
-    ...tracker.current(),
-    before: value,
-    after: "~"
-  });
-  value += tracker.move("~~");
-  exit3();
-  return value;
-}
-function peekDelete() {
-  return "~";
+function getPoint(events, index3) {
+  const event = events[index3];
+  const side = event[0] === "enter" ? "start" : "end";
+  return event[1][side];
 }
 
 // console/node_modules/markdown-table/index.js
@@ -50772,6 +50995,449 @@ function gfmTableToMarkdown(options) {
   }
 }
 
+// console/node_modules/ccount/index.js
+function ccount(value, character) {
+  const source = String(value);
+  if (typeof character !== "string") {
+    throw new TypeError("Expected character");
+  }
+  let count6 = 0;
+  let index3 = source.indexOf(character);
+  while (index3 !== -1) {
+    count6++;
+    index3 = source.indexOf(character, index3 + character.length);
+  }
+  return count6;
+}
+
+// console/node_modules/escape-string-regexp/index.js
+function escapeStringRegexp(string7) {
+  if (typeof string7 !== "string") {
+    throw new TypeError("Expected a string");
+  }
+  return string7.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&").replace(/-/g, "\\x2d");
+}
+
+// console/node_modules/mdast-util-find-and-replace/lib/index.js
+function findAndReplace(tree, list5, options) {
+  const settings = options || {};
+  const ignored = convert(settings.ignore || []);
+  const pairs = toPairs(list5);
+  let pairIndex = -1;
+  while (++pairIndex < pairs.length) {
+    visitParents(tree, "text", visitor);
+  }
+  function visitor(node2, parents) {
+    let index3 = -1;
+    let grandparent;
+    while (++index3 < parents.length) {
+      const parent = parents[index3];
+      const siblings = grandparent ? grandparent.children : void 0;
+      if (ignored(
+        parent,
+        siblings ? siblings.indexOf(parent) : void 0,
+        grandparent
+      )) {
+        return;
+      }
+      grandparent = parent;
+    }
+    if (grandparent) {
+      return handler(node2, parents);
+    }
+  }
+  function handler(node2, parents) {
+    const parent = parents[parents.length - 1];
+    const find3 = pairs[pairIndex][0];
+    const replace2 = pairs[pairIndex][1];
+    let start2 = 0;
+    const siblings = parent.children;
+    const index3 = siblings.indexOf(node2);
+    let change = false;
+    let nodes = [];
+    find3.lastIndex = 0;
+    let match = find3.exec(node2.value);
+    while (match) {
+      const position3 = match.index;
+      const matchObject = {
+        index: match.index,
+        input: match.input,
+        stack: [...parents, node2]
+      };
+      let value = replace2(...match, matchObject);
+      if (typeof value === "string") {
+        value = value.length > 0 ? { type: "text", value } : void 0;
+      }
+      if (value === false) {
+        find3.lastIndex = position3 + 1;
+      } else {
+        if (start2 !== position3) {
+          nodes.push({
+            type: "text",
+            value: node2.value.slice(start2, position3)
+          });
+        }
+        if (Array.isArray(value)) {
+          nodes.push(...value);
+        } else if (value) {
+          nodes.push(value);
+        }
+        start2 = position3 + match[0].length;
+        change = true;
+      }
+      if (!find3.global) {
+        break;
+      }
+      match = find3.exec(node2.value);
+    }
+    if (change) {
+      if (start2 < node2.value.length) {
+        nodes.push({ type: "text", value: node2.value.slice(start2) });
+      }
+      parent.children.splice(index3, 1, ...nodes);
+    } else {
+      nodes = [node2];
+    }
+    return index3 + nodes.length;
+  }
+}
+function toPairs(tupleOrList) {
+  const result = [];
+  if (!Array.isArray(tupleOrList)) {
+    throw new TypeError("Expected find and replace tuple or list of tuples");
+  }
+  const list5 = !tupleOrList[0] || Array.isArray(tupleOrList[0]) ? tupleOrList : [tupleOrList];
+  let index3 = -1;
+  while (++index3 < list5.length) {
+    const tuple2 = list5[index3];
+    result.push([toExpression(tuple2[0]), toFunction(tuple2[1])]);
+  }
+  return result;
+}
+function toExpression(find3) {
+  return typeof find3 === "string" ? new RegExp(escapeStringRegexp(find3), "g") : find3;
+}
+function toFunction(replace2) {
+  return typeof replace2 === "function" ? replace2 : function() {
+    return replace2;
+  };
+}
+
+// console/node_modules/mdast-util-gfm-autolink-literal/lib/index.js
+var inConstruct = "phrasing";
+var notInConstruct = ["autolink", "link", "image", "label"];
+function gfmAutolinkLiteralFromMarkdown() {
+  return {
+    transforms: [transformGfmAutolinkLiterals],
+    enter: {
+      literalAutolink: enterLiteralAutolink,
+      literalAutolinkEmail: enterLiteralAutolinkValue,
+      literalAutolinkHttp: enterLiteralAutolinkValue,
+      literalAutolinkWww: enterLiteralAutolinkValue
+    },
+    exit: {
+      literalAutolink: exitLiteralAutolink,
+      literalAutolinkEmail: exitLiteralAutolinkEmail,
+      literalAutolinkHttp: exitLiteralAutolinkHttp,
+      literalAutolinkWww: exitLiteralAutolinkWww
+    }
+  };
+}
+function gfmAutolinkLiteralToMarkdown() {
+  return {
+    unsafe: [
+      {
+        character: "@",
+        before: "[+\\-.\\w]",
+        after: "[\\-.\\w]",
+        inConstruct,
+        notInConstruct
+      },
+      {
+        character: ".",
+        before: "[Ww]",
+        after: "[\\-.\\w]",
+        inConstruct,
+        notInConstruct
+      },
+      {
+        character: ":",
+        before: "[ps]",
+        after: "\\/",
+        inConstruct,
+        notInConstruct
+      }
+    ]
+  };
+}
+function enterLiteralAutolink(token) {
+  this.enter({ type: "link", title: null, url: "", children: [] }, token);
+}
+function enterLiteralAutolinkValue(token) {
+  this.config.enter.autolinkProtocol.call(this, token);
+}
+function exitLiteralAutolinkHttp(token) {
+  this.config.exit.autolinkProtocol.call(this, token);
+}
+function exitLiteralAutolinkWww(token) {
+  this.config.exit.data.call(this, token);
+  const node2 = this.stack[this.stack.length - 1];
+  ok(node2.type === "link");
+  node2.url = "http://" + this.sliceSerialize(token);
+}
+function exitLiteralAutolinkEmail(token) {
+  this.config.exit.autolinkEmail.call(this, token);
+}
+function exitLiteralAutolink(token) {
+  this.exit(token);
+}
+function transformGfmAutolinkLiterals(tree) {
+  findAndReplace(
+    tree,
+    [
+      [/(https?:\/\/|www(?=\.))([-.\w]+)([^ \t\r\n]*)/gi, findUrl],
+      [/(?<=^|\s|\p{P}|\p{S})([-.\w+]+)@([-\w]+(?:\.[-\w]+)+)/gu, findEmail]
+    ],
+    { ignore: ["link", "linkReference"] }
+  );
+}
+function findUrl(_2, protocol, domain3, path2, match) {
+  let prefix2 = "";
+  if (!previous2(match)) {
+    return false;
+  }
+  if (/^w/i.test(protocol)) {
+    domain3 = protocol + domain3;
+    protocol = "";
+    prefix2 = "http://";
+  }
+  if (!isCorrectDomain(domain3)) {
+    return false;
+  }
+  const parts = splitUrl(domain3 + path2);
+  if (!parts[0]) return false;
+  const result = {
+    type: "link",
+    title: null,
+    url: prefix2 + protocol + parts[0],
+    children: [{ type: "text", value: protocol + parts[0] }]
+  };
+  if (parts[1]) {
+    return [result, { type: "text", value: parts[1] }];
+  }
+  return result;
+}
+function findEmail(_2, atext, label2, match) {
+  if (
+    // Not an expected previous character.
+    !previous2(match, true) || // Label ends in not allowed character.
+    /[-\d_]$/.test(label2)
+  ) {
+    return false;
+  }
+  return {
+    type: "link",
+    title: null,
+    url: "mailto:" + atext + "@" + label2,
+    children: [{ type: "text", value: atext + "@" + label2 }]
+  };
+}
+function isCorrectDomain(domain3) {
+  const parts = domain3.split(".");
+  if (parts.length < 2 || parts[parts.length - 1] && (/_/.test(parts[parts.length - 1]) || !/[a-zA-Z\d]/.test(parts[parts.length - 1])) || parts[parts.length - 2] && (/_/.test(parts[parts.length - 2]) || !/[a-zA-Z\d]/.test(parts[parts.length - 2]))) {
+    return false;
+  }
+  return true;
+}
+function splitUrl(url2) {
+  const trailExec = /[!"&'),.:;<>?\]}]+$/.exec(url2);
+  if (!trailExec) {
+    return [url2, void 0];
+  }
+  url2 = url2.slice(0, trailExec.index);
+  let trail2 = trailExec[0];
+  let closingParenIndex = trail2.indexOf(")");
+  const openingParens = ccount(url2, "(");
+  let closingParens = ccount(url2, ")");
+  while (closingParenIndex !== -1 && openingParens > closingParens) {
+    url2 += trail2.slice(0, closingParenIndex + 1);
+    trail2 = trail2.slice(closingParenIndex + 1);
+    closingParenIndex = trail2.indexOf(")");
+    closingParens++;
+  }
+  return [url2, trail2];
+}
+function previous2(match, email3) {
+  const code4 = match.input.charCodeAt(match.index - 1);
+  return (match.index === 0 || unicodeWhitespace(code4) || unicodePunctuation(code4)) && // If it’s an email, the previous character should not be a slash.
+  (!email3 || code4 !== 47);
+}
+
+// console/node_modules/mdast-util-gfm-footnote/lib/index.js
+footnoteReference2.peek = footnoteReferencePeek;
+function enterFootnoteCallString() {
+  this.buffer();
+}
+function enterFootnoteCall(token) {
+  this.enter({ type: "footnoteReference", identifier: "", label: "" }, token);
+}
+function enterFootnoteDefinitionLabelString() {
+  this.buffer();
+}
+function enterFootnoteDefinition(token) {
+  this.enter(
+    { type: "footnoteDefinition", identifier: "", label: "", children: [] },
+    token
+  );
+}
+function exitFootnoteCallString(token) {
+  const label2 = this.resume();
+  const node2 = this.stack[this.stack.length - 1];
+  ok(node2.type === "footnoteReference");
+  node2.identifier = normalizeIdentifier(
+    this.sliceSerialize(token)
+  ).toLowerCase();
+  node2.label = label2;
+}
+function exitFootnoteCall(token) {
+  this.exit(token);
+}
+function exitFootnoteDefinitionLabelString(token) {
+  const label2 = this.resume();
+  const node2 = this.stack[this.stack.length - 1];
+  ok(node2.type === "footnoteDefinition");
+  node2.identifier = normalizeIdentifier(
+    this.sliceSerialize(token)
+  ).toLowerCase();
+  node2.label = label2;
+}
+function exitFootnoteDefinition(token) {
+  this.exit(token);
+}
+function footnoteReferencePeek() {
+  return "[";
+}
+function footnoteReference2(node2, _2, state, info) {
+  const tracker = state.createTracker(info);
+  let value = tracker.move("[^");
+  const exit3 = state.enter("footnoteReference");
+  const subexit = state.enter("reference");
+  value += tracker.move(
+    state.safe(state.associationId(node2), { after: "]", before: value })
+  );
+  subexit();
+  exit3();
+  value += tracker.move("]");
+  return value;
+}
+function gfmFootnoteFromMarkdown() {
+  return {
+    enter: {
+      gfmFootnoteCallString: enterFootnoteCallString,
+      gfmFootnoteCall: enterFootnoteCall,
+      gfmFootnoteDefinitionLabelString: enterFootnoteDefinitionLabelString,
+      gfmFootnoteDefinition: enterFootnoteDefinition
+    },
+    exit: {
+      gfmFootnoteCallString: exitFootnoteCallString,
+      gfmFootnoteCall: exitFootnoteCall,
+      gfmFootnoteDefinitionLabelString: exitFootnoteDefinitionLabelString,
+      gfmFootnoteDefinition: exitFootnoteDefinition
+    }
+  };
+}
+function gfmFootnoteToMarkdown(options) {
+  let firstLineBlank = false;
+  if (options && options.firstLineBlank) {
+    firstLineBlank = true;
+  }
+  return {
+    handlers: { footnoteDefinition, footnoteReference: footnoteReference2 },
+    // This is on by default already.
+    unsafe: [{ character: "[", inConstruct: ["label", "phrasing", "reference"] }]
+  };
+  function footnoteDefinition(node2, _2, state, info) {
+    const tracker = state.createTracker(info);
+    let value = tracker.move("[^");
+    const exit3 = state.enter("footnoteDefinition");
+    const subexit = state.enter("label");
+    value += tracker.move(
+      state.safe(state.associationId(node2), { before: value, after: "]" })
+    );
+    subexit();
+    value += tracker.move("]:");
+    if (node2.children && node2.children.length > 0) {
+      tracker.shift(4);
+      value += tracker.move(
+        (firstLineBlank ? "\n" : " ") + state.indentLines(
+          state.containerFlow(node2, tracker.current()),
+          firstLineBlank ? mapAll : mapExceptFirst
+        )
+      );
+    }
+    exit3();
+    return value;
+  }
+}
+function mapExceptFirst(line, index3, blank) {
+  return index3 === 0 ? line : mapAll(line, index3, blank);
+}
+function mapAll(line, index3, blank) {
+  return (blank ? "" : "    ") + line;
+}
+
+// console/node_modules/mdast-util-gfm-strikethrough/lib/index.js
+var constructsWithoutStrikethrough = [
+  "autolink",
+  "destinationLiteral",
+  "destinationRaw",
+  "reference",
+  "titleQuote",
+  "titleApostrophe"
+];
+handleDelete.peek = peekDelete;
+function gfmStrikethroughFromMarkdown() {
+  return {
+    canContainEols: ["delete"],
+    enter: { strikethrough: enterStrikethrough },
+    exit: { strikethrough: exitStrikethrough }
+  };
+}
+function gfmStrikethroughToMarkdown() {
+  return {
+    unsafe: [
+      {
+        character: "~",
+        inConstruct: "phrasing",
+        notInConstruct: constructsWithoutStrikethrough
+      }
+    ],
+    handlers: { delete: handleDelete }
+  };
+}
+function enterStrikethrough(token) {
+  this.enter({ type: "delete", children: [] }, token);
+}
+function exitStrikethrough(token) {
+  this.exit(token);
+}
+function handleDelete(node2, _2, state, info) {
+  const tracker = state.createTracker(info);
+  const exit3 = state.enter("strikethrough");
+  let value = tracker.move("~~");
+  value += state.containerPhrasing(node2, {
+    ...tracker.current(),
+    before: value,
+    after: "~"
+  });
+  value += tracker.move("~~");
+  exit3();
+  return value;
+}
+function peekDelete() {
+  return "~";
+}
+
 // console/node_modules/mdast-util-gfm-task-list-item/lib/index.js
 function gfmTaskListItemFromMarkdown() {
   return {
@@ -51578,510 +52244,6 @@ function gfmStrikethrough(options) {
   }
 }
 
-// console/node_modules/micromark-extension-gfm-table/lib/edit-map.js
-var EditMap = class {
-  /**
-   * Create a new edit map.
-   */
-  constructor() {
-    this.map = [];
-    this.index = /* @__PURE__ */ new Map();
-  }
-  /**
-   * Create an edit: a remove and/or add at a certain place.
-   *
-   * @param {number} index
-   *   Index at which to apply the edit.
-   * @param {number} remove
-   *   Count of items to remove at the index.
-   * @param {Array<Event>} add
-   *   Items to add at the index.
-   * @returns {undefined}
-   *   Nothing.
-   */
-  add(index3, remove, add2) {
-    addImplementation(this, index3, remove, add2);
-  }
-  // To do: add this when moving to `micromark`.
-  // /**
-  //  * Create an edit: but insert `add` before existing additions.
-  //  *
-  //  * @param {number} index
-  //  * @param {number} remove
-  //  * @param {Array<Event>} add
-  //  * @returns {undefined}
-  //  */
-  // addBefore(index, remove, add) {
-  //   addImplementation(this, index, remove, add, true)
-  // }
-  /**
-   * Done, change the events.
-   *
-   * @param {Array<Event>} events
-   *   List of events to apply the edits to.
-   * @returns {undefined}
-   *   Nothing.
-   */
-  consume(events) {
-    this.map.sort(function(a2, b2) {
-      return a2[0] - b2[0];
-    });
-    if (this.map.length === 0) {
-      return;
-    }
-    let index3 = this.map.length;
-    const vecs = [];
-    while (index3 > 0) {
-      index3 -= 1;
-      vecs.push(events.slice(this.map[index3][0] + this.map[index3][1]), this.map[index3][2]);
-      events.length = this.map[index3][0];
-    }
-    vecs.push(events.slice());
-    events.length = 0;
-    let slice = vecs.pop();
-    while (slice) {
-      for (const element2 of slice) {
-        events.push(element2);
-      }
-      slice = vecs.pop();
-    }
-    this.map.length = 0;
-    this.index.clear();
-  }
-};
-function addImplementation(editMap, at, remove, add2) {
-  if (remove === 0 && add2.length === 0) {
-    return;
-  }
-  const existing = editMap.index.get(at);
-  if (existing) {
-    existing[1] += remove;
-    existing[2].push(...add2);
-    return;
-  }
-  const change = [at, remove, add2];
-  editMap.map.push(change);
-  editMap.index.set(at, change);
-}
-
-// console/node_modules/micromark-extension-gfm-table/lib/infer.js
-function gfmTableAlign(events, index3) {
-  let inDelimiterRow = false;
-  const align = [];
-  while (index3 < events.length) {
-    const event = events[index3];
-    if (inDelimiterRow) {
-      if (event[0] === "enter") {
-        if (event[1].type === "tableContent") {
-          align.push(events[index3 + 1][1].type === "tableDelimiterMarker" ? "left" : "none");
-        }
-      } else if (event[1].type === "tableContent") {
-        if (events[index3 - 1][1].type === "tableDelimiterMarker") {
-          const alignIndex = align.length - 1;
-          align[alignIndex] = align[alignIndex] === "left" ? "center" : "right";
-        }
-      } else if (event[1].type === "tableDelimiterRow") {
-        break;
-      }
-    } else if (event[0] === "enter" && event[1].type === "tableDelimiterRow") {
-      inDelimiterRow = true;
-    }
-    index3 += 1;
-  }
-  return align;
-}
-
-// console/node_modules/micromark-extension-gfm-table/lib/syntax.js
-function gfmTable() {
-  return {
-    flow: {
-      null: {
-        name: "table",
-        tokenize: tokenizeTable,
-        resolveAll: resolveTable
-      }
-    }
-  };
-}
-function tokenizeTable(effects, ok3, nok) {
-  const self2 = this;
-  let size2 = 0;
-  let sizeB = 0;
-  let seen;
-  return start2;
-  function start2(code4) {
-    let index3 = self2.events.length - 1;
-    while (index3 > -1) {
-      const {
-        type
-      } = self2.events[index3][1];
-      if (type === "lineEnding" || // Note: markdown-rs uses `whitespace` instead of `linePrefix`
-      type === "linePrefix") {
-        index3--;
-      } else {
-        break;
-      }
-    }
-    const tail = index3 > -1 ? self2.events[index3][1].type : null;
-    const next = tail === "tableHead" || tail === "tableRow" ? bodyRowStart : headRowBefore;
-    if (next === bodyRowStart && self2.parser.lazy[self2.now().line]) {
-      return nok(code4);
-    }
-    return next(code4);
-  }
-  function headRowBefore(code4) {
-    effects.enter("tableHead");
-    effects.enter("tableRow");
-    return headRowStart(code4);
-  }
-  function headRowStart(code4) {
-    if (code4 === 124) {
-      return headRowBreak(code4);
-    }
-    seen = true;
-    sizeB += 1;
-    return headRowBreak(code4);
-  }
-  function headRowBreak(code4) {
-    if (code4 === null) {
-      return nok(code4);
-    }
-    if (markdownLineEnding(code4)) {
-      if (sizeB > 1) {
-        sizeB = 0;
-        self2.interrupt = true;
-        effects.exit("tableRow");
-        effects.enter("lineEnding");
-        effects.consume(code4);
-        effects.exit("lineEnding");
-        return headDelimiterStart;
-      }
-      return nok(code4);
-    }
-    if (markdownSpace(code4)) {
-      return factorySpace(effects, headRowBreak, "whitespace")(code4);
-    }
-    sizeB += 1;
-    if (seen) {
-      seen = false;
-      size2 += 1;
-    }
-    if (code4 === 124) {
-      effects.enter("tableCellDivider");
-      effects.consume(code4);
-      effects.exit("tableCellDivider");
-      seen = true;
-      return headRowBreak;
-    }
-    effects.enter("data");
-    return headRowData(code4);
-  }
-  function headRowData(code4) {
-    if (code4 === null || code4 === 124 || markdownLineEndingOrSpace(code4)) {
-      effects.exit("data");
-      return headRowBreak(code4);
-    }
-    effects.consume(code4);
-    return code4 === 92 ? headRowEscape : headRowData;
-  }
-  function headRowEscape(code4) {
-    if (code4 === 92 || code4 === 124) {
-      effects.consume(code4);
-      return headRowData;
-    }
-    return headRowData(code4);
-  }
-  function headDelimiterStart(code4) {
-    self2.interrupt = false;
-    if (self2.parser.lazy[self2.now().line]) {
-      return nok(code4);
-    }
-    effects.enter("tableDelimiterRow");
-    seen = false;
-    if (markdownSpace(code4)) {
-      return factorySpace(effects, headDelimiterBefore, "linePrefix", self2.parser.constructs.disable.null.includes("codeIndented") ? void 0 : 4)(code4);
-    }
-    return headDelimiterBefore(code4);
-  }
-  function headDelimiterBefore(code4) {
-    if (code4 === 45 || code4 === 58) {
-      return headDelimiterValueBefore(code4);
-    }
-    if (code4 === 124) {
-      seen = true;
-      effects.enter("tableCellDivider");
-      effects.consume(code4);
-      effects.exit("tableCellDivider");
-      return headDelimiterCellBefore;
-    }
-    return headDelimiterNok(code4);
-  }
-  function headDelimiterCellBefore(code4) {
-    if (markdownSpace(code4)) {
-      return factorySpace(effects, headDelimiterValueBefore, "whitespace")(code4);
-    }
-    return headDelimiterValueBefore(code4);
-  }
-  function headDelimiterValueBefore(code4) {
-    if (code4 === 58) {
-      sizeB += 1;
-      seen = true;
-      effects.enter("tableDelimiterMarker");
-      effects.consume(code4);
-      effects.exit("tableDelimiterMarker");
-      return headDelimiterLeftAlignmentAfter;
-    }
-    if (code4 === 45) {
-      sizeB += 1;
-      return headDelimiterLeftAlignmentAfter(code4);
-    }
-    if (code4 === null || markdownLineEnding(code4)) {
-      return headDelimiterCellAfter(code4);
-    }
-    return headDelimiterNok(code4);
-  }
-  function headDelimiterLeftAlignmentAfter(code4) {
-    if (code4 === 45) {
-      effects.enter("tableDelimiterFiller");
-      return headDelimiterFiller(code4);
-    }
-    return headDelimiterNok(code4);
-  }
-  function headDelimiterFiller(code4) {
-    if (code4 === 45) {
-      effects.consume(code4);
-      return headDelimiterFiller;
-    }
-    if (code4 === 58) {
-      seen = true;
-      effects.exit("tableDelimiterFiller");
-      effects.enter("tableDelimiterMarker");
-      effects.consume(code4);
-      effects.exit("tableDelimiterMarker");
-      return headDelimiterRightAlignmentAfter;
-    }
-    effects.exit("tableDelimiterFiller");
-    return headDelimiterRightAlignmentAfter(code4);
-  }
-  function headDelimiterRightAlignmentAfter(code4) {
-    if (markdownSpace(code4)) {
-      return factorySpace(effects, headDelimiterCellAfter, "whitespace")(code4);
-    }
-    return headDelimiterCellAfter(code4);
-  }
-  function headDelimiterCellAfter(code4) {
-    if (code4 === 124) {
-      return headDelimiterBefore(code4);
-    }
-    if (code4 === null || markdownLineEnding(code4)) {
-      if (!seen || size2 !== sizeB) {
-        return headDelimiterNok(code4);
-      }
-      effects.exit("tableDelimiterRow");
-      effects.exit("tableHead");
-      return ok3(code4);
-    }
-    return headDelimiterNok(code4);
-  }
-  function headDelimiterNok(code4) {
-    return nok(code4);
-  }
-  function bodyRowStart(code4) {
-    effects.enter("tableRow");
-    return bodyRowBreak(code4);
-  }
-  function bodyRowBreak(code4) {
-    if (code4 === 124) {
-      effects.enter("tableCellDivider");
-      effects.consume(code4);
-      effects.exit("tableCellDivider");
-      return bodyRowBreak;
-    }
-    if (code4 === null || markdownLineEnding(code4)) {
-      effects.exit("tableRow");
-      return ok3(code4);
-    }
-    if (markdownSpace(code4)) {
-      return factorySpace(effects, bodyRowBreak, "whitespace")(code4);
-    }
-    effects.enter("data");
-    return bodyRowData(code4);
-  }
-  function bodyRowData(code4) {
-    if (code4 === null || code4 === 124 || markdownLineEndingOrSpace(code4)) {
-      effects.exit("data");
-      return bodyRowBreak(code4);
-    }
-    effects.consume(code4);
-    return code4 === 92 ? bodyRowEscape : bodyRowData;
-  }
-  function bodyRowEscape(code4) {
-    if (code4 === 92 || code4 === 124) {
-      effects.consume(code4);
-      return bodyRowData;
-    }
-    return bodyRowData(code4);
-  }
-}
-function resolveTable(events, context) {
-  let index3 = -1;
-  let inFirstCellAwaitingPipe = true;
-  let rowKind = 0;
-  let lastCell = [0, 0, 0, 0];
-  let cell = [0, 0, 0, 0];
-  let afterHeadAwaitingFirstBodyRow = false;
-  let lastTableEnd = 0;
-  let currentTable;
-  let currentBody;
-  let currentCell;
-  const map4 = new EditMap();
-  while (++index3 < events.length) {
-    const event = events[index3];
-    const token = event[1];
-    if (event[0] === "enter") {
-      if (token.type === "tableHead") {
-        afterHeadAwaitingFirstBodyRow = false;
-        if (lastTableEnd !== 0) {
-          flushTableEnd(map4, context, lastTableEnd, currentTable, currentBody);
-          currentBody = void 0;
-          lastTableEnd = 0;
-        }
-        currentTable = {
-          type: "table",
-          start: Object.assign({}, token.start),
-          // Note: correct end is set later.
-          end: Object.assign({}, token.end)
-        };
-        map4.add(index3, 0, [["enter", currentTable, context]]);
-      } else if (token.type === "tableRow" || token.type === "tableDelimiterRow") {
-        inFirstCellAwaitingPipe = true;
-        currentCell = void 0;
-        lastCell = [0, 0, 0, 0];
-        cell = [0, index3 + 1, 0, 0];
-        if (afterHeadAwaitingFirstBodyRow) {
-          afterHeadAwaitingFirstBodyRow = false;
-          currentBody = {
-            type: "tableBody",
-            start: Object.assign({}, token.start),
-            // Note: correct end is set later.
-            end: Object.assign({}, token.end)
-          };
-          map4.add(index3, 0, [["enter", currentBody, context]]);
-        }
-        rowKind = token.type === "tableDelimiterRow" ? 2 : currentBody ? 3 : 1;
-      } else if (rowKind && (token.type === "data" || token.type === "tableDelimiterMarker" || token.type === "tableDelimiterFiller")) {
-        inFirstCellAwaitingPipe = false;
-        if (cell[2] === 0) {
-          if (lastCell[1] !== 0) {
-            cell[0] = cell[1];
-            currentCell = flushCell(map4, context, lastCell, rowKind, void 0, currentCell);
-            lastCell = [0, 0, 0, 0];
-          }
-          cell[2] = index3;
-        }
-      } else if (token.type === "tableCellDivider") {
-        if (inFirstCellAwaitingPipe) {
-          inFirstCellAwaitingPipe = false;
-        } else {
-          if (lastCell[1] !== 0) {
-            cell[0] = cell[1];
-            currentCell = flushCell(map4, context, lastCell, rowKind, void 0, currentCell);
-          }
-          lastCell = cell;
-          cell = [lastCell[1], index3, 0, 0];
-        }
-      }
-    } else if (token.type === "tableHead") {
-      afterHeadAwaitingFirstBodyRow = true;
-      lastTableEnd = index3;
-    } else if (token.type === "tableRow" || token.type === "tableDelimiterRow") {
-      lastTableEnd = index3;
-      if (lastCell[1] !== 0) {
-        cell[0] = cell[1];
-        currentCell = flushCell(map4, context, lastCell, rowKind, index3, currentCell);
-      } else if (cell[1] !== 0) {
-        currentCell = flushCell(map4, context, cell, rowKind, index3, currentCell);
-      }
-      rowKind = 0;
-    } else if (rowKind && (token.type === "data" || token.type === "tableDelimiterMarker" || token.type === "tableDelimiterFiller")) {
-      cell[3] = index3;
-    }
-  }
-  if (lastTableEnd !== 0) {
-    flushTableEnd(map4, context, lastTableEnd, currentTable, currentBody);
-  }
-  map4.consume(context.events);
-  index3 = -1;
-  while (++index3 < context.events.length) {
-    const event = context.events[index3];
-    if (event[0] === "enter" && event[1].type === "table") {
-      event[1]._align = gfmTableAlign(context.events, index3);
-    }
-  }
-  return events;
-}
-function flushCell(map4, context, range, rowKind, rowEnd, previousCell) {
-  const groupName = rowKind === 1 ? "tableHeader" : rowKind === 2 ? "tableDelimiter" : "tableData";
-  const valueName = "tableContent";
-  if (range[0] !== 0) {
-    previousCell.end = Object.assign({}, getPoint(context.events, range[0]));
-    map4.add(range[0], 0, [["exit", previousCell, context]]);
-  }
-  const now3 = getPoint(context.events, range[1]);
-  previousCell = {
-    type: groupName,
-    start: Object.assign({}, now3),
-    // Note: correct end is set later.
-    end: Object.assign({}, now3)
-  };
-  map4.add(range[1], 0, [["enter", previousCell, context]]);
-  if (range[2] !== 0) {
-    const relatedStart = getPoint(context.events, range[2]);
-    const relatedEnd = getPoint(context.events, range[3]);
-    const valueToken = {
-      type: valueName,
-      start: Object.assign({}, relatedStart),
-      end: Object.assign({}, relatedEnd)
-    };
-    map4.add(range[2], 0, [["enter", valueToken, context]]);
-    if (rowKind !== 2) {
-      const start2 = context.events[range[2]];
-      const end = context.events[range[3]];
-      start2[1].end = Object.assign({}, end[1].end);
-      start2[1].type = "chunkText";
-      start2[1].contentType = "text";
-      if (range[3] > range[2] + 1) {
-        const a2 = range[2] + 1;
-        const b2 = range[3] - range[2] - 1;
-        map4.add(a2, b2, []);
-      }
-    }
-    map4.add(range[3] + 1, 0, [["exit", valueToken, context]]);
-  }
-  if (rowEnd !== void 0) {
-    previousCell.end = Object.assign({}, getPoint(context.events, rowEnd));
-    map4.add(rowEnd, 0, [["exit", previousCell, context]]);
-    previousCell = void 0;
-  }
-  return previousCell;
-}
-function flushTableEnd(map4, context, index3, table4, tableBody) {
-  const exits = [];
-  const related = getPoint(context.events, index3);
-  if (tableBody) {
-    tableBody.end = Object.assign({}, related);
-    exits.push(["exit", tableBody, context]);
-  }
-  table4.end = Object.assign({}, related);
-  exits.push(["exit", table4, context]);
-  map4.add(index3 + 1, 0, exits);
-}
-function getPoint(events, index3) {
-  const event = events[index3];
-  const side = event[0] === "enter" ? "start" : "end";
-  return event[1][side];
-}
-
 // console/node_modules/micromark-extension-gfm-task-list-item/lib/syntax.js
 var tasklistCheck = {
   name: "tasklistCheck",
@@ -52188,12 +52350,12 @@ function remarkGfm(options) {
 var import_react35 = require("react");
 var import_jsx_runtime58 = require("react/jsx-runtime");
 var resize;
-function useScrollTarget(content3) {
+function useScrollTarget(content3, clipped = false) {
   const ref = (0, import_react35.useRef)(null);
   (0, import_react35.useEffect)(() => {
     const node2 = ref.current;
     if (!node2) return;
-    if (typeof ResizeObserver === "undefined") {
+    if (clipped || typeof ResizeObserver === "undefined") {
       node2.tabIndex = 0;
       return;
     }
@@ -52208,11 +52370,27 @@ function useScrollTarget(content3) {
     }));
     resize.observe(node2);
     return () => resize?.unobserve(node2);
-  }, [content3]);
+  }, [content3, clipped]);
   return ref;
 }
 function ScrollablePre(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime58.jsx)("pre", { ref: useScrollTarget(props.children), ...props });
+  const clipped = props.className === "cc-tool-call__pre" && typeof props.children === "string" && props.children.length <= 128 * 1024 && props.children.split("\n", 33).length === 33;
+  const ref = useScrollTarget(props.children, clipped);
+  (0, import_react35.useLayoutEffect)(() => {
+    const node2 = ref.current;
+    if (!node2 || !clipped) return;
+    const clear = () => {
+      node2.removeAttribute("data-clipped-lines");
+      node2.removeEventListener("contentvisibilityautostatechange", reveal);
+    };
+    const reveal = (event) => {
+      if (!event.skipped) clear();
+    };
+    node2.addEventListener("contentvisibilityautostatechange", reveal);
+    node2.setAttribute("data-clipped-lines", "");
+    return clear;
+  }, [ref, clipped]);
+  return /* @__PURE__ */ (0, import_jsx_runtime58.jsx)("pre", { ref, ...props });
 }
 function TableWrap(props) {
   return /* @__PURE__ */ (0, import_jsx_runtime58.jsx)("div", { ref: useScrollTarget(props.children), className: "cc-rich-table-wrap", ...props });
@@ -52255,6 +52433,15 @@ function sourcePosition(node2, base = 0) {
   };
 }
 var plugins = [remarkGfm];
+var tables = [function remarkTables() {
+  const data = this.data();
+  (data.micromarkExtensions ?? (data.micromarkExtensions = [])).push(gfmTable());
+  (data.fromMarkdownExtensions ?? (data.fromMarkdownExtensions = [])).push(gfmTableFromMarkdown());
+}];
+function markdownPlugins(source) {
+  if (/[~@\\]|\[[\s^x]|&#|&[a-z\d]+;|www\.|:\/\//iu.test(source)) return plugins;
+  return /\||:-|-:/u.test(source) ? tables : void 0;
+}
 var FENCE = /^ {0,3}(`{3,}|~{3,})/u;
 var LIST_MARKER = /^(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/u;
 var HTML_BLOCK = /^ {0,3}<(?:!--|script\b|pre\b|style\b|textarea\b)/iu;
@@ -52308,6 +52495,9 @@ function chunksMatchWhole(source) {
 function countParsedSource(length) {
   const sink = globalThis.__consoleRenderCounts;
   if (sink) sink.MarkdownSourceChars = (sink.MarkdownSourceChars ?? 0) + length;
+}
+function isPlainParagraph(source) {
+  return /^[A-Za-z][A-Za-z0-9 ',.!?-]*$/u.test(source) && !source.endsWith(" ") && !/www\./iu.test(source);
 }
 function isJsonDocument(source) {
   if (!/^\s*[\[{]/u.test(source)) return false;
@@ -52368,13 +52558,15 @@ function markdownComponents(urlPolicy, base) {
 var MarkdownPart = (0, import_react36.memo)(function MarkdownPart2({ source, base, urlPolicy, clobberPrefix }) {
   countParsedSource(source.length);
   const components = (0, import_react36.useMemo)(() => markdownComponents(urlPolicy, base), [urlPolicy, base]);
-  return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(Markdown, { remarkPlugins: plugins, remarkRehypeOptions: { clobberPrefix }, components, urlTransform: (url2) => url2, children: source });
+  return /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(Markdown, { remarkPlugins: markdownPlugins(source), remarkRehypeOptions: { clobberPrefix }, components, urlTransform: (url2) => url2, children: source });
 });
 var ConversationMarkdown = (0, import_react36.memo)(function ConversationMarkdown2({ block, urlPolicy, className }) {
   const streamed = (0, import_react36.useRef)(false);
   if (block.streaming) streamed.current = true;
   let content3;
-  if (isJsonDocument(block.source)) {
+  if (!streamed.current && isPlainParagraph(block.source)) {
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("p", { className: "cc-rich-paragraph", "data-source-start": 0, "data-source-end": block.source.length, children: block.source });
+  } else if (isJsonDocument(block.source)) {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(CodeCard, { language: "json", text: block.source, children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)(ScrollablePre, { className: "cc-rich-code-body", "data-source-start": 0, "data-source-end": block.source.length, children: /* @__PURE__ */ (0, import_jsx_runtime59.jsx)("code", { className: "language-json", children: block.source }) }) });
   } else {
     const clobberPrefix = "markdown-".concat(encodeURIComponent(block.id), "-");
@@ -66538,7 +66730,7 @@ function buildRoutingSectionView2(args) {
   });
   return normalized ?? { routes: [], deliveries: [] };
 }
-var USER_IDENTITY = {
+var USER_IDENTITY2 = {
   id: "user",
   label: "You",
   role: "user"
@@ -66557,7 +66749,7 @@ var SYSTEM_IDENTITY2 = {
   presentation: "system",
   showLabel: true
 };
-var COMMS_IDENTITY = {
+var COMMS_IDENTITY2 = {
   id: "comms",
   label: "",
   role: "system",
@@ -66851,8 +67043,8 @@ var HIDDEN_EVENTS2 = /* @__PURE__ */ new Set([
 function appendDistinctText(parts, value) {
   const text24 = value.trim();
   if (!text24) return;
-  const comparable = normalizeComparableText(text24);
-  if (parts.some((part2) => normalizeComparableText(part2) === comparable)) return;
+  const comparable = normalizeComparableText2(text24);
+  if (parts.some((part2) => normalizeComparableText2(part2) === comparable)) return;
   parts.push(text24);
 }
 function textFromReasoningValue(value) {
@@ -68241,7 +68433,7 @@ function sameAssistantRunOwner(left, right) {
   if (leftRun || rightRun) {
     return Boolean(leftRun && leftRun === rightRun && !(leftInteraction && rightInteraction && leftInteraction !== rightInteraction));
   }
-  return UUID_FORM2.test(leftInteraction) && UUID_FORM2.test(rightInteraction) && leftInteraction.toLowerCase() === rightInteraction.toLowerCase();
+  return UUID_FORM3.test(leftInteraction) && UUID_FORM3.test(rightInteraction) && leftInteraction.toLowerCase() === rightInteraction.toLowerCase();
 }
 function sameTextStreamOwner(left, right) {
   if (left && (isRealtimeHistoryMessage(left) || isRealtimeHistoryMessage(right))) {
@@ -68259,7 +68451,7 @@ function assistantOwnerKey(frame2) {
   if (hasAssistantMessageIdCarrier(frame2)) return "unbound:".concat(frame2.id);
   if (frame2.runId?.trim()) return "run:".concat(frame2.runId.trim());
   const interaction = frame2.interactionId?.trim() || "";
-  return UUID_FORM2.test(interaction) ? "interaction:".concat(interaction.toLowerCase()) : "legacy";
+  return UUID_FORM3.test(interaction) ? "interaction:".concat(interaction.toLowerCase()) : "legacy";
 }
 function canonicalHistoryAssistantText(frame2) {
   if (frame2.sourceKind !== "session_history") return void 0;
@@ -68461,72 +68653,19 @@ function imageEntryKey(entry, preferIdentity = false) {
   }
   return null;
 }
-function normalizeComparableText(value) {
+function normalizeComparableText2(value) {
   return value.replace(/\s+/g, " ").trim();
 }
 function normalizeTextWithoutWhitespace(value) {
   return value.replace(/\s+/g, "");
 }
 function streamedTextMatchesTerminal(streamedText, terminalText) {
-  const streamed = normalizeComparableText(streamedText);
-  const terminal = normalizeComparableText(terminalText);
+  const streamed = normalizeComparableText2(streamedText);
+  const terminal = normalizeComparableText2(terminalText);
   if (!streamed || !terminal) return false;
   return streamed === terminal || normalizeTextWithoutWhitespace(streamed) === normalizeTextWithoutWhitespace(terminal);
 }
-function conversationEntryVisibleText(entry) {
-  if (entry.kind !== "message") return "";
-  if ("text" in entry && typeof entry.text === "string") return entry.text;
-  if (!("blocks" in entry) || !Array.isArray(entry.blocks)) return "";
-  return entry.blocks.map((block) => {
-    if (!block || typeof block !== "object") return "";
-    const record15 = block;
-    if (record15.type === "thinking") return "";
-    if (record15.type === "markdown" && typeof record15.source === "string") return record15.source;
-    if (typeof record15.text === "string") return record15.text;
-    if (typeof record15.peerBody === "string") return record15.peerBody;
-    return "";
-  }).filter(Boolean).join("\n");
-}
-var UUID_FORM2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function shouldSuppressRepeatedAssistantEntry(entry, priorEntries, protectedEntryIds) {
-  if (entry.kind !== "message" || protectedEntryIds.has(entry.id)) return false;
-  if (entry.identity.id === USER_IDENTITY.id || entry.identity.id === COMMS_IDENTITY.id || entry.identity.id === SYSTEM_IDENTITY2.id) {
-    return false;
-  }
-  const signature = normalizeComparableText(conversationEntryVisibleText(entry));
-  if (!signature) return false;
-  const entryRun = entry.runId?.trim() || "";
-  const entryInteraction = entry.interactionId?.trim() || "";
-  const entryTs = Date.parse(String(entry.createdAt || ""));
-  for (let index3 = priorEntries.length - 1; index3 >= 0; index3--) {
-    const prior = priorEntries[index3];
-    if (prior.kind !== "message" || protectedEntryIds.has(prior.id)) continue;
-    if (prior.identity.id === USER_IDENTITY.id) {
-      const userText = normalizeComparableText(conversationEntryVisibleText(prior));
-      if (userText) return false;
-      continue;
-    }
-    if (prior.identity.id !== entry.identity.id) continue;
-    const priorSignature = normalizeComparableText(conversationEntryVisibleText(prior));
-    if (priorSignature !== signature) continue;
-    const priorRun = prior.runId?.trim() || "";
-    const priorInteraction = prior.interactionId?.trim() || "";
-    if (entryRun || priorRun) {
-      if (entryRun === priorRun && entry.id === prior.id) return true;
-      continue;
-    }
-    if (UUID_FORM2.test(entryInteraction) && UUID_FORM2.test(priorInteraction)) {
-      if (entryInteraction.toLowerCase() === priorInteraction.toLowerCase()) return true;
-      continue;
-    }
-    const priorTs = Date.parse(String(prior.createdAt || ""));
-    if (Number.isFinite(entryTs) && Number.isFinite(priorTs) && Math.abs(entryTs - priorTs) > 15e3) {
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
+var UUID_FORM3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function renderHistoryUserEntry(frame2, entryId, blobBaseUrl, textMode = "markdown") {
   if (frame2.event !== "interaction_started" && frame2.event !== "user_input") {
     return null;
@@ -68545,7 +68684,7 @@ function renderHistoryUserEntry(frame2, entryId, blobBaseUrl, textMode = "markdo
     return {
       kind: "message",
       id: entryId,
-      identity: USER_IDENTITY,
+      identity: USER_IDENTITY2,
       ...realtimeOrigin ? { realtimeOrigin } : {},
       ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
       variant: "rich",
@@ -68561,7 +68700,7 @@ function renderHistoryUserEntry(frame2, entryId, blobBaseUrl, textMode = "markdo
   return {
     kind: "message",
     id: entryId,
-    identity: USER_IDENTITY,
+    identity: USER_IDENTITY2,
     ...realtimeOrigin ? { realtimeOrigin } : {},
     ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
     variant: textMode === "markdown" ? "rich" : "plain",
@@ -68625,7 +68764,7 @@ function renderRunStartedPromptEntries(frame2, entryId, options = {}) {
       entries.push({
         kind: "message",
         id: entryId,
-        identity: USER_IDENTITY,
+        identity: USER_IDENTITY2,
         ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
         variant: "rich",
         ...createdAt ? { createdAt } : {},
@@ -68640,7 +68779,7 @@ function renderRunStartedPromptEntries(frame2, entryId, options = {}) {
     entries.push({
       kind: "message",
       id: entryId,
-      identity: USER_IDENTITY,
+      identity: USER_IDENTITY2,
       ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
       variant: textMode === "markdown" ? "rich" : "plain",
       ...textMode === "markdown" ? { blocks: promptBlocks } : {},
@@ -69725,7 +69864,7 @@ function renderSessionHistoryTextCompleteEntry(agent, frame2, entryId, options =
     return {
       kind: "message",
       id: entryId,
-      identity: COMMS_IDENTITY,
+      identity: COMMS_IDENTITY2,
       variant: blocks2.length > 0 ? "rich" : "meta",
       createdAt: isoFromTimestampMs2(frame2.timestampMs),
       ...blocks2.length > 0 ? { blocks: blocks2 } : { text: text24 }
@@ -69786,7 +69925,7 @@ function renderSystemNoticeEntry(frame2, entryId, options = {}) {
   return {
     kind: "message",
     id: entryId,
-    identity: COMMS_IDENTITY,
+    identity: COMMS_IDENTITY2,
     variant: blocks.length > 0 ? "rich" : "meta",
     createdAt: isoFromTimestampMs2(frame2.timestampMs),
     ...blocks.length > 0 ? { blocks } : { text: text24 }
@@ -70021,6 +70160,7 @@ function createTimelineFold(agent, frames, options) {
   const orderedFrames = reconcileRuntimeAppendFrames(reconcileAssistantMessageFrames(reconcileAssistantHistoryPositions(sortedFrames)), { unloadedBeforeMs });
   const canonicalToolCounterparts = canonicalAssistantToolCounterparts(orderedFrames);
   const realtimeHistoryIds = new Set(orderedFrames.filter(isRealtimeHistoryMessage).map((frame2) => frame2.id));
+  const replayIndex = {};
   const entries = [];
   const workGraphNamesByCallId = workGraphToolNamesByCallId(orderedFrames);
   const councilArgs = councilArgsByCallId(orderedFrames);
@@ -70479,7 +70619,7 @@ function createTimelineFold(agent, frames, options) {
       if (historyEntry) {
         historyEntry.interactionId = frame2.interactionId?.trim() || void 0;
         if (historyEntry.kind === "message") historyEntry.runId = frame2.runId?.trim() || void 0;
-        if (!hasAssistantMessageIdCarrier(frame2) && shouldSuppressRepeatedAssistantEntry(historyEntry, entries, realtimeHistoryIds)) {
+        if (!hasAssistantMessageIdCarrier(frame2) && shouldSuppressRepeatedAssistantEntry(historyEntry, entries, realtimeHistoryIds, replayIndex)) {
           return;
         }
         if (conversationEntryVisibleText(historyEntry)) flushPendingText();
@@ -70491,7 +70631,7 @@ function createTimelineFold(agent, frames, options) {
       flushPendingReasoning(true);
       if (frame2.sourceKind !== "session_history") {
         const text24 = terminalFrameVisibleText(frame2).trim();
-        if (text24 && pendingText && sameTextStreamOwner(streamedOwner, frame2) && normalizeComparableText(pendingText) === normalizeComparableText(text24)) {
+        if (text24 && pendingText && sameTextStreamOwner(streamedOwner, frame2) && normalizeComparableText2(pendingText) === normalizeComparableText2(text24)) {
           return;
         }
         const duplicateTerminalFollows = text24 && orderedFrames.slice(i2 + 1).some((later) => {
@@ -70501,7 +70641,7 @@ function createTimelineFold(agent, frames, options) {
           if (later.sourceKind === "session_history" || !sameTextStreamOwner(frame2, later)) {
             return false;
           }
-          return normalizeComparableText(terminalFrameVisibleText(later)) === normalizeComparableText(text24);
+          return normalizeComparableText2(terminalFrameVisibleText(later)) === normalizeComparableText2(text24);
         });
         if (duplicateTerminalFollows) {
           return;
@@ -70520,7 +70660,7 @@ function createTimelineFold(agent, frames, options) {
       if (terminalEntry) {
         terminalEntry.interactionId = frame2.interactionId?.trim() || void 0;
         if (terminalEntry.kind === "message") terminalEntry.runId = frame2.runId?.trim() || void 0;
-        if (!hasAssistantMessageIdCarrier(frame2) && shouldSuppressRepeatedAssistantEntry(terminalEntry, entries, realtimeHistoryIds)) {
+        if (!hasAssistantMessageIdCarrier(frame2) && shouldSuppressRepeatedAssistantEntry(terminalEntry, entries, realtimeHistoryIds, replayIndex)) {
           return;
         }
         entries.push(terminalEntry);
@@ -70560,7 +70700,7 @@ function createTimelineFold(agent, frames, options) {
       entries.push({
         kind: "message",
         id: entryId,
-        identity: COMMS_IDENTITY,
+        identity: COMMS_IDENTITY2,
         variant: "rich",
         createdAt: isoFromTimestampMs2(frame2.timestampMs),
         blocks: [{
@@ -70611,6 +70751,7 @@ function createTimelineFold(agent, frames, options) {
     return { ...entry, blocks: entry.blocks.map((block) => block.type === "markdown" ? { ...block, id: "".concat(entry.renderKey ?? entry.id, ":text:").concat(textIndex++) } : block) };
   };
   function finish2() {
+    if (!lastRender) replayIndex.byId = replayIndex.byText = void 0;
     const pending = pendingText ? pendingTextEntry(false) : null;
     const previous3 = lastRender;
     const saved = previous3?.checkpoint;
@@ -70685,7 +70826,7 @@ function createUserEntry2(message, images = [], options = {}) {
     return {
       kind: "message",
       id: "user:".concat(Date.now()),
-      identity: USER_IDENTITY,
+      identity: USER_IDENTITY2,
       variant: "rich",
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       blocks,
@@ -70695,7 +70836,7 @@ function createUserEntry2(message, images = [], options = {}) {
   return {
     kind: "message",
     id: "user:".concat(Date.now()),
-    identity: USER_IDENTITY,
+    identity: USER_IDENTITY2,
     variant: "plain",
     createdAt: (/* @__PURE__ */ new Date()).toISOString(),
     text: message,
@@ -77473,6 +77614,10 @@ var Ledger = class {
     this.resolver = resolver2;
     this.derived = null;
     this.recordsByName = null;
+    if (!this.identityRecords.size && !this.messages.size && !this.peerNames.size) {
+      this.schedulePublish();
+      return;
+    }
     this.peersVersion += 1;
     this.changed();
   }
@@ -78067,6 +78212,9 @@ var Ledger = class {
   }
   changed() {
     this.version += 1;
+    this.schedulePublish();
+  }
+  schedulePublish() {
     if (this.listeners.size === 0 || this.notifyMs === 0) {
       this.publish();
       return;
@@ -122464,7 +122612,8 @@ function planTurnWindow(input) {
   });
   const needed = span2(TURN_WINDOW_MARGIN, TURN_WINDOW_MARGIN);
   const current = input.current;
-  const range = !unmeasured.length && current && current.from <= needed.from && current.to >= needed.to && current.to <= count6 ? current : span2(TURN_WINDOW_OVERSCAN, TURN_WINDOW_OVERSCAN);
+  const range = !unmeasured.length && current && !current.provisional && current.from <= needed.from && current.to >= needed.to && current.to <= count6 ? current : span2(TURN_WINDOW_OVERSCAN, TURN_WINDOW_OVERSCAN);
+  if (unmeasured.length) range.provisional = true;
   const mounted = new Set(unmeasured);
   for (const index3 of refresh) mounted.add(index3);
   for (const index3 of input.pinned) if (index3 >= 0 && index3 < count6) mounted.add(index3);
@@ -122554,7 +122703,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       widthBatch: widthTimer.current === null ? WIDTH_BATCH : 0,
       pinned
     });
-    if (previous3?.positions === positions && previous3.mounted.length === next.mounted.length && previous3.mounted.every((index3, i2) => index3 === next.mounted[i2]) && previous3.parked.length === next.parked.length && previous3.parked.every((index3, i2) => index3 === next.parked[i2]) && previous3.range.from === next.range.from && previous3.range.to === next.range.to) return;
+    if (previous3?.positions === positions && previous3.mounted.length === next.mounted.length && previous3.mounted.every((index3, i2) => index3 === next.mounted[i2]) && previous3.parked.length === next.parked.length && previous3.parked.every((index3, i2) => index3 === next.parked[i2]) && previous3.range.provisional === next.range.provisional && previous3.range.from === next.range.from && previous3.range.to === next.range.to) return;
     const indexed = { ...next, positions };
     planRef.current = indexed;
     const sink = globalThis.__consoleRenderCounts;
@@ -123221,8 +123370,16 @@ function highlightRow(body, rowId, query, onJump) {
   const first = ranges[0];
   if (!first) return () => {
   };
-  const rect = first.getBoundingClientRect?.();
+  let rect = first.getBoundingClientRect?.();
   if (rect?.height) {
+    const tool = first.startContainer.parentElement?.closest("pre.cc-tool-call__pre");
+    if (tool && tool.clientHeight && tool.scrollHeight > tool.clientHeight) {
+      const top = tool.getBoundingClientRect().top + tool.clientTop;
+      if (rect.top < top || rect.bottom > top + tool.clientHeight) {
+        tool.scrollTop += rect.top - top - Math.max(0, (tool.clientHeight - rect.height) / 2);
+        rect = first.getBoundingClientRect();
+      }
+    }
     const viewport = body.getBoundingClientRect();
     if (rect.top < viewport.top || rect.bottom > viewport.bottom) {
       const centre = Math.max(0, (viewport.height - rect.height) / 2);
@@ -123621,6 +123778,55 @@ var TOUCH_RAIL_TICK_PX = 26;
 var TURN_RAIL_MAX_TICKS = 48;
 var TRANSCRIPT_WINDOW_TURNS = 120;
 var TRANSCRIPT_WINDOW_STEP = 120;
+var MAX_FIRST_PAINT_TURNS = 4;
+var HISTORY_TRIGGER_PX = 32;
+function initialTailSize(turns) {
+  let chars = 0;
+  let size2 = 0;
+  let required2 = 1;
+  for (let distance = 1; distance <= MAX_FIRST_PAINT_TURNS; distance += 1) {
+    for (const message of turns[turns.length - distance].messages) {
+      for (const block of message.blocks ?? []) {
+        if (block.type === "markdown") {
+          chars += block.source.length;
+          if (!size2 && chars >= 1024) size2 = distance;
+        }
+        if (distance > required2 && isCompletedRoutineTool(block)) required2 = distance;
+      }
+    }
+    if (distance === 1 && chars < 4096) required2 = 2;
+  }
+  return size2 ? Math.max(required2, size2) : 0;
+}
+function useOpeningTranscript(identity2, turns, enabled, bodyRef) {
+  const [expanded, setExpanded] = import_react156.default.useState(null);
+  const firstPage = import_react156.default.useRef(null);
+  const page3 = firstPage.current;
+  const count6 = turns.length;
+  let size2 = 0;
+  if (enabled && count6 > MAX_FIRST_PAINT_TURNS && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function" && (page3?.identity !== identity2 || page3.count === count6)) {
+    size2 = page3?.identity === identity2 ? page3.size : initialTailSize(turns);
+    if (size2 && expanded?.identity === identity2) size2 = expanded.size;
+  }
+  import_react156.default.useLayoutEffect(() => {
+    if (!count6) return;
+    firstPage.current = { identity: identity2, count: count6, size: size2 };
+    if (!size2) return;
+    const body = bodyRef.current;
+    const height = body?.clientHeight ?? 0;
+    const reduced = size2 < MAX_FIRST_PAINT_TURNS;
+    const minimumHeight = (reduced ? 2 : 1) * height + HISTORY_TRIGGER_PX;
+    if (body && height && body.scrollHeight <= minimumHeight) {
+      setExpanded({ identity: identity2, size: reduced ? MAX_FIRST_PAINT_TURNS : 0 });
+      return;
+    }
+    const frame2 = window.requestAnimationFrame(() => {
+      import_react156.default.startTransition(() => setExpanded({ identity: identity2, size: 0 }));
+    });
+    return () => window.cancelAnimationFrame(frame2);
+  }, [identity2, count6, size2, bodyRef]);
+  return size2;
+}
 function transcriptWindowStart(turnCount, anchor, indexOfTurn) {
   if (anchor === null) return Math.max(0, turnCount - TRANSCRIPT_WINDOW_TURNS);
   if (anchor.turnId === "") return 0;
@@ -124434,6 +124640,7 @@ var TranscriptTurn = import_react156.default.memo(function TranscriptTurn2({
   approvalInteractionIds,
   receipts,
   setSize,
+  submitted,
   parkedHeight
 }) {
   countRender("TranscriptTurn");
@@ -124476,6 +124683,7 @@ var TranscriptTurn = import_react156.default.memo(function TranscriptTurn2({
       "aria-posinset": turnIndex + 1,
       "aria-setsize": setSize,
       className: "conv-turn",
+      "data-submitted": submitted || void 0,
       "data-chat-turn-index": turnIndex,
       "data-conversation-turn-id": turn.id,
       "data-testid": "chat-turn:".concat(identity2, ":").concat(turnIndex),
@@ -124557,6 +124765,7 @@ var TranscriptView = import_react156.default.memo(function TranscriptView2({
   onBrowseEarlier,
   windowStart,
   windowedTurns,
+  submittedRowId,
   approvalInteractions,
   previousDays,
   onRevealEarlier,
@@ -124590,6 +124799,7 @@ var TranscriptView = import_react156.default.memo(function TranscriptView2({
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset, parkedHeight) => {
     const turn = windowedTurns[offset];
+    const prompt = turn?.messages[0];
     return turn ? /* @__PURE__ */ (0, import_jsx_runtime179.jsx)(
       TranscriptTurn,
       {
@@ -124607,6 +124817,7 @@ var TranscriptView = import_react156.default.memo(function TranscriptView2({
         approvalInteractionIds: approvalInteractions.get(offset) ?? NO_INTERACTIONS,
         receipts: receipts.bySection.get(turn),
         setSize,
+        submitted: offset === windowedTurns.length - 1 && prompt?.kind === "user" && !!submittedRowId && prompt.sourceEntryId === submittedRowId,
         parkedHeight
       },
       turn.id
@@ -125047,11 +125258,23 @@ function ChatPane({
   }, [entries, resolvePeerLabel]);
   const [revealedFrom, setRevealedFrom] = import_react156.default.useState(null);
   const windowAnchor = revealedFrom && revealedFrom.identity === identity2 ? revealedFrom : null;
-  const windowStart = transcriptWindowStart(
+  const fullWindowStart = transcriptWindowStart(
     turns.length,
     windowAnchor,
     (id) => turns.findIndex((turn) => turn.id === id)
   );
+  const approvalRequests = approvalSnapshot?.requests;
+  const pendingHere = import_react156.default.useMemo(
+    () => approvalRequests?.some((request) => request.origin?.identity === identity2),
+    [approvalRequests, identity2]
+  );
+  const opening = useOpeningTranscript(
+    identity2,
+    turns,
+    windowed && !windowAnchor && !submittedRowId && !pendingHere,
+    bodyRef
+  );
+  const windowStart = opening ? turns.length - opening : fullWindowStart;
   const revealedTurns = import_react156.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
   const previousDays = import_react156.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
   const turnRenderKey = import_react156.default.useCallback(
@@ -125059,7 +125282,6 @@ function ChatPane({
     [previousDays]
   );
   const approvalIdsRef = import_react156.default.useRef(/* @__PURE__ */ new Map());
-  const approvalRequests = approvalSnapshot?.requests;
   const { approvalInteractions, actionableTurnIds } = import_react156.default.useMemo(() => {
     const byTurn = pendingApprovalTurns(
       revealedTurns,
@@ -125107,14 +125329,15 @@ function ChatPane({
     [identity2, turns, scroll.captureBeforePrepend]
   );
   const revealEarlier = import_react156.default.useCallback(() => {
-    revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
-  }, [revealTurnsFrom, windowStart]);
+    revealTurnsFrom(fullWindowStart - TRANSCRIPT_WINDOW_STEP);
+  }, [revealTurnsFrom, fullWindowStart]);
   revealScrollAnchorRef.current = (rowId) => {
     const index3 = turns.findIndex((turn) => turn.messages.some((message) => (message.scrollRowId ?? message.id) === rowId));
     if (index3 < 0) return false;
     if (index3 >= windowStart) return turnWindow.mount(index3 - windowStart);
-    const turnId = index3 === 0 ? "" : turns[index3]?.id ?? "";
-    setRevealedFrom({ identity: identity2, turnId, mountedTurns: turns.length - index3 });
+    const target2 = Math.min(index3, fullWindowStart);
+    const turnId = target2 === 0 ? "" : turns[target2]?.id ?? "";
+    setRevealedFrom({ identity: identity2, turnId, mountedTurns: turns.length - target2 });
     return true;
   };
   const onLoadOlderRef = import_react156.default.useRef(onLoadOlder);
@@ -125210,7 +125433,7 @@ function ChatPane({
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
       }
-      if (event.currentTarget.scrollTop > 32) return;
+      if (event.currentTarget.scrollTop > HISTORY_TRIGGER_PX) return;
       if (windowStartRef.current > 0) {
         revealEarlierRef.current();
         return;
@@ -125569,6 +125792,7 @@ function ChatPane({
               onBrowseEarlier: earlierHistory?.atLimit ? browseEarlier : void 0,
               windowStart,
               windowedTurns: revealedTurns,
+              submittedRowId,
               approvalInteractions,
               previousDays,
               onRevealEarlier: revealEarlier,
@@ -127420,7 +127644,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "79a41898374f".trim() : "";
+  const named = true ? "ed4fccbee8b7".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page3) {
@@ -130339,6 +130563,10 @@ function browserComposerStorage() {
     return null;
   }
 }
+function isBlankTextDelta(data) {
+  const delta = data && typeof data === "object" && "delta" in data ? data.delta : data;
+  return typeof delta === "string" && !/\S/.test(delta);
+}
 function isTerminalTurnCompletedFrame(frame2) {
   if (frame2.event !== "turn_completed") return false;
   const data = frame2.data && typeof frame2.data === "object" ? frame2.data : {};
@@ -131304,6 +131532,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return;
     }
     if (pending !== null) {
+      pending.blankPrefix = void 0;
       if (cause === "frame") pending.paced = false;
       return;
     }
@@ -131711,6 +131940,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const log = getOrCreateLog(identity2);
     const changed = log.events.length > 0 || log.byKey.size > 0 || log.oldestTimelineCursor !== void 0 || log.latestTimelineCursor !== void 0 || log.olderHistoryExhausted !== false || log.olderHistoryExhaustedAtCursor !== void 0;
     resetIdentityLogCore(log);
+    log.answerHandoff = void 0;
     log.busyFoldValid = false;
     log.oldestTimelineCursor = void 0;
     log.latestTimelineCursor = void 0;
@@ -132169,6 +132399,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const initialTargetOpened = import_react164.default.useRef(false);
   const dockLayoutHydrated = import_react164.default.useRef(false);
   const dockLayoutRestored = import_react164.default.useRef(false);
+  const initialHistoryTarget = import_react164.default.useRef(null);
   const restoredPanelsAwaitingRosterRef = import_react164.default.useRef(/* @__PURE__ */ new Map());
   const dockLayoutRestoring = import_react164.default.useRef(false);
   const dockLayoutWritten = import_react164.default.useRef(null);
@@ -132195,6 +132426,16 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     () => dockLayoutStorageKey(sendScope),
     [sendScope]
   );
+  function startInitialHistory(target2) {
+    if (target2?.kind !== "agent-chat") return;
+    const addressing2 = consoleTransport.mobAddressing;
+    if (addressing2 && (!addressing2.answered || addressing2.enabled)) return;
+    const identity2 = target2.identity || target2.memberId;
+    const log = getOrCreateLog(identity2);
+    if (log.hasServerLog !== null && !log.reconcileOnOpen) return;
+    void refreshIdentityTimelineNow(identity2, { automatic: true }).catch(() => {
+    });
+  }
   import_react164.default.useLayoutEffect(() => {
     if (!experience || dockLayoutHydrated.current) return;
     dockLayoutHydrated.current = true;
@@ -132215,6 +132456,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       dockLayoutRestored.current = true;
       dockLayoutRestoring.current = true;
       dock.setState(restored);
+      const focused = restored.panels.slice().reverse().find((panel) => panel.id === restored.focusedPanelId);
+      initialHistoryTarget.current = focused?.target ?? null;
     } catch {
     }
   }, [currentDockLayoutStorageKey, experience]);
@@ -133167,20 +133410,24 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
     if (consoleAttentionPollingRef.current === polling) polling?.refresh();
   }
-  function openApproval(pendingId) {
+  const openApproval = import_react164.default.useCallback((pendingId) => {
     setSelectedApprovalId(pendingId);
     setApprovalOpens((count6) => count6 + 1);
-    dock.openTarget(buildControlTarget2("gating"), "replace_focused");
-  }
+    dockRef.current.openTarget(buildControlTarget2("gating"), "replace_focused");
+  }, []);
   const hasVoiceHost = experience?.voice?.readiness_method === "meta/console/voice/readiness";
-  const mayPrepareVoice = voiceState.phase === "idle" && focusedVoiceIdentity && agents.some(
-    (agent) => [agent.identity, agent.member_id, agent.agent_id].includes(focusedVoiceIdentity) && agent.affordances?.can_send_message === true
+  const voiceEnabled = hasVoiceHost && !consoleReadOnly && voice !== null;
+  const mayPrepareVoice = import_react164.default.useMemo(
+    () => voiceEnabled && voiceState.phase === "idle" && focusedVoiceIdentity && agents.some(
+      (agent) => [agent.identity, agent.member_id, agent.agent_id].includes(focusedVoiceIdentity) && agent.affordances?.can_send_message === true
+    ),
+    [agents, focusedVoiceIdentity, voiceEnabled, voiceState.phase]
   );
   const voiceReadiness = useVoiceReadiness(
     baseUrl,
     focusedVoiceIdentity,
     voiceState.target?.identity ?? null,
-    hasVoiceHost && !consoleReadOnly && voice !== null,
+    voiceEnabled,
     memberDoorForRequest,
     mayPrepareVoice && voice ? voice : void 0
   );
@@ -133276,6 +133523,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     if (!target2) return;
     const preset = normalizeDockPreset(layoutConfig?.initial_preset);
     if (preset) dock.applyPreset(preset);
+    initialHistoryTarget.current = target2;
     dock.openTarget(target2, "replace_focused");
   }, [agents, dock, experience, visibleControls, ledgerOffer, caller]);
   import_react164.default.useEffect(() => {
@@ -134454,21 +134702,44 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       const identity2 = canonicalIdentity || frame2.identity?.trim();
       const refreshHistory = HISTORY_REFRESH_EVENTS.has(frame2.event) || isTerminalTurnCompletedFrame(frame2);
       const backgroundActivity = (frame2.event === "user_input" || frame2.event === "tool_call_requested") && identity2 && identity2 !== "_system" && !hasVisibleChat(identity2);
-      const cause = refreshHistory || frame2.event === "text_complete" ? "now" : frame2.event === "text_delta" || backgroundActivity ? "paced" : "frame";
+      let cause = refreshHistory || frame2.event === "text_complete" ? "now" : frame2.event === "text_delta" || backgroundActivity ? "paced" : "frame";
       scope.ledger.ingest(frame2);
       if (!ACTIVITY_SKIP_EVENTS.has(frame2.event)) {
         scope.activity.add(frame2);
       }
+      const batchPending = renderScheduledRef.current !== null;
+      const pendingPrefix = renderScheduledRef.current?.blankPrefix;
+      let prefixOnly = false;
       if (PANEL_ROUTABLE_EVENTS.has(frame2.event)) {
         const liveFrames2 = insertConsoleFrame(liveFramesRef.current, frame2, 300);
         if (liveFrames2) commitLiveFrames(liveFrames2, cause === "now" ? "frame" : cause);
       }
       if (PANEL_ROUTABLE_EVENTS.has(frame2.event) && identity2 && identity2 !== "_system") {
-        appendFrame(identity2, frame2, true);
+        const waiting = frame2.event === "text_delta" && identityLogRef.current[identity2]?.busyLifecycle.phase === "waiting";
+        const added = appendFrame(identity2, frame2, true);
         updateBusyStateForFrame(identity2, frame2);
+        const log = identityLogRef.current[identity2];
+        const previous3 = log?.answerHandoff;
+        const sameRun = !!previous3 && previous3.runId === frame2.runId && previous3.interactionId === frame2.interactionId && previous3.runtimeKey === frame2.runtimeKey && previous3.sessionId === frame2.sessionId;
+        const handoff2 = added && sameRun && frame2.event === "text_delta" && (waiting || previous3.event === "reasoning_delta" || previous3.event === "text_delta");
+        const blank = handoff2 && isBlankTextDelta(frame2.data);
+        if (added && log) {
+          const start2 = frame2.event === "run_started" && !!frame2.runId && log.busyLifecycle.phase === "waiting";
+          const continuing = sameRun && (frame2.event === "reasoning_delta" || frame2.event === "turn_started" && previous3.event === "run_started");
+          log.answerHandoff = start2 || continuing || blank ? frame2 : void 0;
+        }
+        const ownPrefix = handoff2 && pendingPrefix === previous3;
+        prefixOnly = blank && (!batchPending || ownPrefix);
+        const firstAnswer = handoff2 && (!blank || previous3.event !== "text_delta");
+        if ((waiting || firstAnswer) && log?.busyLifecycle.phase === "generating" && hasVisibleChat(identity2)) {
+          cause = !blank && (!batchPending || ownPrefix) && typeof document !== "undefined" && document.visibilityState === "visible" ? "now" : "frame";
+        }
         updatePhaseForIdentity(identity2, frame2);
       }
       forceRender(cause);
+      if (prefixOnly && renderScheduledRef.current?.kind === "raf") {
+        renderScheduledRef.current.blankPrefix = frame2;
+      }
       if (identity2 && identity2 !== "_system") {
         if (refreshHistory) {
           scheduleHistoryRefreshRef.current(identity2);
@@ -134526,6 +134797,12 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       unsubscribe?.();
     };
   }, [consoleController, consoleTransport, sidebarStorageNamespace, transportRetry, mobAddressingEpoch]);
+  import_react164.default.useEffect(() => {
+    const target2 = initialHistoryTarget.current;
+    if (!target2) return;
+    initialHistoryTarget.current = null;
+    startInitialHistory(target2);
+  });
   import_react164.default.useEffect(() => {
     return () => {
       for (const timer3 of Object.values(phaseTimerByKey.current))

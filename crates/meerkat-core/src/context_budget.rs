@@ -262,6 +262,22 @@ pub(crate) fn context_budget_fact_for_session_request(
     )
 }
 
+// Only the encoded length matters for the forecast. Keep serde_json's
+// escaping and field selection without materializing a JSON buffer per tool.
+#[derive(Default)]
+struct ToolJsonBytes(u64);
+
+impl std::io::Write for ToolJsonBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The fact for `messages`, whose token estimate `transcript_tokens` makes
 /// once the profile is known to declare a context window.
 fn context_budget_fact_from_transcript_estimate(
@@ -289,13 +305,14 @@ fn context_budget_fact_from_transcript_estimate(
     let estimated_tool_tokens = visible_tools.iter().try_fold(
         0_u64,
         |total, tool| -> Result<u64, ContextBudgetFactError> {
-            let serialized = serde_json::to_vec(tool.as_ref()).map_err(|error| {
+            let mut serialized = ToolJsonBytes::default();
+            serde_json::to_writer(&mut serialized, tool.as_ref()).map_err(|error| {
                 ContextBudgetFactError::ToolEstimationFailed {
                     tool_name: tool.tool_name(),
                     detail: error.to_string(),
                 }
             })?;
-            let tokens = (serialized.len() as u64).div_ceil(4);
+            let tokens = serialized.0.div_ceil(4);
             Ok(total.saturating_add(tokens))
         },
     )?;
@@ -397,6 +414,33 @@ mod tests {
         let mut session = Session::new();
         session.append_system_message("a".repeat(bytes));
         session
+    }
+
+    #[test]
+    fn tool_forecast_rounds_each_encoded_definition_separately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = profile_witness(Some(1_000))?;
+        let tools: Vec<_> = (0..4)
+            .map(|index| {
+                Arc::new(ToolDef::new(
+                    format!("lookup_{index}"),
+                    format!("find \"café\"\n{}", "x".repeat(index)),
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"q": {"type": "string", "description": "🧭\\path"}}
+                    }),
+                ))
+            })
+            .collect();
+        let mut expected = 0;
+        for tool in &tools {
+            let json = serde_json::to_vec(tool.as_ref())?;
+            expected += (json.len() as u64).div_ceil(4);
+        }
+
+        let fact = context_budget_fact_for_messages(&[], &tools, 100, &profile)?;
+        assert_eq!(fact.estimated_tool_tokens, expected);
+        Ok(())
     }
 
     #[test]

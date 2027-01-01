@@ -1205,6 +1205,11 @@ excluded = [
     { path = "tests/supervisor_bridge_command_manifest.rs", reason = "reads meerkat-contracts' wire source to pin the command manifest against the BridgeCommand enum" },
 ]
 
+[crates.meerkat-machine-dsl-core]
+excluded = [
+    { path = "tests/seat_guard_audit.rs", reason = "reads the Mob catalog in meerkat-machine-schema to check the batch peer index" },
+]
+
 [crates.meerkat-machine-schema]
 excluded = [
     { path = "tests/docs_machine_authority_alignment.rs", reason = "pins the repository's docs/reference tables against the registry" },

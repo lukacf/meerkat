@@ -2,7 +2,7 @@
 use super::{Search, Settings};
 use meerkat::{AgentBuildConfig, AgentFactory, SystemPromptOverride};
 use meerkat_connect::fixed_http_read::PublicReadArguments;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use meerkat_connect::provisioning::lead::ConnectorLead;
 use meerkat_connect::provisioning::{
     http::PublicInventory,
@@ -55,14 +55,14 @@ fn parse_keywords(text: &str) -> Result<Vec<String>, &'static str> {
     valid_suggestions(&terms).then_some(terms).ok_or(INVALID)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(in super::super) enum Discovery {
     Read(ReadLead),
     Connector(meerkat_connect::provisioning::lead::ConnectorLead),
     Hosted(meerkat_connect::provisioning::lead::HostedLead),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Discovery {
     fn parse(need: &str, text: &str, web: bool) -> Option<Self> {
         use meerkat_connect::provisioning::lead::HostedLead;
@@ -81,7 +81,7 @@ impl Discovery {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl super::Finder<'_> {
     pub(in super::super) async fn discover(&self, need: &str) -> super::Result<Discovery> {
         let web = match self.settings.search {
@@ -171,15 +171,19 @@ async fn turn(
     let web_search = matches!(research_request, Some((Search::Core, _)));
     check_host(config)?;
     tokio::time::timeout(TIMEOUT, async {
-        let mut directory = tempfile::Builder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            directory.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let root = directory
-            .tempdir()
-            .map_err(|_| "Could not create a temporary finder directory")?;
+        #[cfg(windows)]
+        let root = forge_windows::temp::private_tempdir("forge-finder-", None);
+        #[cfg(not(windows))]
+        let root = {
+            let mut directory = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                directory.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            directory.tempdir()
+        };
+        let root = root.map_err(|_| "Could not create a temporary finder directory")?;
         let factory = AgentFactory::new(root.path())
             .project_root(root.path())
             .context_root(root.path())
@@ -294,7 +298,7 @@ fn append_evidence(prompt: &mut String, evidence: &serde_json::Value) {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn only_a_reviewed_web_question_accepts_an_address() {
         let response = r#"{"provider":"Calendar","source":"https://cal.example.org/docs","rationale":"Public dates","keywords":["dates"],"endpoint":"https://cal.example.org/mcp"}"#;
@@ -393,7 +397,7 @@ mod tests {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod package_choice {
     use super::*;
     use crate::startup_review::finder::ReviewedPackage;

@@ -81,7 +81,11 @@ fn manual(
         let tool = ask(input, "Published tool name")?;
         let path = ask(
             input,
-            "Canonical absolute path to a private report (0600) in your own private directory (0700)",
+            if cfg!(windows) {
+                "Canonical absolute path to a private report in your own private Windows directory"
+            } else {
+                "Canonical absolute path to a private report (0600) in your own private directory (0700)"
+            },
         )?;
         let max_age_seconds =
             ask(input, "Maximum report age in seconds (1 to 604800)")?.parse::<u64>()?;
@@ -228,7 +232,7 @@ impl<'a> StartupDraft<'a> {
             "Prepare startup reads for {project}. A blank line cancels. Never enter credentials."
         );
         eprintln!("Each member can read its assigned data at startup without a separate grant.");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         eprintln!("For a changing local JSON report from a trusted source, enter /report.");
         eprintln!("Use a local tool name for a static excerpt or /http to authorize a live read.");
         // Each HTTP server belongs to exactly one member. Do not allocate
@@ -394,11 +398,28 @@ impl<'a> StartupDraft<'a> {
             if answer != self.project {
                 return Err("confirmation did not match, draft cancelled".into());
             }
-            let mut dirs = std::fs::DirBuilder::new();
-            dirs.recursive(true);
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-            dirs.create(path.parent().ok_or("expected a file path")?)?;
+            let dir = path.parent().ok_or("expected a file path")?;
+            #[cfg(windows)]
+            {
+                let mut missing = Vec::new();
+                for parent in dir.ancestors() {
+                    if parent.as_os_str().is_empty() || parent.try_exists()? {
+                        break;
+                    }
+                    missing.push(parent);
+                }
+                for parent in missing.into_iter().rev() {
+                    forge_windows::storage::create_private_dir(parent)?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let mut dirs = std::fs::DirBuilder::new();
+                dirs.recursive(true);
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+                dirs.create(dir)?;
+            }
             save_private(path, &bytes)?;
             return Ok(bytes);
         }

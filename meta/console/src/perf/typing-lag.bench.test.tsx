@@ -24,7 +24,7 @@ import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConsoleApp } from "../ConsoleApp";
-import type { ActivityLedger, ActivityLedgerOptions } from "../lib/activity-ledger";
+import { createActivityLedger, type ActivityLedger, type ActivityLedgerOptions } from "../lib/activity-ledger";
 import type { MetaConsoleTransport } from "../lib/headless";
 import {
   installRenderCounts,
@@ -45,19 +45,21 @@ vi.mock("../lib/activity-ledger", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/activity-ledger")>();
   return {
     ...actual,
-    // The real ledger, doing what it does. Each call that can change it is
-    // watched through the version its readers read, nothing else.
+    // Watch changes through the real ledger's public versions and ingest results.
     createActivityLedger: (options?: ActivityLedgerOptions): ActivityLedger => {
       const ledger = actual.createActivityLedger(options);
       // The version the readers had when the ledger was told of a change it
       // did not publish at once; null while no such change was told.
       let owedSince: number | null = null;
-      const watched = <Args extends unknown[], Result>(change: (...args: Args) => Result) =>
+      const watched = <Args extends unknown[], Result extends boolean | void>(change: (...args: Args) => Result) =>
         (...args: Args): Result => {
           const published = ledger.getVersion();
+          const peers = ledger.getPeersVersion();
           const result = change(...args);
-          // ingest and ingestMany answer false for frames that changed nothing.
-          if (result !== false && ledger.getVersion() === published) owedSince = published;
+          // Ingest reports changes directly. Reset and resolver changes advance
+          // the peer version. Installing a resolver on an empty ledger does not.
+          const changed = result ?? (ledger.getPeersVersion() !== peers);
+          if (changed && ledger.getVersion() === published) owedSince = published;
           return result;
         };
       ledger.setResolver = watched(ledger.setResolver.bind(ledger));
@@ -299,9 +301,8 @@ async function measure(
     if (visibility) Object.defineProperty(Document.prototype, "visibilityState", visibility);
   }
 
-  // The app tells its ledger of the roster as it mounts, and the ledger
-  // publishes that on its notify timer. The render that follows belongs to
-  // the mount: the keystroke counts start once no ledger owes its readers.
+  // Wait for any real changes from mount to reach the readers before counting
+  // keystrokes. An empty roster notification has no render to wait for.
   await settle(() => !ledgersOwing.some((owing) => owing()), "the ledger's publish of what it was told at mount");
   resetRenderCounts();
   const keystrokeMs: number[] = [];
@@ -398,6 +399,58 @@ describe("console typing lag benchmark", () => {
     window.localStorage.clear();
   });
 
+  it("leaves the sidebar alone when a selected chat receives old history", async () => {
+    const identity = agentRow(4).identity;
+    const transport = fakeTransport([]);
+    const query = transport.queryTimeline;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    transport.queryTimeline = async input => {
+      if (input.identity !== identity) return query(input);
+      await held;
+      return { frames: transcript(identity, 2), available: true };
+    };
+    seedDockedChat();
+    const counts = installRenderCounts();
+    vi.useFakeTimers();
+    try {
+      const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      const row = view.getByTestId(`sidebar-agent:${identity}`);
+      fireEvent.click(row);
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(row).toHaveAttribute("aria-current", "true");
+      resetRenderCounts();
+      await act(async () => { release(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(32); });
+      expect(view.container.querySelectorAll(".conv-turn")).toHaveLength(2);
+      expect(counts.Sidebar ?? 0).toBe(0);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for pending ledger changes even across an empty resolver update", () => {
+    vi.useFakeTimers();
+    try {
+      const ledger = createActivityLedger({ notifyMs: 250 });
+      const heard = vi.fn();
+      const unsubscribe = ledger.subscribe(heard);
+      ledger.setResolver(name => name);
+      expect(ledgersOwing.map(owing => owing())).toEqual([false]);
+      ledger.reset();
+      ledger.setResolver(null);
+      expect(ledgersOwing.map(owing => owing())).toEqual([true]);
+      vi.advanceTimersByTime(250);
+      expect(heard).toHaveBeenCalledTimes(1);
+      expect(ledgersOwing.map(owing => owing())).toEqual([false]);
+      unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("repairs a docked identity from its cursor when the stream reports a replay gap", async () => {
     const frames = transcript(CHAT_IDENTITY, 5);
     const transport = fakeTransport(frames);
@@ -447,10 +500,10 @@ describe("console typing lag benchmark", () => {
       await vi.advanceTimersByTimeAsync(16);
     });
     let seq = 0;
-    const live = (event: string, data?: unknown, identity = CHAT_IDENTITY) => act(async () => {
+    const live = (event: string, data?: unknown, identity = CHAT_IDENTITY, runId?: string, interactionId = "cadence-turn") => act(async () => {
       seq += 1;
       data ??= `token ${seq} `;
-      transport.live?.({ id: `cadence:${seq}`, event, identity, interactionId: "cadence-turn", timestampMs: 1_950_000_000_000 + seq, cursor: `console:${950_000 + seq}`, data });
+      transport.live?.({ id: `cadence:${seq}`, event, identity, runId, interactionId, timestampMs: 1_950_000_000_000 + seq, cursor: `console:${950_000 + seq}`, data });
     });
     const flushes = () => counts["LiveRenderFlush"] ?? 0;
     try {
@@ -461,6 +514,51 @@ describe("console typing lag benchmark", () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(100); });
         if (flushes() === 0 && scheduled.size === 0) break;
       }
+      // A waiting chat in a hidden tab still uses its bounded timer.
+      await live("run_started", { input: { content: "Check the background tab" } });
+      await animationFrame();
+      resetRenderCounts();
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      try {
+        await live("text_delta");
+        expect(flushes()).toBe(0);
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+        expect(flushes()).toBe(1);
+      } finally {
+        visibility.mockRestore();
+      }
+      // With nothing pending, hand the first text to React before the next frame.
+      await live("run_started", { input: { content: "Check the idle chat" } });
+      await animationFrame();
+      resetRenderCounts();
+      await live("text_delta");
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain(`token ${seq}`);
+      await animationFrame();
+      expect(flushes()).toBe(1);
+      await live("text_delta");
+      await animationFrame();
+      await animationFrame();
+      expect(flushes()).toBe(1);
+      await animationFrame();
+      expect(flushes()).toBe(2);
+      // The first visible text after a wait brings a paced batch forward.
+      // A hidden chat entering the same phase still shares that batch.
+      const background = agentRow(1).identity;
+      await live("run_started", { input: { content: "Check status" } });
+      await animationFrame();
+      resetRenderCounts();
+      await live("user_input", { content: "Elsewhere" }, background);
+      await live("text_delta", "Background reply", background);
+      await animationFrame();
+      expect(flushes()).toBe(0);
+      await live("text_delta");
+      expect(flushes()).toBe(0);
+      await animationFrame();
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain(`token ${seq}`);
+      // The waiting indicator's minimum duration has not elapsed. Even so,
+      // the next tokens must return to the normal three-frame cadence.
       resetRenderCounts();
       await live("text_delta");
       await live("text_delta");
@@ -510,6 +608,147 @@ describe("console typing lag benchmark", () => {
       await live("user_input", { content: "Retry" }, other);
       await live("interaction_failed", { error: "Unavailable" }, other);
       expect(flushes()).toBe(7);
+
+      const startReasoning = async (runId: string) => {
+        await live("run_started", { input: { content: "Check the package" } }, CHAT_IDENTITY, runId);
+        await animationFrame();
+        await live("reasoning_delta", { delta: "Checking" }, CHAT_IDENTITY, runId);
+        await live("reasoning_delta", { delta: " the package." }, CHAT_IDENTITY, runId);
+        await animationFrame();
+        resetRenderCounts();
+      };
+      const expectPacedText = async (text: string, runId: string, interactionId?: string) => {
+        await live("text_delta", text, CHAT_IDENTITY, runId, interactionId);
+        await animationFrame();
+        await animationFrame();
+        expect(flushes()).toBe(0);
+        await animationFrame();
+        expect(flushes()).toBe(1);
+      };
+
+      // A provider can start answering before sending reasoning_complete.
+      await startReasoning("run-a");
+      await live("text_delta", "The package is ready.", CHAT_IDENTITY, "run-a");
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("The package is ready.");
+      resetRenderCounts();
+      await expectPacedText(" More details.", "run-a");
+
+      // Alternating reasoning and text without another wait must stay paced.
+      await live("reasoning_delta", { delta: "Checking the label." }, CHAT_IDENTITY, "run-a");
+      await animationFrame();
+      resetRenderCounts();
+      await expectPacedText(" Label confirmed.", "run-a");
+      expect(view.container.textContent).toContain("Label confirmed.");
+
+      // A new wait cannot lend the previous run another fast flush.
+      await live("run_started", { input: { content: "Second package" } }, CHAT_IDENTITY, "run-new");
+      await animationFrame();
+      await live("reasoning_delta", { delta: "Earlier package." }, CHAT_IDENTITY, "run-a");
+      await animationFrame();
+      resetRenderCounts();
+      await expectPacedText(" More on the earlier package.", "run-a");
+
+      // Neither a different run nor a different interaction can use the handoff.
+      await startReasoning("run-b");
+      await expectPacedText(" Additional information.", "run-a");
+      await startReasoning("run-c");
+      await expectPacedText(" Another reply.", "run-c", "other-turn");
+
+      // Empty chunks and leading whitespace are still part of the stream.
+      // Only the first nonblank text should use the remaining handoff.
+      await startReasoning("run-blank");
+      await live("text_delta", { delta: "\n" }, CHAT_IDENTITY, "run-blank");
+      await animationFrame();
+      resetRenderCounts();
+      await live("text_delta", { delta: "Ready to ship." }, CHAT_IDENTITY, "run-blank");
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("\nReady to ship.");
+      resetRenderCounts();
+      await expectPacedText(" Destination confirmed.", "run-blank");
+
+      await live("run_started", { input: { content: "When?" } }, CHAT_IDENTITY, "run-empty");
+      await live("turn_started", {}, CHAT_IDENTITY, "run-empty");
+      await animationFrame();
+      await live("text_delta", "", CHAT_IDENTITY, "run-empty");
+      await animationFrame();
+      resetRenderCounts();
+      // Four leading spaces have to survive to form an indented code block.
+      await expectPacedText("    ", "run-empty");
+      resetRenderCounts();
+      await live("text_delta", "Tomorrow.", CHAT_IDENTITY, "run-empty");
+      expect(flushes()).toBe(1);
+      const code = Array.from(view.container.querySelectorAll("pre code"));
+      expect(code.some(block => block.textContent?.includes("Tomorrow."))).toBe(true);
+      resetRenderCounts();
+      await expectPacedText(" In the morning.", "run-empty");
+
+      // Consecutive chunks from one read can share the immediate flush.
+      await startReasoning("run-packed");
+      await live("text_delta", { delta: "\n" }, CHAT_IDENTITY, "run-packed");
+      await live("text_delta", { delta: "" }, CHAT_IDENTITY, "run-packed");
+      expect(flushes()).toBe(0);
+      await live("text_delta", "Right away.", CHAT_IDENTITY, "run-packed");
+      expect(flushes()).toBe(1);
+      await animationFrame();
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("Right away.");
+
+      await startReasoning("run-interrupted");
+      await live("text_delta", { delta: "" }, CHAT_IDENTITY, "run-interrupted");
+      await live("text_delta", "Background work", other);
+      await live("text_delta", "Wait for the batch.", CHAT_IDENTITY, "run-interrupted");
+      expect(flushes()).toBe(0);
+      await animationFrame();
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("Wait for the batch.");
+
+      // A pending batch keeps its next-frame deadline, even with a prefix.
+      await startReasoning("run-pending");
+      await live("text_delta", "Background", other);
+      await live("text_delta", { delta: "" }, CHAT_IDENTITY, "run-pending");
+      await live("text_delta", "Packed.", CHAT_IDENTITY, "run-pending");
+      expect(flushes()).toBe(0);
+      await animationFrame();
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("Packed.");
+      resetRenderCounts();
+      await expectPacedText(" Signed.", "run-pending");
+
+      await startReasoning("run-sibling");
+      await live("text_delta", "\n", CHAT_IDENTITY, "run-sibling");
+      await animationFrame();
+      resetRenderCounts();
+      await expectPacedText(" Different request.", "run-sibling", "another-turn");
+
+      // A hidden timer starts with the prefix and is not restarted by the answer.
+      await startReasoning("run-blank-hidden");
+      const backgroundTab = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      try {
+        await live("text_delta", "\n", CHAT_IDENTITY, "run-blank-hidden");
+        await act(async () => { await vi.advanceTimersByTimeAsync(249); });
+        await live("text_delta", "On its way.", CHAT_IDENTITY, "run-blank-hidden");
+        expect(flushes()).toBe(0);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(flushes()).toBe(1);
+        expect(view.container.textContent).toContain("On its way.");
+      } finally {
+        backgroundTab.mockRestore();
+      }
+      resetRenderCounts();
+      await expectPacedText(" Signed.", "run-blank-hidden");
+
+      await startReasoning("run-hidden");
+      const hidden = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      try {
+        await live("text_delta", "Hidden answer.", CHAT_IDENTITY, "run-hidden");
+        await act(async () => { await vi.advanceTimersByTimeAsync(249); });
+        expect(flushes()).toBe(0);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(flushes()).toBe(1);
+      } finally {
+        hidden.mockRestore();
+      }
     } finally {
       window.requestAnimationFrame = raf;
       window.cancelAnimationFrame = caf;

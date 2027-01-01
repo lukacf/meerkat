@@ -47,6 +47,39 @@ test("SSE preserves split UTF-8, CRLF, trailing events and decoder flush", async
   assert.deepEqual(result.map((frame) => [frame.id, frame.data]), [["one", { text: "🐾 café" }], ["two", "final"]]);
 });
 
+test("SSE delivers a blank CR before the next read and consumes any later LF", async () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller;
+      controller.enqueue(encoder.encode('id: one\r\nevent: text_delta\r\ndata: {"text":"café"}\r\n\r'));
+    },
+  }));
+  const ids: string[] = [];
+  const read = consumeSseResponse(response, {
+    mode: "consume", parseBlock: parseSseFrames,
+    onFrame(frame) { ids.push(frame.id); },
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual([...ids], ["one"]);
+    stream.enqueue(encoder.encode("\nid: two\rdata: next\r\r"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual([...ids], ["one", "two"]);
+  } finally {
+    stream.close();
+    await read;
+  }
+  assert.deepEqual([...ids], ["one", "two"]);
+});
+
+test("an empty read inside CRLF cannot turn a field into its own event", async () => {
+  const result = await consumeSseResponse(responseChunks([
+    encoder.encode("id: one\r"), new Uint8Array(), encoder.encode("\nevent: text_delta\ndata: hello\n\n"),
+  ]), { mode: "collect", parseBlock: parseSseFrames });
+  assert.deepEqual(result.map((frame) => [frame.id, frame.event, frame.data]), [["one", "text_delta", "hello"]]);
+});
+
 test("consumer failure cancels a still-open reader and preserves the error category", async () => {
   let cancelled = false;
   const response = new Response(new ReadableStream({
@@ -84,4 +117,23 @@ test("promise-returning consumers fail explicitly without unhandled rejection", 
     mode: "consume", parseBlock: parseSseFrames,
     onFrame: (async () => { throw new Error("async acceptance is unsupported"); }) as () => void,
   }), (error) => error instanceof ConsoleConsumerError && /synchronously/.test(error.message));
+});
+
+test("SSE carries a large split event across reads and stops at the next split terminal", async () => {
+  const output = "x".repeat(65_536) + "🐾";
+  const data = encoder.encode("id: tool\nevent: tool_result_received\ndata: " + JSON.stringify({ output }) + "\n");
+  const chunks = [];
+  for (let pos = 0; pos < data.length; pos += 1024) chunks.push(data.subarray(pos, pos + 1024));
+  chunks.push(
+    new Uint8Array(),
+    encoder.encode("\nid: answer\nevent: text_delta\ndata: first\n\nid: end\nevent: run_completed\ndata: done\n"),
+    encoder.encode("\nid: late\ndata: unexpected\n\n"),
+  );
+  const result = await consumeSseResponse(responseChunks(chunks), {
+    mode: "collect", parseBlock: parseSseFrames,
+    terminal: (frame) => frame.event === "run_completed",
+  });
+  assert.deepEqual(result.map((frame) => frame.id), ["tool", "answer", "end"]);
+  assert.deepEqual(result[0]?.data, { output });
+  assert.equal(result[1]?.data, "first");
 });

@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import React, { act } from 'react';
 import { GUIDE_KEY } from './guided-state.mjs';
-import { inputKey, manualKey } from './wizard-state.mjs';
+import { captureGuideResumeInput, inputKey, manualKey, readInput, recoverGuideResumeInput } from './wizard-state.mjs';
 
 const require = createRequire(import.meta.url);
 const { JSDOM } = createRequire(new URL('../../console/package.json', import.meta.url))('jsdom');
@@ -60,7 +60,7 @@ const freshGuide = () => ({
     description: 'Describe one concrete job.', multiple: false, allow_text: true, options: [] },
 });
 
-async function mounted(initial, verify, { manual, available = false, providerRead, respondRead, retainedValues, denyStorage = false,
+async function mounted(initial, verify, { manual, available = false, providerRead, respondRead, retainedValues, tabStorage, denyStorage = false,
   narrow = false, savedGuides = [], timelineRead, runAnimationFrames = false, holdAnimationFrames = false, guideRead, component = GuidedSetup, setupDom } = {}) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://offline.test/', pretendToBeVisual: true });
   const values = retainedValues || new Map(initial.id ? [[GUIDE_KEY, initial.id]] : []);
@@ -77,7 +77,7 @@ async function mounted(initial, verify, { manual, available = false, providerRea
     removeEventListener: (_, listener) => mediaListeners.delete(listener) };
   const replacements = {
     window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
-    HTMLElement: dom.window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true, localStorage: denyStorage ? { getItem() { throw new Error("Storage denied"); }, setItem() { throw new Error("Storage denied"); }, removeItem() { throw new Error("Storage denied"); } } : storage,
+    HTMLElement: dom.window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true, sessionStorage: tabStorage ?? dom.window.sessionStorage, localStorage: denyStorage ? { getItem() { throw new Error("Storage denied"); }, setItem() { throw new Error("Storage denied"); }, removeItem() { throw new Error("Storage denied"); } } : storage,
     requestAnimationFrame: holdAnimationFrames
       ? callback => { const key = ++nextTimer; animationFrames.set(key, callback); return key; }
       : runAnimationFrames
@@ -612,8 +612,7 @@ test('the native editor and optional thinking helper never replace or send the e
     assert.equal(writeRoute.getAttribute('aria-pressed'), 'true');
     assert.equal(writeRoute.getAttribute('aria-controls'), 'setup-message');
     assert.equal(chooseRoute.getAttribute('aria-pressed'), 'false');
-    assert.match(invitation.textContent, /Write.*In my own words.*Describe a task or a rough idea.*Choose.*Answer two questions.*Pick who it helps and what kind of work/s);
-    assert.equal(helper.querySelector('.forge-starting-conversation__lead').textContent, 'Two ways to begin. Switch any time - your words are kept.');
+    assert.deepEqual([writeRoute.textContent, chooseRoute.textContent], ['In my own words', 'Answer two questions']);
     await typeStarting(document, ' \n\t ');
     await clickStarting(document, 'Answer two questions');
     assert.equal(helper.querySelector('.forge-starting-conversation__draft') === null, true, 'Whitespace-only writing has no draft excerpt.');
@@ -737,8 +736,8 @@ test('saved understanding and pending work do not become a fresh welcome merely 
         const failure = document.querySelector(`[data-operation-status="${guide.operation.status}"]`);
         assert.ok(failure, 'The original saved operation retains its recovery surface.');
         assert.match(failure.textContent, new RegExp(guide.operation.request.text));
-        assert.equal(buttonNamed(failure, 'Retry saved answer').disabled, false,
-          'Returning to failed or interrupted work retains deliberate retry.');
+        assert.equal(buttonNamed(failure, 'Connect to retry').disabled, false,
+          'A disconnected guide offers connection before retrying failed or interrupted work.');
       }
       if (manual) assert.deepEqual(JSON.parse(values.get(manualKey(id))), manual);
       assert.ok(calls.every(call => call.method === 'GET'), 'Returning context admits no turn or native action.');
@@ -778,7 +777,7 @@ for (const narrow of [false, true]) test(`first response retains the circular il
     assert.equal(document.querySelector('.setup-current-question') === null, true, 'Only the obsolete first question is suppressed.');
     await act(async () => { admitFirstResponse(); await settle(); });
     assert.ok(shell.classList.contains('setup-first-turn'), 'The actual saved running receipt retains the same presentation canvas.');
-    assert.match(document.querySelector('.setup-native-chat .setup-native-phase').textContent, /Working through your agent design/);
+    assert.equal(document.querySelector('.setup-native-chat .setup-native-phase') === null, true, 'The first send uses the same single activity owner as later turns.');
     assert.equal(document.querySelector('.setup-guide-wait [role="status"]').textContent, 'Saved - your guide is working');
     assert.equal(document.querySelector('.setup-guide-wait small') === null, true, 'The confirmed first request has one waiting status.');
     assert.equal(document.querySelector('#setup-message').value, '', 'The sent idea clears from the owned composer.');
@@ -1307,7 +1306,11 @@ test('first proposal recovery remains visible in the mobile team pane and return
     await act(async () => new Promise(resolve => realSetTimeout(resolve, 25)));
     assert.ok(document.querySelector('.setup-shell').classList.contains('setup-mobile-chat'));
     assert.ok(document.activeElement === document.querySelector('.setup-conversation'), 'Focus follows the mobile view change.');
-    assert.match(document.querySelector('.setup-native-chat').textContent, /Live updates interrupted/);
+    const conversation = document.querySelector('.setup-conversation');
+    const alerts = [...conversation.querySelectorAll('[role="status"]')]
+      .filter(node => node.textContent.includes('Live updates interrupted'));
+    assert.equal(alerts.length, 1, 'the resumed conversation announces the interruption exactly once');
+    assert.ok(alerts[0].closest('.setup-guide-wait'), 'the active request owns recovery feedback');
     assert.ok(calls.slice(before).every(call => call.method === 'GET'), 'Returning to Conversation admits no work.');
     assert.ok(calls.every(call => call.method === 'GET'), 'The retained first request is never resent.');
   }, { narrow: true, available: true, runAnimationFrames: true,
@@ -1405,7 +1408,7 @@ test('first-minute hierarchy offers both starting routes above the editor and ke
     assert.equal(editor.value, 'Keep my exact project words.');
     await typeStarting(document, 'Keep my exact project words. More detail.');
     assert.equal(label.textContent, "What's one task you keep doing by hand?", 'Typing never removes the visible task prompt.');
-    assert.equal(document.querySelector('#setup-after-send').textContent, 'Nothing is sent until you choose Send.');
+    assert.equal(document.querySelector('#setup-after-send').textContent, 'Send shares your idea and attached files with the guide.');
     assert.deepEqual(calls.filter(call => call.method !== 'GET'), [], 'Context and writing remain unsent.');
   }, { available: true, runAnimationFrames: true });
 });
@@ -1414,7 +1417,7 @@ test('disconnected first-minute explains connection before questions without sen
   await mounted(freshGuide(), async ({ document, calls }) => {
     await typeStarting(document, 'My unsent goal.');
     assert.equal(document.querySelector('#setup-send').textContent.trim(), 'Connect your guide');
-    assert.match(document.querySelector('#setup-after-send').textContent, /First, connect your guide.*Nothing is sent yet/);
+    assert.match(document.querySelector('#setup-after-send').textContent, /First, connect your guide.*Your idea stays in draft/);
     assert.doesNotMatch(document.querySelector('#setup-after-send').textContent, /Your guide asks a few questions/);
     assert.equal(document.querySelector('#setup-message').value, 'My unsent goal.');
     assert.deepEqual(calls.filter(call => call.method !== 'GET'), []);
@@ -1435,7 +1438,7 @@ test('first-minute editor descriptions follow context, provider visibility and m
         return node.textContent;
       }).join(' ');
     };
-    assert.match(descriptions(['setup-after-send', 'setup-idea-shortcuts']), /Nothing is sent until.*Enter to send.*Shift \+ Enter/);
+    assert.match(descriptions(['setup-after-send', 'setup-idea-shortcuts']), /Send shares your idea and attached files.*Enter to send.*Shift \+ Enter/);
     await clickStarting(document, 'Answer two questions'); await clickStarting(document, 'A team'); await clickStarting(document, 'Keeping track of things');
     assert.match(descriptions(['setup-idea-optional', 'setup-message-starting-example', 'setup-after-send', 'setup-idea-shortcuts']),
       /Optional.*Keep track of decisions and deadlines.*Your two answers stay here until you send/s);
@@ -1453,7 +1456,7 @@ test('first-minute editor descriptions follow context, provider visibility and m
     assert.equal(document.querySelector('#setup-message') === editor, true);
     assert.equal(editor.value, written);
     await act(async () => { buttonNamed(document.querySelector('.setup-provider'), 'Back to my idea').click(); await settle(); await settle(); });
-    assert.match(descriptions(['setup-idea-optional', 'setup-message-starting-example', 'setup-after-send', 'setup-idea-shortcuts']), /Optional.*Turn scattered notes.*Nothing is sent until/s);
+    assert.match(descriptions(['setup-idea-optional', 'setup-message-starting-example', 'setup-after-send', 'setup-idea-shortcuts']), /Optional.*Turn scattered notes.*Send shares your idea and attached files/s);
     assert.equal(editor.value, written);
     assert.equal(document.activeElement === editor, true);
     await clickStarting(document, 'Remove starting point');
@@ -1630,6 +1633,109 @@ function responsePublication(running, changes = {}) {
       options: [{ id: 'neighbours', label: 'A small group of neighbours', description: 'A shared lending history for our group.' }] },
     ...changes };
 }
+test('mobile first proposal names an expired sign-in and links back to the existing recovery controls', async () => {
+  await mounted(responseGuide(), async ({ document, calls }) => {
+    await selectNoticePane(document, 'plan');
+    const status = document.querySelector('.setup-plan-pane .ep-first-proposal-status');
+    assert.match(status.querySelector('strong').textContent, /Sign in to resume live updates/);
+    assert.equal(status.dataset.tone, 'attention');
+    assert.match(status.querySelector('small').textContent, /Open Conversation/);
+    await act(async () => { status.querySelector('button').click(); await settle(); });
+    assert.ok(document.querySelector('.setup-shell.setup-mobile-chat'));
+    assert.match(document.querySelector('.setup-sign-in-anchor').textContent, /Check sign-in/);
+    assert.ok(calls.every(call => call.method === 'GET'));
+  }, { narrow: true, available: true, timelineRead: () => ({ httpError: 401, detail: 'Sign-in required.' }) });
+});
+
+for (const inProgress of [false, true]) {
+  test(`running poll follows a newer ${inProgress ? 'running' : 'completed'} guide request without consuming a matching local draft`, async () => {
+    const initial = responseGuide();
+    await mounted(initial, async ({ document, calls, save, poll, values }) => {
+      await typeStarting(document, responseNextDraft);
+      const wait = () => document.querySelector('.setup-guide-wait[data-request-id]');
+      assert.equal(wait().dataset.requestId, initial.operation.request_id);
+      const later = responsePublication(initial, { operation: {
+        status: 'running', version: 2, started_at: '2026-10-10T10:01:00Z', request_id: '9'.repeat(64),
+        request: { version: 2, action: 'chat', text: responseNextDraft, selected: [] },
+      } });
+      if (inProgress) {
+        save(later);
+        await poll();
+        assert.equal(wait().dataset.requestId, later.operation.request_id);
+        assert.equal(document.querySelector('#setup-send').disabled, true);
+        assert.equal(document.querySelector('#setup-message').value, responseNextDraft);
+      }
+      const completed = { ...later, version: 3, operation: { ...later.operation, status: 'completed' },
+        messages: [...later.messages, { id: 'other-user', role: 'user', action: 'chat', text: responseNextDraft,
+          created_at: later.operation.started_at }, { id: 'other-reply', role: 'assistant', action: 'chat',
+          text: 'We can keep private notes.', created_at: '2026-10-10T10:02:00Z' }] };
+      save(completed);
+      await poll();
+      assert.equal(wait() === null, true, 'The old wait ends even if the tab missed both completions.');
+      assert.match(document.body.textContent, /We can keep private notes/);
+      assert.match(document.body.textContent, /This conversation changed elsewhere/);
+      assert.equal(document.querySelector('#setup-send').disabled, false);
+      assert.equal(document.querySelector('#setup-message').value, responseNextDraft);
+      assert.equal(JSON.parse(values.get(inputKey(completed))).draft, responseNextDraft);
+      assert.ok(calls.every(call => call.method === 'GET'));
+    }, { available: true, component: NativeResponseGuidedSetup });
+  });
+}
+
+test('a sleeping tab follows a retry without overwriting the retrying tab’s separate next draft', async () => {
+  const initial = responseGuide(), failed = responseGuide({ status: 'failed' });
+  const retry = { ...initial, operation: { ...initial.operation, started_at: '2026-10-10T10:02:00Z' } };
+  const completed = responsePublication(retry);
+  const retainedValues = new Map([[GUIDE_KEY, initial.id]]);
+  const storage = values => ({ getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) });
+  const shared = storage(retainedValues), observer = { available: true, retainedValues, tabStorage: storage(new Map()) };
+  const ownDraft = initial.operation.request.text;
+  await mounted(initial, async ({ document, save, poll }) => {
+    await typeStarting(document, ownDraft);
+    const otherDraft = { ...readInput(shared, failed), draft: responseNextDraft };
+    assert.ok(captureGuideResumeInput(shared, failed, otherDraft, failed.operation.request.text, { action: 'retry' }));
+    save(retry);
+    await poll();
+    assert.equal(document.querySelector('#setup-message').value, ownDraft);
+    assert.equal(readInput(shared, retry).draft, responseNextDraft);
+  }, observer);
+  await mounted(retry, async ({ document, save, poll, calls }) => {
+    assert.equal(document.querySelector('#setup-message').value, ownDraft);
+    save(completed);
+    await poll();
+    assert.equal(document.querySelector('#setup-message').value, ownDraft);
+    assert.ok(calls.every(call => call.method === 'GET'));
+    assert.equal(recoverGuideResumeInput(shared, completed).draft, responseNextDraft);
+  }, observer);
+  await mounted(completed, async ({ document }) => {
+    assert.equal(document.querySelector('#setup-message').value, ownDraft);
+    assert.equal(readInput(shared, completed).draft, responseNextDraft);
+    await typeStarting(document, 'A new explicit edit.');
+    assert.equal(readInput(shared, completed).draft, 'A new explicit edit.');
+  }, observer);
+  await mounted(completed, async ({ document }) => {
+    assert.equal(document.querySelector('#setup-message').value, 'A new explicit edit.');
+  }, observer);
+});
+
+test('a later retry of the same request can be reviewed after failure without resending', async () => {
+  const initial = responseGuide();
+  await mounted(initial, async ({ document, calls, save, poll }) => {
+    await typeStarting(document, responseNextDraft);
+    const retry = { ...initial.operation, started_at: '2026-10-10T10:02:00Z', status: 'failed',
+      detail: 'Your guide could not save this reply.' };
+    save({ ...initial, operation: retry });
+    await poll();
+    const failure = document.querySelector('.setup-operation-failure');
+    assert.equal(failure.dataset.operationStartedAt, retry.started_at);
+    assert.match(failure.textContent, /Retry saved answer/);
+    assert.match(document.body.textContent, /This conversation changed elsewhere/);
+    assert.equal(document.querySelector('#setup-message').value, responseNextDraft);
+    assert.ok(calls.every(call => call.method === 'GET'));
+  }, { available: true });
+});
+
 function visibleMobileResponse(document) {
   const band = document.querySelector('.setup-shell > .setup-mobile-response');
   return band?.querySelector('button.setup-new-response') || null;

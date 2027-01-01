@@ -80,13 +80,16 @@ async fn reconnects_to_the_exact_owner_and_confirms_stop_only_after_release() {
             live,
             json!({"status":"running","launch":launch,"generation":generation,"instance":current})
         );
-        let team = Team {
-            state,
-            digest: &digest,
-        };
-        let legacy = team.status().await.unwrap().unwrap();
-        assert_eq!(legacy.instance, current);
-        assert!(!legacy.draining);
+        #[cfg(unix)]
+        {
+            let team = Team {
+                state,
+                digest: &digest,
+            };
+            let legacy = team.status().await.unwrap().unwrap();
+            assert_eq!(legacy.instance, current);
+            assert!(!legacy.draining);
+        }
         assert_eq!(
             client.exchange(envelope.as_bytes()).await.unwrap(),
             json!({"result":"accepted"})
@@ -235,6 +238,49 @@ async fn failed_cleanup_never_confirms_a_stop_even_after_the_socket_disappears()
     .unwrap();
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn browser_pipe_rejects_bare_status_and_stop_even_for_the_current_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    forge_windows::storage::create_private_dir(&state).unwrap();
+    let digest = ContentDigest::of_bytes(b"team");
+    let team = Team {
+        state: &state,
+        digest: &digest,
+    };
+    let client = BrowserControl {
+        state_dir: state.clone(),
+        approved_sha256: digest.to_string(),
+    };
+    let launch = Uuid::new_v4();
+    let generation = Uuid::new_v4();
+    let control = Control::bind(&state, &digest, launch, generation).unwrap();
+    let instance = control.instance;
+    let probe = async {
+        for frame in [Uuid::nil(), instance] {
+            let mut stream = team.connect().await.unwrap().unwrap();
+            stream.write_all(frame.as_bytes()).await.unwrap();
+            let mut reply = [0; 1];
+            assert_eq!(stream.read(&mut reply).await.unwrap(), 0);
+            assert_eq!(
+                client.exchange(STATUS).await.unwrap(),
+                json!({"status":"running","launch":launch,"generation":generation,"instance":instance})
+            );
+        }
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = control.next() => panic!("A legacy frame reached the browser host"),
+            () = probe => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert!(control.confirmation.get().is_none());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn terminal_client_keeps_the_original_stop_receipt() {
     let dir = tempfile::tempdir().unwrap();

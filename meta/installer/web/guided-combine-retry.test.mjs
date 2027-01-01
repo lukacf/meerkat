@@ -383,6 +383,7 @@ test('current-question navigation preserves the unsent note and selection withou
 });
 
 test('the current-question shortcut disappears in view and returns on history navigation without changing the draft',async()=>{
+  const current = { ...structuredClone(saved), completed_stages: ['purpose', 'purpose', 'review', 'unknown'] };
   const values=new Map([[GUIDE_KEY,saved.id],[draft.key,JSON.stringify(draft)]]);
   const durable={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key),
     key:index=>[...values.keys()][index]??null,get length(){return values.size;}};
@@ -394,7 +395,10 @@ test('the current-question shortcut disappears in view and returns on history na
       scroll.dispatchEvent(new document.defaultView.Event('scroll',{bubbles:true}));
     });
     assert.equal(document.querySelector('.setup-question-return') === null,true,'The visible heading and first choice do not need duplicate navigation');
-    assert.match(document.querySelector('.setup-journey-now').textContent,/Your turn/,'The current-action area remains useful when the question is already visible');
+    const now = document.querySelector('.setup-journey-now').textContent;
+    assert.match(now,/Your turn/,'The current-action area remains useful when the question is already visible');
+    assert.ok(!now.includes(current.question.title), 'Do not repeat the visible question in the header');
+    assert.match(now,/1 topic confirmed/, 'Count only unique confirmed design topics');
     await act(async()=>{
       scroll.scrollTop=0;
       scroll.dispatchEvent(new document.defaultView.Event('scroll',{bubbles:true}));
@@ -403,7 +407,9 @@ test('the current-question shortcut disappears in view and returns on history na
     assert.equal(document.querySelector('#setup-message').value,draft.draft);
     assert.equal(values.get(draft.key),before);
     assert.deepEqual(calls.filter(call=>call.method==='POST'),[]);
-  },undefined,{setupDom(dom){
+  },async url=>url==='/api/guide/list'?{setups:[]}:
+    url===`/api/guide/${current.id}`||url==='/api/guide/new'?structuredClone(current):
+    url.startsWith(`/api/guide/${current.id}/timeline`)?{frames:[],bindings:[],exhausted:true}:null,{setupDom(dom){
     const prototype=dom.window.HTMLElement.prototype;
     Object.defineProperty(prototype,'clientHeight',{get(){return this.classList.contains('setup-chat-scroll')?600:0;},configurable:true});
     Object.defineProperty(prototype,'clientWidth',{get(){return this.classList.contains('setup-chat-scroll')?700:0;},configurable:true});
@@ -459,7 +465,7 @@ test('busy following keeps current native activity visible above long saved setu
     const follow=()=>document.querySelector('.setup-guide-follow');
     assert.ok(document.querySelector('#setup-trial') && document.querySelector('.implementation-panel') &&
       document.querySelector('#setup-deployment'),'The actual saved Try/Build/Run panels remain below the conversation');
-    assert.match(document.querySelector('.setup-journey-now').textContent,/Using tool: inspect blueprint/);
+    assert.match(document.querySelector('.setup-journey-now').textContent,/Reviewing your current design/);
     assert.equal(native.querySelector('.setup-native-phase') === null, true,'Running status has one stable owner above the transcript');
     assert.equal(scroll.scrollTop,416);
     assert.equal(follow() === null,true,'Following the live transcript needs no redundant navigation');
@@ -1338,7 +1344,54 @@ test('browser proposal shows actual startup and later access before the plan is 
   }, packageReads(state, null));
 });
 
-for (const altered of [false, true]) test(`defer one startup read through the Guide with a ${altered ? 'changed' : 'matching'} check`, async () => {
+test('offline startup read changes open Guide settings without queuing an edit or blocking plan acceptance', async () => {
+  const state = { ...structuredClone(readyRefinement), source: 'game_studio', status: 'review' };
+  state.proposal.agent_classes = [{ id: 'producer', name: 'Producer', instances: 1 }];
+  state.proposal.requirements = { 'producer:main': { needs: [{ role: 'service_connector', operation: 'analytics.read',
+    effect: 'read', purpose: 'game-improvement', resource: 'arcade-usage' }] } };
+  const storage = packageStorage(state);
+  storage.setItem(inputKey(state), JSON.stringify({ ...draft, key: inputKey(state), selected: [] }));
+  await mountedGuide({ value: storage }, async (document, calls, { render }) => {
+    const settings = available => render({ config: { local_team_browser: true, architect: { available } } });
+    await act(async () => { settings(false); await settle(); });
+    assert.ok(!document.querySelector('.setup-provider'));
+    const button = document.querySelector('.setup-review-card [aria-label="Requested reads"] button');
+    assert.match(button.textContent, /Connect guide to change timing/);
+    await act(async () => { button.click(); await settle(); });
+    assert.ok(document.querySelector('.setup-provider'));
+    assert.equal(usePlan(document).disabled, false);
+    assert.equal(document.querySelector('#setup-send').disabled, false);
+    await act(async () => { settings(true); await settle(); });
+    assert.equal(storage.getItem(manualKey(state.id)), null);
+    assert.equal(document.querySelector('#setup-message').value, draft.draft);
+    assert.deepEqual(calls.filter(c => c.method === 'POST'), []);
+  }, packageReads(state, null));
+});
+
+test('a pending browser plan edit stays local until an explicit review after connecting', async () => {
+  const state = structuredClone(readyRefinement), storage = packageStorage(state, true);
+  const pending = storage.getItem(manualKey(state.id)), respond = `/api/guide/${state.id}/respond`;
+  await mountedGuide({ value: storage }, async (document, calls, { render }) => {
+    const settings = available => render({ config: { local_team_browser: true, architect: { available } } });
+    const review = () => document.querySelector('.setup-manual-actions button');
+    await act(async () => { settings(false); await settle(); });
+    assert.match(review().textContent, /Connect guide to review changes/);
+    await act(async () => { review().click(); await settle(); });
+    assert.ok(document.querySelector('.setup-provider'));
+    await act(async () => { settings(true); await settle(); });
+    assert.equal(storage.getItem(manualKey(state.id)), pending);
+    assert.deepEqual(calls.filter(c => c.method === 'POST'), []);
+    await act(async () => { review().click(); await settle(); });
+    const posts = calls.filter(c => c.method === 'POST');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].url, respond);
+    assert.equal(posts[0].body.action, 'manual');
+    assert.deepEqual(posts[0].body.blueprint, JSON.parse(pending).blueprint);
+  }, packageReads(state, null), { allowedPosts: [respond] });
+});
+
+for (const outcome of ['changed', 'matching', 'disconnected']) test(`defer one startup read through the Guide with a ${outcome} check`, async () => {
+  const altered = outcome === 'changed';
   const state = structuredClone(readyRefinement);
   const need = { role: 'service_connector', operation: 'documents.read', effect: 'read', purpose: 'evidence', resource: 'docs' };
   const other = { ...need, resource: 'archive' };
@@ -1349,7 +1402,8 @@ for (const altered of [false, true]) test(`defer one startup read through the Gu
   const check = '/api/blueprint/import', respond = `/api/guide/${state.id}/respond`;
   let finish;
   const result = new Promise(resolve => { finish = resolve; });
-  await mountedGuide({ value: packageStorage(state) }, async (document, calls, { render }) => {
+  const storage = packageStorage(state);
+  await mountedGuide({ value: storage }, async (document, calls, { render }) => {
     await act(async () => { render({ config: { local_team_browser: true, architect: { available: true } } }); await settle(); });
     const action = document.querySelector('[aria-label="Ask Guide to make documents.read on docs optional for researcher:main"]');
     assert.ok(action);
@@ -1357,11 +1411,19 @@ for (const altered of [false, true]) test(`defer one startup read through the Gu
     const posts = () => calls.filter(c => c.method === 'POST');
     assert.deepEqual(posts(), [{ url: check, method: 'POST', body: candidate }]);
     assert.ok(usePlan(document).disabled);
+    if (outcome === 'disconnected') await act(async () => {
+      render({ config: { local_team_browser: true, architect: { available: false } } });
+      await settle();
+    });
     await act(async () => {
       finish({ blueprint: altered ? { ...candidate, connections: [{ name: 'other' }] } : candidate });
       await settle();
     });
-    if (altered) {
+    if (outcome === 'disconnected') {
+      assert.equal(posts().length, 1);
+      assert.deepEqual(JSON.parse(storage.getItem(manualKey(state.id))).blueprint, candidate);
+      assert.ok(document.querySelector('.setup-provider'));
+    } else if (altered) {
       assert.match(document.body.textContent, /changed other settings/);
       assert.equal(posts().length, 1);
     } else {

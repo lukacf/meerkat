@@ -11,6 +11,7 @@ use zip::write::SimpleFileOptions;
 #[test]
 fn killed_preparer_is_recovered_from_the_original_attempt_root() {
     use std::io::BufRead;
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -99,7 +100,10 @@ fn killed_preparer_is_recovered_from_the_original_attempt_root() {
         reader.join().expect("join child output reader");
         reached.expect("child reached the actual requested boundary");
         killed.expect("kill the still-blocked preparer");
+        #[cfg(unix)]
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        #[cfg(windows)]
+        assert!(!status.success());
 
         let published = fixture.root.path().join("prepared");
         if checkpoint == "after-publish" {
@@ -273,14 +277,40 @@ fn selection_for(payload: &[u8], entrypoint: &str) -> ValidatedManifest {
     manifest.validate(&package).unwrap()
 }
 
+pub(super) struct TestRoot {
+    path: PathBuf,
+    _parent: TempDir,
+}
+
+impl TestRoot {
+    pub(super) fn new() -> Self {
+        let parent = TempDir::new().unwrap();
+        #[cfg(unix)]
+        let path = parent.path().to_owned();
+        #[cfg(windows)]
+        let path = {
+            let path = parent.path().join("private");
+            forge_windows::storage::create_private_dir(&path).unwrap();
+            path
+        };
+        Self {
+            path,
+            _parent: parent,
+        }
+    }
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 struct Fixture {
-    root: TempDir,
-    source: TempDir,
     preparer: LocalArtifactPreparer,
+    root: TestRoot,
+    source: TempDir,
 }
 impl Fixture {
     fn new() -> Self {
-        let root = TempDir::new().unwrap();
+        let root = TestRoot::new();
         let source = TempDir::new().unwrap();
         let preparer = LocalArtifactPreparer::new(
             cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap(),
@@ -324,15 +354,16 @@ impl Fixture {
             .count()
     }
     fn inspection_root(&self) -> cap_std::fs::Dir {
+        #[cfg(unix)]
         std::fs::set_permissions(self.root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         cap_std::fs::Dir::open_ambient_dir(self.root.path(), cap_std::ambient_authority()).unwrap()
     }
 }
 // Read-only trees deliberately survive handle drops. Test teardown owns its
 // temporary root, so it may restore permissions before TempDir removes it.
-impl Drop for Fixture {
+impl Drop for TestRoot {
     fn drop(&mut self) {
-        make_writable(self.root.path());
+        make_writable(self.path());
     }
 }
 fn make_writable(path: &Path) {
@@ -342,6 +373,13 @@ fn make_writable(path: &Path) {
     if metadata.is_symlink() {
         return;
     }
+    #[cfg(windows)]
+    {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+    #[cfg(unix)]
     std::fs::set_permissions(
         path,
         std::fs::Permissions::from_mode(if metadata.is_dir() { 0o700 } else { 0o600 }),
@@ -354,8 +392,15 @@ fn make_writable(path: &Path) {
     }
 }
 fn overwrite(path: &Path, bytes: &[u8]) {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    make_writable(path);
     std::fs::write(path, bytes).unwrap();
+    #[cfg(windows)]
+    {
+        let mut permissions = path.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+    #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE)).unwrap();
 }
 fn archive(entries: &[(&str, &[u8])], method: zip::CompressionMethod) -> Vec<u8> {
@@ -461,6 +506,7 @@ fn zip_is_materialized_and_existing_mcpb_parser_reads_verified_manifest() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn descriptor_substitution_after_freeze_does_not_change_output() {
     let fixture = Fixture::new();
@@ -636,6 +682,13 @@ fn inspection_zip_checks_the_pin_and_private_root_before_writing() {
         Err(PreparationError::DigestMismatch)
     ));
     let root = fixture.inspection_root();
+    #[cfg(windows)]
+    {
+        let mut permissions = fixture.root.path().metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(fixture.root.path(), permissions).unwrap();
+    }
+    #[cfg(unix)]
     std::fs::set_permissions(fixture.root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         materialize_inspection_zip(root, &raw, &ContentDigest::of_bytes(&raw), &limits).is_err()
@@ -832,6 +885,7 @@ fn recovery_rederives_pins_not_self_consistent_forged_evidence() {
     );
     let forged = PreparedArtifactEvidence::new(body).unwrap();
     overwrite(&path.join("tree/server"), b"forged");
+    #[cfg(unix)]
     std::fs::set_permissions(
         path.join("tree/server"),
         std::fs::Permissions::from_mode(EXECUTABLE_MODE),
@@ -856,6 +910,7 @@ fn recovery_rederives_pins_not_self_consistent_forged_evidence() {
     assert!(prepared.read("server", 1024).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn recovery_rejects_missing_added_changed_and_special_entries() {
     for mutation in 0..7 {
@@ -1087,6 +1142,9 @@ fn concurrent_preparations_do_not_overwrite_and_noreplace_is_enforced() {
     assert_eq!(fixture.published(), 1);
     create_directory(&fixture.preparer.root, "occupied").unwrap();
     create_directory(&fixture.preparer.root, "candidate").unwrap();
+    #[cfg(windows)]
+    assert!(windows::publish(&fixture.preparer.root, "candidate", "occupied").is_err());
+    #[cfg(unix)]
     assert!(
         fs::renameat_with(
             &fixture.preparer.root,
@@ -1172,6 +1230,7 @@ fn one_preparer_handles_distinct_service_and_frontend_components() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn read_rejects_parent_symlinks_and_does_not_follow_outside_tree() {
     let fixture = Fixture::new();
@@ -1246,6 +1305,7 @@ fn recovery_cannot_reinterpret_same_pin_as_executable_or_another_component() {
     };
     *executable = true;
     let changed = PreparedArtifactEvidence::new(changed).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(
         path.join("tree/server"),
         std::fs::Permissions::from_mode(EXECUTABLE_MODE),
@@ -1426,4 +1486,57 @@ fn raw_artifact_preparation_refuses_python_console_selector_before_materializati
     );
     assert!(matches!(result, Err(PreparationError::Unsupported(_))));
     assert_eq!(fixture.published(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rechecks_every_file_seal_and_link_count() {
+    let bytes = archive(
+        &[("nested/server", b"selected")],
+        zip::CompressionMethod::Deflated,
+    );
+    let manifest = selection_for(&bytes, "nested/server");
+    for change in [
+        "writable",
+        "hard_link",
+        "unsealed_parent",
+        "extra",
+        "changed",
+    ] {
+        let fixture = Fixture::new();
+        let prepared = fixture
+            .prepare(&bytes, LocalArtifactLayout::Zip, "nested/server")
+            .unwrap();
+        let tree = fixture.path(prepared.evidence()).join("tree");
+        let leaf = tree.join("nested/server");
+        match change {
+            "writable" => make_writable(&leaf),
+            "hard_link" => std::fs::hard_link(&leaf, fixture.source.path().join("alias")).unwrap(),
+            "unsealed_parent" => {
+                let parent = tree.join("nested");
+                let mut permissions = parent.metadata().unwrap().permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(parent, permissions).unwrap();
+            }
+            "extra" => std::fs::write(tree.join("extra"), b"extra").unwrap(),
+            "changed" => overwrite(&leaf, b"edited"),
+            _ => unreachable!(),
+        }
+        if change != "extra" {
+            assert!(prepared.read("nested/server", 1024).is_err(), "{change}");
+        }
+        assert!(
+            fixture
+                .preparer
+                .reopen_verified(
+                    &manifest,
+                    &id("component"),
+                    &LocalArtifactLayout::Zip,
+                    prepared.evidence(),
+                    &PreparationLimits::default()
+                )
+                .is_err(),
+            "{change}"
+        );
+    }
 }

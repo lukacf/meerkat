@@ -30,7 +30,7 @@ pub(super) struct Preview {
 pub(super) struct Inputs<'a> {
     pub selection: &'a super::TeamSelection,
     pub unattended: bool,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub background: Option<&'a super::background::Control>,
     pub options: &'a super::Options,
     pub team: &'a [u8],
@@ -41,11 +41,11 @@ pub(super) struct Inputs<'a> {
 
 impl Inputs<'_> {
     pub(super) fn browser(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.background.is_some() && !self.unattended
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
@@ -102,9 +102,19 @@ impl Inputs<'_> {
     // missing. The startup digest checks still decide what can be mounted.
     pub fn files_unchanged(&self) -> bool {
         let matches = |path: &PathBuf, bytes: &[u8]| fs::read(path).is_ok_and(|file| file == bytes);
+        let matches_state = |path: &PathBuf, bytes: &[u8]| {
+            #[cfg(windows)]
+            if self.browser() {
+                // Recheck private ownership as well as the content pin before
+                // interrupting a running browser-managed colony.
+                return super::report::private_bytes(path, bytes.len() as u64)
+                    .is_some_and(|file| file == bytes);
+            }
+            matches(path, bytes)
+        };
         matches(&self.options.team, self.team)
             && match (&self.options.destination, self.destination) {
-                (Some(path), Some(bytes)) => matches(path, bytes),
+                (Some(path), Some(bytes)) => matches_state(path, bytes),
                 (None, None) => true,
                 _ => false,
             }
@@ -114,7 +124,7 @@ impl Inputs<'_> {
                 .add_reads
                 .iter()
                 .zip(self.additions)
-                .all(|(path, bytes)| matches(path, bytes))
+                .all(|(path, bytes)| matches_state(path, bytes))
     }
 
     // Use the exact inputs of the running host, even if a file changed
@@ -140,7 +150,7 @@ impl Inputs<'_> {
         // scope. Unwrap only the additions already approved at startup.
         let (team, mut additions) = self.reviewed_plan()?;
         additions.push(bytes);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let sources = if let Some(root) = self
             .options
             .state_dir
@@ -158,7 +168,7 @@ impl Inputs<'_> {
         } else {
             catalog_sources(&team, self.destination, additions)?
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let sources = catalog_sources(&team, self.destination, additions)?;
         if sources.has_public_reads() && !super::allow_public(self.config) {
             return Err(

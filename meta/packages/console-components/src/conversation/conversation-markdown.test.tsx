@@ -28,6 +28,33 @@ function normalizedDom(input: Node): unknown {
 const doc = (source: string, streaming = false) => buildConversationMarkdownBlocks(source, { documentId: "row:text:0", streaming })[0];
 
 describe("Markdown document renderer", () => {
+  it("renders a completed plain paragraph with the same text and offsets as the parser", () => {
+    const counts = renderCounts();
+    try {
+      const source = "It's ready,  batch 12-A. Done!";
+      const { container } = render(<ConversationMarkdown block={doc(source)} />);
+      expect(counts.MarkdownSourceChars ?? 0).toBe(0);
+      const streamed = render(<ConversationMarkdown block={doc(source, true)} />);
+      expect(counts.MarkdownSourceChars).toBe(source.length);
+      const paragraph = streamed.container.querySelector("p")!;
+      expect(container.querySelector("p")!.outerHTML).toEqual(paragraph.outerHTML);
+      streamed.rerender(<ConversationMarkdown block={doc(source)} />);
+      expect(streamed.container.querySelector("p")).toBe(paragraph);
+    } finally {
+      delete (globalThis as { __consoleRenderCounts?: unknown }).__consoleRenderCounts;
+    }
+  });
+
+  it.each([
+    ["A WwW.example.test link", "a"],
+    ["1. Ready", "ol"],
+    ["A **word**", "strong"],
+    ["Status\n---", "h2"],
+  ])("keeps syntax in short paragraphs for %j", (source, selector) => {
+    const { container } = render(<ConversationMarkdown block={doc(source)} />);
+    expect(container.querySelector(selector)).not.toBeNull();
+  });
+
   for (const fixture of MARKDOWN_CORPUS) {
     it(`renders ${fixture.id}, prefixes and edits without altering source`, () => {
       const { container, rerender } = render(<ConversationMarkdown block={doc(fixture.source)} />);
@@ -45,6 +72,27 @@ describe("Markdown document renderer", () => {
       expect(container.querySelector(fixture.selector)).not.toBeNull();
     });
   }
+
+  // Test each trigger in isolation. A second marker could enable all GFM
+  // extensions and mask a missing case in plugin selection.
+  it.each([
+    ["Heading\n:---\nvalue", "td"],
+    ["Heading\n---:\nvalue", "td"],
+    ["Heading\n---\nvalue", "h2"],
+    ["- [X] done", "input:checked"],
+    ["- [\t] next", "input[type=checkbox]"],
+    ["~old~", "del"],
+    ["[^a]\n\n[^a]: Evidence", "a[data-footnote-ref]"],
+    ["x@example.test", 'a[href="mailto:x@example.test"]'],
+    ["WwW.example.test", 'a[href="http://WwW.example.test"]'],
+    ["https&colon;//example.test", 'a[href="https://example.test"]'],
+    ["https&#58;//example.test", 'a[href="https://example.test"]'],
+    ["https\\://example.test", 'a[href="https://example.test"]'],
+    ["| Site |\n| --- |\n| https://example.test |", 'td a[href="https://example.test"]'],
+  ])("preserves Markdown semantics for %j", (source, selector) => {
+    const { container } = render(<ConversationMarkdown block={doc(source)} />);
+    expect(container.querySelector(selector)).not.toBeNull();
+  });
 
   it("copies only the code, preserving its whitespace without adding controls to the quoted text", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);

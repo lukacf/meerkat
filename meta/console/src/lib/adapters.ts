@@ -1,4 +1,4 @@
-import { userDeliveryStatusEntry } from "../../../packages/console-core/src/adapters";
+import { type AssistantReplayIndex, conversationEntryVisibleText, shouldSuppressRepeatedAssistantEntry, userDeliveryStatusEntry } from "../../../packages/console-core/src/adapters";
 import { displayAgentGroup } from "./agent-buckets";
 import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import { operationFeedbackFromFrame } from "../../../packages/console-core/src/operation-feedback";
@@ -3300,71 +3300,7 @@ function streamedTextMatchesTerminal(streamedText: string, terminalText: string)
     || normalizeTextWithoutWhitespace(streamed) === normalizeTextWithoutWhitespace(terminal);
 }
 
-function conversationEntryVisibleText(entry: ConversationTimelineEntry): string {
-  if (entry.kind !== "message") return "";
-  if ("text" in entry && typeof entry.text === "string") return entry.text;
-  if (!("blocks" in entry) || !Array.isArray(entry.blocks)) return "";
-  return entry.blocks
-    .map((block) => {
-      if (!block || typeof block !== "object") return "";
-      const record = block as Record<string, unknown>;
-      if (record.type === "thinking") return "";
-      if (record.type === "markdown" && typeof record.source === "string") return record.source;
-      if (typeof record.text === "string") return record.text;
-      if (typeof record.peerBody === "string") return record.peerBody;
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n");
-}
-
 const UUID_FORM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function shouldSuppressRepeatedAssistantEntry(
-  entry: ConversationTimelineEntry,
-  priorEntries: ConversationTimelineEntry[],
-  protectedEntryIds: ReadonlySet<string>,
-): boolean {
-  if (entry.kind !== "message" || protectedEntryIds.has(entry.id)) return false;
-  if (entry.identity.id === USER_IDENTITY.id || entry.identity.id === COMMS_IDENTITY.id || entry.identity.id === SYSTEM_IDENTITY.id) {
-    return false;
-  }
-  const signature = normalizeComparableText(conversationEntryVisibleText(entry));
-  if (!signature) return false;
-  const entryRun = entry.runId?.trim() || "";
-  const entryInteraction = entry.interactionId?.trim() || "";
-  const entryTs = Date.parse(String(entry.createdAt || ""));
-  for (let index = priorEntries.length - 1; index >= 0; index--) {
-    const prior = priorEntries[index];
-    if (prior.kind !== "message" || protectedEntryIds.has(prior.id)) continue;
-    if (prior.identity.id === USER_IDENTITY.id) {
-      const userText = normalizeComparableText(conversationEntryVisibleText(prior));
-      if (userText) return false;
-      continue;
-    }
-    if (prior.identity.id !== entry.identity.id) continue;
-    const priorSignature = normalizeComparableText(conversationEntryVisibleText(prior));
-    if (priorSignature !== signature) continue;
-    const priorRun = prior.runId?.trim() || "";
-    const priorInteraction = prior.interactionId?.trim() || "";
-    if (entryRun || priorRun) {
-      // A run owns many committed messages. Only an actual source-frame
-      // replay can be discarded here; live/history occurrences join earlier.
-      if (entryRun === priorRun && entry.id === prior.id) return true;
-      continue;
-    }
-    if (UUID_FORM.test(entryInteraction) && UUID_FORM.test(priorInteraction)) {
-      if (entryInteraction.toLowerCase() === priorInteraction.toLowerCase()) return true;
-      continue;
-    }
-    const priorTs = Date.parse(String(prior.createdAt || ""));
-    if (Number.isFinite(entryTs) && Number.isFinite(priorTs) && Math.abs(entryTs - priorTs) > 15_000) {
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
 
 export function buildQuickPromptSuggestions(agent: ConsoleAgent | null): ConversationEmptySuggestion[] {
   const labels = agent?.labels ?? {};
@@ -5632,6 +5568,7 @@ function createTimelineFold(
   const orderedFrames = reconcileRuntimeAppendFrames(reconcileAssistantMessageFrames(reconcileAssistantHistoryPositions(sortedFrames)), { unloadedBeforeMs });
   const canonicalToolCounterparts = canonicalAssistantToolCounterparts(orderedFrames);
   const realtimeHistoryIds = new Set(orderedFrames.filter(isRealtimeHistoryMessage).map(frame => frame.id));
+  const replayIndex: AssistantReplayIndex = {};
   const entries: ConversationTimelineEntry[] = [];
   const workGraphNamesByCallId = workGraphToolNamesByCallId(orderedFrames);
   const councilArgs = councilArgsByCallId(orderedFrames);
@@ -6188,7 +6125,7 @@ function createTimelineFold(
       if (historyEntry) {
         historyEntry.interactionId = frame.interactionId?.trim() || undefined;
         if (historyEntry.kind === "message") historyEntry.runId = frame.runId?.trim() || undefined;
-        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(historyEntry, entries, realtimeHistoryIds)) {
+        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(historyEntry, entries, realtimeHistoryIds, replayIndex)) {
           return;
         }
         if (conversationEntryVisibleText(historyEntry)) flushPendingText();
@@ -6252,7 +6189,7 @@ function createTimelineFold(
       if (terminalEntry) {
         terminalEntry.interactionId = frame.interactionId?.trim() || undefined;
         if (terminalEntry.kind === "message") terminalEntry.runId = frame.runId?.trim() || undefined;
-        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(terminalEntry, entries, realtimeHistoryIds)) {
+        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(terminalEntry, entries, realtimeHistoryIds, replayIndex)) {
           return;
         }
         entries.push(terminalEntry);
@@ -6384,6 +6321,9 @@ function createTimelineFold(
   };
 
   function finish(): ConversationTimelineEntry[] {
+    // A continued fold only appends text deltas. Release any replay keys
+    // before keeping the completed fold for streaming.
+    if (!lastRender) replayIndex.byId = replayIndex.byText = undefined;
     // The trailing open text renders as streaming without being flushed, so
     // folding can continue; reasoning needs no render-time flush.
     const pending = pendingText ? pendingTextEntry(false) : null;

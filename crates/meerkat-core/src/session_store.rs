@@ -1783,11 +1783,15 @@ impl SessionMessageRowPrefixAccumulator {
     }
 
     pub(crate) fn from_messages(messages: &[Message]) -> Result<Self, SessionStoreError> {
+        Self::empty().extend_messages(messages)
+    }
+
+    pub(crate) fn extend_messages(&self, messages: &[Message]) -> Result<Self, SessionStoreError> {
         let rows = messages
             .iter()
             .map(|message| serde_json::to_vec(message).map_err(SessionStoreError::from))
             .collect::<Result<Vec<_>, _>>()?;
-        Self::from_serialized_rows(&rows)
+        self.extend_serialized_rows(&rows)
     }
 }
 
@@ -2017,6 +2021,27 @@ impl SessionRowLineageReplay {
         self.rewrite_count = expected_generation;
         self.strand = successor_strand;
         Ok(())
+    }
+
+    /// Finish on the physical tail already checked by the compact graph
+    /// replay in this same read. The store must materialize those same rows.
+    /// The graph and row replay must agree on the exact starting accumulator,
+    /// not just its row count, before sharing the result of the extension.
+    #[doc(hidden)]
+    pub fn finish_with_verified_live_tail(
+        mut self,
+        head: &SessionHead,
+        history: &VerifiedHeadCanonicalTranscriptHistory,
+    ) -> Result<VerifiedSessionRowLineageReplay, SessionStoreError> {
+        if self.prefix != history.endpoint
+            || history.history.rewrite_prefix() != &head.rewrite_prefix
+            || Some(history.history.graph_prefix()) != head.graph_prefix.as_ref()
+        {
+            return Err(SessionStoreError::Corrupted(self.session_id));
+        }
+        self.prefix = history.current.clone();
+        self.message_count = self.prefix.row_count();
+        self.finish(head)
     }
 
     #[doc(hidden)]
@@ -2567,6 +2592,16 @@ impl VerifiedSessionHeadMaterialization {
     }
 }
 
+/// Rows still requiring a byte-exact prefix check, or the evidence from
+/// replaying that prefix over the durable rows in this store read.
+enum MaterializedRows<'a> {
+    Serialized(&'a [Vec<u8>]),
+    Replayed {
+        row_count: usize,
+        proof: &'a VerifiedSessionRowLineageReplay,
+    },
+}
+
 impl SessionHead {
     /// Semantic envelope version authorized by the persistence machine.
     ///
@@ -2756,8 +2791,7 @@ impl SessionHead {
         strand: TranscriptStrandId,
         rewrite_count: u64,
     ) -> Result<Self, SessionStoreError> {
-        let message_row_prefix =
-            SessionMessageRowPrefixAccumulator::from_messages(session.messages())?;
+        let message_row_prefix = session.messages.flat_row_prefix()?;
         Self::from_session_with_message_row_prefix(
             session,
             strand,
@@ -2953,7 +2987,7 @@ impl SessionHead {
                 rewrite_count,
                 rewrite_prefix.clone(),
                 strand.clone(),
-                SessionMessageRowPrefixAccumulator::from_messages(session.messages())?,
+                session.messages.flat_row_prefix()?,
                 message_row_prefix.clone(),
             ),
         };
@@ -3082,7 +3116,11 @@ impl SessionHead {
             .iter()
             .map(|message| serde_json::to_vec(message).map_err(SessionStoreError::from))
             .collect::<Result<Vec<_>, _>>()?;
-        self.into_session_with_serialized_rows(messages, &serialized_rows, None, None)
+        self.into_session_with_serialized_rows(
+            messages,
+            MaterializedRows::Serialized(&serialized_rows),
+            None,
+        )
     }
 
     /// Rebuild a slim session directly from the exact durable message-row
@@ -3104,7 +3142,11 @@ impl SessionHead {
                     .map_err(|_| SessionStoreError::Corrupted(self.id.clone()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.into_session_with_serialized_rows(messages, &serialized_rows, None, None)
+        self.into_session_with_serialized_rows(
+            messages,
+            MaterializedRows::Serialized(&serialized_rows),
+            None,
+        )
     }
 
     /// Verify and retain one exact serialized materialization as an opaque
@@ -3137,9 +3179,8 @@ impl SessionHead {
         let head = self.clone();
         let session = Arc::new(self.into_session_with_serialized_rows(
             messages,
-            &serialized_rows,
+            MaterializedRows::Serialized(&serialized_rows),
             Some(&realtime_sequence),
-            None,
         )?);
         Ok(VerifiedSessionHeadMaterialization { head, session })
     }
@@ -3152,21 +3193,7 @@ impl SessionHead {
         serialized_rows: Vec<Vec<u8>>,
         lineage: VerifiedSessionRowLineageReplay,
     ) -> Result<VerifiedSessionHeadMaterialization, SessionStoreError> {
-        let messages = serialized_rows
-            .iter()
-            .map(|bytes| {
-                serde_json::from_slice::<Message>(bytes)
-                    .map_err(|_| SessionStoreError::Corrupted(self.id.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let head = self.clone();
-        let session = Arc::new(self.into_session_with_serialized_rows(
-            messages,
-            &serialized_rows,
-            None,
-            Some(&lineage),
-        )?);
-        Ok(VerifiedSessionHeadMaterialization { head, session })
+        self.verify_replayed_rows(serialized_rows, None, &lineage)
     }
 
     /// Materialize a rewritten head only after exact physical row-lineage
@@ -3178,19 +3205,30 @@ impl SessionHead {
         realtime_sequence: VerifiedComponentEventSequence,
         lineage: VerifiedSessionRowLineageReplay,
     ) -> Result<VerifiedSessionHeadMaterialization, SessionStoreError> {
-        let messages = serialized_rows
-            .iter()
-            .map(|bytes| {
-                serde_json::from_slice::<Message>(bytes)
-                    .map_err(|_| SessionStoreError::Corrupted(self.id.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        self.verify_replayed_rows(serialized_rows, Some(&realtime_sequence), &lineage)
+    }
+
+    fn verify_replayed_rows(
+        self,
+        serialized_rows: Vec<Vec<u8>>,
+        component_sequence: Option<&VerifiedComponentEventSequence>,
+        proof: &VerifiedSessionRowLineageReplay,
+    ) -> Result<VerifiedSessionHeadMaterialization, SessionStoreError> {
+        // The replay already consumed the physical bytes. Release each row
+        // as it decodes, keeping only the count for the one-to-one check.
+        let row_count = serialized_rows.len();
+        let mut messages = Vec::with_capacity(row_count);
+        for bytes in serialized_rows {
+            messages.push(
+                serde_json::from_slice::<Message>(&bytes)
+                    .map_err(|_| SessionStoreError::Corrupted(self.id.clone()))?,
+            );
+        }
         let head = self.clone();
         let session = Arc::new(self.into_session_with_serialized_rows(
             messages,
-            &serialized_rows,
-            Some(&realtime_sequence),
-            Some(&lineage),
+            MaterializedRows::Replayed { row_count, proof },
+            component_sequence,
         )?);
         Ok(VerifiedSessionHeadMaterialization { head, session })
     }
@@ -3198,28 +3236,33 @@ impl SessionHead {
     fn into_session_with_serialized_rows(
         self,
         messages: Vec<Message>,
-        serialized_rows: &[Vec<u8>],
+        rows: MaterializedRows<'_>,
         component_sequence: Option<&VerifiedComponentEventSequence>,
-        lineage: Option<&VerifiedSessionRowLineageReplay>,
     ) -> Result<Session, SessionStoreError> {
         validate_session_head_component_roots(&self)?;
         if messages.len() as u64 != self.message_count {
             return Err(SessionStoreError::Corrupted(self.id));
         }
-        if serialized_rows.len() != messages.len() {
+        let row_count = match &rows {
+            MaterializedRows::Serialized(bytes) => bytes.len(),
+            MaterializedRows::Replayed { row_count, .. } => *row_count,
+        };
+        if row_count != messages.len() {
             return Err(SessionStoreError::Corrupted(self.id));
         }
         let verified_row_prefix = self.message_row_prefix.clone();
         if let Some(expected) = verified_row_prefix.as_ref() {
-            let actual = match lineage {
-                Some(proof)
+            let actual = match rows {
+                MaterializedRows::Replayed { proof, .. }
                     if proof.head_token == session_head_cas_token(&self)?
                         && &proof.prefix == expected =>
                 {
                     proof.prefix.clone()
                 }
-                Some(_) => return Err(SessionStoreError::Corrupted(self.id)),
-                None => {
+                MaterializedRows::Replayed { .. } => {
+                    return Err(SessionStoreError::Corrupted(self.id));
+                }
+                MaterializedRows::Serialized(serialized_rows) => {
                     if let Some(anchor) = self.row_lineage_anchor.as_ref()
                         && (anchor.rewrite_count != self.rewrite_count
                             || anchor.strand != self.strand
@@ -3623,6 +3666,55 @@ impl PreparedHeadCanonicalMutation {
         observed_head: Option<SessionHead>,
     ) -> Result<Self, SessionStoreError> {
         Self::prepare_current(session, observed_head)
+    }
+
+    /// Prepare a plain save after a rewrite using the verified physical
+    /// session read in the same transaction. A borrowed save cannot update
+    /// the caller's acknowledged row and metadata boundaries between saves.
+    #[doc(hidden)]
+    pub fn prepare_plain_save_after_rewrite(
+        mut session: Session,
+        mut previous: Session,
+        head: SessionHead,
+    ) -> Result<Self, SessionStoreError> {
+        let count = previous.messages().len();
+        if head.rewrite_count == 0
+            || previous.id() != &head.id
+            || count as u64 != head.message_count
+            || session.messages().get(..count) != Some(previous.messages())
+        {
+            return Err(SessionStoreError::InvalidTranscriptRewrite {
+                id: session.id().clone(),
+                reason: "plain save must preserve the exact rewritten transcript".to_string(),
+            });
+        }
+        session.track_plain_save_metadata_from(&previous);
+        if session
+            .exact_message_row_prefix_at(head.message_count)
+            .is_none()
+        {
+            // For repeated borrowed saves the caller can lack an intermediate
+            // boundary. Retain the store's exact encodings only if extending
+            // them yields the caller's complete, independently held lineage.
+            previous
+                .messages
+                .extend_batch(session.messages()[count..].to_vec());
+            let live_count = session.messages().len() as u64;
+            let Some(current) = session.exact_message_row_prefix_at(live_count) else {
+                return Err(SessionStoreError::InvalidTranscriptRewrite {
+                    id: session.id().clone(),
+                    reason: "plain save lacks exact row lineage".to_string(),
+                });
+            };
+            if previous.exact_message_row_prefix_at(live_count).as_ref() != Some(&current) {
+                return Err(SessionStoreError::InvalidTranscriptRewrite {
+                    id: session.id().clone(),
+                    reason: "plain save diverges from the rewritten rows".to_string(),
+                });
+            }
+            session.messages = previous.messages;
+        }
+        Self::prepare(&session, Some(head))
     }
 
     /// Prepare an in-run physical projection against store-issued committed and
@@ -9690,7 +9782,7 @@ mod tests {
             "the notice row carries a delivery id"
         );
         let loaded = head
-            .into_session_with_serialized_rows(decoded, &rows, None, None)
+            .into_session_with_serialized_rows(decoded, MaterializedRows::Serialized(&rows), None)
             .expect("a reader without the field computes the same revision");
         assert!(matches!(
             &loaded.messages()[1],
@@ -9721,9 +9813,61 @@ mod tests {
             }];
         }
         assert!(matches!(
-            head.into_session_with_serialized_rows(decoded, &rows, None, None),
+            head.into_session_with_serialized_rows(
+                decoded,
+                MaterializedRows::Serialized(&rows),
+                None
+            ),
             Err(SessionStoreError::Corrupted(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn replayed_rows_still_require_a_matching_head_and_ordered_transcript() {
+        let mut session = Session::new();
+        session.push(Message::User(UserMessage::text("first")));
+        session.push(Message::User(UserMessage::text("second")));
+        let head = SessionHead::from_session(&session, TranscriptStrandId::root(), 0)
+            .expect("head projection");
+        let rows = session
+            .messages()
+            .iter()
+            .map(|message| serde_json::to_vec(message).expect("durable row"))
+            .collect::<Vec<_>>();
+        let proof = || {
+            head.begin_row_lineage_replay()
+                .expect("anchor")
+                .finish(&head)
+                .expect("replay")
+        };
+        let loaded = head
+            .clone()
+            .verify_serialized_rows_with_lineage(rows.clone(), proof())
+            .expect("valid");
+        assert_eq!(loaded.session().messages(), session.messages());
+
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        let mut malformed = rows.clone();
+        malformed[1].push(b'!');
+        for invalid in [reversed, malformed, rows[..1].to_vec()] {
+            assert!(matches!(
+                head.clone().verify_serialized_rows_with_lineage(invalid, proof()),
+                Err(SessionStoreError::Corrupted(id)) if id == head.id
+            ));
+        }
+
+        let mut other = proof();
+        other.head_token.push('!');
+        let mut wrong_prefix = proof();
+        wrong_prefix.prefix = SessionMessageRowPrefixAccumulator::empty();
+        for invalid in [other, wrong_prefix] {
+            assert!(matches!(
+                head.clone().verify_serialized_rows_with_lineage(rows.clone(), invalid),
+                Err(SessionStoreError::Corrupted(id)) if id == head.id
+            ));
+        }
     }
 
     /// A same-shape durable-row corruption after a valid materialization must

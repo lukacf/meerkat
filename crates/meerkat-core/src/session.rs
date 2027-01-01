@@ -14,6 +14,7 @@ use crate::generated::{session_document, session_persistence_version_authority};
 use crate::lifecycle::run_primitive::{TurnMetadataOverride, TurnRequestContext};
 use crate::lifecycle::{CoreBoundaryDeliveryWitness, CoreBoundaryStageError, InputId, RunId};
 use crate::peer_meta::PeerMeta;
+use crate::provider_evidence::CanonicalCachePrefixes;
 use crate::realtime_transcript::{
     RealtimeTranscriptApplyOutcome, RealtimeTranscriptEvent, RealtimeUserContentIdentity,
     SESSION_REALTIME_TRANSCRIPT_STATE_KEY,
@@ -7008,11 +7009,12 @@ impl Session {
     /// that cannot be decoded, or a proof that no longer binds, contributes
     /// nothing here - the same reading the retention seam would take.
     pub(crate) fn bound_authored_cache_breakpoint_count(&self) -> usize {
+        let mut prefixes = CanonicalCachePrefixes::new(self.messages());
         self.persisted_authored_cache_breakpoints()
             .map(|evidence| {
                 evidence
                     .iter()
-                    .filter(|breakpoint| self.bind_authored_cache_breakpoint(breakpoint).is_ok())
+                    .filter(|breakpoint| prefixes.bind(breakpoint).is_ok())
                     .count()
             })
             .unwrap_or(0)
@@ -7037,17 +7039,8 @@ impl Session {
         &self,
         breakpoint: &crate::AuthoredCacheBreakpoint,
     ) -> Result<(), crate::CacheBreakpointEvidenceError> {
-        breakpoint.validate_rendered_identity()?;
-        let (digest, bytes) = crate::canonical_cache_prefix_identity(
-            self.messages(),
-            breakpoint.boundary().message_count(),
-        )?;
-        if breakpoint.canonical_prefix_sha256() != digest
-            || breakpoint.canonical_prefix_bytes() != bytes
-        {
-            return Err(crate::CacheBreakpointEvidenceError::CanonicalPrefixMismatch);
-        }
-        Ok(())
+        breakpoint
+            .bind_to_prefix(|count| crate::canonical_cache_prefix_identity(self.messages(), count))
     }
 
     /// Revalidate persisted source evidence and convert it into one-shot fork
@@ -7160,6 +7153,11 @@ impl Session {
             return Ok(retention);
         }
 
+        // Rebuild from the committed transcript, independently of provider
+        // authoring. Extend in proof order, starting over at any earlier
+        // boundary (including when this turn revisits a persisted prefix).
+        let mut prefixes = CanonicalCachePrefixes::new(self.messages());
+
         // Persisted proofs are re-checked FIRST and independently. A proof
         // anchored to an earlier head must never be able to refuse this
         // turn's own authoring.
@@ -7167,7 +7165,7 @@ impl Session {
             Ok(evidence) => {
                 let mut bound = Vec::with_capacity(evidence.len());
                 for breakpoint in evidence {
-                    match self.bind_authored_cache_breakpoint(&breakpoint) {
+                    match prefixes.bind(&breakpoint) {
                         Ok(()) => bound.push(breakpoint),
                         Err(error) => {
                             let reason = classify_cache_breakpoint_binding_failure(error)?;
@@ -7195,7 +7193,7 @@ impl Session {
 
         let mut accepted = Vec::with_capacity(authored.len());
         for breakpoint in authored {
-            match self.bind_authored_cache_breakpoint(breakpoint) {
+            match prefixes.bind(breakpoint) {
                 Ok(()) => accepted.push(breakpoint.clone()),
                 Err(error) => {
                     let reason = classify_cache_breakpoint_binding_failure(error)?;
@@ -8072,20 +8070,6 @@ impl Session {
                 session_id: self.id().clone(),
                 reason,
             })?;
-        let copied = crate::fork_notice::CopiedForkRows::of(
-            self.messages(),
-            self.id(),
-            self.metadata()
-                .get(crate::fork_notice::SESSION_FORK_SEED_KEY),
-        );
-        let forked = crate::fork_notice::project_fork_rows(self.id(), messages, copied.as_ref());
-        if forked.is_some() {
-            crate::digest_observability::record_transcript_pass(
-                crate::digest_observability::TranscriptPass::BoundaryCopy,
-                messages.len(),
-            );
-        }
-        let messages = forked.as_deref().unwrap_or(messages);
         // A key whose newest activation row is the session's own keeps that
         // row's body; a torn document that retired it fails closed. The
         // whole transcript is judged, not `messages`: a prefix may end
@@ -8096,8 +8080,22 @@ impl Session {
                 reason,
             }
         })?;
-        // The one copy of the rows: every later step writes into it.
-        let mut projected = crate::types::materialize_latest_system_prompt_versions(messages);
+        let copied = crate::fork_notice::CopiedForkRows::of(
+            self.messages(),
+            self.id(),
+            self.metadata()
+                .get(crate::fork_notice::SESSION_FORK_SEED_KEY),
+        );
+        // Fork redactions use the original offsets. If they produced a
+        // private copy, filter its prompts in place and keep using it.
+        let mut projected =
+            match crate::fork_notice::project_fork_rows(self.id(), messages, copied.as_ref()) {
+                Some(mut rows) => {
+                    crate::types::retain_latest_system_prompt_versions(&mut rows);
+                    rows
+                }
+                None => crate::types::materialize_latest_system_prompt_versions(messages),
+            };
         crate::digest_observability::record_transcript_pass(
             crate::digest_observability::TranscriptPass::BoundaryCopy,
             messages.len(),
@@ -8409,6 +8407,23 @@ impl Session {
         self.local_state
             .head_canonical_metadata
             .mark_key_mutated(key);
+    }
+
+    /// A caller of the borrowed plain save never acknowledges metadata
+    /// mutations. Diff against the snapshot read inside the write transaction.
+    pub(crate) fn track_plain_save_metadata_from(&mut self, previous: &Session) {
+        let tracker = &mut self.local_state.head_canonical_metadata;
+        *tracker = previous.local_state.head_canonical_metadata.clone();
+        for (key, value) in &self.metadata {
+            if previous.metadata.get(key) != Some(value) {
+                tracker.mark_key_mutated(key);
+            }
+        }
+        for key in previous.metadata.keys() {
+            if !self.metadata.contains_key(key) {
+                tracker.mark_key_mutated(key);
+            }
+        }
     }
 
     fn adopt_head_canonical_metadata_baseline_from(&mut self, source: &Session) {
@@ -22714,6 +22729,88 @@ mod tests {
         let mut session = Session::new();
         session.push(Message::User(UserMessage::text("hello".to_string())));
         session
+    }
+
+    #[test]
+    fn cache_retention_preserves_proof_order_and_checks_each_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::CacheBreakpointDiscardOrigin::{AuthoredThisTurn, PersistedEvidence};
+
+        let mut session = Session::new();
+        for text in ["one", "two 🦊", "three\n"] {
+            session.push(Message::User(UserMessage::text(text)));
+        }
+        let [zero, one, two, three] =
+            [0, 1, 2, 3].map(|n| anthropic_test_breakpoint(session.messages(), n));
+        let mut wrong_length = serde_json::to_value(&two)?;
+        wrong_length["canonical_prefix_bytes"] = 0.into();
+        let mut malformed = serde_json::to_value(&three)?;
+        malformed["rendered_prefix_bytes"] = 0.into();
+        malformed["boundary"]["message_count"] = u64::MAX.into();
+        let mut wrong_encoding = serde_json::to_value(&one)?;
+        wrong_encoding["lowered_request_provenance"]["encoding"] =
+            serde_json::to_value(crate::LoweredRequestEncoding::OpenAiResponsesJson)?;
+        let mut out_of_range = serde_json::to_value(&two)?;
+        out_of_range["boundary"]["message_count"] = u64::MAX.into();
+        session.set_metadata_unchecked_for_test(
+            SESSION_AUTHORED_CACHE_BREAKPOINTS_KEY,
+            serde_json::json!([wrong_length, two, malformed, three]),
+        );
+        assert_eq!(session.bound_authored_cache_breakpoint_count(), 2);
+        assert!(session.validated_source_cache_breakpoints().is_err());
+        let moved = anthropic_test_breakpoint(&[Message::User(UserMessage::text("other"))], 1);
+        let outcome = session.retain_authored_cache_breakpoints(&[
+            moved,
+            one.clone(),
+            serde_json::from_value(out_of_range)?,
+            zero.clone(),
+            serde_json::from_value(wrong_encoding)?,
+            two.clone(),
+            one.clone(),
+        ])?;
+        let failures: Vec<_> = outcome
+            .discarded()
+            .iter()
+            .map(|d| (d.origin(), d.reason().code()))
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                (PersistedEvidence, "canonical_prefix_moved"),
+                (PersistedEvidence, "evidence_unusable"),
+                (AuthoredThisTurn, "canonical_prefix_moved"),
+                (AuthoredThisTurn, "boundary_outside_committed_transcript"),
+                (AuthoredThisTurn, "evidence_unusable"),
+            ]
+        );
+        assert_eq!(outcome.retained(), 4);
+        assert_eq!(
+            session.authored_cache_breakpoints()?,
+            [three, zero, two, one]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_retention_caps_latest_proofs_after_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::new();
+        for n in 1..=70 {
+            session.push(Message::User(UserMessage::text(n.to_string())));
+        }
+        let proofs: Vec<_> = (1..=70)
+            .map(|n| anthropic_test_breakpoint(session.messages(), n))
+            .collect();
+        let result = session.retain_authored_cache_breakpoints(&proofs)?;
+        assert_eq!(result.retained(), 64);
+        assert!(result.discarded().is_empty());
+        assert_eq!(session.authored_cache_breakpoints()?, proofs[6..]);
+
+        // The next turn starts at the beginning of the transcript again.
+        let again = session.retain_authored_cache_breakpoints(&proofs)?;
+        assert_eq!(again, result);
+        assert_eq!(session.authored_cache_breakpoints()?, proofs[6..]);
+        Ok(())
     }
 
     /// A proof that still binds must be kept and must stay usable. Without

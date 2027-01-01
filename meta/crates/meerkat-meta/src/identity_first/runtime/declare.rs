@@ -469,13 +469,16 @@ impl IdentityRuntime {
             .collect::<BTreeSet<_>>();
         peers.extend(specs.iter().map(|spec| spec.identity.clone()));
         let peers = peers.into_iter().collect::<Vec<_>>();
-        let mut round = specs.to_vec();
+        // The first apply can borrow the caller's entire roster. Copy only
+        // the specs Core asks us to build for the partial apply.
+        let mut round = specs;
+        let mut next_round;
         let mut round_complete = complete;
         loop {
-            let (outcomes, unlisted) = self
+            let (mut outcomes, unlisted) = self
                 .apply_roster_round(
                     bridge,
-                    &round,
+                    round,
                     round_complete,
                     locks,
                     register,
@@ -492,28 +495,29 @@ impl IdentityRuntime {
                     Some(Ok(DeclaredIdentityAnswer::BuildRequired))
                         if !declaration.composed.contains_key(&spec.identity) =>
                     {
-                        build_required.push(spec);
+                        build_required.push(spec.clone());
                     }
                     _ => {}
                 }
             }
-            for (identity, outcome) in outcomes {
-                if !build_required.iter().any(|spec| spec.identity == identity) {
-                    declaration.outcomes.insert(identity, outcome);
-                }
+            // Keep the second round in roster order. Remove just its pending
+            // answers by key instead of searching its specs for every answer.
+            for spec in &build_required {
+                outcomes.remove(&spec.identity);
             }
+            declaration.outcomes.append(&mut outcomes);
             if build_required.is_empty() {
                 break;
             }
             let drafts = self
                 .compose_declared_builds(&build_required, customizer, &peers)
                 .await;
-            round = Vec::with_capacity(build_required.len());
+            next_round = Vec::with_capacity(build_required.len());
             for (spec, draft) in build_required.into_iter().zip(drafts) {
                 match draft {
                     Ok(draft) => {
                         declaration.composed.insert(spec.identity.clone(), draft);
-                        round.push(spec);
+                        next_round.push(spec);
                     }
                     Err(error) => {
                         declaration
@@ -524,6 +528,7 @@ impl IdentityRuntime {
             }
             // The roster's unlisting was the first round's: the identities
             // declared again are part of it.
+            round = &next_round;
             round_complete = false;
             if round.is_empty() {
                 break;
@@ -628,18 +633,15 @@ impl IdentityRuntime {
                 // not registered yet is registered now, so the builds the
                 // round composes, which name the roster's identities as
                 // their peers, reach it.
+                let outcome = applied.outcomes.get(&spec.identity);
                 let build_owed = !composed.contains_key(&spec.identity)
-                    && matches!(
-                        applied.outcomes.get(&spec.identity),
-                        Some(Ok(DeclaredIdentityAnswer::BuildRequired))
-                    );
+                    && matches!(outcome, Some(Ok(DeclaredIdentityAnswer::BuildRequired)));
                 if build_owed {
                     if register && !self.entries.read().await.contains_key(&spec.identity) {
                         self.register_locked(spec.clone()).await;
                     }
                     continue;
                 }
-                let outcome = applied.outcomes.get(&spec.identity);
                 if register {
                     // The registration and Core's answer for the views land
                     // in one write: no view reads the registration without
@@ -749,24 +751,61 @@ impl IdentityRuntime {
         peers: &[AgentIdentity],
     ) -> Vec<Result<AgentBuildDraft, IdentityRuntimeError>> {
         let installed = self.installed_agent_customizer().await;
-        let customizer = customizer.or(installed.as_deref());
+        let Some(customizer) = customizer.or(installed.as_deref()) else {
+            // Only customize_build consumes a copy of the fleet's peers and
+            // edges. Plain seats need just their own drafts, in roster order.
+            return specs
+                .iter()
+                .map(|spec| Ok(Self::base_build_draft(spec)))
+                .collect();
+        };
+        self.compose_customized_drafts(
+            specs,
+            customizer,
+            peers,
+            super::super::orchestrator::identity_restore_concurrency(),
+        )
+        .await
+    }
+
+    async fn compose_customized_drafts(
+        &self,
+        specs: &[DurableAgentSpec],
+        customizer: &dyn AgentCustomizer,
+        peers: &[AgentIdentity],
+        limit: usize,
+    ) -> Vec<Result<AgentBuildDraft, IdentityRuntimeError>> {
         let managed_edges = self.desired_peer_edges.read().await.clone();
-        // The stream's items are indices, not borrows of `specs`: a stream of
-        // borrowed items makes every caller's future fail its `Send` check
-        // ("not general enough").
-        stream::iter(0..specs.len())
-            .map(|index| {
-                let spec = &specs[index];
-                let peers = peers.to_vec();
-                let managed_edges = managed_edges.clone();
-                async move {
-                    self.compose_declared_build(spec, customizer, peers, managed_edges)
-                        .await
-                }
-            })
-            .buffered(super::super::orchestrator::identity_restore_concurrency())
-            .collect::<Vec<_>>()
-            .await
+        // A customizer borrows one immutable view of the topology. Reuse its
+        // vectors when the slot is free, even if an earlier draft still waits.
+        let build = |index: usize, active_peers, managed_edges| async move {
+            let spec = &specs[index];
+            let context = AgentBuildContext {
+                identity: spec.identity.clone(),
+                active_peers,
+                managed_edges,
+                runtime_services: self.runtime_services(),
+            };
+            let draft = self
+                .customize_declared_build(spec, customizer, &context)
+                .await;
+            (index, draft, context.active_peers, context.managed_edges)
+        };
+        let mut remaining = 0..specs.len();
+        let mut running = stream::FuturesUnordered::new();
+        for index in remaining.by_ref().take(limit) {
+            running.push(build(index, peers.to_vec(), managed_edges.clone()));
+        }
+        let mut completed = Vec::with_capacity(specs.len());
+        while let Some((index, draft, peers, edges)) = running.next().await {
+            completed.push((index, draft));
+            if let Some(next) = remaining.next() {
+                running.push(build(next, peers, edges));
+            }
+        }
+        // The caller zips these with the original specs, including refusals.
+        completed.sort_unstable_by_key(|(index, _)| *index);
+        completed.into_iter().map(|(_, draft)| draft).collect()
     }
 
     /// A roster pass's declaration of `specs` ([`Self::declare_roster`],
@@ -1330,7 +1369,7 @@ impl IdentityRuntime {
                 },
             },
             DeclaredIdentityAnswer::Failed { error } => {
-                let row = self.pending_first_boot_rows_snapshot().remove(identity);
+                let row = self.pending_first_boot_row_snapshot(identity);
                 if let Some(refusal) = self.first_boot_resume_refusal(identity, &error) {
                     return Some(refusal);
                 }
@@ -1363,7 +1402,7 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         error: &BridgeError,
     ) -> Option<IdentityRuntimeError> {
-        let row = self.pending_first_boot_rows_snapshot().remove(identity)?;
+        let row = self.pending_first_boot_row_snapshot(identity)?;
         let session_absent = matches!(
             error,
             BridgeError::ResumeRejected {
@@ -1491,8 +1530,7 @@ impl IdentityRuntime {
         let last = history.and_then(|history| history.last_binding(&member));
         let own = last.filter(|binding| binding_spawned_for_identity(binding, identity));
         let row = self
-            .pending_first_boot_rows_snapshot()
-            .remove(identity)
+            .pending_first_boot_row_snapshot(identity)
             .filter(|row| match history.map(|history| row.state_in(history)) {
                 Some(FirstBootRowState::Done) => {
                     self.settle_first_boot_row_in_memory(identity);
@@ -1643,7 +1681,7 @@ impl IdentityRuntime {
     ) -> Result<MemberRuntimeBinding, IdentityRuntimeError> {
         let identity = &spec.identity;
         refuse_runtime_plane_creation(identity)?;
-        let resume_row = match self.pending_first_boot_rows_snapshot().remove(identity) {
+        let resume_row = match self.pending_first_boot_row_snapshot(identity) {
             Some(FirstBootRow::Resume { session, .. }) => Some(session),
             Some(FirstBootRow::Fresh { .. }) | None => None,
         };
@@ -2009,7 +2047,7 @@ impl IdentityRuntime {
             settled = true;
         }
         let mut bound = Vec::new();
-        for (identity, declared) in answer.identities {
+        let answers = answer.identities.into_iter().map(|(identity, declared)| {
             // A seat tells the build its customizer composed for it to the
             // `after_create` the lifecycle projection reports; any other
             // answer seated nothing from it.
@@ -2020,16 +2058,26 @@ impl IdentityRuntime {
                 }
                 None => self.forget_lifecycle_build(&identity),
             }
-            outcomes.insert(identity, Ok(declared));
+            (identity, Ok(declared))
+        });
+        // The bridge returns sorted answers. Build the map in one pass on
+        // the common path with no local refusal to merge.
+        if outcomes.is_empty() {
+            outcomes = answers.collect();
+        } else {
+            outcomes.extend(answers);
         }
-        // An identity Core did not answer is not assumed declared.
+        // Check the borrowed name first. Only a missing answer needs an owned key.
         for spec in specs {
-            outcomes.entry(spec.identity.clone()).or_insert_with(|| {
-                Err(IdentityRuntimeError::DeclarationNotApplied {
-                    retryable: false,
-                    detail: format!("Core answered no declaration of {}", spec.identity),
-                })
-            });
+            if !outcomes.contains_key(&spec.identity) {
+                outcomes.insert(
+                    spec.identity.clone(),
+                    Err(IdentityRuntimeError::DeclarationNotApplied {
+                        retryable: false,
+                        detail: format!("Core answered no declaration of {}", spec.identity),
+                    }),
+                );
+            }
         }
         Ok(AppliedDeclaration {
             outcomes,
@@ -2252,28 +2300,38 @@ impl IdentityRuntime {
         active_peers: Vec<AgentIdentity>,
         managed_edges: Vec<ManagedPeerEdge>,
     ) -> Result<AgentBuildDraft, IdentityRuntimeError> {
-        let mut draft = Self::base_build_draft(spec);
         let Some(customizer) = customizer else {
-            return Ok(draft);
+            return Ok(Self::base_build_draft(spec));
         };
+        let context = AgentBuildContext {
+            identity: spec.identity.clone(),
+            active_peers,
+            managed_edges,
+            runtime_services: self.runtime_services(),
+        };
+        self.customize_declared_build(spec, customizer, &context)
+            .await
+    }
+
+    async fn customize_declared_build(
+        &self,
+        spec: &DurableAgentSpec,
+        customizer: &dyn AgentCustomizer,
+        context: &AgentBuildContext,
+    ) -> Result<AgentBuildDraft, IdentityRuntimeError> {
+        let mut draft = Self::base_build_draft(spec);
         let identity = &spec.identity;
         let cancelled = || {
             IdentityRuntimeError::Internal(format!(
                 "the member build of {identity} was cancelled during shutdown before it ran"
             ))
         };
-        let context = AgentBuildContext {
-            identity: identity.clone(),
-            active_peers,
-            managed_edges,
-            runtime_services: self.runtime_services(),
-        };
         let mut shutdown = self.foreground_cancel.subscribe();
         if *shutdown.borrow() {
             return Err(cancelled());
         }
         let result = {
-            let customize = customizer.customize_build(&context, spec, &mut draft);
+            let customize = customizer.customize_build(context, spec, &mut draft);
             tokio::pin!(customize);
             tokio::select! {
                 result = &mut customize => result,

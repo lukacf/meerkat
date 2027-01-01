@@ -7,6 +7,7 @@ Host-specific roster support and cleanup stay with the selected adapter.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -158,9 +159,15 @@ class ExactFile:
     path: Path
     sha256: str
 
-    def read(self, *, executable=False):
+    def _require_digest(self):
         if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
             raise CustodyError("An exact caller file needs its retained SHA-256.")
+
+    def read(self, *, executable=False):
+        self._require_digest()
+        if sys.platform == "win32":
+            with ExitStack() as held:
+                return self._windows_bytes(held, executable=executable, materialize=True)
         content = _read(self.path, MAX_BINARY_BYTES if executable else MAX_INPUT_BYTES,
                         executable=executable)
         if hashlib.sha256(content).hexdigest() != self.sha256:
@@ -174,11 +181,84 @@ class ExactFile:
         Streaming verification retains a finite 1 GiB executable ceiling; input
         artifacts keep their existing bound. This establishes byte custody only.
         """
-        if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
-            raise CustodyError("An exact caller file needs its retained SHA-256.")
+        self._require_digest()
+        if sys.platform == "win32":
+            with ExitStack() as held:
+                return self._windows_bytes(held, executable=executable, materialize=False)
         _verify(self.path, self.sha256,
                 MAX_EXECUTABLE_BYTES if executable else MAX_INPUT_BYTES,
                 executable=executable)
+
+    @contextmanager
+    def pinned_executable(self):
+        """Verify the selected program before launch and pin its Windows path until exit."""
+        if sys.platform != "win32":
+            self.verify(executable=True)
+            yield self.path
+            return
+        self._require_digest()
+        with ExitStack() as held:
+            self._windows_bytes(held, executable=True, materialize=False)
+            yield self.path
+
+    def _windows_bytes(self, held, *, executable, materialize):
+        try:
+            from .windows_private_storage import stream_private
+        except ImportError as error:
+            raise CustodyError("This package cannot verify private Windows files.") from error
+
+        path = Path(self.path)
+        if executable and path.suffix.lower() != ".exe":
+            raise CustodyError("The retained Windows program needs an .exe path.")
+        limit = MAX_INPUT_BYTES
+        if executable:
+            limit = MAX_BINARY_BYTES if materialize else MAX_EXECUTABLE_BYTES
+        data = bytearray() if materialize else None
+        observed = hashlib.sha256()
+        dos, pe = bytearray(), bytearray()
+        position = 0
+
+        def consume(chunk):
+            nonlocal position
+            if not position:
+                # The storage layer has already rejected remote and device
+                # paths and pinned each component without delete sharing.
+                _path(path)
+            observed.update(chunk)
+            if data is not None:
+                data.extend(chunk)
+            if executable and len(pe) < 26:
+                # Only retain the DOS header, PE signature, COFF header and
+                # optional-header magic. Never allocate based on e_lfanew.
+                dos.extend(chunk[:64 - len(dos)])
+                if len(dos) == 64:
+                    start = int.from_bytes(dos[60:64], "little") + len(pe) - position
+                    if 0 <= start < len(chunk):
+                        pe.extend(chunk[start:start + 26 - len(pe)])
+            position += len(chunk)
+
+        try:
+            held.enter_context(stream_private(path, limit=limit, consume=consume))
+        except ValueError as error:
+            raise CustodyError("The retained Windows file failed ownership, access, size or stability checks.") from error
+        if not position:
+            raise CustodyError("The retained caller file is empty.")
+        if observed.hexdigest() != self.sha256:
+            raise CustodyError("The retained caller file no longer matches its selected bytes.")
+        if executable:
+            # IMAGE_FILE_EXECUTABLE_IMAGE must be set, IMAGE_FILE_DLL clear.
+            # Check the header and section-table bounds without running the image.
+            offset = int.from_bytes(dos[60:64], "little")
+            sections = int.from_bytes(pe[6:8], "little")
+            optional = int.from_bytes(pe[20:22], "little")
+            flags = int.from_bytes(pe[22:24], "little")
+            magic = int.from_bytes(pe[24:26], "little")
+            if (dos[:2] != b"MZ" or offset < 64 or len(pe) != 26 or pe[:4] != b"PE\0\0"
+                    or pe[4:6] == b"\0\0" or not 1 <= sections <= 96 or flags & 0x2002 != 2
+                    or magic not in (0x10B, 0x20B) or optional < (96 if magic == 0x10B else 112)
+                    or offset + 24 + optional + 40 * sections > position):
+                raise CustodyError("The retained Windows program needs an executable PE image.")
+        return bytes(data) if data is not None else None
 
     def pin(self):
         return {"path": str(self.path), "sha256": self.sha256}

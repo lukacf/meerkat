@@ -7,12 +7,6 @@
     {
       "file": "console/src/lib/adapters.ts",
       "code": 2352,
-      "message": "Conversion of type 'ConversationRichBlock' to type 'Record<string, unknown>' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n  Type 'ConversationRichThinkingBlock' is not comparable to type 'Record<string, unknown>'.\n    Index signature for type 'string' is missing in type 'ConversationRichThinkingBlock'.",
-      "count": 1
-    },
-    {
-      "file": "console/src/lib/adapters.ts",
-      "code": 2352,
       "message": "Conversion of type 'ConversationRichBlock[]' to type 'Record<string, unknown>[]' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.\n  Type 'ConversationRichBlock' is not comparable to type 'Record<string, unknown>'.\n    Type 'ConversationRichThinkingBlock' is not comparable to type 'Record<string, unknown>'.\n      Index signature for type 'string' is missing in type 'ConversationRichThinkingBlock'.",
       "count": 1
     },

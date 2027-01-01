@@ -204,6 +204,81 @@ test("a stopped team with no original reads offers setup and pauses deployment w
   });
 });
 
+for (const [name, readyAt, expected, checkMs = 80] of [
+  ["fast", 120, [250]],
+  ["warm", 800, [250, 1500]],
+  ["cold", 3900, [250, 1500, 3080, 4660]],
+  ["slow status", 1700, [250], 2000],
+]) {
+  test(`a ${name} launch gets one early status check and keeps the ordinary poll schedule`, async t => {
+    const team = JSON.stringify({ roster: [], requirements: { project: "trails", needs: [], may_request: [] } });
+    const file = { portable_team: team, portable_team_sha256: "a".repeat(64) };
+    const selection = { version: 1, sha256: file.portable_team_sha256 };
+    const calls = [], polls = [];
+    let now = 0;
+    await withSetup(t, { version: 1, plan: { project: { name: "Trails", slug: "trails" } },
+      review: { file, ownsSelection: () => true } }, async (_, options) => {
+      const body = options.body && JSON.parse(options.body);
+      if (body) {
+        calls.push(body.action);
+        if (body.action === "deploy") return Response.json({ ...selection, status: "starting" });
+        return Response.json({ reads: [], schedules: [], workflows: {} });
+      }
+      if (!calls.length) return Response.json({ ...selection, status: "review", review_id: "first", team,
+        services: { ready: true, required: [] } });
+      polls.push(now);
+      // Each check takes time to verify and run the native helper.
+      await new Promise(resolve => setTimeout(resolve, checkMs));
+      return Response.json(now >= readyAt ? { ...selection, status: "running", instance: "host" }
+        : { ...selection, status: "starting" });
+    }, async (button, click) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.mock.method(performance, "now", () => now);
+      const tick = async ms => act(async () => { now += ms; t.mock.timers.tick(ms); });
+      await click("Deploy");
+      for (const due of expected) {
+        await tick(due - now - 1);
+        assert.ok(!button("Open in Meta Console"));
+        await tick(1);
+        assert.equal(polls.at(-1), due);
+        assert.ok(!button("Open in Meta Console"));
+        await tick(checkMs);
+      }
+      assert.ok(button("Open in Meta Console"));
+      await tick(6000);
+      assert.deepEqual(polls, expected);
+      assert.deepEqual(calls, ["deploy", "control"]);
+    });
+  });
+}
+
+test("a pending colony status check blocks retries and stopping keeps its normal cadence", async t => {
+  const selection = { version: 1, sha256: "a".repeat(64) };
+  const review = { title: "Trails", file: { portable_team_sha256: selection.sha256 }, currentVersion: 1, ownsSelection: () => true };
+  let reads = 0, release;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await withSetup(t, { version: 1, review }, async (_, options) => {
+    assert.ok(!options.body);
+    reads++;
+    if (reads === 2) await new Promise(resolve => { release = resolve; });
+    return Response.json({ ...selection, status: reads === 1 ? "starting" : "stopping" });
+  }, async () => {
+    await act(async () => t.mock.timers.tick(1499));
+    assert.equal(reads, 1, "reopening a previous deployment keeps ordinary polling");
+    await act(async () => t.mock.timers.tick(1));
+    assert.equal(reads, 2);
+    await act(async () => t.mock.timers.tick(6000));
+    assert.equal(reads, 2);
+    await act(async () => release());
+    await act(async () => t.mock.timers.tick(1499));
+    assert.equal(reads, 2);
+    await act(async () => t.mock.timers.tick(1));
+    assert.equal(reads, 3);
+  });
+  t.mock.timers.tick(6000);
+  assert.equal(reads, 3, "unmount cancels the scheduled read");
+});
+
 for (const [currentVersion, historical] of [[7, true], [2, false]]) {
   test(`stop review ${historical ? "warns before stopping a historical deployment" : "keeps restart available for the current deployment"}`, async t => {
     const selection = { version: 2, sha256: "a".repeat(64) };
@@ -421,4 +496,21 @@ test("a running studio is scoped to the current instance and its link is cleared
     assert.ok(button("Show player link and metrics") && !link());
     assert.ok(!JSON.stringify(window.sessionStorage).includes(player));
   });
+});
+
+test("only a confirmed quit ends the page's connection to the local host", async t => {
+  const window = browser(t, "#forge-colony=" + "x".repeat(43));
+  for (const [name, response] of [
+    ["refused", new Response(null, { status: 403 })],
+    ["unconfirmed", Response.json({ quitting: false })],
+    ["confirmed", Response.json({ quitting: true })],
+  ]) {
+    const page = await import(`./colony-session.mjs?quit-${name}`);
+    window.sessionStorage.setItem("forge.colony.session", "y".repeat(43));
+    globalThis.fetch = async () => response;
+    assert.equal(page.hostShutdown.aborted, false);
+    if (name === "confirmed") await page.quitForge();
+    else await assert.rejects(page.quitForge());
+    assert.equal(page.hostShutdown.aborted, name === "confirmed");
+  }
 });

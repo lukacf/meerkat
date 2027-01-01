@@ -229,10 +229,10 @@ function attemptKey(scope: string, runId: string, inputId: string): string {
 }
 
 function noticeSnapshot(frame: ConsoleFrame): NoticeSnapshot | null {
+  if (frame.event !== "runtime_notice_snapshot" || frame.sourceKind !== "session_history") return null;
   const data = record(frame.data), scope = scopeOf(frame);
   const cursor = consoleCursor(frame.cursor), observedThrough = consoleCursor(data?.observed_through);
-  if (frame.event !== "runtime_notice_snapshot" || frame.sourceKind !== "session_history"
-    || !scope || data?.session_id !== frame.sessionId || data.complete !== true
+  if (!scope || data?.session_id !== frame.sessionId || data.complete !== true
     || cursor === null || observedThrough === null || observedThrough >= cursor
     || !Array.isArray(data.notices) || !Array.isArray(data.settled_attempts)) return null;
   const notices: NoticeSnapshot["notices"] = [];
@@ -347,7 +347,8 @@ export function reconcileAssistantHistoryPositions(frames: ConsoleFrame[]): Cons
   const assistants = new Map<string, { cursor: bigint; observedThrough: bigint; ids: ReadonlySet<string>; conflict: boolean }>();
   const positions: NoticeSnapshot[] = [];
   for (const frame of frames) {
-    const assistant = assistantHistorySnapshot(frame), cursor = assistantMessageCursorSequence(frame.cursor);
+    const assistant = assistantHistorySnapshot(frame);
+    const cursor = assistant && assistantMessageCursorSequence(frame.cursor);
     if (assistant && cursor !== undefined) {
       const key = scope(frame), prior = assistants.get(key);
       if (!prior || cursor > prior.cursor) assistants.set(key, { cursor, observedThrough: assistant.observedThrough, ids: assistant.assistantMessageIds, conflict: false });
@@ -358,6 +359,7 @@ export function reconcileAssistantHistoryPositions(frames: ConsoleFrame[]): Cons
     const position = noticeSnapshot(frame);
     if (position?.historyPositions) positions.push(position);
   }
+  if (!positions.length || !assistants.size) return frames.slice();
   const images = historyPositionImages(positions, scope,
     new Map([...assistants].filter(([, assistant]) => !assistant.conflict).map(([key, assistant]) => [key, assistant.observedThrough])));
   return frames.filter(frame => {
@@ -550,9 +552,26 @@ export type RuntimeAppendProjectionOptions = {
   unloadedBeforeMs?: number;
 };
 
+// A page of ordinary history with nondecreasing offsets already satisfies
+// every session's source order. Equal offsets keep their input order. There
+// are no live sequence edges, notice twins or position overrides to apply.
+function isOrderedHistory(frames: readonly ConsoleFrame[]): boolean {
+  let previous = -1;
+  for (const frame of frames) {
+    if (frame.sourceKind !== "session_history"
+      || (frame.event !== "user_input" && frame.event !== "assistant_message" && frame.event !== "text_complete"
+        && frame.event !== "tool_call_requested" && frame.event !== "tool_execution_completed")) return false;
+    const position = canonicalPosition(frame);
+    if (position?.length !== 1 || typeof position[0] !== "number" || position[0] < previous) return false;
+    previous = position[0];
+  }
+  return true;
+}
+
 /** Project exact runtime appends over the caller's existing stable frame order. */
 export function reconcileRuntimeAppendFrames(frames: readonly ConsoleFrame[],
   options: RuntimeAppendProjectionOptions = {}): ConsoleFrame[] {
+  if (isOrderedHistory(frames)) return frames.slice();
   const snapshots = new Map<string, NoticeSnapshot>();
   const positionSnapshots: NoticeSnapshot[] = [];
   for (const frame of frames) {

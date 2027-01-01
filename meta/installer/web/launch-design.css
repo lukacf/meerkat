@@ -37,6 +37,8 @@
 .setup-shell .setup-conversation { background: #faf9f5; }
 .setup-shell .setup-chat-top { min-height: 44px; padding: 8px 24px; font-size: 13px; }
 .setup-shell .setup-chat-top small { color: var(--setup-muted); font-size: 12px; line-height: 1.5; }
+.setup-shell .setup-other-steps { margin: 0; min-width: 0; }
+.setup-shell .setup-other-steps > summary { min-height: 44px; line-height: 20px; }
 .setup-shell .setup-chat-top i { background: var(--setup-accent); }
 .setup-shell .setup-chat-scroll { padding: 28px 24px; scrollbar-color: #ccc9c0 transparent; }
 .setup-shell .setup-conversation > .setup-sign-in-anchor {
@@ -207,6 +209,8 @@
 .setup-shell .ps-agent-activity { border-style: solid; border-color: var(--setup-line); background: transparent; }
 .setup-shell .ps-agent-activity > summary { font-size: 12px; }
 .setup-shell .setup-action.primary { background: var(--setup-ink); border-color: var(--setup-ink); color: var(--setup-paper); border-radius: 8px; }
+/* Grow on input only. Changing rows on focus or blur moves the toolbar
+   between pointerdown and click when the workspace scrolls vertically. */
 @media (min-width: 761px) {
   .setup-shell .setup-composer-area { padding: 8px 20px; }
   .setup-shell .setup-composer-mode { gap: 16px; margin-bottom: 4px; }
@@ -234,9 +238,7 @@
   }
   .setup-shell .setup-composer-area .cc-composer__pill { height: 36px; padding: 6px 8px; }
   .setup-shell .setup-composer-area .cc-composer__send-btn { width: 36px; min-width: 36px; height: 36px; margin-left: 0; }
-  .setup-shell.setup-composer-focused .setup-composer-area .cc-composer__shell,
   .setup-shell.setup-has-draft .setup-composer-area .cc-composer__shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; }
-  .setup-shell.setup-composer-focused .setup-composer-area .cc-composer__textarea,
   .setup-shell.setup-has-draft .setup-composer-area .cc-composer__textarea { height: 88px; min-height: 88px; max-height: min(180px, 28dvh); }
   .setup-shell .setup-composer-foot { margin-top: 6px; line-height: 1.4; }
   .setup-shell .evolving-plan > .ep-inner { padding-top: 14px; gap: 10px; }
@@ -301,7 +303,10 @@
   .setup-shell .setup-chat-top > span { flex-shrink: 0; font-size: 12px; }
   .setup-shell .setup-chat-top > small,
   .setup-shell .setup-chat-top.has-lifecycle > small { flex: 1; order: 0; margin-left: auto; font-size: 11px; line-height: 1.3; text-align: right; }
-  .setup-shell .setup-chat-top .setup-stage-shortcuts,
+  .setup-shell .setup-chat-top:has(.setup-other-steps) { padding-block: 0; }
+  .setup-shell .setup-chat-top .setup-stage-shortcuts { flex-wrap: wrap; gap: 0 12px; }
+  .setup-shell .setup-chat-top .setup-stage-shortcuts a { min-height: 44px; }
+  .setup-shell .setup-chat-top:has(.setup-other-steps[open]) { align-items: baseline; max-height: 30dvh; overflow-y: auto; }
   .setup-shell .setup-chat-top > a { display: none; }
   .setup-shell .setup-mobile-response:empty { display: none; }
   .setup-shell .setup-mobile-response { flex-shrink: 0; padding: 4px 14px; border-bottom: 1px solid var(--setup-line); }
@@ -320,9 +325,7 @@
   .setup-shell .setup-composer-area .cc-composer__send-btn { flex: 0 0 44px; width: 44px; min-width: 44px; height: 44px; border-radius: 8px; }
   .setup-shell .setup-composer-area .cc-composer__pill-icon { color: var(--setup-ink); }
   .setup-shell .setup-composer-area .cc-composer__send-btn { margin-left: 0; }
-  .setup-shell.setup-composer-focused .setup-composer-area .cc-composer__shell,
   .setup-shell.setup-has-draft .setup-composer-area .cc-composer__shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; }
-  .setup-shell.setup-composer-focused .setup-composer-area .cc-composer__textarea,
   .setup-shell.setup-has-draft .setup-composer-area .cc-composer__textarea { height: 88px; min-height: 88px; max-height: min(180px, 28dvh); }
   .setup-shell .setup-composer-foot { display: none; }
   .setup-shell .evolving-plan .ep-inner { padding: 20px 14px; }

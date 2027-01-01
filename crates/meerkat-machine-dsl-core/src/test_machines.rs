@@ -1349,6 +1349,230 @@ machine HelperPhase {
         assert!(from.contains(&"B".to_string()));
     }
 
+    const UNDO: &str = r#"
+machine Probe {
+    version: 1,
+    rust: "probe" / "machine",
+    shared_authority_state,
+    batch_guard Finish.allowed: GuardIndex,
+    undo_prefix SUPPORTED: checkpoint_maps {
+        key: index,
+        phase: phase,
+        inputs: [First, Second(placement = None), Finish],
+        sets: [marked],
+        maps: [labels],
+    }
+    state { phase: ProbePhase, marked: Set<u64>, labels: Map<u64, Option<String>>, epoch: u64, }
+    init(Open) { marked = EmptySet, labels = EmptyMap, epoch = 0, }
+    terminal []
+    phase ProbePhase { Open, Closed, }
+    input ProbeInput {
+        First { index: u64 },
+        Second { index: u64, placement: Option<u64> },
+        Finish { index: u64 },
+    }
+    effect ProbeEffect { Done, }
+    helper allowed(value: u64) -> bool { value == 7 }
+    transition FirstRow {
+        per_phase [Open]
+        on input First { index }
+        update { self.labels.insert(index, None); }
+        to Open
+    }
+    transition Local {
+        on input Second { index, placement }
+        guard { self.phase == Phase::Open }
+        guard { placement == None }
+        update { if index == 7 { self.marked.insert(index); } else { self.marked.remove(index); } }
+        to Open
+    }
+    transition Remote {
+        on input Second { index, placement }
+        guard { self.phase == Phase::Open }
+        guard { placement != None }
+        update { self.epoch += 1; }
+        to Open
+    }
+    transition Last {
+        on input Finish { index }
+        guard { self.phase == Phase::Open }
+        guard { allowed(index) }
+        update { self.epoch += 1; }
+        to Open
+    }
+}
+"#;
+
+    #[test]
+    fn undo_prefix_emits_checked_shape_and_map_types() {
+        let expanded =
+            crate::expand_machine(UNDO.parse().expect("tokenize")).expect("valid prefix");
+        let text = expanded.to_string();
+        assert!(text.contains("const SUPPORTED : bool = true"));
+        assert!(text.contains("phase , [marked] , [First , Second (placement) , Finish] , index , labels : Option < String >"));
+        assert!(text.contains("__batch_index . allowed (& index)"));
+        // A successful terminal arm can touch the whole state. It must be
+        // the final operation that can refuse, before any of its updates.
+        let file = syn::parse2::<syn::File>(expanded).expect("generated Rust");
+        let body = file
+            .items
+            .into_iter()
+            .find_map(|item| {
+                let syn::Item::Impl(item) = item else {
+                    return None;
+                };
+                item.items.into_iter().find_map(|method| match method {
+                    syn::ImplItem::Fn(f) if f.sig.ident == "apply_input_finish" => Some(f.block),
+                    _ => None,
+                })
+            })
+            .expect("terminal input");
+        let [syn::Stmt::Expr(syn::Expr::If(branch), None), tail] = body.stmts.as_slice() else {
+            unreachable!("review terminal dispatch changes")
+        };
+        assert_eq!(*tail, syn::Stmt::Expr(syn::parse_quote!(Ok(())), None));
+        assert_eq!(
+            branch.then_branch,
+            syn::parse_quote!({
+                let __machine_state = std::sync::Arc::make_mut(&mut self.state);
+                __machine_state.epoch += 1u64;
+                __machine_state.phase = ProbePhase::Open;
+            })
+        );
+    }
+
+    #[test]
+    fn undo_prefix_rejects_unsupported_footprints() {
+        for (from, to, why) in [
+            ("shared_authority_state,", "", "shared state"),
+            ("phase: phase,", "phase: epoch,", "stored phase"),
+            ("key: index", "key: missing", "input key"),
+            (
+                "Second(placement = None)",
+                "Unknown",
+                "unknown undo_prefix input",
+            ),
+            (
+                "Second(placement = None)",
+                "Second(placement = Some)",
+                "field = None",
+            ),
+            (
+                "Second(placement = None)",
+                "Second(typo = None)",
+                "absent binding",
+            ),
+            (
+                "First, Second",
+                "First, First, Second",
+                "invalid undo_prefix input",
+            ),
+            ("maps: [labels]", "maps: []", "uncovered undo_prefix write"),
+            (
+                "sets: [marked]",
+                "sets: [marked,marked]",
+                "duplicate undo_prefix field",
+            ),
+            (
+                "sets: [marked],\n        maps: [labels]",
+                "sets: [],\n        maps: [marked, labels]",
+                "wrong undo_prefix collection",
+            ),
+            (
+                "placement != None",
+                "placement != None || index == 7",
+                "unsupported undo_prefix write",
+            ),
+            (
+                "self.marked.remove(index);",
+                "self.marked.remove(index); self.epoch += 1;",
+                "unsupported undo_prefix write",
+            ),
+            (
+                "self.marked.insert(index)",
+                "self.marked.insert(7)",
+                "unsupported undo_prefix write",
+            ),
+            (
+                "self.labels.insert(index, None)",
+                "self.labels.insert(7, None)",
+                "unsupported undo_prefix write",
+            ),
+            (
+                "self.labels.insert(index, None);",
+                "for other in self.marked { self.labels.insert(other, None); }",
+                "unsupported undo_prefix write",
+            ),
+            (
+                "guard { placement == None }",
+                "guard { placement != None }",
+                "missing eligible undo_prefix transition",
+            ),
+            (
+                "to Open\n    }\n}",
+                "to Closed\n    }\n}",
+                "phase self-loop",
+            ),
+        ] {
+            let source = UNDO.replacen(from, to, 1);
+            assert_ne!(source, UNDO);
+            let error = crate::expand_machine(source.parse().expect("tokenize"))
+                .expect_err("unsupported prefix");
+            assert!(error.to_string().contains(why), "{from}: {error}");
+        }
+    }
+
+    const BATCH_GUARD: &str = r#"
+machine GuardProbe {
+    version: 1,
+    rust: "test" / "guard_probe",
+    batch_guard Check.allowed: GuardIndex,
+    state { phase: ProbePhase, accepted: bool, }
+    init(Open) { accepted = false, }
+    terminal []
+    phase ProbePhase { Open, }
+    input ProbeInput { Check { index: u64 }, Record { index: u64 }, }
+    effect ProbeEffect { Accepted, }
+    helper allowed(value: u64) -> bool { value == 7 }
+    transition CheckOpen {
+        on input Check { index }
+        guard { self.phase == Phase::Open && allowed(index) }
+        update {}
+        to Open
+    }
+    transition RecordOpen {
+        on input Record { index }
+        guard { self.phase == Phase::Open }
+        update { self.accepted = allowed(index); }
+        to Open
+    }
+}
+"#;
+
+    #[test]
+    fn batch_guard_finds_nested_call_and_keeps_input_named_index() {
+        let tokens = BATCH_GUARD.parse().expect("tokenize");
+        let expanded = crate::expand_machine(tokens)
+            .expect("valid batch guard")
+            .to_string();
+        assert!(expanded.contains("__batch_index . allowed (& index)"));
+        assert!(expanded.contains("Self :: allowed (& index)"));
+    }
+
+    #[test]
+    fn batch_guard_rejects_typos_and_calls_outside_the_target_guard() {
+        for (target, diagnostic) in [
+            ("Chek.allowed", "unknown batch_guard input variant `Chek`"),
+            ("Check.allowd", "unknown batch_guard helper `allowd`"),
+            ("Record.allowed", "not called in a guard on input `Record`"),
+        ] {
+            let source = BATCH_GUARD.replace("Check.allowed", target);
+            let err = crate::expand_machine(source.parse().expect("tokenize"))
+                .expect_err("unmatched batch guard must fail");
+            assert!(err.to_string().contains(diagnostic), "{target}: {err}");
+        }
+    }
+
     /// Non-phase guards alone leave `from` as all phases (legitimate —
     /// the guard doesn't constrain the phase).
     pub const NONPHASE_GUARD: &str = r#"

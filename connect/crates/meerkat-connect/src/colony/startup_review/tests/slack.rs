@@ -2,9 +2,14 @@ use super::*;
 use meerkat_connect::provisioning::slack::{ENDPOINT, OPERATION};
 
 fn binding() -> Value {
+    let secret = if cfg!(windows) {
+        r"C:\private\owner-only\unused-client"
+    } else {
+        "/private/owner-only/unused-client"
+    };
     json!({"kind":"slack","slack":{
         "app_id":"AEXAMPLE","client_id":"123.456","callback_port":3118,
-        "secret_file":"/private/owner-only/unused-client"
+        "secret_file":secret
     },"account":"TWORK:UREADER","channel":"CCOUNTS","limit":20,"confirm":"read"})
 }
 
@@ -36,7 +41,7 @@ async fn channel_review_preserves_timing_and_never_prompts_or_exposes_private_se
     let config = Config::default();
     for (startup, prompt) in [(true, false), (false, false), (true, true), (false, true)] {
         let choice = if prompt { prompt_binding() } else { binding() };
-        let dir = tempfile::tempdir()?;
+        let dir = crate::installed::private_tempdir(None)?;
         let root = dir.path().join("state");
         let mut review = Review::open(&team, TEAM, &config, &root).await?;
         let preview = review
@@ -163,7 +168,7 @@ fn secret_setup_commands_accept_only_operator_selections() -> Result<()> {
 async fn malformed_or_duplicate_channel_settings_cannot_reach_approval() -> Result<()> {
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     let config = Config::default();
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path().join("state");
     let mut review = Review::open(&team, TEAM, &config, &root).await?;
     for key in ["client_secret", "token", "url"] {

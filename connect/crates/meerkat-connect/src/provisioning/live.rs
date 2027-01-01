@@ -218,10 +218,12 @@ pub(super) async fn attach_reviewed(
         return Err(AttachError::Conflict);
     }
     // Staging can fail during lifecycle notification after surface admission.
-    router
-        .stage_add_gated(config)
-        .await
-        .map_err(|_| AttachError::Unconfirmed)?;
+    match source {
+        Source::Bundle(_, _) => router.stage_add_gated_without_inherited_env(config).await,
+        #[cfg(feature = "agent-host")]
+        Source::Http(_) => router.stage_add_gated(config).await,
+    }
+    .map_err(|_| AttachError::Unconfirmed)?;
     let applied = router
         .apply_staged()
         .await

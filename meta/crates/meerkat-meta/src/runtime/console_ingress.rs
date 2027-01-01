@@ -573,7 +573,7 @@ pub(crate) fn handle_console_rest_json_route_with_pending_rows(
             fences,
             request,
             resolved_auth.as_ref(),
-            live_snapshot,
+            live_snapshot.cloned(),
             SnapshotRows::OfRosters,
             access,
             None,
@@ -755,13 +755,16 @@ pub(crate) enum SnapshotRows {
 /// record names it (none for the host's default mob): its members are
 /// recorded as agents of that mob, and a caller's `audience` for another
 /// mob is its view taken for that mob.
+///
+/// Take the request’s snapshot by value so the HTTP route can filter its
+/// own rows in place. Callers sharing a snapshot keep their original.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_console_rest_json_route(
     decisions: &RuntimeDecisionState,
     fences: &ConsoleSessionFences,
     request: &ConsoleRestJsonRequest,
     resolved_auth: Option<&ConsoleAccessRequest>,
-    live_snapshot: Option<&ConsoleLiveSnapshot>,
+    live_snapshot: Option<ConsoleLiveSnapshot>,
     rows: SnapshotRows,
     access: Option<&AccessController>,
     audience: Option<&AccessView>,
@@ -783,9 +786,8 @@ pub(crate) fn render_console_rest_json_route(
         .iter()
         .map(|module| module.id.clone())
         .collect();
-    let mut live_snapshot = live_snapshot
-        .cloned()
-        .unwrap_or_else(|| default_console_live_snapshot(decisions));
+    let mut live_snapshot =
+        live_snapshot.unwrap_or_else(|| default_console_live_snapshot(decisions));
     // Every caller's experience is decided per agent: a view that enforces
     // nothing still hides the agents private to another person.
     if rows == SnapshotRows::OfRosters {

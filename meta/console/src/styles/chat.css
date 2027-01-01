@@ -256,6 +256,19 @@
   scroll-snap-align: start;
 }
 
+/* Reserve space for the reply as soon as the last prompt is accepted.
+   An absolute box starts at the turn, sized against the transcript's
+   viewport. It contributes scroll range without changing turn heights
+   or moving the typing indicator. The controller can pin the prompt at
+   its requested offset before the first reply arrives. */
+.conv-turn[data-submitted]::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  width: 1px;
+  height: calc(100% - 24px);
+}
+
 .conv-turn-rail {
   position: absolute;
   z-index: 100;
@@ -909,6 +922,16 @@
 .msg--tool .msg__bubble::before {
   content: "TOOL  "; color: var(--ink-meta); letter-spacing: 0.1em;
   font-size: 10px; font-weight: 600;
+}
+
+/* Keep the complete text searchable. These tool blocks reach their
+   200px maximum even without wrapping, so older turns can be measured
+   before the browser lays out thousands of offscreen lines. */
+@supports (contain-intrinsic-block-size: 200px) {
+  .conv__body .cc-tool-call__pre[data-clipped-lines] {
+    content-visibility: auto;
+    contain-intrinsic-block-size: 200px;
+  }
 }
 
 .msg--gate .msg__bubble {

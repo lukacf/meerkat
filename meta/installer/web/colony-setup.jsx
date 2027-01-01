@@ -227,6 +227,7 @@ function Background({ controls, stop, setStop, question, busy, onStop, revisionW
   );
 }
 
+const statusPollMs = 1500;
 const messages = {
   idle: "Ready to review this team.",
   failed: "The host could not start this colony.",
@@ -260,6 +261,7 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
   const busy = operation !== null;
   const [error, setError] = useState("");
   const active = useRef(false), pending = useRef(null);
+  const startupChecks = useRef([]);
   const current = useCallback(() => active.current && ownsSelection(), [ownsSelection]);
 
   const transact = useCallback(async (body, providerEdit = false) => {
@@ -288,6 +290,12 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
       else setProviders(null);
       if (next.status === "running" || body?.action === "deploy" || next.setup_pending)
         setRequestedRead(undefined);
+      // A status read starts a native process. Try once early after Deploy,
+      // keeping the ordinary first check on its original deadline.
+      if (body?.action === "deploy" && next.status === "starting") {
+        const now = performance.now();
+        startupChecks.current = [now + 250, now + statusPollMs];
+      }
       // Keep the temporary account inventory in the requesting form only.
       setStatus(body?.command?.action === "lookup_account" ? { ...next, result: undefined } : next);
       return body?.action === "setup" ? next.result : next;
@@ -332,10 +340,15 @@ export function BrowserColonySetup({ guideId, version, plan, review, onDismiss, 
   }, [status?.status, error]);
   const following = status?.status === "starting" || status?.status === "stopping";
   useEffect(() => {
+    if (status?.status !== "starting") startupChecks.current = [];
     if (!following || busy) return;
-    const timer = setTimeout(() => update(), 1500);
+    const due = startupChecks.current[0];
+    const timer = setTimeout(() => {
+      startupChecks.current.shift();
+      update();
+    }, due === undefined ? statusPollMs : Math.max(0, due - performance.now()));
     return () => clearTimeout(timer);
-  }, [following, busy, update]);
+  }, [status, following, busy, update]);
 
   const reviewId = status?.review_id, instance = status?.instance;
   const setup = useCallback(command => transact({ action: "setup", review_id: reviewId, command }), [transact, reviewId]);

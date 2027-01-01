@@ -506,6 +506,8 @@ interface IdentityLog extends IdentityLogCore {
   /// tracks the newest lifecycle frame seen in timestamp order. An older
   /// lifecycle frame arriving late invalidates it and forces one replay.
   busyLifecycle: ConsoleActivityProjection;
+  // Last eligible live frame, independent of history paging and reordering.
+  answerHandoff?: ConsoleFrame;
   busyFoldedThroughMs: number;
   busyFoldValid: boolean;
   /// Set when two member status polls in a row reported the member idle:
@@ -827,6 +829,11 @@ function browserComposerStorage(): Storage | null {
   } catch {
     return null;
   }
+}
+
+function isBlankTextDelta(data: unknown): boolean {
+  const delta = data && typeof data === "object" && "delta" in data ? data.delta : data;
+  return typeof delta === "string" && !/\S/.test(delta);
 }
 
 function isTerminalTurnCompletedFrame(frame: ConsoleFrame): boolean {
@@ -2163,11 +2170,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // the refs either way), and a pending timer flush is brought forward the
   // moment the tab becomes visible.
   //
-  // Streamed text and prompts or tool requests in other chats share a
+  // Continuing text and prompts or tool requests in other chats share a
   // transition every three animation frames. Counting frames lets the
   // cadence slow down with the display. An ordinary update brings the
   // batch forward to the next frame and a completion flushes it at once.
-  const renderScheduledRef = React.useRef<{ kind: "raf" | "timeout"; id: number; paced: boolean; frames: number } | null>(null);
+  const renderScheduledRef = React.useRef<{ kind: "raf" | "timeout"; id: number; paced: boolean; frames: number; blankPrefix?: ConsoleFrame } | null>(null);
   const liveFramesDirtyRef = React.useRef(false);
   const flushScheduledRender = React.useCallback((transition = false) => {
     renderScheduledRef.current = null;
@@ -2207,6 +2214,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return;
     }
     if (pending !== null) {
+      // Another update has joined this batch. Preserve its deadline.
+      pending.blankPrefix = undefined;
       if (cause === "frame") pending.paced = false;
       return;
     }
@@ -2836,6 +2845,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       log.olderHistoryExhausted !== false ||
       log.olderHistoryExhaustedAtCursor !== undefined;
     resetIdentityLogCore(log);
+    log.answerHandoff = undefined;
     log.busyFoldValid = false;
     log.oldestTimelineCursor = undefined;
     log.latestTimelineCursor = undefined;
@@ -3438,6 +3448,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const initialTargetOpened = React.useRef(false);
   const dockLayoutHydrated = React.useRef(false);
   const dockLayoutRestored = React.useRef(false);
+  const initialHistoryTarget = React.useRef<MetaDockTarget | null>(null);
   // The saved panes whose member the first roster did not list, by pane.
   const restoredPanelsAwaitingRosterRef = React.useRef(new Map<string, MetaDockTarget>());
   const dockLayoutRestoring = React.useRef(false);
@@ -3479,6 +3490,19 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     [sendScope],
   );
 
+  // Start the focused chat's read when the roster has resolved its target.
+  // The dock effect joins it after mounting the pane. Keep the normal
+  // opening path while mob routing is unknown or depends on a hosted door.
+  function startInitialHistory(target: MetaDockTarget | null | undefined) {
+    if (target?.kind !== "agent-chat") return;
+    const addressing = consoleTransport.mobAddressing;
+    if (addressing && (!addressing.answered || addressing.enabled)) return;
+    const identity = target.identity || target.memberId;
+    const log = getOrCreateLog(identity);
+    if (log.hasServerLog !== null && !log.reconcileOnOpen) return;
+    void refreshIdentityTimelineNow(identity, { automatic: true }).catch(() => {});
+  }
+
   // A layout effect, so the saved layout lands in a synchronous follow-up
   // commit before paint, before any input can be handled. As a passive effect
   // it ran a task later, and a click in between (opening a nav panel) was
@@ -3509,6 +3533,9 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       dockLayoutRestored.current = true;
       dockLayoutRestoring.current = true;
       dock.setState(restored);
+      // The dock indexes panels by ID, keeping the last entry if saved IDs repeat.
+      const focused = restored.panels.slice().reverse().find(panel => panel.id === restored.focusedPanelId);
+      initialHistoryTarget.current = focused?.target ?? null;
     } catch {
       /* ignore corrupt saved layout */
     }
@@ -4787,21 +4814,26 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
     if (consoleAttentionPollingRef.current === polling) polling?.refresh();
   }
-  function openApproval(pendingId?: string) {
+  const openApproval = React.useCallback((pendingId?: string) => {
     setSelectedApprovalId(pendingId);
     setApprovalOpens((count) => count + 1);
-    dock.openTarget(buildControlTarget("gating"), "replace_focused");
-  }
+    dockRef.current.openTarget(buildControlTarget("gating"), "replace_focused");
+  }, []);
   const hasVoiceHost = experience?.voice?.readiness_method === "meta/console/voice/readiness";
-  const mayPrepareVoice = voiceState.phase === "idle" && focusedVoiceIdentity && agents.some((agent) =>
-    [agent.identity, agent.member_id, agent.agent_id].includes(focusedVoiceIdentity) &&
-    agent.affordances?.can_send_message === true,
+  const voiceEnabled = hasVoiceHost && !consoleReadOnly && voice !== null;
+  // A history update changes neither the focused agent nor the roster.
+  const mayPrepareVoice = React.useMemo(() =>
+    voiceEnabled && voiceState.phase === "idle" && focusedVoiceIdentity && agents.some((agent) =>
+      [agent.identity, agent.member_id, agent.agent_id].includes(focusedVoiceIdentity) &&
+      agent.affordances?.can_send_message === true,
+    ),
+    [agents, focusedVoiceIdentity, voiceEnabled, voiceState.phase],
   );
   const voiceReadiness = useVoiceReadiness(
     baseUrl,
     focusedVoiceIdentity,
     voiceState.target?.identity ?? null,
-    hasVoiceHost && !consoleReadOnly && voice !== null,
+    voiceEnabled,
     memberDoorForRequest,
     mayPrepareVoice && voice ? voice : undefined,
   );
@@ -4913,6 +4945,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     if (!target) return;
     const preset = normalizeDockPreset(layoutConfig?.initial_preset);
     if (preset) dock.applyPreset(preset);
+    initialHistoryTarget.current = target;
     dock.openTarget(target, "replace_focused");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agents, dock, experience, visibleControls, ledgerOffer, caller]);
@@ -6472,7 +6505,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       // identity log immediately, even during a colony-wide burst.
       const backgroundActivity = (frame.event === "user_input" || frame.event === "tool_call_requested") &&
         identity && identity !== "_system" && !hasVisibleChat(identity);
-      const cause: RenderCause = refreshHistory || frame.event === "text_complete" ? "now"
+      let cause: RenderCause = refreshHistory || frame.event === "text_complete" ? "now"
         : frame.event === "text_delta" || backgroundActivity ? "paced"
         : "frame";
       // The activity ledger counts every frame, before any buffer filters it.
@@ -6484,6 +6517,10 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         scope.activity.add(frame);
       }
 
+      // Snapshot before this event schedules a topology render of its own.
+      const batchPending = renderScheduledRef.current !== null;
+      const pendingPrefix = renderScheduledRef.current?.blankPrefix;
+      let prefixOnly = false;
       // Topology-class buffer keeps tool events (peer-comms etc.) which
       // the activity rail filters out. Capped at 300; older frames roll
       // off naturally as live pulses age past their lifetime.
@@ -6499,12 +6536,50 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         identity &&
         identity !== "_system"
       ) {
-        appendFrame(identity, frame, true);
+        // An idle visible chat can submit the first text to React immediately.
+        // Scheduling it inside an animation frame can miss that frame's paint.
+        // Keep a pending batch together and preserve hidden-tab timers.
+        // The lifecycle fold advances immediately, even when the panel's
+        // typing indicator has a minimum duration. Later deltas stay paced.
+        const waiting = frame.event === "text_delta" &&
+          identityLogRef.current[identity]?.busyLifecycle.phase === "waiting";
+        const added = appendFrame(identity, frame, true);
         updateBusyStateForFrame(identity, frame);
+        const log = identityLogRef.current[identity];
+        const previous = log?.answerHandoff;
+        const sameRun = !!previous && previous.runId === frame.runId
+          && previous.interactionId === frame.interactionId
+          && previous.runtimeKey === frame.runtimeKey && previous.sessionId === frame.sessionId;
+        // A blank prefix belongs to the transcript but does not use up the
+        // first answer. Inspect only eligible chunks, never rewrite the data.
+        const handoff = added && sameRun && frame.event === "text_delta"
+          && (waiting || previous.event === "reasoning_delta" || previous.event === "text_delta");
+        const blank = handoff && isBlankTextDelta(frame.data);
+        // Only a named live start can arm this shortcut. A sibling run may
+        // own the displayed waiting phase. Keep duplicates out of the chain.
+        if (added && log) {
+          const start = frame.event === "run_started" && !!frame.runId && log.busyLifecycle.phase === "waiting";
+          const continuing = sameRun && (frame.event === "reasoning_delta"
+            || (frame.event === "turn_started" && previous.event === "run_started"));
+          log.answerHandoff = start || continuing || blank ? frame : undefined;
+        }
+        // The answer may bring forward its own blank prefix, but never
+        // another chat or an unrelated pending update.
+        const ownPrefix = handoff && pendingPrefix === previous;
+        prefixOnly = blank && (!batchPending || ownPrefix);
+        // Keep the first blank's next-frame deadline. Further blanks stay paced.
+        const firstAnswer = handoff && (!blank || previous.event !== "text_delta");
+        if ((waiting || firstAnswer) && log?.busyLifecycle.phase === "generating" && hasVisibleChat(identity)) {
+          cause = !blank && (!batchPending || ownPrefix) && typeof document !== "undefined" && document.visibilityState === "visible"
+            ? "now" : "frame";
+        }
         updatePhaseForIdentity(identity, frame);
       }
 
       forceRender(cause);
+      if (prefixOnly && renderScheduledRef.current?.kind === "raf") {
+        renderScheduledRef.current.blankPrefix = frame;
+      }
 
       // Terminal events → reconcile server backfill (idempotent — keys
       // already seen via SSE are skipped). If hasServerLog is false,
@@ -6578,6 +6653,16 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [consoleController, consoleTransport, sidebarStorageNamespace, transportRetry, mobAddressingEpoch]);
+
+  // The initial layout effects choose the chat before its pane mounts.
+  // Start its read after the subscription above has requested the global
+  // timeline, keeping the gateway request order intact on namespace changes.
+  React.useEffect(() => {
+    const target = initialHistoryTarget.current;
+    if (!target) return;
+    initialHistoryTarget.current = null;
+    startInitialHistory(target);
+  });
 
   // Timer cleanup on unmount
   React.useEffect(() => {

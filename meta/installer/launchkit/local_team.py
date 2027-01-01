@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from concurrent.futures import Future
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -16,6 +17,7 @@ import signal
 import socket
 import sys
 from threading import Lock
+from uuid import uuid4
 
 from fastapi import HTTPException, Request
 
@@ -24,6 +26,11 @@ from .cli.client import DEFAULT_PORT
 from .meta_host_startup import ExactFile
 from .portable_team import UnsupportedTeam, export_team
 from .projects import DraftConflict
+
+if os.name == "nt":
+    from . import windows_private_storage as _windows
+else:
+    _windows = None
 
 MAX_TEAM_BYTES = 1 << 20
 
@@ -215,15 +222,45 @@ async def send_to_terminal(request: Request, identity: str, store):
     return {"status": "sent_to_terminal"}
 
 
+def _retain_windows(root: Path, path: Path, content: bytes):
+    # Never recreate the original Forge home on a later browser command.
+    with (_windows.hold_private_directory(root, create=False),
+          _windows.hold_private_directory(path.parent, create=True)):
+        try:
+            saved, _ = _windows.read_private(path, limit=MAX_TEAM_BYTES)
+        except FileNotFoundError:
+            # A crash must not leave a partial export at its reviewed name.
+            # On Windows rename publishes atomically and refuses replacement.
+            pending = path.parent / f".team-{uuid4().hex}.pending"
+            _windows.create_private(pending, content)
+            try:
+                os.rename(pending, path)
+            except FileExistsError:
+                pending.unlink()
+            except BaseException:
+                pending.unlink(missing_ok=True)
+                raise
+            saved, _ = _windows.read_private(path, limit=MAX_TEAM_BYTES)
+        if saved != content:
+            raise ValueError("Team bytes do not match the approved SHA-256.")
+
+
 def retained_file(root: Path, team: SelectedTeam) -> Path:
     """Keep exact bytes so a later launch can run independently of Forge."""
+    check_size(team.content)
+    if not team.content or hashlib.sha256(team.content).hexdigest() != team.digest:
+        raise ValueError("Team bytes do not match the approved SHA-256.")
+    folder = root / "local-teams"
+    path = folder / f"{team.digest}.team.json"
+    if _windows is not None:
+        _retain_windows(root, path, team.content)
+        return path
+
     from .portable_distribution import publish_bytes, verify
 
-    folder = root / "local-teams"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
         raise ValueError("Expected a private local team directory.")
-    path = folder / f"{team.digest}.team.json"
     try:
         publish_bytes(team.content, path)
     except FileExistsError:
@@ -302,17 +339,39 @@ async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, co
             terminal.finish(team)
 
 
+def _listen_loopback(port: int) -> socket.socket:
+    address = ("127.0.0.1", port)
+    if _windows is None:
+        return socket.create_server(address)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            listener.bind(address)
+        except OSError as error:
+            # Winsock may report WSAEACCES for a port another exclusive
+            # listener owns, or WSAEADDRINUSE for a regular bind conflict.
+            if getattr(error, "winerror", None) in (10013, 10048):
+                raise OSError(errno.EADDRINUSE, "Local port unavailable.") from error
+            raise
+        listener.listen()
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
 def _browser_listener(port: int | None) -> socket.socket:
     # Keep the selected socket through startup. Checking availability and
     # binding again could give a different application the browser handoff.
     try:
-        return socket.create_server(("127.0.0.1", DEFAULT_PORT if port is None else port))
+        return _listen_loopback(DEFAULT_PORT if port is None else port)
     except OSError as error:
         if error.errno != errno.EADDRINUSE:
             raise
         if port is not None:
             raise ValueError(f"Local port {port} is already in use. Choose another --port or omit it.") from error
-    return socket.create_server(("127.0.0.1", 0))
+    return _listen_loopback(0)
 
 
 async def serve(operator: Path | ExactFile, config: Path | None, port: int | None, read_catalog: tuple[Path, str] | None = None,
@@ -339,7 +398,9 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int | Non
         from .colony_client import ColonyClient, ColonyError
         from .server import architect
 
-        with _browser_listener(port) as listener:
+        home = _windows.hold_private_directory(STUDIO_ROOT, create=False) if _windows is not None else nullcontext()
+        with (home, _browser_listener(port) as listener,
+              closing(ColonyBrowserSession(listener.getsockname()[1], STUDIO_ROOT)) as session):
             port = listener.getsockname()[1]
             colony_env["META_FORGE_PORT"] = str(port)
             http = server_for(port)
@@ -350,11 +411,7 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int | Non
                 # Older hosts can still manage deployments. Never substitute a
                 # different model for a saved selection we cannot check.
                 models = {}
-            session = ColonyBrowserSession(port, STUDIO_ROOT)
             host = BrowserColony(client)
-            architect.guide_model_choices = models
-            app.state.colony_browser = session
-            app.state.browser_colony = host
 
             def browser_opened(task):
                 # Failure to open the browser must not leave an inaccessible server.
@@ -362,23 +419,26 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int | Non
                     http.should_exit = True
 
             opening = asyncio.create_task(session.open_when_ready(http))
-            opening.add_done_callback(browser_opened)
             try:
+                opening.add_done_callback(browser_opened)
+                architect.guide_model_choices = models
+                app.state.colony_browser = session
+                app.state.browser_colony = host
                 await http.serve(sockets=[listener])
                 if opening.done():
                     await opening
             finally:
+                # Fence reopens immediately, keeping the launcher claimed
+                # until all in-flight browser work has drained.
+                session.request_quit()
                 opening.cancel()
                 await asyncio.gather(opening, return_exceptions=True)
-                try:
-                    session.close()
-                finally:
-                    if getattr(app.state, "colony_browser", None) is session:
-                        del app.state.colony_browser
-                    if getattr(app.state, "browser_colony", None) is host:
-                        del app.state.browser_colony
-                        architect.guide_model_choices = None
-                    await host.close()
+                if getattr(app.state, "colony_browser", None) is session:
+                    del app.state.colony_browser
+                if getattr(app.state, "browser_colony", None) is host:
+                    del app.state.browser_colony
+                    architect.guide_model_choices = None
+                await host.close()
         return
 
     if port is None:

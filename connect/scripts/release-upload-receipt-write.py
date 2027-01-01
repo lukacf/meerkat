@@ -185,7 +185,7 @@ def summary(value, problems: list, label: str, field: str, bound: str | None) ->
         problems.append(f"{label}: {field} was made with another input than the bound one")
 
 
-def read(label: str, path: Path, schema, problems: list) -> tuple[dict, dict, dict] | None:
+def read(label: str, path: Path, schema, problems: list, *, pairs_hook=None) -> tuple[dict, dict, dict] | None:
     """One full report: (the report, the fields both legs share, {name: (bytes, sha256)} of its payload).
     None when it cannot be read at all."""
     if PROOF_ONLY in path.name:
@@ -195,7 +195,7 @@ def read(label: str, path: Path, schema, problems: list) -> tuple[dict, dict, di
         return None
     try:
         raw = path.read_bytes()
-        report = json.loads(raw)
+        report = json.loads(raw, object_pairs_hook=pairs_hook)
     except (OSError, ValueError):
         problems.append(f"{label}: the report is not readable JSON")
         return None
@@ -333,12 +333,15 @@ def main() -> int:
     except Usage as error:
         print(f"release-upload-receipt-write: usage error: {error}", file=sys.stderr)
         return 2
-    problems: list[str] = []
-    scans = {}
-    check, checkout = checkout_of_this_tool(problems, companion=args.companion)
+    return write_receipts(args, bound)
 
+
+def read_scans(privacy_report: Path, credential_report: Path, checkout, bound: dict, problems: list, *, pairs_hook=None):
+    """Validate both private reports before matching their payloads to the files or issuing receipts."""
+    scans = {}
+    privacy_rows = credential_rows = None
     label = "privacy report"
-    privacy = read(label, args.privacy_report, PRIVACY_SCHEMA, problems)
+    privacy = read(label, privacy_report, PRIVACY_SCHEMA, problems, pairs_hook=pairs_hook)
     if privacy is not None:
         report, shared, privacy_rows = privacy
         scan_file_is_its_commits(label, report, checkout, problems)
@@ -414,7 +417,7 @@ def main() -> int:
 
     label = "credential report"
     before = len(problems)
-    credential = read(label, args.credential_report, CREDENTIAL_SCHEMA, problems)
+    credential = read(label, credential_report, CREDENTIAL_SCHEMA, problems, pairs_hook=pairs_hook)
     if credential is not None:
         report, shared, credential_rows = credential
         scan_file_is_its_commits(label, report, checkout, problems)
@@ -451,11 +454,20 @@ def main() -> int:
                 "detector_current_default_rules_sha256": rules["current"],
                 "nothing_refused": True, "nothing_pending": True, "nothing_unread_unaccepted": True}
 
+    return scans, privacy_rows, credential_rows
+
+
+def write_receipts(args, bound: dict) -> int:
+    problems: list[str] = []
+    check, checkout = checkout_of_this_tool(problems, companion=args.companion)
+    scans, privacy_rows, credential_rows = read_scans(
+        args.privacy_report, args.credential_report, checkout, bound, problems)
+
     # The rows: every file both reports name with the same bytes, each under the one target given
     # whose committed name rule its name meets. A file that only one report names, and a file that is
     # a name of none of the targets given, leave no receipt at all.
     payloads: dict[str, list] = {target: [] for target in args.target}
-    if privacy is not None and credential is not None and privacy_rows and credential_rows:
+    if privacy_rows and credential_rows:
         common = sorted(set(privacy_rows) & set(credential_rows))
         for name in sorted(set(privacy_rows) ^ set(credential_rows)):
             problems.append(f"payload: only the {'privacy' if name in privacy_rows else 'credential'} report names {name}: "

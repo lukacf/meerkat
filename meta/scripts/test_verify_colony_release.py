@@ -94,7 +94,7 @@ class ColonyRelease(unittest.TestCase):
         self.assertFalse(self.calls or self.tags or self.receipts)
 
     def test_unknown_platform_rejected_even_with_matching_files(self):
-        self.stage("windows-x86_64")
+        self.stage("windows-arm64")
         self.args.mode = "candidate"
         with self.assertRaisesRegex(rc.ProtocolError, "unsupported companion target"):
             check.verify(self.args)
@@ -142,6 +142,14 @@ class ColonyRelease(unittest.TestCase):
         with self.assertRaisesRegex(rc.ProtocolError, "checksums"):
             check.verify(self.args)
 
+    def test_windows_checksums_must_match_the_signers_lf_bytes(self):
+        self.stage("windows-x86_64")
+        self.args.mode = "candidate"
+        self.checksum.write_bytes(self.checksum.read_bytes().replace(b"\n", b"\r\n"))
+        with self.assertRaisesRegex(rc.ProtocolError, "checksums"):
+            check.verify(self.args)
+        self.assertFalse(self.calls or self.tags or self.receipts)
+
     def test_verified_evidence_must_match_attempt_and_subject(self):
         self.args.mode = "candidate"
         for key, value in (("attempt", 3), ("run_id", 99), ("sha", "c"*40), ("event", "push"),
@@ -163,8 +171,9 @@ class ColonyRelease(unittest.TestCase):
             check.verify(self.args)
         self.assertFalse(self.tags)
 
-    def test_same_digest_attested_for_other_cpu_is_refused(self):
-        for target, other in (("linux-arm64", "linux-x86_64"), ("macos-x86_64", "macos-arm64")):
+    def test_same_digest_attested_for_other_platform_is_refused(self):
+        for target, other in (("linux-arm64", "linux-x86_64"), ("macos-x86_64", "macos-arm64"),
+                              ("windows-x86_64", "linux-x86_64")):
             with self.subTest(target=target):
                 self.stage(target)
                 self.args.mode = "release"
@@ -174,7 +183,7 @@ class ColonyRelease(unittest.TestCase):
                 self.assertFalse(self.receipts or self.tags)
 
     def test_release_bound_to_all_tags_and_three_scanned_files(self):
-        for target in ("linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64"):
+        for target in ("linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64", "windows-x86_64"):
             with self.subTest(target=target):
                 self.stage(target)
                 self.args.mode, self.args.ref = "release", "refs/tags/v" + VERSION

@@ -1,8 +1,14 @@
 //! An account-backed Slack channel read for embedding hosts. Core owns
 //! the OAuth client, sign-in and grant. The host owns all operator choices.
-#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "agent-host",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod example;
-#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "agent-host",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use example::{publisher_example, publisher_reference};
 mod identity;
 use super::{

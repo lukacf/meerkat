@@ -15,6 +15,7 @@ use meerkat_mob::{
     MobMemberStatus, MobState, ProfileName, SpawnMemberSpec,
 };
 use serde_json::json;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinHandle;
 
@@ -504,6 +505,8 @@ pub struct UnifiedRuntimeCore {
     /// running publication of its bootstrap completion.
     close_gate: Arc<bootstrap_completion::RuntimeCloseGate>,
     mob_event_ingress: tokio::sync::Mutex<Option<MobEventIngress>>,
+    /// A hint to drain early on first text, a full queue or a request leaving a backlog.
+    first_text_ready: Arc<Notify>,
     /// Where the host hands the forwarder its own events about a member.
     host_member_events: HostMemberEvents,
     /// Optional observer for bootstrap phase transitions (set once).
@@ -1120,7 +1123,7 @@ impl UnifiedRuntime {
         let identity_completion_ledger = Arc::new(HealthCompletionLedger::default());
         // The forwarder of member events is the process's; the monitor of
         // the identity streams watches this mob's plane and is its entry's.
-        let (mob_event_ingress, identity_stream_health_task, host_member_events) =
+        let (mob_event_ingress, identity_stream_health_task, host_member_events, first_text_ready) =
             Self::create_event_ingress(
                 mob_runtime.handle(),
                 mob_runtime.agent_mob_mcp_state(),
@@ -1340,6 +1343,7 @@ impl UnifiedRuntime {
                 shutting_down: AtomicBool::new(false),
                 close_gate: bootstrap_completion::RuntimeCloseGate::new(),
                 mob_event_ingress: tokio::sync::Mutex::new(mob_event_ingress),
+                first_text_ready,
                 host_member_events,
                 bootstrap_phase_observer: std::sync::OnceLock::new(),
                 event_log: None,
@@ -3376,7 +3380,12 @@ impl UnifiedRuntime {
         completion_ledger: Arc<HealthCompletionLedger>,
         identity_binding_changes: tokio::sync::watch::Receiver<u64>,
         hosted_mobs: std::sync::Weak<mob_entries::MobEntries>,
-    ) -> (MobEventIngress, JoinHandle<()>, HostMemberEvents) {
+    ) -> (
+        MobEventIngress,
+        JoinHandle<()>,
+        HostMemberEvents,
+        Arc<Notify>,
+    ) {
         // Keep forwarding bounded to avoid unbounded memory growth under sustained ingress.
         let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
         let (host_event_tx, host_event_rx) = tokio::sync::mpsc::channel(HostMemberEvents::QUEUE);
@@ -3392,6 +3401,7 @@ impl UnifiedRuntime {
             completion_ledger,
             identity_binding_changes,
         ));
+        let first_text_ready = Arc::new(Notify::new());
         let task = tokio::spawn(run_resilient_mob_agent_event_forwarder(
             mob_handle,
             agent_mob_mcp_state,
@@ -3399,11 +3409,13 @@ impl UnifiedRuntime {
             mob_events,
             hosted_mobs,
             host_event_rx,
+            Arc::clone(&first_text_ready),
         ));
         (
             MobEventIngress::Forwarder(MobEventForwarder { event_rx, task }),
             identity_stream_health_task,
             HostMemberEvents(host_event_tx),
+            first_text_ready,
         )
     }
 
@@ -3842,20 +3854,49 @@ impl EventSelection {
     }
 }
 
-/// The mob a member's event stream is of: its id, and the incarnation of
+/// Per-event context, including the id and incarnation of
 /// the mob the stream was attached to. A stream belongs to one mob for its
 /// whole life, so an event that is still on its way when a later mob takes
 /// the id is the earlier mob's. `incarnation` is none for a stream attached
 /// without its mob's handle, as a test's is.
 #[derive(Clone, Debug)]
-struct StreamMob {
+struct StreamEventContext {
     mob_id: String,
     incarnation: Option<meerkat_core::service::MobIncarnationId>,
+    first_text: bool,
+}
+
+impl StreamEventContext {
+    async fn enqueue(
+        &self,
+        tx: &Sender<ForwardedMemberEvent>,
+        first_text_ready: &Notify,
+        mut event: ForwardedMemberEvent,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<ForwardedMemberEvent>> {
+        event.mob_incarnation = self.incarnation;
+        enqueue_forwarded_member_event(tx, first_text_ready, event, self.first_text).await
+    }
+}
+
+async fn enqueue_forwarded_member_event(
+    tx: &Sender<ForwardedMemberEvent>,
+    first_text_ready: &Notify,
+    event: ForwardedMemberEvent,
+    first_text: bool,
+) -> Result<(), tokio::sync::mpsc::error::SendError<ForwardedMemberEvent>> {
+    tx.send(event).await?;
+    // A full router can block the sole forwarder before it even sees the
+    // first text. Wake for the admitted backlog too. In both cases notify
+    // only after admission and leave the FIFO and log reservations intact.
+    if first_text || tx.capacity() == 0 {
+        first_text_ready.notify_one();
+    }
+    Ok(())
 }
 
 enum ForwardedAgentEvent {
     /// One event of a member's stream, with the mob the stream is of.
-    Event(Box<TaggedAgentEvent>, StreamMob),
+    Event(Box<TaggedAgentEvent>, StreamEventContext),
     /// The stream ended. Carries the key it was tracked under at that moment
     /// and its attachment generation, so a superseded stream ending cannot
     /// untrack the stream that replaced it under the same key.
@@ -4277,8 +4318,21 @@ fn attach_member_event_stream(
     let (stream, abort) = futures::stream::abortable(stream);
     let cut_off = abort.clone();
     let session_id = actor.as_ref().map(|actor| actor.session_id().clone());
+    // Track the first text per attachment, before different members'
+    // streams merge. Subsequent deltas keep the ordinary batching cadence.
+    let mut awaiting_text = true;
     let mapped = stream
         .map(move |envelope| {
+            let first_text = match &envelope.payload {
+                AgentEvent::RunStarted { .. } | AgentEvent::TurnStarted { .. } => {
+                    awaiting_text = true;
+                    false
+                }
+                AgentEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                    std::mem::take(&mut awaiting_text)
+                }
+                _ => false,
+            };
             let attribution = lock_attribution(&events);
             ForwardedAgentEvent::Event(
                 Box::new((
@@ -4289,7 +4343,8 @@ fn attach_member_event_stream(
                     attribution.durable_identity.clone(),
                     epoch,
                 )),
-                StreamMob {
+                StreamEventContext {
+                    first_text,
                     mob_id: attribution.key.mob_id.clone(),
                     incarnation: attribution.mob_incarnation,
                 },
@@ -5359,6 +5414,7 @@ async fn run_resilient_mob_agent_event_forwarder(
     mob_events: MobEventsStore,
     hosted_mobs: std::sync::Weak<mob_entries::MobEntries>,
     mut host_events: Receiver<HostMemberEvent>,
+    first_text_ready: Arc<Notify>,
 ) {
     let mut streams: SelectAll<TaggedAgentEventStream> = SelectAll::new();
     let mut tracked = AttachedStreams::default();
@@ -5391,7 +5447,7 @@ async fn run_resilient_mob_agent_event_forwarder(
         tokio::select! {
             Some(forwarded) = streams.next() => {
                 match forwarded {
-                    ForwardedAgentEvent::Event(event, stream_mob) => {
+                    ForwardedAgentEvent::Event(event, context) => {
                         let (source, source_fence_token, role, envelope, _durable_identity, _epoch) = *event;
                         let attributed_event = AttributedEvent {
                             source,
@@ -5405,18 +5461,17 @@ async fn run_resilient_mob_agent_event_forwarder(
                         // symmetric with the structural `MobEvent` subscriber and lets
                         // future code add attribution without touching this shape.
                         let _ = mob_events.project_attributed_event(&attributed_event).await;
-                        let mut forwarded = forwarded_member_event_of(
+                        let forwarded = forwarded_member_event_of(
                             attributed_event,
-                            selections.of(&stream_mob.mob_id),
+                            selections.of(&context.mob_id),
                         );
-                        forwarded.mob_incarnation = stream_mob.incarnation;
-                        if event_tx.send(forwarded).await.is_err() {
+                        if context.enqueue(&event_tx, &first_text_ready, forwarded).await.is_err() {
                             break;
                         }
                     }
                     cut_off @ ForwardedAgentEvent::Abandoned { .. } => {
                         if let Some(gap) = selections.gap_marker_of(cut_off)
-                            && event_tx.send(gap).await.is_err()
+                            && enqueue_forwarded_member_event(&event_tx, &first_text_ready, gap, false).await.is_err()
                         {
                             break;
                         }
@@ -5439,11 +5494,8 @@ async fn run_resilient_mob_agent_event_forwarder(
             // events take, with its mob's selection.
             Some(event) = host_events.recv() => {
                 let selection = selections.of(event.mob_id.as_str());
-                if event_tx
-                    .send(forwarded_host_member_event(event, selection))
-                    .await
-                    .is_err()
-                {
+                let forwarded = forwarded_host_member_event(event, selection);
+                if enqueue_forwarded_member_event(&event_tx, &first_text_ready, forwarded, false).await.is_err() {
                     break;
                 }
             }

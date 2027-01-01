@@ -1318,6 +1318,15 @@ impl AnthropicClient {
         Ok(())
     }
 
+    // Move already lowered content into the message. Interpolating it in
+    // json! would serialize the entire subtree into a second Value.
+    fn anthropic_message(role: &str, content: Value) -> Value {
+        Value::Object(Map::from_iter([
+            ("role".into(), Value::from(role)),
+            ("content".into(), content),
+        ]))
+    }
+
     /// Build request body for Anthropic API
     pub(crate) fn build_request_body(&self, request: &LlmRequest) -> Result<Value, LlmError> {
         let request = self.thinking_replay_view(request);
@@ -1330,55 +1339,50 @@ impl AnthropicClient {
         {
             return Err(LlmError::InvalidRequest { message });
         }
-        let mut messages = Vec::new();
         let mut system_messages = Vec::new();
         let mut leading_system_prefix = true;
         let projected_messages =
             project_anthropic_system_message_order(&request.model, &request.messages)?;
         let turn_anchor = Self::anthropic_turn_anchor_index(&request.messages, &projected_messages);
 
+        let mut messages = Vec::with_capacity(projected_messages.len());
         for msg in projected_messages {
             match msg {
                 Message::System(s) => {
                     if leading_system_prefix {
-                        system_messages.push(s.content.clone());
+                        system_messages.push(s.content.as_str());
                     } else {
-                        messages.push(serde_json::json!({
-                            "role": "system",
-                            "content": s.content
-                        }));
+                        messages.push(Self::anthropic_message(
+                            "system",
+                            Value::from(s.content.as_str()),
+                        ));
                     }
                 }
                 Message::SystemNotice(notice) => {
                     leading_system_prefix = false;
-                    messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": Self::system_notice_anthropic_content(notice)
-                    }));
+                    messages.push(Self::anthropic_message(
+                        "user",
+                        Self::system_notice_anthropic_content(notice),
+                    ));
                 }
                 Message::User(u) => {
                     leading_system_prefix = false;
-                    if meerkat_core::has_non_text_content(&u.content) {
-                        let content_array: Vec<Value> = u
-                            .content
-                            .iter()
-                            .map(Self::content_block_to_anthropic_part)
-                            .collect();
-                        messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": content_array
-                        }));
+                    let content = if meerkat_core::has_non_text_content(&u.content) {
+                        Value::Array(
+                            u.content
+                                .iter()
+                                .map(Self::content_block_to_anthropic_part)
+                                .collect(),
+                        )
                     } else {
-                        messages.push(serde_json::json!({
-                            "role": "user",
-                            "content": u.text_content()
-                        }));
-                    }
+                        Value::String(u.text_content())
+                    };
+                    messages.push(Self::anthropic_message("user", content));
                 }
                 Message::BlockAssistant(a) => {
                     leading_system_prefix = false;
                     // Ordered blocks with thinking support
-                    let mut content = Vec::new();
+                    let mut content = Vec::with_capacity(a.blocks.len());
 
                     for block in &a.blocks {
                         match block {
@@ -1486,14 +1490,11 @@ impl AnthropicClient {
                         }
                     }
 
-                    messages.push(serde_json::json!({
-                        "role": "assistant",
-                        "content": content
-                    }));
+                    messages.push(Self::anthropic_message("assistant", Value::Array(content)));
                 }
                 Message::ToolResults { results, .. } => {
                     leading_system_prefix = false;
-                    let mut content = Vec::new();
+                    let mut content = Vec::with_capacity(results.len());
 
                     for r in results {
                         if r.has_video() {
@@ -1502,66 +1503,39 @@ impl AnthropicClient {
                                     .to_string(),
                             });
                         }
-                        if r.has_images() {
-                            let result_content: Vec<Value> = r
-                                .content
-                                .iter()
-                                .map(|block| match block {
-                                    ContentBlock::Text { text } => serde_json::json!({
-                                        "type": "text",
-                                        "text": text
-                                    }),
-                                    ContentBlock::Image {
-                                        media_type,
-                                        data: ImageData::Inline { data },
-                                    } => serde_json::json!({
-                                        "type": "image",
-                                        "source": {
-                                            "type": "base64",
-                                            "media_type": media_type,
-                                            "data": data
-                                        }
-                                    }),
-                                    ContentBlock::Image { .. } => serde_json::json!({
-                                        "type": "text",
-                                        "text": block.text_projection()
-                                    }),
-                                    _ => serde_json::json!({
-                                        "type": "text",
-                                        "text": block.text_projection()
-                                    }),
-                                })
-                                .collect();
-                            content.push(serde_json::json!({
-                                "type": "tool_result",
-                                "tool_use_id": r.tool_use_id,
-                                "content": result_content,
-                                "is_error": r.is_error
-                            }));
+                        let result_content = if r.has_images() {
+                            Value::Array(
+                                r.content
+                                    .iter()
+                                    .map(Self::content_block_to_anthropic_part)
+                                    .collect(),
+                            )
                         } else {
-                            content.push(serde_json::json!({
-                                "type": "tool_result",
-                                "tool_use_id": r.tool_use_id,
-                                "content": r.text_content(),
-                                "is_error": r.is_error
-                            }));
-                        }
+                            Value::String(r.text_content())
+                        };
+                        content.push(Value::Object(Map::from_iter([
+                            ("type".into(), Value::from("tool_result")),
+                            ("tool_use_id".into(), Value::from(r.tool_use_id.as_str())),
+                            ("content".into(), result_content),
+                            ("is_error".into(), Value::Bool(r.is_error)),
+                        ])));
                     }
 
-                    messages.push(serde_json::json!({
-                        "role": "user",
-                        "content": content
-                    }));
+                    messages.push(Self::anthropic_message("user", Value::Array(content)));
                 }
             }
         }
 
-        let mut body = serde_json::json!({
-            "model": self.wire_model_for(&request.model),
-            "max_tokens": request.max_tokens,
-            "messages": messages,
-            "stream": true
-        });
+        // Keep insertion order for builds using serde_json's preserve_order.
+        let mut body = Value::Object(Map::from_iter([
+            (
+                "model".into(),
+                Value::from(self.wire_model_for(&request.model)),
+            ),
+            ("max_tokens".into(), Value::from(request.max_tokens)),
+            ("messages".into(), Value::Array(messages)),
+            ("stream".into(), Value::Bool(true)),
+        ]));
 
         let cache_control = anthropic_tag(request)
             .and_then(|tag| tag.cache_control)
@@ -1872,8 +1846,7 @@ impl AnthropicClient {
             .map(|(_, message)| message)
             .collect();
         let boundary = turn_in_progress_start(kept.iter().copied()).unwrap_or(0);
-        let mut view = request.clone();
-        view.messages = kept
+        let messages = kept
             .iter()
             .enumerate()
             .filter_map(|(index, message)| {
@@ -1884,7 +1857,7 @@ impl AnthropicClient {
                 }
             })
             .collect();
-        Cow::Owned(view)
+        Cow::Owned(request.clone_with_messages(messages))
     }
 
     /// The body to send once more after `status` answered `body`, lowered
@@ -1929,7 +1902,7 @@ impl AnthropicClient {
     }
 
     fn anthropic_ordered_system_value(
-        system_messages: &[String],
+        system_messages: &[&str],
         cache_control: AnthropicCacheControlPolicy,
         cache_ttl: AnthropicCacheTtl,
     ) -> Value {
@@ -1940,7 +1913,7 @@ impl AnthropicClient {
                     | AnthropicCacheControlPolicy::SystemAndConversation
             )
         {
-            return Value::String(system_messages[0].clone());
+            return Value::from(system_messages[0]);
         }
         Value::Array(
             system_messages
@@ -1977,12 +1950,10 @@ impl AnthropicClient {
     /// Lower a non-empty bare-string content as one text block, the form a
     /// breakpoint is authored on. The one place that shape is made.
     fn lower_anthropic_content_as_blocks(content: &mut Value) {
-        if let Some(text) = content
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-        {
-            *content = serde_json::json!([{"type": "text", "text": text}]);
+        if content.as_str().is_some_and(|text| !text.is_empty()) {
+            let mut block = serde_json::json!({"type": "text"});
+            block["text"] = content.take();
+            *content = Value::Array(vec![block]);
         }
     }
 
@@ -2522,8 +2493,9 @@ impl AnthropicClient {
         prepared: Option<&'a meerkat_llm_core::PreparedLlmRequest>,
     ) -> LlmStream<'a> {
         let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
-            let mut projected_request = request.clone();
-            projected_request.messages = self.project_replay_messages(&request.messages)?;
+            let projected_request = request.clone_with_messages(
+                self.project_replay_messages(&request.messages)?,
+            );
             let request = &projected_request;
             let mut body = self.build_request_body(request)?;
             if self.authorizer_needs_claude_ai_oauth_system_marker() {
@@ -3313,8 +3285,8 @@ impl LlmClient for AnthropicClient {
         &self,
         request: &LlmRequest,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let mut projected_request = request.clone();
-        projected_request.messages = self.project_replay_messages(&request.messages)?;
+        let projected_request =
+            request.clone_with_messages(self.project_replay_messages(&request.messages)?);
         let mut body = self.build_request_body(&projected_request)?;
         if self.authorizer_needs_claude_ai_oauth_system_marker() {
             Self::ensure_claude_ai_oauth_system_marker(&mut body);
@@ -5202,6 +5174,71 @@ mod tests {
     // =========================================================================
     // Original tests (unchanged)
     // =========================================================================
+
+    #[test]
+    fn rendered_conversation_preserves_wire_order_and_cache_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = AnthropicClient::new("test-key".into())?;
+        let request = LlmRequest::new(
+            "claude-sonnet-4-20250514",
+            vec![
+                Message::System(SystemMessage::new("guide")),
+                Message::User(UserMessage::text("draw\n\"sky\"")),
+                Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::ToolUse {
+                        id: "call".into(),
+                        name: "draw".into(),
+                        args: serde_json::value::RawValue::from_string("{}".into())?,
+                        meta: None,
+                    }],
+                    StopReason::ToolUse,
+                )),
+                Message::tool_results(vec![ToolResult::with_blocks(
+                    "call".into(),
+                    vec![ContentBlock::Image {
+                        media_type: "image/png".into(),
+                        data: "AA==".into(),
+                    }],
+                    false,
+                )]),
+            ],
+        )
+        .with_max_tokens(64)
+        .with_anthropic_tag_merge(|t| {
+            t.cache_control = Some(AnthropicCacheControlPolicy::SystemAndConversation);
+        });
+
+        // Use the original json! field order so the comparison also covers
+        // serde_json builds with preserve_order enabled.
+        let marker = serde_json::json!({"type": "ephemeral"});
+        let expected = serde_json::json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": [{
+                    "type": "text", "text": "draw\n\"sky\"", "cache_control": marker
+                }]},
+                {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "call", "name": "draw",
+                    "input": {}, "cache_control": marker
+                }]},
+                {"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "call",
+                    "content": [{"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "AA=="
+                    }}],
+                    "is_error": false, "cache_control": marker
+                }]}
+            ],
+            "stream": true,
+            "system": [{"type": "text", "text": "guide", "cache_control": marker}]
+        });
+        assert_eq!(
+            serde_json::to_string(&client.build_request_body(&request)?)?,
+            serde_json::to_string(&expected)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_build_request_body_basic() -> Result<(), Box<dyn std::error::Error>> {

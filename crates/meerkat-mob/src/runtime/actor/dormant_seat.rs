@@ -4,15 +4,12 @@
 //!
 //! The plan probes the whole chunk's next generations on one fork of the
 //! authority. The commit is one actor step per chunk: one prepared
-//! authority, the chunk's seat inputs as one batch and its boot plans as
-//! another, one runtime obligation scan, one `append_batch` before the
+//! authority, the chunk's seat inputs as one batch, one runtime obligation
+//! scan, the individual boot plans, and one `append_batch` before the
 //! base-checked commit. An identity the machine refuses is answered alone,
-//! typed: a refused batch leaves the prepared authority as it was, and the
-//! chunk's inputs are applied again one identity at a time. Only a store
-//! failure fails the chunk, before anything of it is committed. A chunk the
-//! machine accepts whole copies the machine state a fixed number of times,
-//! not once per identity; a refused batch's replay copies it once per
-//! identity, as every chunk did before the batch.
+//! typed. On refusal the prepared authority rolls back the batch, and
+//! the actor retries shorter prefixes in order to isolate the refusal.
+//! Only a store failure fails the chunk, before anything of it is committed.
 
 use super::super::dormant_seat::{
     DormantSeatCandidate, DormantSeatCommitEntry, DormantSeatLaunch, DormantSeatOutcome,
@@ -756,14 +753,12 @@ impl MobActor {
     ///
     /// Each entry's machine inputs are built once (the seat's fence token
     /// and creation record included), then the whole chunk is applied as ONE
-    /// batch on the prepared authority, and its boot plans as one more: one
-    /// copy of the machine state per batch, not one per identity. When a
-    /// batch is refused, it leaves the prepared authority as it was, and
-    /// its inputs are applied again one identity at a time, exactly as
-    /// before (one copy of the state per identity): an identity the machine
-    /// refuses is answered alone. A batch the machine accepts applied the
-    /// same inputs in the same order, each on the state the earlier ones
-    /// left, so both ways answer every entry the same. Entries of one chunk
+    /// batch on the prepared authority, with one rollback checkpoint for
+    /// the multi-input seats. Each boot plan is one transition. When a
+    /// batch is refused, retry a shorter prefix from the same checkpoint.
+    /// Only a refusal of a single entry answers that entry refused. Each
+    /// successful prefix applies the same inputs in the same order, each
+    /// on the state the earlier ones left. Entries of one chunk
     /// name distinct identities, so an already-seated entry's check, which
     /// reads only its own identity, reads the same before the chunk's inputs
     /// as between them. The edges the definition declares for the members
@@ -844,43 +839,66 @@ impl MobActor {
         }
 
         let mut settled = SettledSeatChunk::default();
-        let chunk_inputs = staged
-            .iter()
-            .flat_map(|(_, entry)| entry.inputs())
-            .collect::<Vec<_>>();
-        let chunk = if chunk_inputs.is_empty() {
-            Ok(Vec::new())
-        } else {
-            authority.apply_batch(chunk_inputs)
-        };
-        match chunk {
-            Ok(transitions) => {
-                let mut transitions = transitions.into_iter();
-                for (index, entry) in staged {
-                    let own = transitions.by_ref().take(entry.input_count()).collect();
-                    outcomes[index] = settled.settle(
-                        &self.definition.id,
-                        index,
-                        entry,
-                        Ok(own),
-                        authority.state(),
-                    )?;
-                }
+        let mut staged = staged.into_iter();
+        let mut width = staged.len();
+        let mut accepted_run = 0;
+        let mut retrying = false;
+        // Reserve a singleton attempt per entry plus two full bisections.
+        // Even alternating refusals cannot exhaust the singleton reserve.
+        let mut attempts_left = width + 2 * width.next_power_of_two().ilog2() as usize;
+        while width > 0 {
+            if attempts_left == staged.len() {
+                width = 1;
             }
-            // One identity's refusal: the batch left the prepared authority
-            // as it was, and each entry is applied alone, in order.
-            Err(_) => {
-                for (index, entry) in staged {
-                    let applied = authority.apply_batch(entry.inputs());
-                    outcomes[index] = settled.settle(
-                        &self.definition.id,
-                        index,
-                        entry,
-                        applied,
-                        authority.state(),
-                    )?;
+            attempts_left -= 1;
+            // A refusal rolls back the whole batch. Use the number of
+            // entries requested only to size the retry. Never infer a verdict
+            // from it, even if apply_batch starts reading ahead.
+            let mut requested = 0usize;
+            let batch = match &staged.as_slice()[..width] {
+                [(_, StagedSeatEntry::Seat(seat))] if retrying => {
+                    authority.apply_local_seat_retry(&seat.inputs)
                 }
+                entries => authority.apply_batch(
+                    entries
+                        .iter()
+                        .inspect(|_| requested += 1)
+                        .flat_map(|(_, entry)| entry.inputs()),
+                ),
+            };
+            if batch.is_err() && width > 1 {
+                retrying = true;
+                width = width.div_ceil(2).min(requested.saturating_sub(1).max(1));
+                continue;
             }
+            let mut transitions = batch.map(Vec::into_iter);
+            for (index, entry) in staged.by_ref().take(width) {
+                let applied = match &mut transitions {
+                    Ok(own) => Ok(own.by_ref().take(entry.input_count()).collect()),
+                    Err(error) => Err(error.clone()),
+                };
+                outcomes[index] = settled.settle(
+                    &self.definition.id,
+                    index,
+                    entry,
+                    applied,
+                    authority.state(),
+                )?;
+            }
+            // Stay at one entry through short runs of successes. After
+            // three in a row, try four, then eight, and so on. A cluster
+            // of refusals must not force a long clean suffix to run alone.
+            if transitions.is_ok() {
+                accepted_run += width;
+            } else {
+                accepted_run = 0;
+            }
+            width = if accepted_run < 3 {
+                1
+            } else {
+                accepted_run + 1
+            };
+            width = width.min(staged.len());
         }
         if scope == SeatCommitScope::AllOrNothing
             && let Some(answered) = outcomes.iter_mut().find_map(Option::take)
@@ -892,7 +910,7 @@ impl MobActor {
             mut effects,
             mut journal,
             seated,
-            plan,
+            mut plan,
         } = settled;
 
         // Each identity's boot verdict, from one runtime obligation scan
@@ -914,52 +932,31 @@ impl MobActor {
             #[cfg(not(feature = "runtime-adapter"))]
             let obligations = super::super::boot_plan::BootObligations::none();
             let not_notified = BTreeSet::new();
-            // A plan moves only its own identity's residency, so each
-            // identity's dormancy reads the same before the chunk's plans
-            // as between them.
-            let planned = plan
-                .into_iter()
-                .filter(|dsl_identity| {
-                    super::super::boot_plan::member_is_dormant(authority.state(), dsl_identity)
-                })
-                .map(|dsl_identity| {
-                    let input = super::super::boot_plan::boot_materialization_input(
-                        &dsl_identity,
-                        &obligations,
-                        &self.member_residency.host_required,
-                        &not_notified,
-                    );
-                    (dsl_identity, input)
-                })
-                .collect::<Vec<_>>();
-            if !planned.is_empty() {
-                match authority.apply_batch(planned.iter().map(|(_, input)| input.clone())) {
-                    Ok(transitions) => {
-                        for transition in transitions {
-                            effects.extend(transition.into_effects());
-                        }
-                    }
-                    // A refused plan: each identity is planned alone, in
-                    // order, as before.
-                    Err(_) => {
-                        for (dsl_identity, input) in planned {
-                            match authority.apply_batch([input]) {
-                                Ok(transitions) => {
-                                    for transition in transitions {
-                                        effects.extend(transition.into_effects());
-                                    }
-                                }
-                                // The member stays seated and Dormant: its
-                                // first delivery wakes it.
-                                Err(error) => tracing::warn!(
-                                    mob_id = %self.definition.id,
-                                    agent_identity = %dsl_identity.0,
-                                    %error,
-                                    "MobMachine refused a seated member's boot plan"
-                                ),
-                            }
-                        }
-                    }
+            // Each plan is one guarded transition affecting its own identity.
+            // A refused plan leaves that seat Dormant and does not undo any
+            // earlier plan. Keep one invariant check for the group without
+            // another whole-state rollback checkpoint after the seats.
+            plan.retain(|identity| {
+                super::super::boot_plan::member_is_dormant(authority.state(), identity)
+            });
+            let inputs = plan.iter().map(|identity| {
+                super::super::boot_plan::boot_materialization_input(
+                    identity,
+                    &obligations,
+                    &self.member_residency.host_required,
+                    &not_notified,
+                )
+            });
+            let planned = authority.apply_independent(inputs);
+            for (identity, result) in plan.into_iter().zip(planned) {
+                match result {
+                    Ok(transition) => effects.extend(transition.into_effects()),
+                    Err(error) => tracing::warn!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %identity.0,
+                        %error,
+                        "MobMachine refused a seated member's boot plan"
+                    ),
                 }
             }
         }
@@ -2491,7 +2488,7 @@ impl MobActor {
 }
 
 /// One entry of a seat chunk with its machine inputs, built once: applied
-/// with the whole chunk, or alone when the chunk's batch is refused.
+/// with the whole chunk or a prefix when isolating a refusal.
 enum StagedSeatEntry {
     /// Seated on exactly this session already: its host preparation is
     /// cleared, and it is planned while it is still Dormant.

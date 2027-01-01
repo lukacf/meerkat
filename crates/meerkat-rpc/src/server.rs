@@ -2360,6 +2360,20 @@ pub async fn serve_tcp_connection_with_options(
     .await
 }
 
+fn split_rpc_stream(
+    stream: tokio::net::TcpStream,
+) -> (
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    // Flushing JSONL still lets Nagle hold a small session/event behind
+    // the delayed ACK for the preceding notification.
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "Could not enable TCP_NODELAY on RPC connection");
+    }
+    stream.into_split()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_tcp_connection_with_options_and_admission(
     stream: tokio::net::TcpStream,
@@ -2373,7 +2387,7 @@ async fn serve_tcp_connection_with_options_and_admission(
     shared_runtime_shutdown: Option<SharedRuntimeShutdownHold>,
     register_resolver: Option<crate::router::WorkRegisterResolver>,
 ) -> Result<(), ServerError> {
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = split_rpc_stream(stream);
     let reader = BufReader::new(read_half);
     // One of the connections a shared runtime serves: its turns' session/event
     // copies reach it through its own requests and the sessions it holds,
@@ -4344,6 +4358,16 @@ mod tests {
     use meerkat_core::{Config, ConfigRuntime, MemoryConfigStore, StopReason};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn streaming_connection_disables_nagle() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let _client = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let (_reader, writer) = split_rpc_stream(socket);
+        assert!(writer.as_ref().nodelay()?);
+        Ok(())
+    }
 
     fn provider_for_successful_rpc_test_model(model: &str) -> meerkat_core::Provider {
         if model.starts_with("claude-") {

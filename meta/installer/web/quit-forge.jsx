@@ -2,14 +2,14 @@ import React, { useLayoutEffect, useRef, useState, useSyncExternalStore } from "
 import { changesPending, watchChanges } from "./state.mjs";
 import { quitForge } from "./colony-session.mjs";
 
-export function QuitButton({ busy, onClick }) {
+export function QuitButton({ ref, busy, onClick }) {
   const writing = useSyncExternalStore(watchChanges, changesPending, () => false);
-  return <button type="button" className="quit-forge" disabled={writing || busy} onClick={onClick}>
+  return <button ref={ref} type="button" className="quit-forge" disabled={writing || busy} onClick={onClick}>
     Quit Forge
   </button>;
 }
 
-export function QuitDialog({ busy, onDismiss, onQuit }) {
+export function QuitDialog({ busy, returnFocusRef, onDismiss, onQuit }) {
   const dialog = useRef(null), submitted = useRef(false);
   const writing = useSyncExternalStore(watchChanges, changesPending, () => false);
   const [pending, setPending] = useState(false);
@@ -19,6 +19,13 @@ export function QuitDialog({ busy, onDismiss, onQuit }) {
     element.showModal();
     return () => element.close();
   }, []);
+
+  function dismiss() {
+    if (submitted.current) return;
+    dialog.current.close();
+    onDismiss();
+    returnFocusRef.current?.focus();
+  }
 
   async function confirm() {
     if (busy || changesPending() || submitted.current) return;
@@ -38,14 +45,14 @@ export function QuitDialog({ busy, onDismiss, onQuit }) {
   }
 
   return <dialog ref={dialog} className="local-colony-review quit-confirmation" aria-labelledby="quit-heading"
-    onCancel={event => { event.preventDefault(); if (!submitted.current) onDismiss(); }}>
+    onCancel={event => { event.preventDefault(); dismiss(); }}>
     <header><h2 id="quit-heading">Quit Forge?</h2></header>
     <p>Quitting shuts down the local Forge server and may interrupt unfinished setup.</p>
     <p>Deployed colonies keep running in the background, including their schedules.
       To stop a colony, use My deployments.</p>
     {error && <p role="alert">{error}</p>}
     <div className="portable-export-actions">
-      <button type="button" className="setup-action" disabled={pending} onClick={onDismiss}>Keep Forge open</button>
+      <button type="button" className="setup-action" disabled={pending} onClick={dismiss}>Keep Forge open</button>
       <button type="button" className="setup-action primary" disabled={pending || busy || writing} onClick={confirm}>
         {pending ? "Quitting…" : "Confirm quit"}
       </button>

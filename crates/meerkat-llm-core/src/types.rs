@@ -717,6 +717,23 @@ impl LlmRequest {
         }
     }
 
+    /// Use the provider's projected messages with the same request settings.
+    /// Cloning the whole request first would copy and immediately discard the
+    /// original transcript, including any inline media.
+    #[must_use]
+    pub fn clone_with_messages(&self, messages: Vec<Message>) -> Self {
+        Self {
+            model: self.model.clone(),
+            messages,
+            tools: self.tools.clone(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            stop_sequences: self.stop_sequences.clone(),
+            provider_params: self.provider_params.clone(),
+            tool_choice: self.tool_choice.clone(),
+        }
+    }
+
     /// Set the tool choice for this call.
     #[must_use]
     pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
@@ -1095,6 +1112,42 @@ impl ToolCallBuffer {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_with_messages_preserves_request_settings_and_takes_the_projection() {
+        let mut request = LlmRequest::new(
+            "gpt-5.5",
+            vec![Message::User(meerkat_core::UserMessage::text("original"))],
+        )
+        .with_tools(vec![Arc::new(ToolDef::new(
+            "lookup",
+            "Look up an item",
+            serde_json::json!({"type": "object"}),
+        ))])
+        .with_tool_choice(ToolChoice::Tool {
+            name: "lookup".into(),
+        })
+        .with_max_tokens(123)
+        .with_temperature(0.5)
+        .with_openai_tag_merge(|tag| tag.prompt_cache_enabled = Some(false));
+        request.stop_sequences = Some(vec!["stop".into()]);
+
+        for messages in [
+            vec![Message::User(meerkat_core::UserMessage::text("projected"))],
+            Vec::new(),
+        ] {
+            let mut expected = request.clone();
+            expected.messages = messages.clone();
+            let storage = messages.as_ptr();
+            let projected = request.clone_with_messages(messages);
+            assert_eq!(projected.messages.as_ptr(), storage);
+            assert!(Arc::ptr_eq(&request.tools[0], &projected.tools[0]));
+            assert_eq!(
+                serde_json::to_vec(&projected).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+    }
 
     /// A request continues the agent's work after a tool result or the
     /// assistant's own output and the user's after anything else; a prepared

@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     AppendDisposition, ConsoleCursor, ConsoleFrame, ConsoleFrameMemberProvenance,
-    ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleIdentityRecord,
-    ConsoleLogResult, ConsoleSender, ConsoleTimelineEvent, FrameVisibilityRead,
+    ConsoleFrameSource, ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleLogResult,
+    ConsoleSender, ConsoleTimelineEvent, FrameIdentities, FrameVisibilityRead,
     MetaConsoleAggregator, NewConsoleFrame,
 };
 
@@ -367,7 +367,7 @@ impl MetaConsoleAggregator {
 pub(crate) struct KeptReplyServing<'a> {
     view: &'a MetaConsoleAggregator,
     audience: &'a crate::access::AccessView,
-    identity_records: Vec<ConsoleIdentityRecord>,
+    identity_records: FrameIdentities,
     read: FrameVisibilityRead,
 }
 

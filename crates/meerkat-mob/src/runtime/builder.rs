@@ -6317,16 +6317,26 @@ fn respawn_topology_ledger(
         }
     }
 
-    let mut active_abandonments = BTreeMap::new();
-    for (key, tuple) in abandonment_candidates {
-        let stale_after_successor =
-            spawned
-                .iter()
-                .any(|((identity, generation), (_, _, cursor))| {
-                    identity == &key.0 && *generation > key.1 && *cursor < tuple.2
-                });
-        if !stale_after_successor {
-            active_abandonments.insert(key, tuple);
+    // Every candidate has an exact spawn above. In descending generation
+    // order, the earliest cursor seen for this identity answers whether
+    // *any* higher generation was spawned before the marker. Journal order
+    // need not agree with generation order.
+    let mut active_abandonments = abandonment_candidates;
+    if !active_abandonments.is_empty() {
+        let mut identity = None;
+        let mut earliest = u64::MAX;
+        for (key, (_, _, cursor)) in spawned.iter().rev() {
+            if identity != Some(&key.0) {
+                identity = Some(&key.0);
+                earliest = u64::MAX;
+            }
+            if active_abandonments
+                .get(key)
+                .is_some_and(|(_, _, marker)| earliest < *marker)
+            {
+                active_abandonments.remove(key);
+            }
+            earliest = earliest.min(*cursor);
         }
     }
 
@@ -6368,36 +6378,40 @@ fn respawn_topology_ledger(
     })
 }
 
-/// A respawn helper is not itself a durable replacement operation. If replay
-/// finds a preserving retirement start without an exact successor, write the
-/// generation-scoped abandonment marker before the actor is exposed. For an
-/// in-flight retirement the marker switches future cleanup to ordinary while
-/// retaining graph authority; for a terminal gap replay prunes the retained
-/// graph atomically through the same marker semantics.
-async fn ensure_recovered_respawn_topology_abandonments(
-    event_store: &(dyn MobEventStore + 'static),
-    mob_id: &MobId,
-    mob_events: &mut Vec<crate::event::MobEvent>,
+/// Both retirement starts and spawns are ordered by (identity, generation).
+/// Keep the first strictly newer spawn for this and subsequent starts, so
+/// each journal or placed spawn is passed at most once per recovery.
+fn has_respawn_successor<'a>(
+    spawns: &mut std::iter::Peekable<impl Iterator<Item = (&'a str, u64)>>,
+    start: &(String, u64),
+) -> bool {
+    while spawns
+        .next_if(|key| *key <= (start.0.as_str(), start.1))
+        .is_some()
+    {}
+    spawns.peek().is_some_and(|(id, _)| *id == start.0)
+}
+
+// Finish borrowing the ordered maps before the first asynchronous write.
+fn missing_respawn_abandonments(
+    ledger: &RespawnTopologyLedger,
     committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
-) -> Result<(), MobError> {
-    let epoch_start = mob_events
-        .iter()
-        .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
-        .map_or(0, |index| index + 1);
-    let ledger = respawn_topology_ledger(&mob_events[epoch_start..])?;
+) -> Result<Vec<MobEventKind>, MobError> {
     let mut desired = Vec::new();
+    let mut spawned = ledger
+        .spawned
+        .keys()
+        .map(|(id, generation)| (id.as_str(), *generation))
+        .peekable();
+    let mut placed = committed_placed_recovery_keys
+        .iter()
+        .map(|(id, generation, _)| (id.as_str(), *generation))
+        .peekable();
     for (key, start) in &ledger.starts {
         if !start.preserve_machine_topology || ledger.active_abandonments.contains_key(key) {
             continue;
         }
-        let event_successor = ledger
-            .spawned
-            .keys()
-            .any(|(identity, generation)| identity == &key.0 && *generation > key.1);
-        let placed_successor = committed_placed_recovery_keys
-            .iter()
-            .any(|(identity, generation, _)| identity == &key.0 && *generation > key.1);
-        if event_successor || placed_successor {
+        if has_respawn_successor(&mut spawned, key) || has_respawn_successor(&mut placed, key) {
             continue;
         }
         let Some((spawn_runtime_id, spawn_fence_token, spawn_cursor)) = ledger.spawned.get(key)
@@ -6420,6 +6434,27 @@ async fn ensure_recovered_respawn_topology_abandonments(
             fence_token: Some(*spawn_fence_token),
         });
     }
+    Ok(desired)
+}
+
+/// A respawn helper is not itself a durable replacement operation. If replay
+/// finds a preserving retirement start without an exact successor, write the
+/// generation-scoped abandonment marker before the actor is exposed. For an
+/// in-flight retirement the marker switches future cleanup to ordinary while
+/// retaining graph authority; for a terminal gap replay prunes the retained
+/// graph atomically through the same marker semantics.
+async fn ensure_recovered_respawn_topology_abandonments(
+    event_store: &(dyn MobEventStore + 'static),
+    mob_id: &MobId,
+    mob_events: &mut Vec<crate::event::MobEvent>,
+    committed_placed_recovery_keys: &BTreeSet<PlacedMemberRecoveryKey>,
+) -> Result<(), MobError> {
+    let epoch_start = mob_events
+        .iter()
+        .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
+        .map_or(0, |index| index + 1);
+    let ledger = respawn_topology_ledger(&mob_events[epoch_start..])?;
+    let desired = missing_respawn_abandonments(&ledger, committed_placed_recovery_keys)?;
     if desired.is_empty() {
         return Ok(());
     }
@@ -24098,6 +24133,57 @@ mod tests {
                 .to_string()
                 .contains("conflicts with its spawned incarnation"),
             "unexpected conflicting-marker error: {marker_error}"
+        );
+    }
+
+    #[test]
+    fn respawn_topology_successors_require_the_same_identity_and_a_higher_generation() {
+        let mut spawns = [
+            ("alpha", 0),
+            ("alpha", 3),
+            ("alpha", 3),
+            ("beta", 1),
+            ("delta", u64::MAX),
+        ]
+        .into_iter()
+        .peekable();
+        for (identity, generation, expected) in [
+            ("alpha", 0, true),
+            ("alpha", 1, true),
+            ("alpha", 3, false),
+            ("beta", 1, false),
+            ("charlie", 0, false),
+            ("delta", u64::MAX, false),
+        ] {
+            assert_eq!(
+                has_respawn_successor(&mut spawns, &(identity.to_owned(), generation)),
+                expected,
+                "{identity} at generation {generation}"
+            );
+        }
+    }
+
+    #[test]
+    fn respawn_topology_checks_all_higher_generations_against_each_marker_cursor() {
+        let definition = MobDefinition::explicit("respawn-topology-cursors");
+        let events = vec![
+            alpha_life_row(0, 7, AlphaLifeRow::Spawned),
+            alpha_life_row(0, 7, AlphaLifeRow::RetirementStarted { respawn: true }),
+            alpha_life_row(2, 9, AlphaLifeRow::Spawned),
+            alpha_life_row(0, 7, AlphaLifeRow::RespawnAbandoned),
+            alpha_life_row(1, 8, AlphaLifeRow::Spawned),
+            alpha_life_row(2, 9, AlphaLifeRow::RetirementStarted { respawn: true }),
+            alpha_life_row(2, 9, AlphaLifeRow::RespawnAbandoned),
+            alpha_life_row(3, 10, AlphaLifeRow::Spawned),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(kind, cursor)| test_event(&definition.id, cursor, kind))
+        .collect::<Vec<_>>();
+        let ledger = respawn_topology_ledger(&events).expect("valid markers");
+        assert_eq!(
+            ledger.active_abandonments.into_keys().collect::<Vec<_>>(),
+            vec![("alpha".to_owned(), 2)]
         );
     }
 

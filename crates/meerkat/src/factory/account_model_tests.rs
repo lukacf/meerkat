@@ -1259,6 +1259,46 @@ fn failed_for_another_reason(result: &Result<DynAgent, BuildAgentError>) -> bool
     )
 }
 
+#[tokio::test]
+async fn service_build_failure_keeps_the_inferred_provider_and_requested_binding() {
+    use meerkat_core::service::{CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy};
+    use meerkat_session::SessionAgentBuilder as _;
+
+    let (_temp, factory, config) = failing_factory(None);
+    let builder = crate::FactoryAgentBuilder::new(factory, config);
+    let mut build = failing_build(Provider::OpenAI);
+    build.provider = None;
+    let request = CreateSessionRequest {
+        model: build.model.clone(),
+        prompt: PROMPT.to_string().into(),
+        injected_context: Vec::new(),
+        system_prompt: meerkat_core::config::SystemPromptOverride::Inherit,
+        max_tokens: None,
+        event_tx: None,
+        initial_turn: InitialTurnPolicy::Defer,
+        deferred_prompt_policy: DeferredPromptPolicy::Discard,
+        build: Some(build.to_session_build_options()),
+        labels: None,
+    };
+    let (events, _receiver) = tokio::sync::mpsc::channel(8);
+    let Err(error) = builder.build_agent(&request, events).await else {
+        panic!("the provider refused this exchange");
+    };
+    assert_eq!(
+        error.provider_auth_failure_data(),
+        Some(meerkat_core::service::SessionProviderAuthFailure {
+            kind: meerkat_core::AuthErrorKind::SourceUnavailable,
+            provider: Provider::OpenAI,
+            realm_id: Some(RealmId::global()),
+            binding_id: Some(route(OPENAI_ROUTE).binding),
+        })
+    );
+    assert_eq!(
+        error.provider_auth_failure_detail(),
+        Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused)
+    );
+}
+
 /// Two builds at once, each on its own clone of the factory with its own
 /// slot, both inside their resolutions at the same time: the one whose
 /// exchange was refused reads its detail, the one that failed for another

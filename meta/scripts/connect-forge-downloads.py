@@ -36,9 +36,9 @@ def revision():
 
 
 def version():
-    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    sdk = tomllib.loads((SDK / "pyproject.toml").read_text())["project"]["version"]
-    deps = tomllib.loads((FORGE / "pyproject.toml").read_text())["project"]["dependencies"]
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    sdk = tomllib.loads((SDK / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    deps = tomllib.loads((FORGE / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
     if (workspace != guide_sdk.declared_core_version() or sdk != workspace
             or f"meerkat-meta=={sdk}" not in deps):
         raise ValueError("Core, the Guide, and the Meta Python SDK must share one version.")
@@ -74,7 +74,7 @@ def copy(source, dest, *, executable=False):
 
 
 def tracked(folder, dest, *names):
-    paths = git("ls-files", "-z", "--", *(folder / name for name in names))
+    paths = git("ls-files", "-z", "--", *((folder / name).relative_to(ROOT).as_posix() for name in names))
     for name in paths.split("\0"):
         if name:
             file = ROOT / name
@@ -117,34 +117,73 @@ def dependencies(work, bundle, release):
         raise ValueError("Unexpected Python dependency closure.")
 
 
+def check_browser_commands(bundle, *, windows=False):
+    # "open" exists even when the host lacks the hidden commands used by
+    # ColonyClient. Ask the staged programs before assembling the rest of the
+    # download. The installed deployment and recovery smoke still runs later.
+    checks = (
+        ("meerkat-colony", ("browser-models", "browser-plan", "browser-host", "browser-control")),
+        ("meerkat-connect", ("agent",)),
+    )
+    env = child_environment(os.environ, inherit_provider=False)
+    for name, commands in checks:
+        executable = bundle / "bin" / (name + ".exe" if windows else name)
+        for command in commands:
+            try:
+                subprocess.run([executable, command, "--help"], cwd=bundle, env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=30, check=True)
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError(f"Cannot run the staged {name} {command} --help.") from None
+
+
 def stage(work, bundle, binaries, identity):
     if set(binaries) != set(source_colony.TARGETS):
         raise ValueError("Missing or extra native tools.")
     for name, path in binaries.items():
-        copy(path, bundle / "bin" / name, executable=True)
-    tracked(FORGE, bundle, "launchkit", "assets", "web/freeform-animation.mjs", "pyproject.toml",
+        tool = bundle / "bin" / name
+        copy(path, tool, executable=True)
+        if identity["target"] == "macos-x86_64":
+            # Intel linkers need not ad hoc sign. Sign only the staged copy
+            # before hashing it. Smoke verifies the extracted bytes.
+            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", tool],
+                           check=True, timeout=60)
+    check_browser_commands(bundle)
+    tracked(FORGE, bundle, "launchkit", "pyproject.toml")
+    copy(LAUNCHER / "launch.py", bundle / "launch.py")
+    copy(LAUNCHER / "meta-forge", bundle / "meta-forge", executable=True)
+    stage_assets(bundle)
+    dependencies(work, bundle, identity["version"])
+    write_manifest(bundle, identity, {"meta-forge", *(f"bin/{name}" for name in binaries)})
+
+
+def stage_assets(bundle):
+    tracked(FORGE, bundle, "assets", "web/freeform-animation.mjs",
             "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "requirements-standalone.txt")
-    for name in ("README.md", "launch.py", "meta-forge"):
-        copy(LAUNCHER / name, bundle / name, executable=name == "meta-forge")
+    copy(LAUNCHER / "README.md", bundle / "README.md")
     # Only ship the entry points overwritten by web/build.mjs and its
     # freshly recreated font folder. Ignore stale output in reused checkouts.
     dist = FORGE / "web/dist"
     assets = [dist / name for name in ("index.html", "app.js", "app.css", "assets/meerkat-transparent.png")]
     for asset in [*assets, *sorted((dist / "fonts").glob("*.woff2"))]:
         copy(asset, bundle / asset.relative_to(FORGE))
-    dependencies(work, bundle, identity["version"])
+
+
+def write_manifest(bundle, identity, executables):
     files = {}
-    executables = {"meta-forge", *(f"bin/{name}" for name in binaries)}
     for path in sorted(bundle.rglob("*")):
-        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+        if path.is_symlink() or (os.name == "nt" and path.is_junction()) or not (path.is_dir() or path.is_file()):
             raise ValueError("Unexpected file in download.")
         if path.is_file():
             name = path.relative_to(bundle).as_posix()
-            path.chmod(0o700 if name in executables else 0o600)
+            if os.name != "nt":
+                path.chmod(0o700 if name in executables else 0o600)
             if path.suffix in {".pyc", ".pth"} or path.name == "direct_url.json":
                 raise ValueError(f"Unexpected Python build metadata: {name}")
             files[name] = {"sha256": sha256(path), "size": path.stat().st_size}
-    (bundle / "manifest.json").write_text(json.dumps({**identity, "files": files}, indent=2) + "\n")
+    with (bundle / "manifest.json").open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps({**identity, "files": files}, indent=2) + "\n")
+    return files
 
 
 def pack(bundle, output):
@@ -225,16 +264,26 @@ def build(output):
             raise ValueError("The checkout changed during the build.")
         archive = work / (prefix + ".tar.gz")
         pack(bundle, archive)
-        smoke(archive, work / "check", prefix)
         digest = sha256(archive)
-        index = work / (prefix + "-index.json")
-        index.write_text(json.dumps({**identity, "archive": archive.name, "sha256": digest,
-                                     "size": archive.stat().st_size, "python": "3.12"}, indent=2) + "\n")
-        checksums = work / (archive.name + ".sha256")
-        checksums.write_text(f"{digest}  {archive.name}\n{sha256(index)}  {index.name}\n")
-        output.mkdir(parents=True, exist_ok=True)
-        for item in (archive, index, checksums):
-            shutil.move(item, output / item.name)
+        smoke(archive, work / "check", prefix)
+        finish(archive, output, identity, digest)
+
+
+def finish(archive, output, identity, digest):
+    """Publish only the three checked local files. The Ubuntu signer compares LF bytes."""
+    prefix = f"meerkat-connect-forge-{identity['version']}-{identity['target']}"
+    if archive.name != prefix + ".tar.gz" or archive.is_symlink() or sha256(archive) != digest:
+        raise ValueError("Archive changed during verification.")
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("Use a new downloads directory.")
+    index = archive.with_name(prefix + "-index.json")
+    index.write_bytes((json.dumps({**identity, "archive": archive.name, "sha256": digest,
+                                  "size": archive.stat().st_size, "python": "3.12"}, indent=2) + "\n").encode())
+    checksums = archive.with_name(archive.name + ".sha256")
+    checksums.write_bytes(f"{digest}  {archive.name}\n{sha256(index)}  {index.name}\n".encode("ascii"))
+    output.mkdir(parents=True, exist_ok=True)
+    for item in (archive, index, checksums):
+        shutil.move(item, output / item.name)
 
 
 if __name__ == "__main__":

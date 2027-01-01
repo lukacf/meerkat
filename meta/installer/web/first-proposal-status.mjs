@@ -18,6 +18,14 @@ export function firstProposalStatus(state, timeline) {
   if (!guideWaitBinding(state)) return null;
 
   const recovery = guideStartupPresentation(state, timeline);
+  if (recovery === "sign_in_required") {
+    return {
+      title: "Sign in to resume live updates.",
+      detail: "Open Conversation to renew your sign-in. Your draft is kept.",
+      tone: "attention",
+      showConversation: true,
+    };
+  }
   if (recovery) {
     const title = {
       failed: "Setup team could not start.",

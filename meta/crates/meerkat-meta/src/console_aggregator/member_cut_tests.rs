@@ -18,6 +18,8 @@ use super::*;
 use crate::console_contracts::ConsoleIdentityEventEnvelope;
 use crate::identity_first::core_test_bridge::{CoreReadsBridge, register_live};
 
+use super::member_cut::frame_matches_hidden_member_in;
+
 const RUNTIME: &str = "runtime-a";
 
 /// Hides members labelled `org=secret` and the identity `concealed`, and
@@ -673,6 +675,10 @@ async fn a_read_decides_each_frame_as_a_read_of_that_frame_alone() {
         )
         .await
         .expect("identity records");
+        let identity_records = FrameIdentities {
+            primary: Arc::new(identity_records),
+            ..Default::default()
+        };
         let records = records_to_decide(&realm).await;
         let mut read = FrameVisibilityRead::default();
         for frame in frames_to_decide(&records) {
@@ -771,6 +777,86 @@ fn aggregator_over(entry: &RuntimeEntry) -> MetaConsoleAggregator {
         .expect("runtime registry")
         .insert(RUNTIME.to_string(), entry.clone());
     aggregator
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_frame_member_lookup_rechecks_session_policy_and_stays_in_its_cut() {
+    #[derive(Default)]
+    struct Switch(AtomicBool);
+    impl ConsoleVisibilityPolicy for Switch {
+        fn member_visible(&self, _member: &ConsoleMember) -> bool {
+            !self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    let runtime = build_empty_runtime(&unique_console_mob_id("member-reuse")).await;
+    spawn_trusted_identity_projected_member(&runtime, spec("worker", &[])).await;
+    let mut entry = runtime_entry_for_test(RUNTIME, &runtime);
+    let policy = Arc::new(Switch::default());
+    entry.visibility_policy = policy.clone();
+    let mut read = FrameVisibilityRead::default();
+    let cut = read.cut(&entry);
+    let record = cut
+        .members()
+        .await
+        .next()
+        .expect("worker")
+        .record()
+        .await
+        .expect("record");
+    let session = record.session_id.as_deref().expect("worker session");
+    let current = frame(&record.identity, Some(session));
+    for _ in 0..200 {
+        assert!(!read.frame_matches_hidden_member(&cut, &current).await);
+    }
+    assert_eq!(read.reused_member_searches, 199);
+    policy.0.store(true, Ordering::Relaxed);
+    assert!(read.frame_matches_hidden_member(&cut, &current).await);
+    assert_eq!(read.reused_member_searches, 200);
+    assert!(
+        !read
+            .frame_matches_hidden_member(&cut, &frame("unknown", None))
+            .await
+    );
+    assert!(
+        read.frame_matches_hidden_member(&cut, &frame("unknown", Some(session)))
+            .await
+    );
+    assert!(
+        !read
+            .frame_matches_hidden_member(&cut, &frame("unknown", None))
+            .await
+    );
+    entry.registration_id = uuid::Uuid::new_v4();
+    let replacement = read.cut(&entry);
+    assert!(
+        !read
+            .frame_matches_hidden_member(&replacement, &frame("unknown", None))
+            .await
+    );
+    assert_eq!(read.reused_member_searches, 200);
+
+    // A larger cut can keep an intervening turn. Reusing the first
+    // session must still ask the policy, and replacing the registration
+    // must also discard the other turn's positions.
+    for index in 1..16 {
+        let name = format!("other-{index}");
+        spawn_trusted_identity_projected_member(&runtime, spec(&name, &[])).await;
+    }
+    entry.registration_id = uuid::Uuid::new_v4();
+    let larger = read.cut(&entry);
+    let other = frame("other-1", None);
+    policy.0.store(false, Ordering::Relaxed);
+    assert!(!read.frame_matches_hidden_member(&larger, &current).await);
+    assert!(!read.frame_matches_hidden_member(&larger, &other).await);
+    policy.0.store(true, Ordering::Relaxed);
+    assert!(read.frame_matches_hidden_member(&larger, &current).await);
+    assert_eq!(read.reused_member_searches, 201);
+    entry.registration_id = uuid::Uuid::new_v4();
+    let replacement = read.cut(&entry);
+    assert!(read.frame_matches_hidden_member(&replacement, &other).await);
+    assert_eq!(read.reused_member_searches, 201);
+    let _ = runtime.mob_handle().stop().await;
 }
 
 /// An identities read lists each runtime's members once. RED on the base:
@@ -1864,6 +1950,10 @@ async fn a_read_takes_a_new_cut_when_its_runtime_registers_again() {
             records.extend(identity_record_for_resolved_member(&resolved).await);
         }
         records
+    };
+    let identity_records = FrameIdentities {
+        primary: Arc::new(identity_records),
+        ..Default::default()
     };
     let member_frame = frame("test/agent-a", None);
     let aggregator = MetaConsoleAggregator::in_memory();

@@ -29,6 +29,14 @@ use meerkat_core::mcp_attachment::McpAttachmentAuthority;
 // reconstruction must resolve a new plan rather than restore this identity.
 static NEXT_MCP_EXECUTION_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
 
+// Only an explicit startup poll collects wakeups. Scoping to the future
+// keeps overlapping builds separate, even on the same executor thread.
+// In-task wrappers can keep forwarding their ordinary update poll. A host
+// that polls on a different task still has the factory's periodic fallback.
+tokio::task_local! {
+    static STARTUP_PROGRESS: std::cell::RefCell<Vec<(u64, crate::router::McpProgressWait)>>;
+}
+
 /// Typed fail-closed outcome of [`McpRouterAdapter::wait_until_ready`] when
 /// MCP servers are still pending at the deadline (K14).
 ///
@@ -433,11 +441,9 @@ impl ExternalToolSurfaceHandle for PoisonedExternalToolSurfaceHandle {
 
 impl McpRouterAdapter {
     pub fn new(router: McpRouter) -> Self {
-        let has_pending = router.has_pending_or_notices();
+        let (surface_snapshot, pending_sources, has_pending) = router.adapter_surface_snapshot();
         let tools = AgentToolDispatcher::tools(&router);
         let catalog = AgentToolDispatcher::tool_catalog(&router);
-        let pending_sources: Arc<[String]> = router.pending_sources_snapshot().into();
-        let surface_snapshot = McpRouter::external_tool_surface_snapshot(&router);
         let mcp_lifecycle_handle = router.mcp_lifecycle_handle_slot();
         let external_surface_handle = router.external_surface_handle_slot();
         let held_surface_lineages = router.held_surface_lineages();
@@ -666,10 +672,10 @@ impl McpRouterAdapter {
     fn sync_router_projection(&self, router: &McpRouter) {
         self.set_tools_cache(AgentToolDispatcher::tools(router));
         self.set_catalog_cache(AgentToolDispatcher::tool_catalog(router));
-        self.set_pending_sources_cache(router.pending_sources_snapshot().into());
-        self.has_pending
-            .store(router.has_pending_or_notices(), Ordering::Release);
-        self.set_surface_snapshot_cache(Some(McpRouter::external_tool_surface_snapshot(router)));
+        let (snapshot, pending, has_pending) = router.adapter_surface_snapshot();
+        self.set_pending_sources_cache(pending);
+        self.has_pending.store(has_pending, Ordering::Release);
+        self.set_surface_snapshot_cache(Some(snapshot));
     }
 
     /// Refresh projection state from the router.
@@ -818,13 +824,30 @@ impl McpRouterAdapter {
     /// the build's scoped tool grant gate gates. Its caller lands with the
     /// live attach; a build never calls it.
     pub async fn stage_add_gated(&self, config: McpServerConfig) -> Result<(), String> {
+        self.stage_gated_launch(config, false).await
+    }
+
+    /// Stage a gated add without inheriting host environment variables on
+    /// stdio launch. Keep the router's confinement and admission checks.
+    pub async fn stage_add_gated_without_inherited_env(
+        &self,
+        config: McpServerConfig,
+    ) -> Result<(), String> {
+        self.stage_gated_launch(config, true).await
+    }
+
+    async fn stage_gated_launch(
+        &self,
+        config: McpServerConfig,
+        clear_env: bool,
+    ) -> Result<(), String> {
         self.refuse_if_closing()?;
         let mut router = self.router.write().await;
         let router = router
             .as_mut()
             .ok_or_else(|| "MCP router has been shut down".to_string())?;
         router
-            .stage_add_gated(config)
+            .stage_gated_launch(config, clear_env)
             .map_err(|error| error.to_string())?;
         self.sync_router_projection(router);
         Ok(())
@@ -1358,6 +1381,59 @@ impl McpRouterAdapter {
         Ok(router.has_removing_servers())
     }
 
+    /// Subscribe before polling a composed dispatcher. The returned future
+    /// wakes on router progress (a connect result or a finished call), even
+    /// if it arrives during the poll. It holds no router lock and consumes
+    /// no notices. A wake is only a reason to poll again, not readiness.
+    /// Returns `None` after shutdown has taken the router.
+    pub async fn subscribe_progress(
+        &self,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        self.router
+            .read()
+            .await
+            .as_ref()
+            .map(|router| router.progress_wait().wait(None))
+    }
+
+    /// Poll the composed dispatcher once and collect the progress signals
+    /// of pending MCP adapters reached by that poll. Subscribe to the
+    /// construction's own adapter first, even if the host forwards its
+    /// poll to a different task. A wake only requests another full poll.
+    ///
+    /// The optional progress future is a hint and may never resolve. Keep
+    /// a fallback timer and the original deadline when waiting on it.
+    /// Dispatchers that poll in another task can miss this subscription.
+    pub async fn poll_startup(
+        tools: &dyn AgentToolDispatcher,
+        owned: Option<&Self>,
+    ) -> (
+        ExternalToolUpdate,
+        Option<impl std::future::Future<Output = ()> + Send + 'static>,
+    ) {
+        let mut waits = Vec::new();
+        if let Some(adapter) = owned
+            && let Some(router) = adapter.router.read().await.as_ref()
+        {
+            waits.push((adapter.execution_authority_id, router.progress_wait()));
+        }
+        let (update, waits) = STARTUP_PROGRESS
+            .scope(std::cell::RefCell::new(waits), async {
+                let update = tools.poll_external_updates().await;
+                (update, STARTUP_PROGRESS.with(std::cell::RefCell::take))
+            })
+            .await;
+        let progress = (!waits.is_empty()).then_some(async move {
+            use futures::StreamExt;
+            let mut pending = waits
+                .into_iter()
+                .map(|(_, wait)| wait.wait(None))
+                .collect::<futures::stream::FuturesUnordered<_>>();
+            let _ = pending.next().await;
+        });
+        (update, progress)
+    }
+
     /// Block until all pending MCP connections complete or the timeout
     /// expires.
     ///
@@ -1806,7 +1882,22 @@ impl AgentToolDispatcher for McpRouterAdapter {
             return ExternalToolUpdate::default();
         };
 
+        // Subscribe before reading pending state. A result can arrive
+        // between this read and any later child's poll in the same gateway.
+        let id = self.execution_authority_id;
+        let progress = STARTUP_PROGRESS
+            .try_with(|waits| {
+                (!waits.borrow().iter().any(|(seen, _)| *seen == id))
+                    .then(|| router.progress_wait())
+            })
+            .ok()
+            .flatten();
         let update = router.take_external_updates();
+        if !update.pending.is_empty()
+            && let Some(wait) = progress
+        {
+            STARTUP_PROGRESS.with(|waits| waits.borrow_mut().push((id, wait)));
+        }
         if !update.notices.is_empty() {
             self.execution_binding_epoch.fetch_add(1, Ordering::AcqRel);
         }
@@ -3855,6 +3946,48 @@ mod tests {
             adapter.pending_catalog_sources().as_ref(),
             ["pending-mcp".to_string()].as_slice()
         );
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn adapter_keeps_queued_notices_after_the_last_pending_name_leaves() {
+        let adapter = McpRouterAdapter::new(generated_surface_router());
+        for name in ["second", "first"] {
+            adapter
+                .stage_add_refused(
+                    test_server_config(name, Path::new("must-not-run")),
+                    meerkat_core::confinement::ConfinementRefusal::UntrustedConfigurationSource,
+                )
+                .await
+                .unwrap();
+        }
+        adapter.apply_staged().await.unwrap();
+        assert_eq!(
+            adapter.pending_catalog_sources().as_ref(),
+            ["first", "second"]
+        );
+
+        // Applying a boundary drains the background results but leaves
+        // their notices queued for the dispatcher, even with no pending names.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let progress = adapter.subscribe_progress().await.unwrap();
+                if adapter.apply_staged().await.unwrap().pending_count == 0 {
+                    break;
+                }
+                progress.await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(adapter.pending_catalog_sources().is_empty());
+        let update = adapter.poll_external_updates().await;
+        assert!(update.pending.is_empty());
+        let mut targets: Vec<_> = update.notices.into_iter().map(|n| n.target).collect();
+        targets.sort();
+        assert_eq!(targets, ["first", "second"]);
+        assert!(adapter.poll_external_updates().await.notices.is_empty());
+        adapter.shutdown().await;
     }
 
     #[cfg(feature = "workspace-tests")]

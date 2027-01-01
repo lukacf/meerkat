@@ -106,7 +106,7 @@ test('one composer send submits exact selected order, optional context and expli
   await mounted({ draft: text }, async ({ document, calls, button, click, choose }) => {
     await click(button('More than one fits')); await choose('shared'); await choose('personal');
     assert.equal(Boolean(document.querySelector('.setup-choice-actions .setup-action')), false);
-    assert.match(document.querySelector('.setup-choice-caption').textContent, /Send answer below/);
+    assert.match(document.querySelector('.setup-choice-caption').textContent, /then send/);
     await click(button('Send answer'));
     const posts = calls.filter(call => call.method === 'POST');
     assert.equal(posts.length, 1);

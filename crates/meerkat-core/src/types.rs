@@ -2158,6 +2158,20 @@ pub fn materialize_latest_system_prompt_versions(messages: &[Message]) -> Vec<Me
         .collect()
 }
 
+/// Apply the same prompt selection to an owned projection without
+/// cloning its rows again. Offsets refer to the input before any removals.
+pub(crate) fn retain_latest_system_prompt_versions(messages: &mut Vec<Message>) {
+    let superseded = superseded_system_prompt_offsets(messages);
+    if !superseded.is_empty() {
+        let mut offset = 0;
+        messages.retain(|_| {
+            let keep = !superseded.contains(&offset);
+            offset += 1;
+            keep
+        });
+    }
+}
+
 /// Remove protocol-owned host data from an already-cloned model projection.
 ///
 /// Canonical transcript rows retain this data for authorized host inspection.

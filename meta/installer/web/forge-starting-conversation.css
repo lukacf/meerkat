@@ -35,47 +35,26 @@
   gap: 0;
   margin-bottom: 16px;
   padding: 0;
-  border-top: 1px solid #e8e4da;
   border-bottom: 1px solid #e8e4da;
 }
-.setup-shell .forge-starting-conversation__lead { margin: 0 0 9px; color: #777164; font-size: 12px; line-height: 1.5; }
 .setup-shell .forge-starting-conversation__invitation button {
-  position: relative;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  justify-content: flex-start;
-  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 10px 4px;
   min-width: 0;
-  min-height: 44px;
-  padding: 14px 16px 16px;
   border-radius: 0;
   color: #625e54;
-  text-align: left;
 }
-.setup-shell .forge-starting-conversation__invitation button:first-child { padding-left: 0; }
-.setup-shell .forge-starting-conversation__invitation button + button { border-left: 1px solid #e8e4da; }
-.forge-starting-conversation__route-label { color: #777164; font-size: 10px; font-weight: 500; letter-spacing: .12em; line-height: 1.4; text-transform: uppercase; }
-.forge-starting-conversation__invitation button strong { color: #34342d; font-family: Newsreader, Georgia, serif; font-size: 24px; font-weight: 400; line-height: 1.15; letter-spacing: -.02em; }
-.forge-starting-conversation__invitation button small { color: #726d61; font-size: 12px; line-height: 1.45; }
-.forge-starting-conversation__invitation button::after { position: absolute; inset: auto 0 -1px; height: 2px; background: transparent; content: ""; }
-.forge-starting-conversation__invitation button[aria-pressed="true"]::after { background: #ad5735; }
-.forge-starting-conversation__invitation button[aria-pressed="true"] .forge-starting-conversation__route-label { color: #994523; }
-.forge-starting-conversation[data-review="true"] .forge-starting-conversation__lead { display: none; }
-.setup-shell .forge-starting-conversation[data-review="true"] .forge-starting-conversation__invitation button {
-  gap: 3px;
-  padding-top: 10px;
-  padding-bottom: 12px;
+.forge-starting-conversation__invitation button strong { font-weight: 550; }
+.forge-starting-conversation__invitation button small { font-size: 12px; }
+.setup-shell .forge-starting-conversation__invitation button[aria-pressed="true"] {
+  color: #994523;
+  box-shadow: inset 0 -2px #ad5735;
 }
-.forge-starting-conversation[data-review="true"] .forge-starting-conversation__invitation button strong { font-size: 21px; }
-.forge-starting-conversation[data-review="true"] .forge-starting-conversation__route-label { display: none; }
-.forge-starting-conversation[data-review="true"] .forge-starting-conversation__invitation button small { font-size: 11px; }
-.forge-starting-conversation[data-review="true"] .forge-starting-conversation__invitation button:first-child small { display: none; }
 .forge-starting-conversation[data-open="true"] .forge-starting-conversation__invitation { display: none; }
-.setup-shell .forge-starting-conversation[data-open="true"] .forge-starting-conversation__lead { display: none; }
-.setup-shell .forge-starting-conversation[data-open="true"] .forge-starting-conversation__invitation button { gap: 3px; padding-top: 10px; padding-bottom: 12px; }
-.forge-starting-conversation[data-open="true"] .forge-starting-conversation__invitation button strong { font-size: 21px; }
-.forge-starting-conversation[data-open="true"] .forge-starting-conversation__invitation button small { display: none; }
 .setup-shell .forge-starting-conversation__invitation button:hover:not(:disabled) { background: #f8f5ed; }
 .setup-shell .forge-starting-conversation button:hover:not(:disabled) { color: #713319; }
 .forge-starting-conversation__content:not([hidden]) {
@@ -228,10 +207,6 @@
 .setup-shell.setup-welcome .forge-starting-context { margin: 26px 0 24px; }
 @media (max-width: 760px) {
   .setup-shell .forge-starting-conversation__content h3 { font-size: 26px; margin-bottom: 12px; }
-  .setup-shell .forge-starting-conversation__invitation button { padding: 12px 10px 14px; min-height: 44px; }
-  .setup-shell .forge-starting-conversation__invitation button:first-child { padding-left: 0; }
-  .forge-starting-conversation__invitation button strong { font-size: 21px; }
-  .forge-starting-conversation__invitation button small { font-size: 11px; }
   .setup-shell .forge-starting-conversation__choices button { min-height: 64px; }
   .setup-shell.setup-welcome .setup-conversation:has(.forge-starting-conversation[data-open="true"], .forge-starting-context) .setup-welcome-intro h1 { font-size: 22px !important; }
   .forge-starting-context { margin-bottom: 10px; }

@@ -2,10 +2,11 @@
 //! extension. Only the player can retrieve the exact pinned bytes as JSON.
 use super::{Catalog, ContentDigest, Result, report_path};
 use crate::report::private_bytes;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -15,11 +16,38 @@ pub(super) const MAX_BUILD: usize = 16 * 1024;
 pub(super) struct Store {
     dir: PathBuf,
     lock: File,
+    #[cfg(windows)]
+    pins: Vec<File>,
     manifest: PathBuf,
     report: PathBuf,
     report_at: u64,
 }
 
+#[cfg(windows)]
+fn validate(dir: &Path) -> Result<()> {
+    forge_windows::storage::verify_private_dir(dir)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_lease(dir: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Windows byte-range locks require a file. Keep its name pinned
+    // while locked. A crash releases the lock and leaves a reusable file.
+    const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    Ok(forge_windows::storage::open_private_file(
+        &dir.join(".lease"),
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(SHARE_READ_WRITE),
+    )?)
+}
+
+#[cfg(unix)]
 fn validate(dir: &Path) -> Result<()> {
     let metadata = dir.symlink_metadata()?;
     if !metadata.is_dir()
@@ -60,16 +88,28 @@ impl Store {
     pub(super) fn open(root: &Path, binding: &str) -> Result<(Self, Catalog)> {
         let dir = root.join(".studio");
         if !dir.try_exists()? {
-            DirBuilder::new().mode(0o700).create(&dir)?;
+            #[cfg(unix)]
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            #[cfg(windows)]
+            forge_windows::storage::create_private_dir(&dir)?;
         }
-        validate(&dir)?;
-        let lock = File::open(&dir)?;
+        #[cfg(unix)]
+        let lock = {
+            validate(&dir)?;
+            File::open(&dir)?
+        };
+        #[cfg(windows)]
+        let pins = forge_windows::storage::private_directory(&dir)?;
+        #[cfg(windows)]
+        let lock = open_lease(&dir)?;
         lock.try_lock()?;
         let manifest = manifest(&dir, binding)?;
         let catalog = load(&manifest)?;
         let store = Self {
             dir,
             lock,
+            #[cfg(windows)]
+            pins,
             manifest,
             report: report_path(root),
             report_at: 0,
@@ -81,19 +121,37 @@ impl Store {
     }
 
     fn replace(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        let mut tmp = crate::draft::private_temp(&self.dir)?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path).map_err(|error| error.error)?;
-        self.lock.sync_all()?;
+        let published = tmp.persist(path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        {
+            drop(published);
+            self.lock.sync_all()?;
+        }
+        // Windows does not support flushing a directory handle.
+        #[cfg(windows)]
+        published.sync_all()?;
         Ok(())
     }
 
     fn check(&self) -> Result<()> {
         validate(&self.dir)?;
-        let pinned = self.lock.metadata()?;
-        let actual = self.dir.symlink_metadata()?;
-        if (pinned.dev(), pinned.ino()) != (actual.dev(), actual.ino()) {
+        #[cfg(unix)]
+        let changed = {
+            let pinned = self.lock.metadata()?;
+            let actual = self.dir.symlink_metadata()?;
+            (pinned.dev(), pinned.ino()) != (actual.dev(), actual.ino())
+        };
+        #[cfg(windows)]
+        let changed = {
+            use same_file::Handle;
+            forge_windows::storage::verify_private_file(&self.lock)?;
+            let pinned = self.pins.last().ok_or("missing studio directory")?;
+            Handle::from_file(pinned.try_clone()?)? != Handle::from_path(&self.dir)?
+        };
+        if changed {
             return Err("studio storage changed".into());
         }
         Ok(())
@@ -120,7 +178,12 @@ impl Store {
         self.check()?;
         if self.report.try_exists()? {
             fs::remove_file(&self.report)?;
+            #[cfg(unix)]
             self.lock.sync_all()?;
+            #[cfg(windows)]
+            if self.report.try_exists()? {
+                return Err("studio report still present".into());
+            }
         }
         Ok(())
     }

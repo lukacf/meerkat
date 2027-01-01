@@ -285,7 +285,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // the run ends.
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let signal_state = shutdown_state.clone();
-    axum::serve(listener, app)
+    axum::serve(streaming_listener(listener), app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             signal_state.shutdown_schedule_host().await;
@@ -310,6 +310,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("Server shutdown complete");
     Ok(())
+}
+
+// A small SSE frame arriving while the previous write awaits an ACK can
+// otherwise sit in the send buffer until the client's delayed ACK timer fires.
+fn streaming_listener(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr> {
+    use axum::serve::ListenerExt;
+
+    listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::debug!(%error, "Could not enable TCP_NODELAY on HTTP connection");
+        }
+    })
 }
 
 async fn shutdown_signal() {
@@ -349,6 +363,18 @@ async fn shutdown_signal() {
 mod tests {
     use super::DEFAULT_TRACE_FILTER;
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[tokio::test]
+    async fn streaming_listener_disables_nagle() -> std::io::Result<()> {
+        use axum::serve::Listener;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut listener = super::streaming_listener(listener);
+        let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await;
+        assert!(socket.nodelay()?);
+        Ok(())
+    }
 
     /// The default filter (`RUST_LOG` unset) shows the server's own INFO
     /// lines and the idle memory return's own: an operator who turned the

@@ -12,6 +12,7 @@ use crate::model_profile::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfHostedServerRef {
@@ -210,6 +211,11 @@ impl ModelRegistryAuthority {
 #[derive(Debug, Clone)]
 pub struct ModelRegistry {
     authority: ModelRegistryAuthority,
+    tables: Arc<RegistryTables>,
+}
+
+#[derive(Debug, Clone)]
+struct RegistryTables {
     entries: BTreeMap<String, ModelRegistryEntry>,
     profiles: BTreeMap<(Provider, String), ModelProfile>,
     defaults: BTreeMap<Provider, String>,
@@ -306,24 +312,32 @@ impl fmt::Display for UnsupportedModelCapabilityEvidence {
     }
 }
 
-impl ModelRegistry {
-    /// Build the effective registry from a config snapshot and an explicitly
-    /// injected model catalog (canonically `meerkat_models::canonical()`).
-    pub fn from_config(config: &Config, catalog: ModelCatalog) -> Result<Self, ConfigError> {
-        Self::from_config_with_models(config, &BTreeMap::new(), catalog)
+impl RegistryTables {
+    /// Keep at most one catalog projection. All four inputs to the projection
+    /// are immutable static slices. Pointer equality includes slice length.
+    /// A different injected catalog takes the ordinary construction path.
+    fn for_catalog(
+        catalog: ModelCatalog,
+        cache: &OnceLock<(ModelCatalog, Arc<Self>)>,
+    ) -> Result<Arc<Self>, ConfigError> {
+        if let Some((source, tables)) = cache.get() {
+            if std::ptr::eq(source.entries, catalog.entries)
+                && std::ptr::eq(source.capabilities, catalog.capabilities)
+                && std::ptr::eq(source.providers, catalog.providers)
+                && std::ptr::eq(source.default_models, catalog.default_models)
+            {
+                return Ok(Arc::clone(tables));
+            }
+            return Self::project(catalog).map(Arc::new);
+        }
+        let tables = Arc::new(Self::project(catalog)?);
+        // Concurrent first builds may race. Each still uses its own validated
+        // projection even if a different catalog filled the slot first.
+        let _ = cache.set((catalog, Arc::clone(&tables)));
+        Ok(tables)
     }
 
-    /// Build the effective registry from a config snapshot plus caller-scoped
-    /// custom model definitions (e.g. mob-definition `[models.<id>]` entries).
-    ///
-    /// Config-owned `[models.<id>]` entries merge first, then `extra_models`.
-    /// Model ids must stay unique across catalog, config, self-hosted, and
-    /// caller-scoped entries (fail closed on conflict).
-    pub fn from_config_with_models(
-        config: &Config,
-        extra_models: &BTreeMap<String, CustomModelConfig>,
-        catalog: ModelCatalog,
-    ) -> Result<Self, ConfigError> {
+    fn project(catalog: ModelCatalog) -> Result<Self, ConfigError> {
         let mut entries = BTreeMap::new();
         let mut profiles = BTreeMap::new();
         let mut defaults = BTreeMap::new();
@@ -371,22 +385,56 @@ impl ModelRegistry {
             }
         }
 
-        append_custom_models(&mut entries, &mut profiles, &config.models.custom)?;
-        append_custom_models(&mut entries, &mut profiles, extra_models)?;
-
-        append_self_hosted(
-            &mut entries,
-            &mut profiles,
-            &mut defaults,
-            &config.self_hosted,
-        )?;
-
         Ok(Self {
-            authority: ModelRegistryAuthority::new(),
             entries,
             profiles,
             defaults,
             catalog_capabilities,
+        })
+    }
+}
+
+impl ModelRegistry {
+    /// Build the effective registry from a config snapshot and an explicitly
+    /// injected model catalog (canonically `meerkat_models::canonical()`).
+    pub fn from_config(config: &Config, catalog: ModelCatalog) -> Result<Self, ConfigError> {
+        Self::from_config_with_models(config, &BTreeMap::new(), catalog)
+    }
+
+    /// Build the effective registry from a config snapshot plus caller-scoped
+    /// custom model definitions (e.g. mob-definition `[models.<id>]` entries).
+    ///
+    /// Config-owned `[models.<id>]` entries merge first, then `extra_models`.
+    /// Model ids must stay unique across catalog, config, self-hosted, and
+    /// caller-scoped entries (fail closed on conflict).
+    pub fn from_config_with_models(
+        config: &Config,
+        extra_models: &BTreeMap<String, CustomModelConfig>,
+        catalog: ModelCatalog,
+    ) -> Result<Self, ConfigError> {
+        static CATALOG: OnceLock<(ModelCatalog, Arc<RegistryTables>)> = OnceLock::new();
+        let mut tables = RegistryTables::for_catalog(catalog, &CATALOG)?;
+
+        // Only the static catalog is shared across builds. Merge every
+        // configured or caller-supplied row into a private copy.
+        if !config.models.custom.is_empty()
+            || !extra_models.is_empty()
+            || !config.self_hosted.models.is_empty()
+        {
+            let RegistryTables {
+                entries,
+                profiles,
+                defaults,
+                ..
+            } = Arc::make_mut(&mut tables);
+            append_custom_models(entries, profiles, &config.models.custom)?;
+            append_custom_models(entries, profiles, extra_models)?;
+            append_self_hosted(entries, profiles, defaults, &config.self_hosted)?;
+        }
+
+        Ok(Self {
+            authority: ModelRegistryAuthority::new(),
+            tables,
         })
     }
 
@@ -402,7 +450,7 @@ impl ModelRegistry {
     /// Capability decisions must use typed provider-aware lookup through
     /// [`ModelRegistry::profile_for_provider`].
     pub fn entry(&self, model_id: &str) -> Option<&ModelRegistryEntry> {
-        self.entries.get(model_id)
+        self.tables.entries.get(model_id)
     }
 
     pub fn entry_for_provider(
@@ -433,7 +481,8 @@ impl ModelRegistry {
 
     pub fn profile_for_provider(&self, provider: Provider, model_id: &str) -> Option<ModelProfile> {
         self.entry_for_provider(provider, model_id)?;
-        self.profiles
+        self.tables
+            .profiles
             .get(&(provider, model_id.to_string()))
             .cloned()
     }
@@ -602,6 +651,7 @@ impl ModelRegistry {
             max_input_tokens: entry.max_input_tokens,
             max_output_tokens: entry.max_output_tokens,
             catalog_capabilities: self
+                .tables
                 .catalog_capabilities
                 .get(&(provider, model_id.to_string()))
                 .copied(),
@@ -633,20 +683,22 @@ impl ModelRegistry {
     }
 
     pub fn default_model(&self, provider: Provider) -> Option<&str> {
-        self.defaults.get(&provider).map(String::as_str)
+        self.tables.defaults.get(&provider).map(String::as_str)
     }
 
     pub fn entries_for_provider(
         &self,
         provider: Provider,
     ) -> impl Iterator<Item = &ModelRegistryEntry> {
-        self.entries
+        self.tables
+            .entries
             .values()
             .filter(move |entry| entry.provider == provider)
     }
 
     pub fn provider_defaults(&self) -> impl Iterator<Item = (Provider, &str)> {
-        self.defaults
+        self.tables
+            .defaults
             .iter()
             .map(|(provider, default_model)| (*provider, default_model.as_str()))
     }
@@ -921,6 +973,84 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn catalog_table_reuse_requires_all_projection_inputs() -> Result<(), ConfigError> {
+        let cache = OnceLock::new();
+        let catalog = test_catalog();
+        let first = RegistryTables::for_catalog(catalog, &cache)?;
+        let second = RegistryTables::for_catalog(catalog, &cache)?;
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Each shortened slice still starts at the original address.
+        let fewer_entries = ModelCatalog {
+            entries: &catalog.entries[..1],
+            ..catalog
+        };
+        let subset = RegistryTables::for_catalog(fewer_entries, &cache)?;
+        assert_eq!(subset.entries.len(), 1);
+        let fewer_providers = ModelCatalog {
+            providers: &catalog.providers[..1],
+            ..catalog
+        };
+        let subset = RegistryTables::for_catalog(fewer_providers, &cache)?;
+        assert_eq!(subset.defaults.len(), 1);
+        for incomplete in [
+            ModelCatalog {
+                capabilities: &catalog.capabilities[..1],
+                ..catalog
+            },
+            ModelCatalog {
+                default_models: &catalog.default_models[..1],
+                ..catalog
+            },
+        ] {
+            assert!(RegistryTables::for_catalog(incomplete, &cache).is_err());
+        }
+        assert!(Arc::ptr_eq(
+            &first,
+            &RegistryTables::for_catalog(catalog, &cache)?
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_rows_stay_private_to_their_build() -> Result<(), ConfigError> {
+        let catalog = test_catalog();
+        let mut config = config_with_self_hosted();
+        config
+            .models
+            .custom
+            .insert("configured".into(), custom_model(Provider::OpenAI));
+        let extra = BTreeMap::from([("caller".into(), custom_model(Provider::Anthropic))]);
+        let first = ModelRegistry::from_config_with_models(&config, &extra, catalog)?;
+        let cloned = first.clone();
+        assert!(Arc::ptr_eq(&first.tables, &cloned.tables));
+        config
+            .models
+            .custom
+            .insert("configured".into(), custom_model(Provider::Gemini));
+        config.self_hosted = SelfHostedConfig::default();
+        let second = ModelRegistry::from_config(&config, catalog)?;
+        let bare = ModelRegistry::from_config(&Config::default(), catalog)?;
+        assert!(
+            first
+                .entry_for_provider(Provider::OpenAI, "configured")
+                .is_some()
+        );
+        assert!(
+            second
+                .entry_for_provider(Provider::Gemini, "configured")
+                .is_some()
+        );
+        assert!(bare.entry("configured").is_none());
+        for model in ["caller", "test-self-hosted-large"] {
+            assert!(first.entry(model).is_some());
+            assert!(second.entry(model).is_none());
+            assert!(bare.entry(model).is_none());
+        }
+        Ok(())
     }
 
     #[test]

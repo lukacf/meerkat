@@ -20,10 +20,12 @@ import {
   admitSubmittedInput,
   currentGuideActivity,
   captureGuideResumeInput,
+  clearGuideRetryInput,
   preservedGuideResume,
   recoverGuideResumeInput,
   createGuideLoadGate,
   recoverMissingGuideSelection,
+  guideOperationReadKind,
   guideOperationReadMatches,
 } from "./wizard-state.mjs";
 test("a saved trial never appears as activity in another setup or proposal", () => {
@@ -316,6 +318,28 @@ const resumeOperation = { request_id: "a".repeat(64), version: 7, status: "compl
   request: { version: 7, action: "chat", text: resumeText, selected: [], stage: null, blueprint: null } };
 const resumeAfter = { ...resumeBefore, version: 8, operation: resumeOperation };
 
+test("a selection-only retry preserves the original question until an explicit fresh send", () => {
+  const store = storage(), intent = { action: "retry" };
+  const input = { ...resumeInput, draft: "" };
+  const failed = { ...resumeBefore, operation: { ...resumeOperation, status: "failed",
+    request: { ...resumeOperation.request, action: "answer", text: "", selected: ["shared"] } } };
+  assert.equal(captureGuideResumeInput(store, failed, input, "", intent), true);
+  const completed = { ...failed, version: failed.version + 1, operation: { ...failed.operation, status: "completed" } };
+  assert.deepEqual(recoverCompletedInput(store, completed), input);
+  for (const change of [{ request_id: "b".repeat(64) }, { version: 6 },
+    { request: { ...failed.operation.request, version: 6 } }]) {
+    assert.equal(preservedGuideResume(store, { ...completed, operation: { ...completed.operation, ...change } }), null);
+  }
+  const next = { ...completed, question: { ...failed.question, title: "Another decision" } };
+  assert.deepEqual(recoverGuideResumeInput(store, next, input).selected, []);
+  assert.deepEqual(readInput(store, failed), input);
+  clearGuideRetryInput(store, failed);
+  assert.equal(preservedGuideResume(store, completed), null);
+  assert.deepEqual(recoverCompletedInput(store, completed).selected, []);
+  assert.equal(captureGuideResumeInput(store, completed, input, "", intent), false);
+  assert.equal(captureGuideResumeInput(store, { ...failed, version: 8 }, input, "", intent), false);
+});
+
 test("workplace context adoption preserves unsent input through completion and reload", () => {
   const store = storage(), intent = { action: "organization", organization_fingerprint: "b".repeat(64) };
   assert.equal(captureGuideResumeInput(store, resumeBefore, resumeInput, "", intent), true);
@@ -436,6 +460,29 @@ test("late guide loads and polled operations cannot replace a different setup, v
   for (const change of [{ id: "different" }, { version: 6 },
     { operation: { ...resumeOperation, request_id: "b".repeat(64) } }, { operation: { ...resumeOperation, version: 6 } }])
     assert.equal(guideOperationReadMatches(watched, current, { ...resumeAfter, ...change }), false);
+});
+
+test("only a later host receipt for the watched setup supersedes a running attempt", () => {
+  const started = "2026-10-10T10:00:00Z";
+  const current = { ...resumeBefore, operation: { ...resumeOperation, status: "running", started_at: started } };
+  const watched = { guide_id: current.id, guide_version: current.version, started_at: started,
+    request_id: current.operation.request_id, operation_version: current.operation.version };
+  const retry = { ...current.operation, started_at: "2026-10-10T10:01:00Z" };
+  const newer = { ...resumeAfter, operation: { ...retry, request_id: "b".repeat(64), version: 8,
+    request: { ...retry.request, version: 8 } } };
+  assert.equal(guideOperationReadKind(watched, current, current), "current");
+  assert.equal(guideOperationReadKind(watched, current, newer), "newer");
+  assert.equal(guideOperationReadKind(watched, current, { ...current, operation: retry }), "newer");
+  assert.equal(guideOperationReadKind(watched, { ...current, operation: retry }, newer), null);
+  for (const next of [
+    { ...newer, id: "another-setup" },
+    { ...newer, version: 7 },
+    { ...newer, operation: { ...retry, started_at: "2026-10-10T09:00:00Z" } },
+    { ...newer, operation: { ...retry, started_at: undefined } },
+    { ...newer, operation: { ...newer.operation, request: retry.request } },
+    { ...newer, operation: { ...newer.operation, status: "unknown" } },
+    { ...newer, operation: { ...newer.operation, request_id: "" } },
+  ]) assert.equal(guideOperationReadKind(watched, current, next), null);
 });
 
 test("reloading the same running operation enrolls a new watch rather than keeping a dead navigation token", () => {

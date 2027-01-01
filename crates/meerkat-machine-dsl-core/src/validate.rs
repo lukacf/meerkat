@@ -122,6 +122,10 @@ const NATIVE_MACHINE_HELPERS: &[&str] = &[
     "mob_host_binding_authority_turn_occupancy",
 ];
 
+fn known_helper(name: &str, declared: &HashSet<String>) -> bool {
+    declared.contains(name) || NATIVE_MACHINE_HELPERS.contains(&name)
+}
+
 /// Validate the parsed machine definition for semantic correctness.
 ///
 /// Checks all cross-references between blocks, ensuring the DSL definition
@@ -159,6 +163,38 @@ pub fn validate(def: &MachineDef) -> Result<(), Error> {
         .map(|v| v.name.to_string())
         .collect();
     let helper_names: HashSet<_> = def.helpers.iter().map(|h| h.name.to_string()).collect();
+
+    // Dispatch only substitutes calls in guards on the selected input.
+    // A known helper used elsewhere would leave the batch index unused.
+    if let Some((variant, helper, _)) = &def.batch_guard {
+        let name = helper.to_string();
+        if !input_variants.contains(&variant.to_string()) {
+            errors.push(Error::new(
+                variant.span(),
+                format!("unknown batch_guard input variant `{variant}`"),
+            ));
+        } else if !known_helper(&name, &helper_names) {
+            errors.push(Error::new(
+                helper.span(),
+                format!("unknown batch_guard helper `{helper}`"),
+            ));
+        } else {
+            let mut calls = HashSet::new();
+            for t in &def.transitions {
+                if t.trigger.kind == TriggerKindDef::Input && t.trigger.variant == *variant {
+                    for guard in &t.guards {
+                        collect_helper_call_names(&guard.expr, &mut calls);
+                    }
+                }
+            }
+            if !calls.contains(&name) {
+                errors.push(Error::new(
+                    helper.span(),
+                    format!("batch_guard helper `{helper}` is not called in a guard on input `{variant}`"),
+                ));
+            }
+        }
+    }
 
     // --- Init phase must be a valid phase ---
     if !phase_names.contains(&def.init_phase.to_string()) {
@@ -643,10 +679,7 @@ fn validate_expr(
             }
         }
         ExprDef::Call { helper, .. } => {
-            let helper_name = helper.to_string();
-            if !helpers.contains(&helper_name)
-                && !NATIVE_MACHINE_HELPERS.contains(&helper_name.as_str())
-            {
+            if !known_helper(&helper.to_string(), helpers) {
                 errors.push(Error::new(
                     helper.span(),
                     format!("unknown helper `{helper}`"),

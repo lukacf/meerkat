@@ -15,7 +15,7 @@ export function GuideAdvancedTools({ guideId, active, disabled, savedToolsOpen, 
     return () => controller.abort();
   }, [guideId, active, open, revision]);
   return <details className="setup-advanced-tools" onToggle={event => setOpen(event.currentTarget.open)} onKeyDown={event => {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && event.currentTarget.open) {
       event.preventDefault(); event.stopPropagation(); event.currentTarget.open = false; summary.current?.focus();
     }
   }}>

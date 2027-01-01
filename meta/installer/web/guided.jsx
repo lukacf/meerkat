@@ -1,7 +1,8 @@
+import { GuideFileNotice, guideFileNotice, GuideRequestButton } from "./guide-request-button.jsx";
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ConsoleComposer } from "../../packages/console-components/src/composer/console-composer";
 import { GUIDE_ATTACHMENT_LIMIT, guideAttachmentAccept, guideAttachmentSelectionError } from "./guided-attachments.mjs";
-import { GuideAttachmentChips, useGuideAttachments } from "./guided-attachments.jsx";
+import { GuideAttachmentChips, GuideUploadNotice, useGuideAttachments } from "./guided-attachments.jsx";
 import {
   request,
   requestBlob,
@@ -45,7 +46,7 @@ import { gcpProjectFeedbackCurrent, gcpProjectBlueprint, gcpProjectBlueprintMatc
 import { nativeTeamPackagePlan, setupNeedsApplicationBuild, setupInstallationRelevant, setupProgress, setupProgressHasLifecycle, setupGuideResume, admitSetupGuideResume } from "./setup-progress.mjs";
 import { RehearsalPanel } from "./rehearsal-panel.jsx";
 import { ProviderSetup } from "./provider-setup.jsx";
-import { hasForgeOpeningContext, isForgeOpening, ForgeWelcomeIntro, ForgeWelcomeNext, ForgeWelcomeOrientation, ForgeIllustrationMotionProvider, useForgeProposalNotice } from "./first-experience.jsx";
+import { hasForgeOpeningContext, isForgeOpening, ForgeLearningGuide, ForgeWelcomeIntro, ForgeWelcomeNext, ForgeWelcomeOrientation, ForgeIllustrationMotionProvider, useForgeProposalNotice } from "./first-experience.jsx";
 import { ForgeOrganizationStart, ForgeOrganizationContext } from "./forge-organization-start.jsx";
 import { ForgeStartingHelp, ForgeStartingContext, ForgeStartingExample } from "./forge-starting-help.jsx";
 import { startingContextDetails } from "./forge-starting-context.mjs";
@@ -74,10 +75,15 @@ import {
   implementationHandoff,
   currentGuideActivity,
   captureGuideResumeInput,
+  clearGuideRetryInput,
   preservedGuideResume,
   recoverGuideResumeInput,
   createGuideLoadGate,
   recoverMissingGuideSelection,
+  observedGuideInput,
+  saveObservedGuideInput,
+  followGuideInput,
+  guideOperationReadKind,
   guideOperationReadMatches,
 } from "./wizard-state.mjs";
 import "./guided.css";
@@ -159,15 +165,20 @@ export function setupGuideHelpMessage(question, selected, note) {
   return parts.join("\n");
 }
 
-export function SetupGuideChoices({ question, selected, draft = "", helpDraft = draft, combineOptions, disabled, Icon,
-  onSelect, onCombine, onAsk, showCaption = true }) {
+export function SetupGuideChoices({ question, selected, draft = "", helpDraft = draft, hasAttachments = false, combineOptions, disabled, Icon,
+  onSelect, onCombine, onAsk, showCaption = true, needsConnection = false }) {
+  const context = [helpDraft.trim() && "your note", selected.length && "tentative choices", hasAttachments && "attached files"].filter(Boolean);
   const combined = combineOptions === true && canCombineOptions(question);
   const multiple = question.multiple === true || combined;
+  const selection = multiple ? "Select all that fit" : "Choose one";
+  const instruction = question.allow_text === false ? selection : `${selection} or write your own`;
+  const offlineInstruction = combined ? "Choose at least two" : question.options?.length ? instruction : "Write your answer";
   return <>
-    {(showCaption || !multiple && question.options?.length > 0) && <div className="setup-choice-caption">
-      {combined ? "Select the combination you want, then use Send answer below. Your guide will check how it fits together."
-        : question.options?.length ? multiple ? "Select all that fit, then use Send answer below. You can ask for help first." : "Select what fits, then use Send answer below. You can ask for help first."
-        : "Your own words are best here. Answer below."}
+    {!disabled && (showCaption || !multiple && question.options?.length > 0) && <div className="setup-choice-caption">
+      {needsConnection ? `${offlineInstruction}. Connect your guide to send.`
+        : combined ? "Choose at least two, then send. Your guide will check how it fits together."
+        : question.options?.length ? `${instruction}, then send.`
+        : "Answer in your own words."}
     </div>}
     <div className="setup-choice-grid" role="group" aria-label={question.title}>
       {(question.options || []).map((option, index) => <button key={option.id}
@@ -181,14 +192,20 @@ export function SetupGuideChoices({ question, selected, draft = "", helpDraft = 
       </button>)}
     </div>
     <div className="setup-choice-actions">
-      <button className="setup-text-action" disabled={disabled} onClick={() => onAsk(setupGuideHelpMessage(question, selected, helpDraft))}>
-        {question.options?.length ? "Help me decide" : "Help me describe it"}
+      <button className="setup-text-action" disabled={disabled}
+        aria-describedby={context.length ? "setup-help-context" : undefined}
+        onClick={() => onAsk(setupGuideHelpMessage(question, selected, helpDraft))}>
+        {needsConnection ? "Connect for help" : question.options?.length ? "Help me decide" : "Help me describe it"}
       </button>
       {canCombineOptions(question) && <button className="setup-text-action" disabled={disabled}
         aria-pressed={combined} onClick={() => onCombine(!combined)}>
         {combined ? "Choose one instead" : "More than one fits"}
       </button>}
     </div>
+    {!!context.length && <small id="setup-help-context">
+      {needsConnection ? "Connecting keeps your answer here. You choose when to send it."
+        : <>Asking for help sends {new Intl.ListFormat("en").format(context)} to the guide. Your answer stays open.</>}
+    </small>}
   </>;
 }
 
@@ -266,11 +283,30 @@ export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, dis
 }
 
 /** Keep the saved question actionable without treating it as runtime progress. */
-export function SetupGuideQuestionHeading({ question, lifecycle = false, waiting = false, current = false }) {
+function GuideQuestionStatus({ question, visible, completed, onReveal, Icon }) {
+  const topic = GUIDE_STAGES.find(stage => stage.id === question.stage);
+  // The Guide can revisit a topic or address several in one reply. Only
+  // explicitly confirmed groups count, never the position in the conversation.
+  const confirmed = GUIDE_STAGES.filter(stage => stage.id !== "review" && completed.includes(stage.id));
+  return <div className="setup-journey-question">
+    <span>Your turn</span>
+    {visible ? <>
+      {topic && <strong>{topic.name}</strong>}
+      {confirmed.length > 0 && <span className="setup-topic-count">
+        <Icon name="check" size={14} /> {confirmed.length} {confirmed.length === 1 ? "topic" : "topics"} confirmed
+      </span>}
+    </> : <button type="button" className="setup-question-return" onClick={onReveal}
+      aria-label={`Show current question: ${question.title}`}>
+      <strong>{question.title}</strong><span>Show current question</span><Icon name="arrow" size={14} />
+    </button>}
+  </div>;
+}
+
+export function SetupGuideQuestionHeading({ question, lifecycle = false, waiting = false }) {
   const Heading = lifecycle ? "h2" : "h1";
   return <>
     {waiting ? <span className="setup-eyebrow">SAVED QUESTION</span>
-      : (lifecycle || current) && <span className="setup-eyebrow">{lifecycle ? "DESIGN CONVERSATION" : "YOUR TURN"}</span>}
+      : lifecycle && <span className="setup-eyebrow">DESIGN CONVERSATION</span>}
     <Heading>{question.title}</Heading>
     {waiting && <p>Your guide is responding. Choices are paused; you can keep writing below.</p>}
     {question.description && <p>{question.description}</p>}
@@ -311,7 +347,7 @@ export function guideStatusText({ state, error, appError, busy, ready, review, q
   if (progress) return progress.title;
   if (ready) return agentTeamAvailable ? "Plan accepted. Download your agent team, or build a custom application."
     : "Plan accepted. Build your application to install it.";
-  if (review) return "Your proposal is ready to review.";
+  if (review) return "Plan ready";
   if (state?.status === "refining") return "Your updated draft is saved. Keep refining it, or explore the next step below.";
   return question?.title || "Your guide is ready.";
 }
@@ -411,7 +447,7 @@ export function guidePublicationVisible(state, targets) {
 
 export function GuideResponseNotice({ state, publicationKey, busy, onReveal, Icon }) {
   if (busy || !publicationKey || publicationKey !== guidePublicationKey(state)) return null;
-  return <button type="button" className="setup-new-response" onClick={() => onReveal(publicationKey)}>
+  return <button type="button" className="setup-new-response" onClick={event => onReveal(publicationKey, event.currentTarget)}>
     New response <Icon name="arrow" size={14} />
   </button>;
 }
@@ -451,20 +487,46 @@ export function createGuideResponseFollow() {
   };
 }
 
-export function SetupOperationFailure({ state, busy, failureRef, onRetry, onReviewDraft, reviewDraftDisabled }) {
+function staleGuideFailure(state) {
+  const operation = state.operation;
+  return (operation.version != null && operation.version !== state.version) ||
+    (operation.request?.version != null && operation.request.version !== state.version);
+}
+
+export function SetupOperationFailure({ state, busy, failureRef, onRetry, onReviewDraft, reviewDraftDisabled, needsConnection }) {
   const operation = savedGuideFailure(state);
   if (!operation || busy) return null;
+  const saved = operation.request;
+  const stale = staleGuideFailure(state);
+  const connect = needsConnection && ["answer", "chat"].includes(saved?.action);
+  const choices = (saved?.selected || []).map(id =>
+    (!stale && state.question?.options?.find(option => option.id === id)?.label) || id);
+  const files = saved?.attachments || [];
+  const summaryId = `setup-saved-request-${operation.request_id}`;
   return <div className="setup-error setup-operation-failure" role="alert" ref={failureRef} tabIndex={-1}
     data-guide-id={state.id} data-request-id={operation.request_id} data-operation-status={operation.status}
     data-operation-started-at={operation.started_at || ""}>
     <strong>Your submitted answer is saved</strong>
     <p>{operation.detail}</p>
-    <blockquote>{operation.request?.text || operation.request?.selected?.join(", ")}</blockquote>
+    <blockquote id={summaryId}>
+      {saved?.text}
+      {!!choices.length && <>
+        <p>{saved.combine_options ? "Combined choices" : "Selected answers"}</p>
+        <ul>{choices.map((choice, index) => <li key={index}>{choice}</li>)}</ul>
+      </>}
+      {!!files.length && <>
+        <p>{stale ? "Saved files" : "Retry sends these saved files to your guide"}</p>
+        <ul>{files.map(file => <li key={file.id}><bdi>{file.filename}</bdi></li>)}</ul>
+      </>}
+    </blockquote>
+    {stale && <p>This setup has changed since that request. Review the current setup before sending a new request.</p>}
     <div className="setup-operation-failure-actions">
-      <button onClick={onRetry}>Retry saved answer</button>
+      {!stale && <button onClick={onRetry} aria-describedby={summaryId}>{connect ? "Connect to retry" : "Retry saved answer"}</button>}
       {onReviewDraft && <button type="button" disabled={reviewDraftDisabled} onClick={onReviewDraft}>Review your draft</button>}
     </div>
-    {onReviewDraft && <p className="setup-operation-failure-note">Retry uses the saved answer. Your current writing stays separate.</p>}
+    {!stale && onReviewDraft && <p className="setup-operation-failure-note">
+      {connect ? "Connecting opens guide settings. You choose when to retry." : "Retry uses the saved answer. Your current writing stays separate."}
+    </p>}
   </div>;
 }
 
@@ -503,8 +565,8 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
     <h2>{packageReason ? "Your agent team design" : "Use your agent team"}</h2>
     {packageReason ? <div role="status"><p>{packageReason}</p>
       <p>Your design and choices are kept. You can continue refining them with your guide.</p>
-      {onRevise && <button className="setup-action" disabled={blocked}
-        onClick={() => onRevise(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></button>}
+      {onRevise && <GuideRequestButton className="setup-action" disabled={blocked}
+        onClick={() => onRevise(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></GuideRequestButton>}
     </div> : <><p>Use the Console with your agents, configured tools and permitted notes. Download this package without waiting for a custom application build.</p>
     {proposed && <p>This exports the current proposal, including its proposed defaults. Downloading does not accept the plan.</p>}</>}
     {nativeTeamCanInstall(state) && onInstall && <button className="setup-action primary" disabled={blocked}
@@ -665,7 +727,7 @@ export function GuidedSetup({
   const [composerFocused, setComposerFocused] = useState(false);
   const [startingHelpEdit, setStartingHelpEdit] = useState(null);
   const manualExports = useRef(null);
-  const mobileMenuButton = useRef(null), deploymentsButton = useRef(null);
+  const mobileMenuButton = useRef(null), deploymentsButton = useRef(null), quitButton = useRef(null);
   const [savedToolsGuide, setSavedToolsGuide] = useState(null);
   const [deploymentNavigation, setDeploymentNavigation] = useState(null);
   const [providerDismissed, setProviderDismissed] = useState(false);
@@ -677,6 +739,7 @@ export function GuidedSetup({
   const [input, setInput] = useState(() => readInput(guideStorage, null));
   const attachments = useGuideAttachments(state?.id, state?.input_surface);
   const [attachmentPreparation, setAttachmentPreparation] = useState(null);
+  const [uploadNoticeOpen, setUploadNoticeOpen] = useState(false);
   const attachmentPicker = useRef(null), preparingAttachments = useRef(null);
   const { selected, draft, mode: composeMode, combine_options: combineOptions } = input;
   const setDraft = (value) =>
@@ -703,6 +766,9 @@ export function GuidedSetup({
     return () => { setupsMounted.current = false; setupsRequest.current += 1; };
   }, []);
   const [unseenResponse, setUnseenResponse] = useState(null);
+  const [externalAttempt, setExternalAttempt] = useState(null);
+  const observingExternal = !!externalAttempt && externalAttempt.id === state?.id &&
+    externalAttempt.requestId === state.operation?.request_id && externalAttempt.startedAt === state.operation.started_at;
   const [questionInView, setQuestionInView] = useState(null);
   const [following, setFollowing] = useState(true);
   const [busy, setBusy] = useState(false),
@@ -720,6 +786,8 @@ export function GuidedSetup({
   const hasSavedToolsGuide = typeof state?.id === "string" && state.id.trim().length > 0;
   const acceptedTeam = state?.status === "ready" && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
     state.proposal == null && !!state.blueprint;
+  const guideOptional = browserColony && !manualNote && (acceptedTeam ||
+    state?.source === "game_studio" && setupProposalReviewable(state));
   const agentTeamAvailable = config?.capabilities?.agent_team?.available !== false;
   const [runtime, setRuntime] = useState(config?.architect ?? null),
     [mobilePanel, setMobilePanel] = useState("chat");
@@ -781,6 +849,7 @@ export function GuidedSetup({
   const chatScroll = useRef(null),
     conversationRef = useRef(null),
     questionRef = useRef(null),
+    proposalCardRef = useRef(null),
     trialRef = useRef(null),
     teamPackageRef = useRef(null),
     implementationRef = useRef(null),
@@ -790,6 +859,7 @@ export function GuidedSetup({
     operationFailureRef = useRef(null),
     inputRef = useRef(null),
     latestInput = useRef(input),
+    persistedInput = useRef(null),
     forceFollow = useRef(false),
     responseSignal = useRef("");
   latestInput.current = input;
@@ -860,8 +930,10 @@ export function GuidedSetup({
   const creationUnconfirmed = !state?.id && selectedCreationRequest !== null &&
     (!sendingMessage || sendingMessage.status === "unconfirmed");
   const sendUnconfirmed = sendingMessage?.status === "unconfirmed" || creationUnconfirmed;
+  const available = runtime?.available ?? state?.capabilities?.available ?? config?.architect?.available;
+  const needsConnection = available === false;
   latestLifecycle.current = { receipts: { build: implementation, trial: rehearsal, deployment, remoteDeployment },
-    flags: { active, pendingChanges: !!manualNote, designBusy: busy || applyUnconfirmed || sendUnconfirmed, packageBusy, buildObservation, buildAdmissionPending, deploymentObservation, remoteObservation, installationAttention, agentTeamAvailable } };
+    flags: { active, needsConnection, pendingChanges: !!manualNote, designBusy: busy || applyUnconfirmed || sendUnconfirmed, packageBusy, buildObservation, buildAdmissionPending, deploymentObservation, remoteObservation, installationAttention, agentTeamAvailable } };
   const timeline = useGuideTimeline(active ? state : null);
 
   function savedManual(id) {
@@ -1028,14 +1100,28 @@ export function GuidedSetup({
     redrawSendStatus(value => value + 1);
     return true;
   }
-  function acceptState(next) {
+  function persistDraft(value) {
+    // Repeated polls and navigation can revisit the same input. Only a
+    // new edit should supersede a draft another tab has written since.
+    if (value === persistedInput.current) return;
+    persistedInput.current = value;
+    if (observingExternal) saveObservedGuideInput(creationStorage, state, value);
+    writeInput(guideStorage, value);
+  }
+  function followExternal(next, previous) {
+    const input = followGuideInput(guideStorage, creationStorage, next, previous);
+    persistedInput.current = input;
+    setExternalAttempt({ id: next.id, requestId: next.operation.request_id, startedAt: next.operation.started_at });
+    setInput(input);
+  }
+  function acceptState(next, { external = false } = {}) {
     const applying = applyRequests.current.get(next.id);
     // A newer saved version excludes the original expected-version write.
     if (applying && Number.isInteger(next.version) && next.version > applying.version) releaseApply(applying);
     else if (applying) applying.checked = next.version === applying.version && setupProposalReviewable(next) &&
       canonicalJson(next.proposal) === applying.proposal;
     const unmatchedSend = reconcileSend(next);
-    const newlyCompleted = unmatchedSend ? false : acknowledgeOperation(next);
+    const newlyCompleted = external || unmatchedSend ? false : acknowledgeOperation(next);
     latestState.current = next;
     setState(next);
     const saved = savedManual(next.id), pending = recoveredManual(saved, next);
@@ -1055,7 +1141,7 @@ export function GuidedSetup({
   async function load(id, { refreshRuntimeStatus = true, deepLink = null } = {}) {
     savedBuildReturnRef.current = null;
     setSavedBuildReturn(null);
-    writeInput(guideStorage, latestInput.current);
+    persistDraft(latestInput.current);
     closeConfig();
     setStartingHelpEdit(null);
     const token = loadGate.current.begin();
@@ -1091,9 +1177,14 @@ export function GuidedSetup({
       next ||= await request("/api/guide/new", { timeoutMs: 30000 });
       if (!loadGate.current.current(token)) return;
       setError("");
-      const newlyCompleted = acceptState(next);
+      const observed = observedGuideInput(creationStorage, next);
+      const newlyCompleted = acceptState(next, { external: !!observed });
       replaceGuideLink(next.id);
-      setInput(previous => guideInputForState(guideStorage, next, previous, { newlyCompleted }));
+      if (observed) followExternal(next, observed);
+      else {
+        setExternalAttempt(null);
+        setInput(previous => guideInputForState(guideStorage, next, previous, { newlyCompleted }));
+      }
       if (refreshRuntimeStatus) void refreshRuntime(token, next.id);
       refreshSetups();
       return next;
@@ -1119,14 +1210,14 @@ export function GuidedSetup({
   }, [loadingSetup, state?.id, state?.question, input.key]);
   useEffect(() => {
     if (!state || input.key === inputKey(state))
-      writeInput(guideStorage, input);
+      persistDraft(input);
   }, [input, state?.id, state?.question]);
   useEffect(() => {
     if (loadingSetup || state?.operation?.status !== "running" || !state.id) return;
     let stopped = false, reading = false;
     const navigationToken = loadGate.current.token();
     const watched = { guide_id: state.id, guide_version: state.version,
-      request_id: state.operation.request_id, operation_version: state.operation.version };
+      request_id: state.operation.request_id, operation_version: state.operation.version, started_at: state.operation.started_at };
     const timer = setInterval(async () => {
       if (stopped || reading) return;
       reading = true;
@@ -1135,12 +1226,22 @@ export function GuidedSetup({
           `/api/guide/${encodeURIComponent(state.id)}`,
           { timeoutMs: 30000 },
         );
-        if (stopped || loadGate.current.pending() || !loadGate.current.current(navigationToken) ||
-            !guideOperationReadMatches(watched, latestState.current, next)) return;
+        if (stopped || loadGate.current.pending() || !loadGate.current.current(navigationToken)) return;
+        const kind = guideOperationReadKind(watched, latestState.current, next);
+        if (!kind) return;
         const transient = reconnectError.current;
         if (transient?.guide_id === state.id && transient.request_id === watched.request_id) {
           setError(previous => previous === transient.message ? "" : previous);
           reconnectError.current = null;
+        }
+        if (kind === "newer" || observingExternal) {
+          if (kind === "newer") setPendingMessage(null);
+          acceptState(next, { external: true });
+          if (kind === "newer" || next.operation.status !== "running" || latestInput.current.key !== inputKey(next)) {
+            followExternal(next, latestInput.current);
+            refreshSetups();
+          }
+          return;
         }
         if (next.operation?.status === "running") {
           acceptState(next);
@@ -1173,7 +1274,8 @@ export function GuidedSetup({
       stopped = true;
       clearInterval(timer);
     };
-  }, [loadingSetup, state?.id, state?.version, state?.operation?.request_id, state?.operation?.status]);
+  }, [loadingSetup, state?.id, state?.version, state?.operation?.request_id, state?.operation?.status,
+    state?.operation?.started_at, observingExternal]);
   useEffect(() => {
     if (!historyOpen) return;
     const dismiss = (event) => {
@@ -1266,14 +1368,12 @@ export function GuidedSetup({
     publishRuntime(config?.architect ?? null);
   }, [config?.architect]);
   useEffect(() => {
-    const available = runtime?.available ?? state?.capabilities?.available ?? config?.architect?.available;
     // Opening an accepted local team needs only the destination host.
     // The operator can still open settings or send an edit to reconnect the Guide.
-    if (browserColony && !manualNote && (acceptedTeam ||
-        state?.source === "game_studio" && setupProposalReviewable(state))) return;
+    if (guideOptional) return;
     if (state && !loadingSetup && !isForgeOpening(state, proposalPlan(manualNote, state), { pending: !!manualNote }) &&
-        !providerDismissed && available === false && !runtime?.available) setProviderOpen(true);
-  }, [browserColony, acceptedTeam, providerDismissed, runtime?.available, state, manualNote, loadingSetup, config?.architect?.available]);
+        !providerDismissed && needsConnection) setProviderOpen(true);
+  }, [guideOptional, providerDismissed, needsConnection, state, manualNote, loadingSetup]);
   const wasBusy = useRef(false);
   useEffect(() => {
     const finished = wasBusy.current && !busy;
@@ -1297,7 +1397,7 @@ export function GuidedSetup({
     }, 4000);
     return () => { stopped = true; clearInterval(timer); };
   }, [busy, config?.architect]);
-  function revealResponse(explicit = false, expectedPublication = null) {
+  function revealResponse(explicit = false, expectedPublication = null, trigger = null) {
     if (expectedPublication && expectedPublication !== guidePublicationKey(latestState.current)) return;
     const scroll = chatScroll.current;
     const targets = { scroll, failure: operationFailureRef.current, question: questionRef.current, response: responseRef.current,
@@ -1329,7 +1429,8 @@ export function GuidedSetup({
     if (guidePublicationVisible(latestState.current, targets))
       publicationUnread.current.markSeen(latestState.current, guidePublicationKey(latestState.current));
     setUnseenResponse(publicationUnread.current.observe(latestState.current));
-    if (document.activeElement === document.body && focus) {
+    // Automatic scrolling should never take keyboard focus on page load.
+    if (explicit && focus && (document.activeElement === document.body || document.activeElement === trigger)) {
       focus.tabIndex = -1;
       focus.focus({ preventScroll: true });
     }
@@ -1363,7 +1464,7 @@ export function GuidedSetup({
     if (!error && !busy && responseSignal.current === signal) return;
     responseSignal.current = signal;
     if (forceFollow.current || following || !(state?.messages?.length > 1)) {
-      const frame = requestAnimationFrame(revealResponse);
+      const frame = requestAnimationFrame(() => revealResponse());
       forceFollow.current = false;
       return () => cancelAnimationFrame(frame);
     }
@@ -1426,6 +1527,15 @@ export function GuidedSetup({
     return () => { observer?.disconnect(); cancelAnimationFrame(frame); };
   }, [active, state?.id, state?.version, state?.question, busy, mobilePanel, timeline.frames,
     implementation, rehearsal, deployment, manualNote, error, appError, providerOpen, providerDismissed, runtime?.available, savedToolsGuide]);
+
+  function revealProposal() {
+    const scroll = chatScroll.current, card = proposalCardRef.current;
+    if (!scroll || !card?.isConnected) return;
+    releaseResponseFollow();
+    scroll.scrollTo({ top: Math.max(0, scroll.scrollTop + card.getBoundingClientRect().top -
+      scroll.getBoundingClientRect().top - 16), behavior: "instant" });
+    card.querySelector("h2")?.focus({ preventScroll: true });
+  }
 
   function revealCurrentQuestion() {
     const current = latestState.current;
@@ -1550,6 +1660,14 @@ export function GuidedSetup({
       setError("Review your pending changes with the guide before continuing.");
       return;
     }
+    // All conversation entry points, including question help, keep the
+    // draft unsent until a new explicit action after connecting.
+    // A manual edit may have finished validation after the Guide disconnected.
+    if (latestLifecycle.current.flags.needsConnection &&
+        (action === "chat" || action === "answer" || browserColony && action === "manual")) {
+      navigateProvider(true);
+      return;
+    }
     const choices = extra.selected ?? (action === "answer" ? selected : []);
     const submittedAttachments = ["answer", "chat"].includes(action)
       ? extra.attachments ?? attachments.read(latestState.current?.id) : [];
@@ -1593,8 +1711,9 @@ export function GuidedSetup({
       if (!loadGate.current.current(navigationToken) || loadGate.current.pending() ||
           latestState.current?.id !== current.id || expected && (current.id !== expected.id || current.version !== expected.version ||
             latestState.current.version !== expected.version || latestInput.current.key !== inputKey(current))) return;
-      if (options.preserveInput && !captureGuideResumeInput(guideStorage, current, latestInput.current, text,
-          action === "organization" ? { action, organization_fingerprint: extra.organization_fingerprint } : undefined)) {
+      const intent = options.retry ? { action: "retry" }
+        : action === "organization" ? { action, organization_fingerprint: extra.organization_fingerprint } : undefined;
+      if (options.preserveInput && !captureGuideResumeInput(guideStorage, current, latestInput.current, text, intent)) {
         throw new Error("Your pending answer could not be saved. Keep it in the composer and try again after local storage is available.");
       }
       const submittedRequest = {
@@ -1608,6 +1727,7 @@ export function GuidedSetup({
       };
       owner.state = current;
       owner.request = submittedRequest;
+      if (!options.preserveInput && ["answer", "chat"].includes(action)) clearGuideRetryInput(guideStorage, current);
       if (!options.preserveInput && submittedAttachments.length) attachments.capture(current.id, submittedRequest);
       owner.postEntered = true;
       let next = await request(`/api/guide/${current.id}/respond`, {
@@ -1727,6 +1847,7 @@ export function GuidedSetup({
   }
   function deferRead(member, row) {
     if (!browserColony || blocked || state !== latestState.current || timeline.authenticationRequired) return;
+    if (needsConnection) return navigateProvider(true);
     // Resolve the original row by reference in the displayed plan. Never
     // carry the selection across a change of guide, version or proposal.
     return editProposal(base => changeReadRequirement(base, { member, group: "needs", row },
@@ -2106,9 +2227,10 @@ export function GuidedSetup({
   }
   function newSetup() {
     replaceGuideLink(null);
+    setMobilePanel("chat");
     setMobileMenuOpen(false);
     setPendingMessage(null);
-    writeInput(guideStorage, latestInput.current);
+    persistDraft(latestInput.current);
     guideStorage.removeItem(GUIDE_KEY);
     creationStorage.removeItem(GUIDE_CREATION_KEY);
     const abandoned = sendRequests.current.get("new");
@@ -2152,15 +2274,24 @@ export function GuidedSetup({
       const intent = binding ? { ...binding, focusOwner } : null;
       savedBuildReturnRef.current = intent;
       setSavedBuildReturn(intent);
-    } else forceFollow.current = true;
+    } else {
+      // A saved conversation opens in chat unless the user switched tabs while it loaded.
+      if (state?.id !== id && latestMobilePanel.current === mobilePanel) setMobilePanel("chat");
+      forceFollow.current = true;
+    }
   }
   function retryOperation() {
-    const saved = state?.operation?.request;
-    if (!saved) return;
-    const { action, version, ...body } = saved;
-    // An omitted original file list means no files, not the next message's files.
-    respond(action, { combine_options: false, ...body, attachments: body.attachments ?? [] }, preservedGuideResume(guideStorage, state)
-      ? { preserveInput: true, expectedGuide: { id: state.id, version: state.version } } : {});
+    const operation = savedGuideFailure(state);
+    if (!operation?.request || state !== latestState.current || staleGuideFailure(state)) return;
+    const { action, version, ...body } = operation.request;
+    // A replay belongs to the saved request, even if the composer now holds
+    // the same answers or the same file. Only a fresh Send consumes them.
+    const resume = preservedGuideResume(guideStorage, state);
+    const preserveInput = ["answer", "chat"].includes(action) || !!resume;
+    // Existing help and command requests bind their new receipt by body.
+    const retry = preserveInput && !operation.command_id && (!resume || resume.intent?.action === "retry");
+    respond(action, { combine_options: false, ...body, attachments: body.attachments ?? [] },
+      { preserveInput, retry, expectedGuide: { id: state.id, version } });
   }
   function reviewCurrentDraft(event) {
     const trigger = event?.currentTarget, editor = inputRef.current;
@@ -2192,13 +2323,36 @@ export function GuidedSetup({
       editor.focus();
     });
   }
+  function navigateProvider(open) {
+    const ownsSelection = lifecycleSelection.current.capture(state, lifecycleToken);
+    const scroll = chatScroll.current;
+    if (!ownsSelection || !scroll || !latestLifecycle.current?.flags.active) return;
+    const focusOwner = scroll.ownerDocument.activeElement;
+    if (open) {
+      releaseResponseFollow();
+      setMobilePanel("chat");
+      setMobileMenuOpen(false);
+    } else setProviderDismissed(true);
+    setProviderOpen(open);
+    requestAnimationFrame(() => {
+      if (!setupsMounted.current || !latestLifecycle.current?.flags.active || !ownsSelection() ||
+          latestMobilePanel.current !== "chat" || chatScroll.current !== scroll || !scroll.isConnected) return;
+      const panel = scroll.querySelector(".setup-provider");
+      if (!!panel !== open) return;
+      const target = open ? panel.querySelector(".setup-provider-heading h2") : inputRef.current;
+      const focus = scroll.ownerDocument.activeElement;
+      const menuClosed = narrow && mobileMenuOpen && focusOwner?.closest("#setup-header-menu");
+      if (!target?.isConnected || focus !== focusOwner && focus !== target &&
+          !(focus === scroll.ownerDocument.body && (!focusOwner?.isConnected || menuClosed))) return;
+      if (open) {
+        panel.scrollIntoView?.({ block: "start" });
+        target.tabIndex = -1;
+      }
+      target.focus({ preventScroll: open });
+    });
+  }
   function submitComposer() {
     if (processing.current || packageBusy || loadGate.current.pending() || composer.submitDisabled) return;
-    if (available === false) {
-      setProviderOpen(true);
-      setMobilePanel("chat");
-      return;
-    }
     const filesOnly = attachments.refs.length > 0 && !inputSubmissionText(input).trim() && !selected.length;
     respond(state?.question && composeMode === "answer" && !filesOnly ? "answer" : "chat");
   }
@@ -2256,7 +2410,7 @@ export function GuidedSetup({
   }
   function ask(text) {
     setMobilePanel("chat");
-    if ([...text].length > 6000) {
+    if (!needsConnection && [...text].length > 6000) {
       setError("Your note and selected option details are too long to send together. Shorten your note and try again. Your draft and choices are kept.");
       return;
     }
@@ -2325,11 +2479,10 @@ export function GuidedSetup({
   const question = state.question,
     ready = state.status === "ready",
     review = setupProposalReviewable(state);
-  const available =
-    runtime?.available ?? state.capabilities?.available ?? config?.architect?.available;
   const quitBusy = busy || saving || loadingSetup || packageBusy || attachmentPreparing || attachments.uploading ||
     buildAdmissionPending || state.operation?.status === "running";
-  const modelLabel = available === false ? "Provider setup needed"
+  const fileNotice = guideFileNotice(attachments.refs.length, needsConnection);
+  const modelLabel = needsConnection ? (guideOptional ? "Guide optional" : "Provider setup needed")
     : guideModel(runtime, browserColony) ||
       (!browserColony && (state.capabilities?.model || config?.architect?.model)) || "Meerkat + MobKit";
   const completed = [...new Set(state.completed_stages || [])];
@@ -2407,8 +2560,12 @@ export function GuidedSetup({
     state.answers?.length || Object.values(state.brief?.facts || {}).some(fact => fact?.summary?.trim()))
     ? "shape" : "idea";
   const colonyJourney = browserColony && !hasLifecycle && (acceptedTeam || review);
+  // A failed edit leaves the accepted team unchanged. Revalidate that saved
+  // team with the destination even if the Guide cannot retry the edit.
   const colonyPrimary = colonyJourney && setupColony && !manualNote && !busy &&
-    !loadingSetup && !error && !appError && !savedGuideFailure(state) && !timeline.authenticationRequired;
+    !loadingSetup && !error && !appError && !timeline.authenticationRequired;
+  const learningTopic = colonyPrimary || question?.stage === "connections" ? "services"
+    : question?.stage === "destination" ? "deploy" : journeyPhase;
   const actionsOpen = actionsExpansion?.guideId === state.id
     ? actionsExpansion.open : hasLifecycle || !browserColony && !question && !optionalBuildProgress;
   const primaryProgress = progress && !colonyJourney && !designConversationActive &&
@@ -2482,7 +2639,7 @@ export function GuidedSetup({
   const browserEntry = browserColony && setupColony && <section className="setup-current-status" aria-label="Local colony setup">
     <div className="setup-current-status-copy">
       <h2>{toolsPlan.project.name}</h2>
-      <p>Review access before deploying on this computer, or check an existing colony’s status and reopen Meta Console.</p>
+      <p>Review access or reopen Meta Console.</p>
     </div>
     <button type="button" disabled={blocked || !active} onClick={setupColony}>
       {packageBusy ? "Checking plan…" : "Connect services or manage colony"} <Icon name="arrow" size={14} />
@@ -2498,6 +2655,9 @@ export function GuidedSetup({
   const selectedAnswers = composeMode === "answer" && input.key === inputKey(state)
     ? selected.map(id => question?.options?.find(option => option.id === id)).filter(Boolean) : [];
   const optionalAnswerContext = selectedAnswers.length > 0 && question.allow_text !== false;
+  // In a saved chat the open settings panel can be above the visible
+  // transcript. Keep the connection button available to return to it.
+  const connectFromChat = needsConnection && !welcome && !firstIdeaRunning;
   const composer = {
     value: draft,
     placeholder:
@@ -2514,11 +2674,12 @@ export function GuidedSetup({
       blocked || timeline.authenticationRequired ||
       welcome && providerOpen ||
       attachmentPreparing || attachments.uploading || attachments.pending.length > 0 ||
-      (!(welcome && available === false) && !(question && composeMode === "answer"
+      (!needsConnection && !(question && composeMode === "answer"
         ? canSubmitAnswer(question, selected, submissionText, combineOptions) || filesOnly
         : submissionText.trim() || attachments.refs.length)),
     submitLabel:
-      firstIdeaRunning ? "Waiting for guide" : question && composeMode === "answer" && !filesOnly ? "Send answer" : "Send message",
+      firstIdeaRunning ? "Waiting for guide" : needsConnection ? (guideOptional ? "Connect to chat" : "Connect your guide")
+        : question && composeMode === "answer" && !filesOnly ? "Send answer" : "Send message",
     mainRowItems: [{ id: "guide-attach", kind: narrow ? "pill-icon" : "pill",
       label: narrow ? undefined : "Attach files", iconName: narrow ? "plus" : undefined,
       disabled: loadingSetup || packageBusy || attachmentPreparing || attachments.uploading ||
@@ -2527,11 +2688,26 @@ export function GuidedSetup({
     footerRightItems: [],
   };
   return (
-    <ForgeIllustrationMotionProvider><div
+    <ForgeIllustrationMotionProvider>
+    <GuideFileNotice.Provider value={fileNotice}>
+    <div
       className={`setup-shell setup-mobile-${mobilePanel}${journeyChat ? " setup-journey-active" : ""}${designConversationActive && !welcome && !firstTurnWaiting && !plan ? " setup-first-conversation" : ""}${welcome ? " setup-welcome" : ""}${firstTurnWaiting ? " setup-first-turn" : ""}${welcome && providerOpen ? " setup-welcome-provider" : ""}${composerFocused ? " setup-composer-focused" : ""}${draft ? " setup-has-draft" : ""}`}
       data-cc-theme="light"
+      onFocusCapture={event => {
+        // Learn is inside the header. Tabbing into the page must reveal the new target.
+        if (narrow && mobileMenuOpen && !event.target.closest(".setup-header")) {
+          setMobileMenuOpen(false);
+          setHistoryOpen(false);
+        }
+      }}
     >
       <header className="setup-header" onKeyDown={(event) => {
+        // Leave Escape's default dialog cancellation intact. Background menus
+        // must not dismiss or take focus while Learn is modal.
+        if (event.key === "Escape" && event.target.closest("dialog[open]")) {
+          event.stopPropagation();
+          return;
+        }
         if (narrow && mobileMenuOpen && event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
@@ -2543,6 +2719,7 @@ export function GuidedSetup({
         <div className="setup-brand">
           <img src="/assets/meerkat-transparent.png" alt="" />
           <strong>Meta Forge</strong>
+          <ForgeLearningGuide phase={learningTopic} />
         </div>
         {browserColony || welcome || firstTurnWaiting || designConversationActive ? <ForgeWelcomeOrientation
           colony={browserColony} phase={colonyPrimary ? "services" : journeyPhase} /> : <span className="setup-header-caption">
@@ -2554,7 +2731,7 @@ export function GuidedSetup({
           Menu <Icon name="chevron" size={13} />
         </button>
         <div id="setup-header-menu" className={`setup-header-actions${mobileMenuOpen ? " is-open" : ""}`}>
-          <button onClick={() => { setProviderOpen(true); setMobilePanel("chat"); setMobileMenuOpen(false); }} aria-expanded={providerOpen}>
+          <button onClick={() => navigateProvider(true)} disabled={loadingSetup} aria-expanded={providerOpen}>
             Guide settings
             <small className="setup-provider-model">{modelLabel}</small>
           </button>
@@ -2614,7 +2791,7 @@ export function GuidedSetup({
               </div>
             )}
           </div>
-          {browserColony && <QuitButton busy={quitBusy} onClick={() => {
+          {browserColony && <QuitButton ref={quitButton} busy={quitBusy} onClick={() => {
             setMobileMenuOpen(false); setHistoryOpen(false); setQuitOpen(true);
           }} />}
           <GuideAdvancedTools guideId={state.id} active={active} disabled={blocked}
@@ -2626,7 +2803,13 @@ export function GuidedSetup({
               requestAnimationFrame(() => { if (latestState.current?.id === guideId)
                 chatScroll.current?.scrollTo?.({ top: 0, behavior: "smooth" }); });
             }}>
-          <button
+          {welcome && onAdvanced && <button type="button" disabled={blocked} onClick={event => {
+            const menu = event.currentTarget.closest("details");
+            if (menu) menu.open = false;
+            setMobileMenuOpen(false);
+            openDetails();
+          }}><Icon name="code" size={15} /> Visual editor</button>}
+          <button hidden={welcome && !plan}
             className={configOpen ? "selected" : ""}
             onClick={() => { setMobileMenuOpen(false); openConfig(); }}
             disabled={!plan || busy || packageBusy}
@@ -2639,7 +2822,8 @@ export function GuidedSetup({
           <div data-forge-workspace-slot="" />
         </div>
       </header>
-      {browserColony && quitOpen && <QuitDialog busy={quitBusy} onDismiss={() => setQuitOpen(false)} onQuit={onQuit} />}
+      {browserColony && quitOpen && <QuitDialog busy={quitBusy} returnFocusRef={narrow ? mobileMenuButton : quitButton}
+        onDismiss={() => setQuitOpen(false)} onQuit={onQuit} />}
       {deploymentsOpen && <MyDeployments Icon={Icon} browserColony={browserColony} returnFocusRef={narrow ? mobileMenuButton : deploymentsButton}
         signInRequired={timeline.authenticationRequired} onCheckSignIn={timeline.checkSignIn}
         onSignInRequired={timeline.requireSignIn}
@@ -2690,7 +2874,7 @@ export function GuidedSetup({
             <span>
               <i /> Your setup guide
             </span>
-            {!journeyChat && <SetupGuideStatusCaption lifecycle={!!primaryProgress} statusText={statusText} ready={ready} review={review} />}
+            {!journeyChat && !firstTurnWaiting && <SetupGuideStatusCaption lifecycle={!!primaryProgress} statusText={statusText} ready={ready} review={review} />}
             {(state.proposal || state.blueprint) && (
               <details className="setup-other-steps"><summary>Optional testing and tools</summary>
               <nav className="setup-stage-shortcuts" aria-label="Optional testing and tools">
@@ -2756,7 +2940,6 @@ export function GuidedSetup({
               disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
               resume={guideResume} onResume={resumeGuide} />}
           {journeyChat && !timeline.authenticationRequired && <section className="setup-journey-now" aria-label="Current step">
-            <span className="setup-journey-label">NOW</span>
             <div className="setup-journey-content">
               <GuideWaitStatus state={loadingSetup ? null : state} snapshot={timeline}
                 submitting={localSending && busyAction !== "apply"} following={following} onFollow={() => revealResponse(true)} />
@@ -2770,32 +2953,46 @@ export function GuidedSetup({
               {colonyPrimary && browserEntry}
               {!colonyPrimary && !busy && !loadingSetup && (!primaryProgress || error || appError || savedGuideFailure(state)) && (
                 question && !error && !appError && !savedGuideFailure(state)
-                  ? <div className="setup-journey-question">
-                    <span>Your turn</span>
-                    {questionInView?.id === state.id && questionInView.version === state.version && questionInView.visible
-                      ? <strong>{question.title}</strong>
-                      : <button type="button" className="setup-question-return" onClick={revealCurrentQuestion}
-                        aria-label={`Show current question: ${question.title}`}>
-                        <strong>{question.title}</strong><span>Go to question</span><Icon name="arrow" size={14} />
-                      </button>}
-                  </div>
+                  ? <GuideQuestionStatus question={question} completed={completed} Icon={Icon}
+                    visible={questionInView?.id === state.id && questionInView.version === state.version && questionInView.visible}
+                    onReveal={revealCurrentQuestion} />
                   : <div className="setup-journey-summary"><strong>{statusText}</strong>
                     {savedGuideFailure(state) && <button type="button" onClick={() => revealResponse(true)}>Review saved request <Icon name="arrow" size={14} /></button>}
                     {review && !error && !appError && !savedGuideFailure(state) &&
-                      <button type="button" onClick={() => revealResponse(true)}>Review proposal <Icon name="arrow" size={14} /></button>}
+                      <button type="button" onClick={revealProposal}>Review proposal <Icon name="arrow" size={14} /></button>}
                   </div>
               )}
               {!busy && !loadingSetup && primaryProgress && question && !(questionInView?.id === state.id && questionInView.version === state.version && questionInView.visible) &&
                 <button type="button" className="setup-question-return setup-journey-design-question" onClick={revealCurrentQuestion}
                   aria-label={`Show current question: ${question.title}`}><span>Design question</span><strong>{question.title}</strong><Icon name="arrow" size={14} /></button>}
               <GuideResponseNotice state={state} publicationKey={unseenResponse} busy={busy}
-                onReveal={(key) => revealResponse(true, key)} Icon={Icon} />
+                onReveal={(key, trigger) => revealResponse(true, key, trigger)} Icon={Icon} />
             </div>
           </section>}
           {!journeyChat && narrow && <div className="setup-mobile-response">
             <GuideResponseNotice state={state} publicationKey={unseenResponse} busy={busy}
-              onReveal={(key) => revealResponse(true, key)} Icon={Icon} />
+              onReveal={(key, trigger) => revealResponse(true, key, trigger)} Icon={Icon} />
           </div>}
+          {resumeSetup && <section className="forge-welcome-resume" aria-label="Pick up where you left off">
+            <div className="forge-welcome-resume-content"><span>Pick up where you left off</span>
+              <strong>{resumeSetup.name || "Untitled setup"}</strong>
+              <small>{resumeSetup.status === "ready" ? "Accepted plan"
+                : resumeSetup.status === "review" ? "Design ready to review" : "Design in progress"}</small>
+              <SavedSetupBuildStatus setup={resumeSetup} active={active && !loadingSetup} disabled={blocked}
+                onOpenBuild={observed => { if (!blocked && !loadGate.current.pending()) switchSetup(resumeSetup.id, observed); }} />
+            </div>
+            <button type="button" className="forge-welcome-resume-conversation" disabled={blocked}
+              aria-label={`Resume ${resumeSetup.name || "Untitled setup"}`}
+              onClick={event => {
+                if (blocked || loadGate.current.pending()) return;
+                // The button disappears during loading. Move keyboard focus
+                // before it unmounts, never after a delayed selection finishes.
+                const trigger = event.currentTarget;
+                if (trigger.ownerDocument.activeElement === trigger)
+                  conversationRef.current?.focus({ preventScroll: true });
+                switchSetup(resumeSetup.id);
+              }}>Resume <Icon name="arrow" size={14} /></button>
+          </section>}
           <div
             className="setup-chat-scroll"
             ref={chatScroll}
@@ -2816,22 +3013,16 @@ export function GuidedSetup({
               }
             }}
           >
-            {!journeyChat && <div className="setup-conversation-start">LET'S MAKE IT YOURS</div>}
+            {!journeyChat && !firstTurnWaiting && <div className="setup-conversation-start">LET'S MAKE IT YOURS</div>}
             {state.id && <ForgeOrganizationContext update={state.organization_update} disabled={blocked}
               onAdopt={organization_fingerprint => respond("organization", { organization_fingerprint },
                 { preserveInput: true, expectedGuide: { id: state.id, version: state.version } })} />}
             {providerOpen && <ProviderSetup browserColony={browserColony}
               firstRun={welcome} idea={draft} startingContext={inputStartingHelp(input)} guideReady={runtime?.status === "ready"}
-              onRuntime={publishRuntime} onClose={() => {
-                const guideId = state.id;
-                setProviderOpen(false); setProviderDismissed(true);
-                requestAnimationFrame(() => {
-                  if (latestState.current?.id === guideId && inputRef.current?.isConnected)
-                    inputRef.current.focus();
-                });
-              }} />}
+              onRuntime={publishRuntime} onClose={() => navigateProvider(false)} />}
             {savedToolsOpen && <ToolkitSavedSetup key={state.id} guideId={state.id} version={state.version}
-              disabled={blocked} onDiscuss={text => {
+              disabled={blocked} onConnect={needsConnection ? () => navigateProvider(true) : undefined}
+              onDiscuss={text => {
                 setMobilePanel("chat");
                 respond("chat", { text, attachments: [] }, { preserveInput: true,
                   expectedGuide: { id: state.id, version: state.version } });
@@ -2841,7 +3032,7 @@ export function GuidedSetup({
               snapshot={timeline}
               pendingMessage={pendingMessage}
               savedColonyPlan={!!colonyPrimary && acceptedTeam}
-              activityStatusExternal={journeyChat}
+              activityStatusExternal={!loadingSetup && !!guideWaitBinding(state)}
               signInNoticeExternal
               Icon={Icon}
             />
@@ -2905,7 +3096,8 @@ export function GuidedSetup({
                           })
                         }
                       >
-                        {manualNote.manual_intent ? "Review changes against current plan" : "Review changes"} <Icon name="arrow" size={14} />
+                        {browserColony && needsConnection && !manualNote.review_unavailable ? "Connect guide to review changes"
+                          : manualNote.manual_intent ? "Review changes against current plan" : "Review changes"} <Icon name="arrow" size={14} />
                       </button>
                       <button onClick={openDetails}>Adjust changes</button>
                       <button onClick={discardManual}>
@@ -2916,7 +3108,7 @@ export function GuidedSetup({
                 </div>
               </div>
             )}
-            <SetupOperationFailure state={state} busy={busy} failureRef={operationFailureRef} onRetry={retryOperation}
+            <SetupOperationFailure state={state} busy={busy} failureRef={operationFailureRef} onRetry={retryOperation} needsConnection={needsConnection}
               onReviewDraft={reviewCurrentDraft} reviewDraftDisabled={blocked || !active} />
             {hasLifecycle && !busy && !manualNote && !timeline.authenticationRequired && browserEntry}
             {!colonyJourney && progress && !primaryProgress && !busy && !designConversationActive && <SetupProgressCard progress={progress} resume={guideResume}
@@ -2926,23 +3118,15 @@ export function GuidedSetup({
                 data-guide-id={state.id} data-guide-version={state.version}>
                 <AgentMessage>
                   <div className="setup-bubble setup-question-bubble">
-                    {welcome ? <ForgeWelcomeIntro colony={browserColony} /> : <SetupGuideQuestionHeading question={question} lifecycle={!!primaryProgress} waiting={busy} current={journeyChat} />}
-                    {welcome && browserColony && !providerOpen && !draft && !startingContext &&
-                      !attachments.refs.length && !attachments.pending.length && !state.organization &&
-                      <div className="forge-studio-starter">
-                        <button type="button" className="setup-action"
-                          disabled={blocked || timeline.authenticationRequired || attachmentPreparing || attachments.uploading}
-                          onClick={() => respond("game_studio")}>Review game studio plan</button>
-                        <small>Daily prototypes, independent review and local A/B tests. Edit before deployment.</small>
-                      </div>}
+                    {welcome ? <ForgeWelcomeIntro colony={browserColony} /> : <SetupGuideQuestionHeading question={question} lifecycle={!!primaryProgress} waiting={busy} />}
                     <div className="setup-interactive-answer">
                       {opening && !welcome && <SetupStartingPoints organization={state.organization} draft={draft} disabled={blocked}
                         onReturnToTyping={() => inputRef.current?.focus()} onChoose={(text) => {
                         setDraft(text); setComposeMode("answer"); inputRef.current?.focus();
                       }} />}
                       {!welcome && <SetupGuideChoices question={question} selected={selected}
-                        helpDraft={draft} combineOptions={combineOptions}
-                        disabled={blocked} Icon={Icon} showCaption={!opening} onSelect={(choices) => {
+                        helpDraft={draft} hasAttachments={!!attachments.refs.length} combineOptions={combineOptions}
+                        disabled={blocked} Icon={Icon} showCaption={!opening} needsConnection={needsConnection} onSelect={(choices) => {
                           setSelected(choices);
                           setComposeMode("answer");
                         }}
@@ -2960,9 +3144,9 @@ export function GuidedSetup({
             )}
             {review && !busy && plan && (
               <AgentMessage>
-                <div className="setup-review-card">
+                <div className="setup-review-card" ref={proposalCardRef}>
                   <span className="setup-eyebrow">PROPOSAL TO REVIEW</span>
-                  <h2>{plan.project.name}</h2>
+                  <h2 tabIndex={-1}>{plan.project.name}</h2>
                   <p>{plan.project.description || state.summary}</p>
                   <div className="setup-package-tags">
                     <span>{identities(plan).length} agents</span>
@@ -2975,7 +3159,7 @@ export function GuidedSetup({
                           : "Linux"}
                     </span>
                   </div>
-                  {browserColony && <MemberReads plan={plan} proposal onDefer={deferRead}
+                  {browserColony && <MemberReads plan={plan} proposal onDefer={deferRead} needsConnection={needsConnection}
                     disabled={blocked || timeline.authenticationRequired} />}
                   <p className="setup-review-expectation">
                     {browserColony
@@ -2986,8 +3170,8 @@ export function GuidedSetup({
                   </p>
                   {!browserColony && packagePreparationReason(state, plan) && <div className="setup-readiness" role="status">
                     <p>{packagePreparationReason(state, plan)}</p>
-                    <button className="setup-action" disabled={blocked}
-                      onClick={() => revisePackagePlan(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></button>
+                    <GuideRequestButton className="setup-action" disabled={blocked}
+                      onClick={() => revisePackagePlan(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></GuideRequestButton>
                   </div>}
                   <button
                     className="setup-action primary"
@@ -3083,10 +3267,13 @@ export function GuidedSetup({
               </details>
             )}
           </div>
-          <div className="setup-composer-area" onBlurCapture={(event) => {
+          <div className={`setup-composer-area${connectFromChat ? " setup-connect-guide" : ""}`} onBlurCapture={(event) => {
             if (event.target === inputRef.current) setComposerFocused(false);
           }}>
             <GuideRecoveryNotice persistent={browserRecovery} />
+            {observingExternal && !loadingSetup && <p role="status" className="forge-next-draft-hint">
+              This conversation changed elsewhere. Review the latest request before {savedGuideFailure(state) ? "retrying" : "sending"}. Your draft stays here.
+            </p>}
             {sendUnconfirmed && <div className="setup-guide-wait setup-delivery-recovery" aria-label="Message delivery status">
               <div className="setup-guide-wait-heading"><p role="status">
                 {creationUnconfirmed ? "Conversation creation is not confirmed" : "Message delivery is not confirmed"}
@@ -3131,7 +3318,7 @@ export function GuidedSetup({
               submitting={localSending && busyAction !== "apply"} firstIdea={firstTurnWaiting}
               following={following} onFollow={() => revealResponse(true)} />}
             {!journeyChat && !narrow && <GuideResponseNotice state={state} publicationKey={unseenResponse} busy={busy}
-              onReveal={(key) => revealResponse(true, key)} Icon={Icon} />}
+              onReveal={(key, trigger) => revealResponse(true, key, trigger)} Icon={Icon} />}
             {!journeyChat && question && !firstTurnWaiting && !opening && !(questionInView?.id === state.id && questionInView.version === state.version && questionInView.visible) &&
               <button type="button" className="setup-question-return"
               onClick={revealCurrentQuestion} aria-label={`Show current question: ${question.title}`}>
@@ -3278,19 +3465,19 @@ export function GuidedSetup({
               onChange={setDraft}
               onFocus={() => { setComposerFocused(true); setMobileMenuOpen(false); }}
               onSubmit={submitComposer}
-              renderMainRow={(welcome && !providerOpen || firstIdeaRunning) ? () => <div className="forge-welcome-composer-actions">
+              renderMainRow={(welcome && !providerOpen || firstIdeaRunning || connectFromChat) ? () => <div className="forge-welcome-composer-actions">
                 <button type="button" className="forge-welcome-attach" disabled={composer.mainRowItems[0].disabled}
-                  aria-label="Attach files" title="Attach files" aria-controls="setup-attachments-picker"
-                  onClick={() => attachmentPicker.current?.click()}><Icon name="plus" size={16} /><span>Attach files</span></button>
-                <button type="button" id="setup-send" className="setup-welcome-continue"
+                  aria-label="Attach files" title="Attach files" aria-controls="setup-attachments-picker" aria-haspopup="dialog"
+                  onClick={() => setUploadNoticeOpen(true)}><Icon name="plus" size={16} /><span>Attach files</span></button>
+                <button type="button" id="setup-send" className={connectFromChat ? "setup-guide-connect" : "setup-welcome-continue"}
                   aria-describedby={welcome && !providerOpen && available !== false ? "setup-after-send" : undefined}
-                  title={firstIdeaRunning ? "Your guide is working. You can send this draft after the reply." : available === false ? "Connect your guide, keeping your idea unsent" : narrow
+                  title={firstIdeaRunning ? "Your guide is working. You can send this draft after the reply." : needsConnection ? "Open Guide settings without sending your draft" : narrow
                     ? "Send to guide. Return adds a new line."
                     : "Send to guide (Enter). Shift + Enter adds a new line."}
-                  disabled={composer.submitDisabled} onClick={submitComposer}>{firstIdeaRunning ? "Waiting for guide" : available === false ? "Connect your guide" : "Send to guide"} <Icon name="arrow" size={16} /></button>
+                  disabled={composer.submitDisabled} onClick={submitComposer}>{firstIdeaRunning || needsConnection ? composer.submitLabel : "Send to guide"} <Icon name="arrow" size={16} /></button>
               </div> : undefined}
               getToolbarButtonProps={({ item }) => item.id === "guide-attach" ? {
-                onClick: () => attachmentPicker.current?.click(), "aria-controls": "setup-attachments-picker",
+                onClick: () => setUploadNoticeOpen(true), "aria-controls": "setup-attachments-picker", "aria-haspopup": "dialog",
                 "aria-label": "Attach files", title: "Attach files",
               } : {}}
               onKeyDown={(e) => {
@@ -3306,6 +3493,8 @@ export function GuidedSetup({
             />
             {firstIdeaRunning && <p className="forge-next-draft-hint">Your next draft stays here. Send it when your guide replies.</p>}
             {welcome && !providerOpen && !narrow && <small id="setup-idea-shortcuts" className="forge-welcome-shortcuts">{available === false ? "Enter to connect your guide" : "Enter to send"} <span aria-hidden="true">-</span> Shift + Enter for a new line</small>}
+            {uploadNoticeOpen && <GuideUploadNotice disabled={composer.mainRowItems[0].disabled}
+              onDismiss={() => setUploadNoticeOpen(false)} onChoose={() => attachmentPicker.current?.click()} />}
             <input ref={attachmentPicker} id="setup-attachments-picker" type="file" multiple
               className="setup-visually-hidden" tabIndex={-1} accept={guideAttachmentAccept(state.input_surface)}
               aria-label="Choose files for your setup guide"
@@ -3317,18 +3506,6 @@ export function GuidedSetup({
             <GuideAttachmentChips attachments={attachments} preparing={attachmentPreparing} inputSurface={state.input_surface} />
             {welcome && !providerOpen && <ForgeWelcomeNext needsConnection={available === false} choicesOnly={startingChoicesOnly} />}
             {welcome && <>
-              {resumeSetup && <section className="forge-welcome-resume" aria-label="Pick up where you left off">
-                <div className="forge-welcome-resume-content"><span>Pick up where you left off</span>
-                  <strong>{resumeSetup.name || "Untitled setup"}</strong>
-                  <small>{resumeSetup.status === "ready" ? "Accepted plan"
-                    : resumeSetup.status === "review" ? "Design ready to review" : "Design in progress"}</small>
-                  <SavedSetupBuildStatus setup={resumeSetup} active={active && !loadingSetup} disabled={blocked}
-                    onOpenBuild={observed => { if (!blocked && !loadGate.current.pending()) switchSetup(resumeSetup.id, observed); }} />
-                </div>
-                <button type="button" className="forge-welcome-resume-conversation" disabled={blocked}
-                  aria-label={`Continue ${resumeSetup.name || "Untitled setup"}`}
-                  onClick={() => { if (!blocked && !loadGate.current.pending()) switchSetup(resumeSetup.id); }}>Open conversation <Icon name="arrow" size={14} /></button>
-              </section>}
               {!state.organization && <details className="forge-example-disclosure">
                 <summary>See example ideas</summary>
                 <SetupStartingPoints organization={state.organization} draft={draft} disabled={blocked} showHelp={false}
@@ -3336,18 +3513,29 @@ export function GuidedSetup({
                   setDraft(text); setComposeMode("answer"); inputRef.current?.focus();
                 }} />
               </details>}
+              {welcome && browserColony && !providerOpen && !draft && !startingContext &&
+                !attachments.refs.length && !attachments.pending.length && !state.organization &&
+                <div className="forge-studio-starter">
+                  <button type="button" className="setup-action"
+                    disabled={blocked || timeline.authenticationRequired || attachmentPreparing || attachments.uploading}
+                    onClick={() => respond("game_studio")}>Review game studio plan</button>
+                  <small>Preview a team that builds and tests a game each day.</small>
+                </div>}
               <button type="button" className="forge-welcome-mobile-editor" disabled={blocked || !onAdvanced}
                 onClick={openDetails}>Advanced editor <Icon name="arrow" size={14} /></button>
             </>}
             <div className="setup-composer-foot">
-              <span>Powered by a real MobKit team</span>
               <span>{modelLabel}</span>
             </div>
           </div>
         </section>
         <aside className="setup-plan-pane" aria-label="Your evolving system">
           <details className="setup-plan-details" open={welcome || mobilePanel === "plan"}>
-          <summary>Review or edit your plan</summary>
+          <summary hidden={welcome}>Review or edit your plan</summary>
+          {plan && fileNotice && <p className="setup-refine-context">
+            {needsConnection ? "Connect your guide before sending your files."
+              : "Asking the guide to refine this plan includes your attached files. Your draft stays here."}
+          </p>}
           <SetupPlan
             welcome={welcome}
             welcomeDraft={welcome ? draft : ""}
@@ -3476,6 +3664,8 @@ export function GuidedSetup({
           </section>
         </div>
       )}
-    </div></ForgeIllustrationMotionProvider>
+    </div>
+    </GuideFileNotice.Provider>
+    </ForgeIllustrationMotionProvider>
   );
 }

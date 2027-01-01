@@ -5,9 +5,9 @@ import {createAnimationConsumer, checkedAnimationIntentAck, withAnimationIntent,
 const token = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const scope = {setup_id: 'owned-guide', stream_id: 'owned-guide:overview'};
 const ack = body => ({...body, intent_token: token, status: 'live', lease_seconds: 90, expires_at: '2030-01-01T00:00:00Z'});
-function fixture(handler = async body => ack(body), initialRevision = 0) {
+function fixture(handler = async body => ack(body), initialRevision = 0, hostShutdown) {
   const calls = [], timers = new Map(); let id = 0, unavailable = 0;
-  const consumer = createAnimationConsumer({initialRevision, fetcher: async (url, options) => {
+  const consumer = createAnimationConsumer({initialRevision, hostShutdown, fetcher: async (url, options) => {
     const body = JSON.parse(options.body); calls.push({url, options, body});
     return {ok: true, json: async () => handler(body, url)};
   }, setTimer: (callback, delay) => {const timer = ++id; timers.set(timer, {callback, delay}); return timer;}, clearTimer: timer => timers.delete(timer)});
@@ -147,4 +147,43 @@ test('attaching a new token preserves the exact captured factual and correction 
   assert.equal(isStaleAnimationIntent({status: 409}, {code: 'stale_visualization_intent'}), true);
   assert.equal(isStaleAnimationIntent({status: 409}, {detail: 'Correction conflict'}), false);
   assert.equal(isStaleAnimationIntent({status: 404}, {code: 'stale_visualization_intent'}), false);
+});
+
+for (const delayed of [false, true]) {
+  test(`confirmed shutdown retires a ${delayed ? 'pending' : 'live'} viewer without contacting the stopped host`, async () => {
+    const host = new AbortController();
+    let reply;
+    const ui = fixture(body => delayed ? new Promise(resolve => { reply = () => resolve(ack(body)); }) : ack(body),
+      0, host.signal);
+    const lease = ui.declare();
+    await new Promise(resolve => setImmediate(resolve));
+    if (!delayed) await lease.binding();
+    const waiting = delayed && assert.rejects(lease.binding());
+    host.abort();
+    assert.equal(lease.active, false);
+    assert.equal(ui.timers.size, 0);
+    lease.release();
+    if (delayed) { reply(); await waiting; }
+    await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(lease.binding());
+    await assert.rejects(ui.declare().binding());
+    assert.equal(ui.timers.size, 0);
+    assert.equal(ui.calls.length, 1);
+    assert.equal(ui.unavailable(), 0);
+  });
+}
+
+test('leaving a view before host shutdown still withdraws its live intent exactly once', async () => {
+  const host = new AbortController();
+  const ui = fixture(undefined, 0, host.signal);
+  const lease = ui.declare();
+  const binding = await lease.binding();
+  lease.release();
+  assert.equal(ui.calls.length, 2);
+  const release = ui.calls[1];
+  assert.equal(release.url, '/api/visualization-intents/release');
+  assert.equal(release.options.keepalive, true);
+  assert.deepEqual(release.body, binding);
+  host.abort();
+  assert.equal(ui.calls.length, 2);
 });

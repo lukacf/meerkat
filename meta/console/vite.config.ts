@@ -32,6 +32,8 @@ export default defineConfig({
       // The kit's force layout (packages/console-components/src/viz/layout).
       { find: "d3-force", replacement: path.resolve(__dirname, "node_modules/d3-force") },
       { find: "react-markdown", replacement: path.resolve(__dirname, "node_modules/react-markdown") },
+      { find: "mdast-util-gfm-table", replacement: path.resolve(__dirname, "node_modules/mdast-util-gfm-table") },
+      { find: "micromark-extension-gfm-table", replacement: path.resolve(__dirname, "node_modules/micromark-extension-gfm-table") },
       { find: "remark-gfm", replacement: path.resolve(__dirname, "node_modules/remark-gfm") },
     ],
   },

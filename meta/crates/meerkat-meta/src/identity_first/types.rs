@@ -1575,6 +1575,17 @@ pub struct IdentityBootstrapCounts {
     pub deferred: usize,
 }
 
+impl IdentityBootstrapCounts {
+    fn count_mut(&mut self, state: IdentityBootstrapState) -> &mut usize {
+        match state {
+            IdentityBootstrapState::Dormant => &mut self.dormant,
+            IdentityBootstrapState::Warming => &mut self.warming,
+            IdentityBootstrapState::Active => &mut self.active,
+            IdentityBootstrapState::Broken => &mut self.broken,
+        }
+    }
+}
+
 /// serde's `skip_serializing_if` for a count, which it passes by reference.
 fn is_zero(count: &usize) -> bool {
     *count == 0
@@ -1803,45 +1814,65 @@ impl IdentityBootstrapStatus {
         }
     }
 
+    /// Recount after constructing a snapshot or changing entries in bulk.
     pub(crate) fn refresh_aggregates(&mut self) {
-        let mut counts = IdentityBootstrapCounts::default();
+        self.counts = IdentityBootstrapCounts::default();
         for entry in self.identities.values() {
-            match entry.state {
-                IdentityBootstrapState::Dormant => counts.dormant += 1,
-                IdentityBootstrapState::Warming => counts.warming += 1,
-                IdentityBootstrapState::Active => counts.active += 1,
-                IdentityBootstrapState::Broken => counts.broken += 1,
-            }
+            *self.counts.count_mut(entry.state) += 1;
         }
-        counts.deferred = self.deferred.len();
+        self.counts.deferred = self.deferred.len();
+        self.refresh_ready();
+    }
+
+    fn refresh_ready(&mut self) {
         self.ready = self.complete
             && self.error.is_none()
-            && counts.dormant == 0
-            && counts.warming == 0
-            && counts.broken == 0;
-        self.counts = counts;
+            && self.materialization_terminal()
+            && self.counts.broken == 0;
+    }
+
+    /// Change one tracked entry of a counted snapshot. Restore publishes
+    /// progress once per member under the generation lock, so move only
+    /// this entry's contribution instead of recounting the entire roster.
+    pub(super) fn update_entry(
+        &mut self,
+        identity: &AgentIdentity,
+        update: impl FnOnce(&mut IdentityBootstrapEntry),
+    ) {
+        let Some(entry) = self.identities.get_mut(identity) else {
+            return;
+        };
+        let previous = entry.state;
+        update(entry);
+        if previous != entry.state {
+            *self.counts.count_mut(previous) -= 1;
+            *self.counts.count_mut(entry.state) += 1;
+            self.refresh_ready();
+        }
     }
 
     /// Report `identity` as deferred to the authoritative launch for
     /// `reason`: it leaves the tracked identities and joins
     /// [`Self::deferred`], replacing an earlier reason.
     pub(crate) fn defer(&mut self, identity: &AgentIdentity, reason: DeferredIdentityReason) {
-        self.identities.remove(identity);
-        if let Some(existing) = self
-            .deferred
-            .iter_mut()
-            .find(|deferred| &deferred.identity == identity)
-        {
-            existing.reason = reason;
-        } else {
-            self.deferred.push(DeferredIdentity {
-                identity: identity.clone(),
-                reason,
-            });
-            self.deferred
-                .sort_by(|left, right| left.identity.cmp(&right.identity));
+        if let Some(entry) = self.identities.remove(identity) {
+            *self.counts.count_mut(entry.state) -= 1;
         }
-        self.refresh_aggregates();
+        match self
+            .deferred
+            .binary_search_by(|row| row.identity.cmp(identity))
+        {
+            Ok(index) => self.deferred[index].reason = reason,
+            Err(index) => self.deferred.insert(
+                index,
+                DeferredIdentity {
+                    identity: identity.clone(),
+                    reason,
+                },
+            ),
+        }
+        self.counts.deferred = self.deferred.len();
+        self.refresh_ready();
     }
 
     /// All identities have reached a terminal hydration result. Broken is
@@ -2966,11 +2997,14 @@ mod bootstrap_deferral_tests {
                 },
             );
         }
+        status.refresh_aggregates();
         let untouched = serde_json::to_value(&status).expect("serialize");
         assert!(untouched.get("deferred").is_none(), "{untouched}");
         assert!(untouched["counts"].get("deferred").is_none(), "{untouched}");
 
         status.defer(&moved, DeferredIdentityReason::MoveRole);
+        assert!(!status.ready);
+        status.defer(&created, DeferredIdentityReason::ResumeMember);
         status.defer(&created, DeferredIdentityReason::CreateMember);
         assert_eq!(
             (

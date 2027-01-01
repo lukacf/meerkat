@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use toolkit_store::SqliteStore;
 
 const TEAM: &[u8] = include_bytes!("../../../tests/fixtures/portable/team.json");
@@ -33,9 +32,8 @@ async fn interrupted_first_selection_requires_fresh_approval_after_each_creation
     let config = Config::default();
     let team = PortableTeam::parse(PROJECT, TEAM)?;
     for step in 1..=3 {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::installed::private_tempdir(None)?;
         let root = dir.path();
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
         let mut review = Review::open(&team, TEAM, &config, root).await?;
         let old = review.act(&team, TEAM, &config, root, prepare()).await?;
         let bytes = draft::document_bytes(&old["review"])?;
@@ -89,7 +87,7 @@ async fn unselected_base_free_destination_keeps_the_same_choice() -> Result<()> 
         }
         let bytes = serde_json::to_vec(&source)?;
         let team = PortableTeam::parse(PROJECT, &bytes)?;
-        let dir = tempfile::tempdir()?;
+        let dir = crate::installed::private_tempdir(None)?;
         let root = dir.path();
         let dest = project_dir(root).join(ContentDigest::of_bytes(&[]).as_str());
         fs::create_dir_all(&dest)?;
@@ -114,7 +112,7 @@ async fn ambiguous_or_used_state_cannot_be_declared_fresh() -> Result<()> {
     let bytes = serde_json::to_vec(&source)?;
     let team = PortableTeam::parse(PROJECT, &bytes)?;
     let config = Config::default();
-    let dir = tempfile::tempdir()?;
+    let dir = crate::installed::private_tempdir(None)?;
     let root = dir.path();
     let project = project_dir(root);
     let dest = project.join(ContentDigest::of_bytes(&[]).as_str());
@@ -136,5 +134,46 @@ async fn ambiguous_or_used_state_cannot_be_declared_fresh() -> Result<()> {
     fs::write(&db, b"invalid selector")?;
     assert!(open().await.is_err());
     assert_eq!(fs::read(db)?, b"invalid selector");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nested_state_requires_private_startup_and_an_exact_fresh_approval() -> Result<()> {
+    let base = crate::installed::private_tempdir(None)?;
+    let root = base
+        .path()
+        .join(".local")
+        .join("state")
+        .join("meerkat")
+        .join("portable-teams")
+        .join("digest");
+    let config = Config::default();
+    let team = PortableTeam::parse(PROJECT, TEAM)?;
+    let mut review = Review::open(&team, TEAM, &config, &root).await?;
+    let old = review.act(&team, TEAM, &config, &root, prepare()).await?;
+    assert!(!root.exists());
+    ensure_state_root(&root)?;
+    ensure_state_root(&root)?;
+    let file = root.join("startup.json");
+    let bytes = draft::document_bytes(&old["review"])?;
+    draft::save_private(&file, &bytes)?;
+    assert_eq!(reviewed_bytes(&file)?, bytes);
+    let alias = base.path().join("alias");
+    fs::hard_link(&file, &alias)?;
+    assert!(reviewed_bytes(&file).is_err());
+    assert!(Review::open(&team, TEAM, &config, &root).await.is_err());
+    fs::remove_file(alias)?;
+    let mut retry = Review::open(&team, TEAM, &config, &root).await?;
+    assert!(retry.interrupted && !retry.ready());
+    let fresh = retry.act(&team, TEAM, &config, &root, prepare()).await?;
+    fs::write(&file, b"different")?;
+    assert!(
+        retry
+            .act(&team, TEAM, &config, &root, authorize(&fresh)?)
+            .await
+            .is_err()
+    );
+    assert!(!retry.ready());
     Ok(())
 }

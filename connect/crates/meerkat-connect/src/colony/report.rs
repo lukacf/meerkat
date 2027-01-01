@@ -2,33 +2,33 @@
 //! publish complete files by atomic rename within its private directory.
 //! No previous value is retained if the file or the clock becomes unavailable.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::unique_json;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use meerkat_connect::embedded::SnapshotScope;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use serde_json::Value;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 
 use meerkat_connect::portable::destination::ReportSource;
 use std::sync::Arc;
 
 pub(super) fn source() -> Option<Arc<dyn ReportSource>> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         Some(Arc::new(Files))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         None
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Files;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[async_trait::async_trait]
 impl ReportSource for Files {
     async fn read(
@@ -46,8 +46,59 @@ impl ReportSource for Files {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_BYTES: u64 = 64 * 1024;
+
+#[cfg(windows)]
+pub(super) fn private_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use forge_windows::storage::{open_private_file, verify_private_file};
+    use same_file::Handle;
+    use std::{fs::OpenOptions, io::Read, os::windows::fs::OpenOptionsExt, path::Prefix};
+
+    // Keep the reviewed spelling. Windows canonicalization adds a verbatim
+    // prefix even when the caller supplied an ordinary absolute drive path.
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut spelling = std::ffi::OsString::new();
+    match path.components().next()? {
+        std::path::Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(_) => spelling.push(r"\\?\"),
+            Prefix::VerbatimDisk(_) => {}
+            _ => return None,
+        },
+        _ => return None,
+    }
+    spelling.push(path);
+
+    // Verify both opens through the private parent. Exclude writers and
+    // deletion while reading, and keep the original handle live across the
+    // second lookup so a changed name cannot supply a different file.
+    const FILE_SHARE_READ: u32 = 1;
+    let open = || {
+        let mut options = OpenOptions::new();
+        options.read(true).share_mode(FILE_SHARE_READ);
+        Handle::from_file(open_private_file(path, &mut options)?)
+    };
+    let first = open().ok()?;
+    if path.canonicalize().ok()?.as_os_str() != spelling.as_os_str() {
+        return None;
+    }
+    let file = first.as_file();
+    let len = file.metadata().ok()?.len();
+    if !(1..=max_bytes).contains(&len) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(len.checked_add(1)?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    verify_private_file(file).ok()?;
+    if bytes.len() as u64 != len || first != open().ok()? {
+        return None;
+    }
+    Some(bytes)
+}
 
 #[cfg(unix)]
 pub(super) fn private_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
@@ -112,7 +163,7 @@ pub(super) fn private_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn envelope(scope: &SnapshotScope, bytes: &[u8], now: u64, max_age_seconds: u64) -> Option<Value> {
     #[derive(serde::Deserialize, serde::Serialize)]
     #[serde(deny_unknown_fields)]
@@ -141,7 +192,7 @@ fn envelope(scope: &SnapshotScope, bytes: &[u8], now: u64, max_age_seconds: u64)
     serde_json::to_value(report).ok()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read(scope: &SnapshotScope, path: &Path, max_age_seconds: u64) -> Option<Value> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,14 +204,15 @@ fn read(scope: &SnapshotScope, path: &Path, max_age_seconds: u64) -> Option<Valu
     envelope(scope, &bytes, now, max_age_seconds)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use meerkat_connect::embedded::{Id, ServiceAccess};
     use serde_json::json;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::{
         fs,
-        os::unix::fs::{PermissionsExt, symlink},
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -188,15 +240,40 @@ mod tests {
 
     fn publish(path: &Path, bytes: &[u8]) {
         let temp = path.with_extension("tmp");
-        fs::write(&temp, bytes).unwrap();
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(&temp, bytes).unwrap();
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            forge_windows::storage::open_private_file(
+                &temp,
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true),
+            )
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+        }
         fs::rename(&temp, path).unwrap();
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf, Value) {
         let root = tempfile::tempdir().unwrap();
-        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = root.path().canonicalize().unwrap().join("report.json");
+        let dir = root.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(windows)]
+        let dir = {
+            let child = dir.join("reports");
+            forge_windows::storage::create_private_dir(&child).unwrap();
+            child
+        };
+        let path = dir.join("report.json");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -279,6 +356,24 @@ mod tests {
         reject(br#"{}"#);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_require_a_private_stable_file_on_disk() {
+        let (_root, path, value) = fixture();
+        let ordinary = path.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        assert_eq!(read(&scope(), Path::new(ordinary), 300), Some(value));
+        let name = Path::new(ordinary).parent().unwrap().join(r".\report.json");
+        assert!(private_bytes(&name, MAX_BYTES).is_none());
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(private_bytes(&path, MAX_BYTES).is_none());
+        drop(writer);
+        let alias = path.with_extension("link");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(private_bytes(&path, MAX_BYTES).is_none());
+        assert!(private_bytes(&alias, MAX_BYTES).is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn refuses_links_public_paths_noncanonical_names_and_special_files() {
         let (_root, path, _) = fixture();

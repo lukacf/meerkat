@@ -1,4 +1,4 @@
-//! Local, inert artifact preparation for Linux and macOS.
+//! Local, inert artifact preparation for Linux, macOS and Windows.
 //!
 //! The caller owns filesystem and effect authority. These handles establish
 //! checked bytes, never permission to install or execute them. Prepared files
@@ -8,16 +8,25 @@ use crate::{
     ArtifactDependencies, ComponentSource, ContentDigest, Entrypoint, Id, ValidatedManifest,
     canonical_json,
 };
+#[cfg(unix)]
 use rustix::fs::{self, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 pub mod npm;
+#[cfg(windows)]
+mod windows;
 mod zip32;
+#[cfg(windows)]
+use windows::{
+    check_directory, check_regular, create_directory, create_file, names, open_directory,
+    open_file, seal_directory, seal_file,
+};
 
 /// Pack a single-file Node MCPB with fixed entry names and timestamps.
 /// The result is inert. Normal manifest and archive checks apply at staging.
@@ -208,9 +217,10 @@ pub fn inspect_zip_selection(
 }
 
 /// Materialize a pinned ZIP snapshot in `root/tree` for temporary inspection.
-/// The caller supplies an empty, private 0700 directory, keeps exclusive
+/// The caller supplies an empty, private directory (0700 on Unix), keeps exclusive
 /// custody through use, and owns cleanup, including any partial tree on error.
-/// Sealed directories have mode 0500. This creates no installation receipt
+/// Sealed directories have mode 0500 on Unix and private ACLs plus the
+/// read-only attribute on Windows. This creates no installation receipt
 /// and conveys no permission to launch the software.
 pub fn materialize_inspection_zip(
     root: cap_std::fs::Dir,
@@ -442,18 +452,34 @@ impl LocalArtifactPreparer {
         // Verify the exact complete on-disk image before making it discoverable.
         let prepared = verify_directory(&directory, manifest, &evidence, limits)?;
         hook(Point::BeforePublish)?;
-        fs::renameat_with(
-            &self.root,
-            incomplete,
-            &self.root,
-            locator.as_str(),
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(io::Error::from)?;
-        if hook(Point::AfterPublish).is_err() || sync_directory(&self.root).is_err() {
-            return Err(PreparationError::PublishedButUnconfirmed { locator });
+        #[cfg(windows)]
+        {
+            // Windows may refuse a directory rename with descendant handles
+            // open. Close the entire verified image, publish without replacement
+            // and derive the returned handle anew from the published bytes.
+            drop((prepared, directory, dependencies_dir, tree, frozen, receipt));
+            windows::publish(&self.root, incomplete, &locator)?;
+            hook(Point::AfterPublish)
+                .and_then(|()| {
+                    self.reopen_verified(manifest, component, evidence.layout(), &evidence, limits)
+                })
+                .map_err(|_| PreparationError::PublishedButUnconfirmed { locator })
         }
-        Ok(prepared)
+        #[cfg(unix)]
+        {
+            fs::renameat_with(
+                &self.root,
+                incomplete,
+                &self.root,
+                locator.as_str(),
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(io::Error::from)?;
+            if hook(Point::AfterPublish).is_err() || sync_directory(&self.root).is_err() {
+                return Err(PreparationError::PublishedButUnconfirmed { locator });
+            }
+            Ok(prepared)
+        }
     }
 
     /// Recovery re-derives the expected tree from pinned raw bytes, then checks
@@ -660,6 +686,7 @@ fn file_mode(executable: bool) -> u32 {
     }
 }
 
+#[cfg(unix)]
 fn check_regular(file: &File, mode: Option<u32>) -> Result<()> {
     let meta = file.metadata()?;
     if !meta.is_file()
@@ -672,6 +699,7 @@ fn check_regular(file: &File, mode: Option<u32>) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn check_directory(file: &File, mode: u32) -> Result<()> {
     let meta = file.metadata()?;
     if !meta.is_dir() || meta.mode() & 0o7777 != mode {
@@ -681,6 +709,7 @@ fn check_directory(file: &File, mode: u32) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(unix)]
 fn open_directory(parent: &File, name: &str) -> Result<File> {
     let file = File::from(
         fs::openat(
@@ -693,6 +722,7 @@ fn open_directory(parent: &File, name: &str) -> Result<File> {
     );
     Ok(file)
 }
+#[cfg(unix)]
 fn open_file(parent: &File, name: &str) -> Result<File> {
     let file = File::from(
         fs::openat(
@@ -706,12 +736,14 @@ fn open_file(parent: &File, name: &str) -> Result<File> {
     check_regular(&file, None)?;
     Ok(file)
 }
+#[cfg(unix)]
 fn create_directory(parent: &File, name: &str) -> Result<File> {
     fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
     let file = open_directory(parent, name)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
     Ok(file)
 }
+#[cfg(unix)]
 fn create_file(parent: &File, name: &str) -> Result<File> {
     let file = File::from(
         fs::openat(
@@ -725,6 +757,7 @@ fn create_file(parent: &File, name: &str) -> Result<File> {
     check_regular(&file, None)?;
     Ok(file)
 }
+#[cfg(unix)]
 fn seal_file(file: &File, executable: bool) -> Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(file_mode(executable)))?;
     file.sync_all()?;
@@ -734,6 +767,7 @@ fn seal_file(file: &File, executable: bool) -> Result<()> {
 /// directories with `O_PATH`, and `fsync` on such a descriptor fails, so the
 /// directory is reopened for reading through that handle. Other platforms
 /// sync the handle itself, as before.
+#[cfg(unix)]
 fn sync_directory(directory: &File) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -750,6 +784,7 @@ fn sync_directory(directory: &File) -> io::Result<()> {
         directory.sync_all()
     }
 }
+#[cfg(unix)]
 fn seal_directory(file: &File) -> Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(DIRECTORY_MODE))?;
     file.sync_all()?;
@@ -964,6 +999,7 @@ fn seal_tree(tree: &File, inventory: &Inventory) -> Result<()> {
     }
     seal_directory(tree)
 }
+#[cfg(unix)]
 fn names(directory: &File, maximum: usize) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for entry in fs::Dir::read_from(directory).map_err(io::Error::from)? {

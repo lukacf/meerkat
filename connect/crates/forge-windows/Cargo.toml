@@ -1,0 +1,29 @@
+[package]
+name = "forge-windows"
+version = "0.9.17"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Windows file and local transport primitives for Connect and Forge"
+
+[package.metadata.release]
+release = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+uuid.workspace = true
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

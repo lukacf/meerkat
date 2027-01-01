@@ -634,6 +634,62 @@ describe("bounds", () => {
 });
 
 describe("change notices", () => {
+  it("keeps the initial resolver window for a short run without publishing an empty state", () => {
+    vi.useFakeTimers();
+    const ledger = createActivityLedger({ now: () => NOW, notifyMs: 250 });
+    const states: boolean[] = [];
+    ledger.subscribe(() => states.push(ledger.hasOpenRun("lead")));
+    const before = ledger.getVersion();
+    const peers = ledger.getPeersVersion();
+    ledger.setResolver(name => name);
+    vi.advanceTimersByTime(120);
+    ledger.setResolver(name => name === "worker" ? "lead" : name);
+    expect(ledger.getPeersVersion()).toBe(peers);
+    const run = { identity: "worker", runId: "short" };
+    ledger.ingest(frame("run_started", NOW, {}, run));
+    vi.advanceTimersByTime(129);
+    expect(states).toEqual([]);
+    expect(ledger.getVersion()).toBe(before);
+    vi.advanceTimersByTime(1);
+    expect(states).toEqual([true]);
+    ledger.ingest(frame("run_completed", NOW, {}, run));
+    vi.advanceTimersByTime(250);
+    expect(states).toEqual([true, false]);
+  });
+
+  it("installs a resolver without waking empty readers and publishes the first activity", () => {
+    vi.useFakeTimers();
+    const ledger = createActivityLedger({ now: () => NOW, notifyMs: 250 });
+    const heard = vi.fn();
+    ledger.subscribe(heard);
+    ledger.setResolver(name => name === "worker" ? "lead" : name);
+    vi.advanceTimersByTime(250);
+    expect(heard).not.toHaveBeenCalled();
+    ledger.ingest(frame("user_input", NOW, {}, { identity: "worker" }));
+    vi.advanceTimersByTime(250);
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect(ledger.identities()).toEqual(["lead"]);
+    ledger.setResolver(name => name === "lead" ? "owner" : name);
+    vi.advanceTimersByTime(250);
+    expect(heard).toHaveBeenCalledTimes(2);
+    expect(ledger.identities()).toEqual(["owner"]);
+  });
+
+  it("still publishes resolver changes for peer names learned outside the activity window", () => {
+    const ledger = ledgerAt();
+    ledger.ingest(frame("peer_content_ingested", NOW - LEDGER_WINDOW_MS - 1, {
+      peer: { id: "peer-1", display_name: "worker" },
+    }));
+    expect(ledger.identities()).toEqual([]);
+    const heard = vi.fn();
+    ledger.subscribe(heard);
+    const before = ledger.getPeersVersion();
+    ledger.setResolver(name => name === "worker" ? "lead" : undefined);
+    expect(ledger.getPeersVersion()).toBeGreaterThan(before);
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect(ledger.peerIds().get("lead")).toEqual(["peer-1"]);
+  });
+
   it("publishes a burst of changes once per interval", () => {
     vi.useFakeTimers();
     const ledger = createActivityLedger({ now: () => NOW, notifyMs: 250 });

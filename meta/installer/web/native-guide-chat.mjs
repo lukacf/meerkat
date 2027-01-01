@@ -34,18 +34,25 @@ function currentGuideInteraction(state, bindings) {
   return identities.size === 1 ? [...identities][0] : null;
 }
 
-export function guideCurrentToolActivity({ state, frames = [], bindings = [] }) {
+export function guideCurrentActivity({ state, frames = [], bindings = [] }) {
   if (state?.operation?.status !== "running") return null;
   const interactionId = currentGuideInteraction(state, bindings);
   if (!interactionId) return null;
-  const entries = mapFramesToTimelineEntries(GUIDE_AGENT,
-    frames.filter((frame) => frame.interactionId === interactionId));
+  const currentFrames = frames.filter((frame) => frame.interactionId === interactionId);
+  const entries = mapFramesToTimelineEntries(GUIDE_AGENT, currentFrames);
   const tools = entries.flatMap((entry) => entry.blocks || []).filter((block) => block.type === "tool-call");
   const last = tools.at(-1);
   // Project only the Console's public name and status. Arguments, results and
   // unpublished proposal content remain in their existing transcript cards.
-  return last && typeof last.name === "string" && last.name
-    ? { name: last.name, status: last.status } : null;
+  return {
+    phase: inferResponsePhaseFromFrames(currentFrames),
+    tool: last && typeof last.name === "string" && last.name
+      ? { name: last.name, status: last.status } : null,
+  };
+}
+
+export function guideCurrentToolActivity(args) {
+  return guideCurrentActivity(args)?.tool ?? null;
 }
 
 export function createGuideFrameLog() {
@@ -89,6 +96,32 @@ export function ingestGuideTimeline(log, page) {
   return sortedEvents(log);
 }
 
+function savedMessageId(message, index) {
+  return `setup-message:${message.id || index}`;
+}
+
+// Only saved Guide replies carry proposal changes and a durable question.
+// Keep this display data outside the shared Console entries and copy payloads.
+export function guideTurnNotes(state) {
+  const notes = new Map();
+  const messages = state.messages || [];
+  // Revisiting a decision can publish a replacement question without an
+  // intervening user message. Show only the question preceding each answer.
+  let awaitingQuestion = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role === "user") awaitingQuestion = true;
+    if (message.role !== "assistant" || message.action === "start") continue;
+    const title = typeof message.question?.title === "string" ? message.question.title.trim() : "";
+    const question = awaitingQuestion && title && !(message.text || "").includes(title) ? title : null;
+    if (title) awaitingQuestion = false;
+    const changes = Array.isArray(message.changes)
+      ? message.changes.filter(change => typeof change === "string" && change.trim()) : [];
+    if (question || changes.length) notes.set(savedMessageId(message, index), { question, changes });
+  }
+  return notes;
+}
+
 function savedMessageEntry(message, index) {
   const role = message.role || "assistant";
   const identity = role === "user" ? USER_IDENTITY : role === "system"
@@ -104,7 +137,7 @@ function savedMessageEntry(message, index) {
       ({type: "image", src: ref.url, mediaType: ref.media_type, alt: ref.filename})),
   ] : parseConversationRichBlocks(message.text || "", { displayNormalization: false });
   return {
-    id: `setup-message:${message.id || index}`,
+    id: savedMessageId(message, index),
     kind: "message", identity, createdAt: message.created_at,
     variant: role === "user" && !richUser ? "plain" : "rich",
     ...(role === "user" && !richUser ? { text: message.text || "" } : { blocks }),
@@ -112,9 +145,9 @@ function savedMessageEntry(message, index) {
 }
 
 export function guideTranscriptSections(groups) {
-  const conversation = [], activity = [];
+  const conversation = [], activity = [], unsaved = [];
   for (const group of groups) {
-    const visible = [], technical = [];
+    const visible = [], technical = [], drafts = [];
     for (const entry of group.entries) {
       if (["compaction_started", "compaction_completed"].includes(entry.runtimeEvent?.eventType)) {
         technical.push(entry);
@@ -124,22 +157,39 @@ export function guideTranscriptSections(groups) {
         const details = entry.blocks.filter(isActivity);
         // Copy actions must follow the displayed subset, not the original
         // mixed prose/tool payload. Canonical entries stay unchanged.
-        if (prose.length) visible.push({ ...entry, blocks: prose, copyText: undefined });
+        if (prose.length) (entry.guideUnsaved ? drafts : visible).push({ ...entry, blocks: prose, copyText: undefined });
         if (details.length) technical.push({ ...entry, blocks: details, copyText: undefined });
+      } else if (entry.guideUnsaved) {
+        drafts.push(entry);
       } else {
         visible.push(entry);
       }
     }
+    if (drafts.length) unsaved.push({ ...group, entries: drafts, copyText: undefined });
     if (visible.length) conversation.push({ ...group, entries: visible, copyText: undefined });
     if (technical.length) activity.push({ ...group, entries: technical, copyText: undefined });
   }
-  return { conversation, activity };
+  return { conversation, activity, unsaved };
 }
 
 export function guideConversation({ state, frames = [], bindings = [], pendingMessage = null }) {
-  const savedIds = new Set((state.messages || []).map((message) => message.id));
+  const operation = state.operation;
+  const currentInteraction = currentGuideInteraction(state, bindings);
+  const savedIds = new Set((state.messages || []).map((message) => message.id).filter(Boolean));
   const published = new Set(bindings.filter((binding) => savedIds.has(binding.assistant_message_id))
     .map((binding) => binding.interaction_id));
+  const unsaved = new Set();
+  if (currentInteraction && operation.status === "failed" && operation.failure?.phase === "publication" &&
+      operation.failure.category === "publication_missing") unsaved.add(currentInteraction);
+  // A retry replaces the last host receipt. Keep earlier native replies separate
+  // when neither the saved conversation nor its timeline has a publication for
+  // that attempt. Never use the absence of a binding to classify a live stream.
+  for (const binding of bindings) {
+    if (binding.interaction_id && binding.operation_request_id && binding.user_message_id &&
+        !binding.assistant_message_id && !savedIds.has(binding.user_message_id) &&
+        Date.parse(binding.operation_started_at) < Date.parse(operation?.started_at))
+      unsaved.add(binding.interaction_id);
+  }
   const interactions = new Map();
   for (const frame of frames) {
     const key = frame.interactionId || "";
@@ -159,7 +209,12 @@ export function guideConversation({ state, frames = [], bindings = [], pendingMe
     block.type === "thinking" ? { ...block, label: block.label || "Reasoning summary",
       ...(published.has(entry.interactionId) ? { final: true, persisted: true } : {}) }
       : block) } : {}) })).flatMap((entry) => {
-    if (entry.identity.role !== "assistant" || !published.has(entry.interactionId)) return [entry];
+    if (entry.identity.role !== "assistant") return [entry];
+    if (!published.has(entry.interactionId)) {
+      if (!unsaved.has(entry.interactionId) || entry.kind !== "message" || entry.runtimeEvent) return [entry];
+      return [{ ...entry, guideUnsaved: true, richStyle: "default",
+        blocks: entry.blocks?.map(block => block.streaming ? { ...block, streaming: false } : block) }];
+    }
     // The guide publishes validated conversation prose separately from the
     // native structured proposal. Keep native activity and its provenance.
     const activity = entry.blocks?.filter((block) => ["thinking", "tool-call"].includes(block.type));
@@ -171,12 +226,11 @@ export function guideConversation({ state, frames = [], bindings = [], pendingMe
     .map((binding) => binding.user_message_id));
   const savedEntries = (state.messages || []).flatMap((message, index) => {
     if (boundSavedUsers.has(message.id)) return [];
-    // The initial question already supplies the opening invitation.
-    if (index === 0 && message.role === "assistant" && !state.messages.some((item) => item.role === "user")) return [];
+    // The welcome screen owns the opening invitation. Keep original indices
+    // so saved questions and plan changes stay attached to their replies.
+    if (index === 0 && message.role === "assistant" && message.action === "start") return [];
     return [savedMessageEntry(message, index)];
   });
-  const operation = state.operation;
-  const currentInteraction = currentGuideInteraction(state, bindings);
   const pendingIsBound = pendingMessage && operation?.status === "running" && currentInteraction && bindings.some((binding) =>
     binding.interaction_id === currentInteraction && !published.has(binding.interaction_id) && binding.user_text === pendingMessage.text &&
     JSON.stringify((binding.attachments || []).map((ref) => ref.id)) ===

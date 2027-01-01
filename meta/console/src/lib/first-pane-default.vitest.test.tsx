@@ -58,6 +58,43 @@ describe("the first pane of a first load", () => {
     expect(screen.queryByTestId("timeline-panel")).toBeNull();
   });
 
+  it.each(["configured", "saved", "repeated ID"])("starts one automatic history read before the %s chat mounts", async (source) => {
+    if (source !== "configured") {
+      const panels = (source === "saved" ? [identity] : ["identity:stale", identity]).map(id => ({
+        id: "panel-1",
+        mode: "console",
+        target: { id, kind: "agent-chat", memberId: id, identity: id, title: "Saved" },
+      }));
+      window.localStorage.setItem(`meta-console-dock-state:${namespace}`, JSON.stringify({
+        tabs: [{ id: "tab-1", presetId: "single", layout: { kind: "panel", panelId: "panel-1" } }],
+        panels,
+        activeTabId: "tab-1", focusedPanelId: "panel-1",
+      }));
+    }
+    const connection = transport(source === "configured" ? { initial_agent: identity } : undefined);
+    if (source === "repeated ID") {
+      const load = connection.loadExperience;
+      connection.loadExperience = async (...args) => {
+        const experience = await load(...args);
+        const agents = experience.agent_sidebar.live_snapshot.agents;
+        const stale = "identity:stale";
+        agents.push({ ...agents[0], identity: stale, member_id: stale, agent_id: stale, label: "Other" });
+        return experience;
+      };
+    }
+    const reads: unknown[] = [];
+    connection.queryTimeline = async input => {
+      if (input.identity) reads.push({
+        identity: input.identity, mode: input.mode, limit: input.limit, automatic: input.automatic,
+        mounted: !!screen.queryByTestId(`chat-pane:${input.identity}`),
+      });
+      return { frames: [], available: true };
+    };
+    await act(async () => { render(<ConsoleApp baseUrl="" storageNamespace={namespace} transport={connection} />); });
+    expect(screen.getByTestId(`chat-pane:${identity}`)).toBeInTheDocument();
+    expect(reads).toEqual([{ identity, mode: "recent", limit: 200, automatic: true, mounted: false }]);
+  });
+
   it("restores a saved layout as it was", async () => {
     window.localStorage.setItem(`meta-console-dock-state:${namespace}`, JSON.stringify({
       tabs: [{ id: "tab-1", presetId: "single", layout: { kind: "panel", panelId: "panel-1" } }],

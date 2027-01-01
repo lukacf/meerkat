@@ -3,10 +3,10 @@
 //! under separate destination approval for that deployment.
 mod host;
 mod runner;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod studio;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) use studio::studio_eligible;
 
 use super::{
@@ -324,7 +324,7 @@ impl Daily {
         Ok(self.0.service.list().await?)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) async fn next_due(&self, id: &ScheduleId) -> Result<Option<String>> {
         Ok(self
             .0
@@ -441,10 +441,10 @@ impl Daily {
                     };
                     // Core records an intentional skip as a completed callback.
                     // An improvement without a unique leader starts no Meta run.
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     let may_skip = flow_id == "improve"
                         && studio_eligible(&review.flows, &review.publications);
-                    #[cfg(not(unix))]
+                    #[cfg(not(any(unix, windows)))]
                     let may_skip = false;
                     let rows = service.list_occurrences(&id).await?;
                     let run_id = |occurrence: &meerkat::Occurrence| {

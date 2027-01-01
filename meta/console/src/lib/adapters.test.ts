@@ -108,6 +108,7 @@ test("authorization feedback keeps audit observation failure distinct and nonter
 import {
   buildActivityRailViewState as buildActivityRailViewStateShared,
   mapFramesToTimelineEntries as mapFramesToTimelineEntriesShared,
+  shouldSuppressRepeatedAssistantEntry,
   inferResponsePhaseFromFrames as inferResponsePhaseFromFramesShared,
   resolvePanelResponsePhase as resolvePanelResponsePhaseShared,
 } from "../../../packages/console-core/src/adapters";
@@ -9208,6 +9209,125 @@ test("legacy console-interaction ids keep the text heuristic (same interaction, 
   assert.equal(replyEntries.length, 1, JSON.stringify(entries, null, 2));
 });
 
+test("replay checks skip reply bodies from unrelated tool rounds", () => {
+  const reply = {
+    kind: "message", variant: "plain", id: "result", runId: "run",
+    identity: { id: "a", label: "A", role: "assistant" }, text: "Still checking.",
+  } as const;
+  const previous = Array.from({ length: 40 }, (_, i) => ({
+    ...reply, id: "step-" + i,
+    get text(): string { throw new Error("read an unrelated reply"); },
+  }));
+  const protectedIds = new Set<string>();
+  assert.equal(shouldSuppressRepeatedAssistantEntry(reply, previous, protectedIds), false);
+  assert.equal(shouldSuppressRepeatedAssistantEntry(reply, [
+    { ...reply, text: " Still\nchecking. " }, ...previous,
+  ], protectedIds), true);
+  for (const prior of [
+    { ...reply, text: "Changed." },
+    { ...reply, runId: "other" },
+    { ...reply, runId: undefined },
+  ]) {
+    assert.equal(shouldSuppressRepeatedAssistantEntry(reply, [prior], protectedIds), false);
+  }
+});
+
+test("deep replay misses bound reply body reads with or without run IDs", () => {
+  for (const runId of [undefined, "run"]) {
+    let reads = 0;
+    const rows: Parameters<typeof shouldSuppressRepeatedAssistantEntry>[1] = [];
+    const index = {};
+    const protectedIds = new Set<string>();
+    for (let i = 0; i < 96; i++) {
+      const reply = {
+        kind: "message", variant: "plain", id: "step-" + i, runId,
+        identity: { id: "a", label: "A", role: "assistant" },
+        get text() { reads++; return "Step " + i; },
+      } as const;
+      assert.equal(shouldSuppressRepeatedAssistantEntry(reply, rows, protectedIds, index), false);
+      rows.push(reply);
+    }
+    assert.ok(reads <= (runId ? 0 : 32 * rows.length), "body reads grow with the number of rows");
+    assert.equal(shouldSuppressRepeatedAssistantEntry(rows[0], rows, protectedIds, index), true);
+  }
+});
+
+test("deep replay respects protected rows, user boundaries and the nearest matching legacy timestamp", () => {
+  const reply = {
+    kind: "message", variant: "plain", id: "first", text: "A reply",
+    identity: { id: "a", label: "A", role: "assistant" }, createdAt: new Date(1000).toISOString(),
+  } as const;
+  const prompt = { ...reply, id: "protected", identity: { id: "user", label: "You", role: "user" } } as const;
+  const rows: Parameters<typeof shouldSuppressRepeatedAssistantEntry>[1] = [reply, prompt, { ...prompt, id: "blank", text: "  \n " }];
+  const protectedIds = new Set(["protected", "hidden"]);
+  const index = {};
+  const check = () => shouldSuppressRepeatedAssistantEntry({ ...reply, id: "next", text: " A\nreply " }, rows, protectedIds, index);
+  const pad = () => {
+    for (let i = 0; i < 12; i++) rows.push({ ...reply, id: "row-" + rows.length, text: "Other " + rows.length });
+  };
+  pad();
+  assert.equal(check(), true);
+  rows.push({ ...reply, id: "older", createdAt: new Date(30000).toISOString() });
+  pad();
+  assert.equal(check(), false);
+  rows.push({ ...prompt, id: "visible" }, { ...reply, id: "hidden" });
+  pad();
+  assert.equal(check(), false);
+  rows.push({ ...reply, id: "after" });
+  pad();
+  assert.equal(check(), true);
+});
+
+test("deep replay bounds body reads for identical replies from distinct interactions", () => {
+  const rows: Parameters<typeof shouldSuppressRepeatedAssistantEntry>[1] = [];
+  const index = {};
+  const protectedIds = new Set<string>();
+  let reads = 0;
+  for (let i = 0; i < 96; i++) {
+    const reply = {
+      kind: "message", variant: "plain", id: "ack-" + i,
+      identity: { id: "a", label: "A", role: "assistant" },
+      interactionId: "6fa459ea-ee8a-3ca4-894e-" + i.toString(16).padStart(12, "0"),
+      get text() { reads++; return "ACK"; },
+    } as const;
+    assert.equal(shouldSuppressRepeatedAssistantEntry(reply, rows, protectedIds, index), false);
+    rows.push(reply);
+  }
+  assert.equal(shouldSuppressRepeatedAssistantEntry(rows[0], rows, protectedIds, index), true);
+  assert.ok(reads <= 8 * rows.length, "distinct interactions should not reread matching bodies");
+});
+
+test("a deep UUID replay stops at the nearest legacy reply even outside the time window", () => {
+  const rows: Parameters<typeof shouldSuppressRepeatedAssistantEntry>[1] = [];
+  const index = {};
+  const protectedIds = new Set<string>();
+  const reply = (interactionId: string, ms: number, text = "Same reply") => ({
+    kind: "message", variant: "plain", id: "step-" + rows.length, text,
+    identity: { id: "a", label: "A", role: "assistant" },
+    interactionId, createdAt: new Date(ms).toISOString(),
+  } as const);
+  const check = (interactionId: string, ms: number) =>
+    shouldSuppressRepeatedAssistantEntry(reply(interactionId, ms), rows, protectedIds, index);
+  const pad = () => {
+    for (let i = 0; i < 8; i++) rows.push(reply(UUID_B, 0, "Other"));
+  };
+  rows.push(reply(UUID_A.toUpperCase(), 0));
+  rows.push(reply(UUID_B, 100));
+  pad();
+  assert.equal(check(UUID_A, 90000), true);
+  rows.push(reply("legacy", 30000, " Same\n reply "));
+  rows.push(reply(UUID_B, 90000));
+  pad();
+  assert.equal(check(UUID_A, 45001), false);
+  assert.equal(check(UUID_A, 45000), true);
+  assert.equal(check("legacy", 90000), true);
+  assert.equal(check(UUID_B, 0), true);
+  rows.push(reply(UUID_A, 100000));
+  rows.push(reply(UUID_B, 110000));
+  pad();
+  assert.equal(check(UUID_A, 0), true);
+});
+
 // Run lineage is the owner for startup turns, including runs with no interaction.
 for (const [surface, mapper] of [
   ["stock", mapFramesToTimelineEntries],
@@ -9222,6 +9342,17 @@ for (const [surface, mapper] of [
   });
   const texts = (frames: Parameters<typeof mapper>[1]) => mapper(agent, frames, { textMode: "markdown" })
     .filter((entry) => entry.kind === "message" && entry.identity.role === "assistant");
+
+  test(`${surface}: identical replies in one run survive a tool round and a replay collapses`, () => {
+    const entries = texts([
+      history("first", "Still checking.", runA),
+      { id: "tool", event: "tool_call_requested", runId: runA, data: { id: "t", name: "inspect", args: {} } },
+      { id: "result", event: "tool_execution_completed", runId: runA, data: { id: "t", result: "ok", is_error: false } },
+      history("second", "Still checking.", runA),
+      history("second", "Still  checking.", runA),
+    ]);
+    assert.deepEqual(entries.map(entry => entry.id), ["first", "tool", "second"]);
+  });
 
   test(`${surface}: queued steer keeps the original streamed answer once across overlapping input`, () => {
     const first = { runId: runA, interactionId: UUID_A };

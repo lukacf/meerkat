@@ -10,7 +10,7 @@ use meerkat_core::Config;
 use std::io::BufRead;
 
 mod agent;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) use agent::Discovery;
 pub(super) use agent::check_host;
 
@@ -105,7 +105,7 @@ fn approve_search(settings: &Settings, listed: bool, answer: &str) -> Result<Sea
 impl Finder<'_> {
     /// For one browser-confirmed public question. This cannot share an
     /// inventory or schema, submit a registry request or authorize a read.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) async fn ask_public(&self, need: String, keywords: bool) -> Result<Answer> {
         ReadLead::prompt(&need, self.settings.search == Search::Core)
             .ok_or("Expected a public description of 1–256 bytes")?;
@@ -127,7 +127,7 @@ impl Finder<'_> {
 
     /// The server supplied the list. The model may recommend a name but
     /// cannot inspect it, choose an endpoint or request additional tools.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) async fn suggest_listed(
         &self,
         need: &str,

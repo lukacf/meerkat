@@ -84,6 +84,9 @@ impl Archive {
     /// Blocking. Recheck before extraction into a fresh host-owned root.
     /// The caller must dispose of this root after listing, including errors.
     pub fn prepare(mut self, root: &Path) -> Result<Listing, PreviewError> {
+        #[cfg(windows)]
+        let _pins =
+            forge_windows::storage::private_directory(root).map_err(|_| PreviewError::File)?;
         let root = root.canonicalize().map_err(|_| PreviewError::File)?;
         let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
             .map_err(|_| PreviewError::File)?;

@@ -24,7 +24,7 @@ export function withAnimationIntent(body, intent) {
 
 /** One fresh viewer identity; the host remains the scheduling/admission authority. */
 export function createAnimationConsumer({fetcher = (...args) => fetch(...args), uuid = () => crypto.randomUUID(),
-  setTimer = (...args) => setTimeout(...args), clearTimer = timer => clearTimeout(timer), now = () => Date.now(), initialRevision = 0} = {}) {
+  setTimer = (...args) => setTimeout(...args), clearTimer = timer => clearTimeout(timer), now = () => Date.now(), initialRevision = 0, hostShutdown} = {}) {
   const consumerId = uuid();
   if (!UUID.test(consumerId) || !Number.isSafeInteger(initialRevision) || initialRevision < 0) throw animationIntentError();
   let revision = initialRevision, current = null;
@@ -46,7 +46,7 @@ export function createAnimationConsumer({fetcher = (...args) => fetch(...args), 
     const owns = () => current === lease && !['released', 'stale', 'unavailable'].includes(status);
     const stopTimers = () => {clearTimer(renewal); clearTimer(expiry); clearTimer(retry);};
     const withdraw = () => {
-      if (releaseSent) return;
+      if (releaseSent || hostShutdown?.aborted) return;
       releaseSent = true;
       // Withdrawal is independent of aborted publication observation. A
       // pre-ack release deliberately omits the token and still tombstones.
@@ -89,10 +89,13 @@ export function createAnimationConsumer({fetcher = (...args) => fetch(...args), 
       },
       release() {
         if (status === 'released') return;
+        hostShutdown?.removeEventListener('abort', lease.release);
         status = 'released'; stopTimers(); rejectReady(animationIntentError());
         withdraw();
       }};
     current = lease;
+    if (hostShutdown?.aborted) { lease.release(); return lease; }
+    hostShutdown?.addEventListener('abort', lease.release, {once: true});
     // A response that never arrives cannot leave local desire active forever.
     expiry = setTimer(() => unavailable(false), LEASE_MS);
     void exchange('declare');

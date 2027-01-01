@@ -34,6 +34,10 @@ export interface TurnMeasurement {
   width: number;
 }
 
+// A range planned with missing heights can span an entire newly opened
+// page. Once measured, compute the actual overscan before reusing a range.
+type TurnRange = { from: number; to: number; provisional?: true };
+
 export interface TurnWindowInput {
   /** Turns in transcript order (the revealed range). */
   turns: readonly { id: string }[];
@@ -49,7 +53,7 @@ export interface TurnWindowInput {
   scrollTop: number;
   viewportHeight: number;
   /** Indexes currently mounted around the viewport, for hysteresis. */
-  current: { from: number; to: number } | null;
+  current: TurnRange | null;
   /** Indexes that must stay mounted: a selection, keyboard focus, a requested jump. */
   pinned: ReadonlySet<number>;
   /** Extra offscreen turns to refresh after a resize. Zero holds their
@@ -59,7 +63,7 @@ export interface TurnWindowInput {
 
 export interface TurnWindowPlan {
   /** The window around the viewport, half-open. */
-  range: { from: number; to: number };
+  range: TurnRange;
   /** Every mounted index, ascending. */
   mounted: number[];
   /** Measured indexes kept in the DOM but parked, ascending. */
@@ -117,9 +121,11 @@ export function planTurnWindow(input: TurnWindowInput): TurnWindowPlan {
   // Keep the current window while it still covers the viewport with margin.
   const needed = span(TURN_WINDOW_MARGIN, TURN_WINDOW_MARGIN);
   const current = input.current;
-  const range = !unmeasured.length && current && current.from <= needed.from && current.to >= needed.to && current.to <= count
+  const range: TurnRange = !unmeasured.length && current && !current.provisional
+      && current.from <= needed.from && current.to >= needed.to && current.to <= count
     ? current
     : span(TURN_WINDOW_OVERSCAN, TURN_WINDOW_OVERSCAN);
+  if (unmeasured.length) range.provisional = true;
   // With the row tops known, only walk the window, the find band and the
   // explicit exceptions. A typical reply has one unmeasured turn at most.
   const mounted = new Set(unmeasured);
@@ -261,6 +267,7 @@ export function useTurnWindow<T extends { id: string }>(
       && previous.mounted.every((index, i) => index === next.mounted[i])
       && previous.parked.length === next.parked.length
       && previous.parked.every((index, i) => index === next.parked[i])
+      && previous.range.provisional === next.range.provisional
       && previous.range.from === next.range.from && previous.range.to === next.range.to) return;
     const indexed = { ...next, positions };
     planRef.current = indexed;

@@ -228,7 +228,25 @@ impl StagedAddFailure {
     }
 }
 
+/// Keep the host's environment choice with this exact payload, including
+/// deferred attempts and name-only reloads. A replacement gets its own choice.
+#[derive(Debug, Clone)]
+struct StagedLaunch {
+    config: McpServerConfig,
+    clear_env: bool,
+}
+
+impl From<McpServerConfig> for StagedLaunch {
+    fn from(config: McpServerConfig) -> Self {
+        Self {
+            config,
+            clear_env: false,
+        }
+    }
+}
+
 struct PendingResult {
+    clear_env: bool,
     obligation: SurfaceCompletionObligation,
     /// The exact config this attempt connected with.
     config: McpServerConfig,
@@ -1469,6 +1487,7 @@ impl Default for RouterProjectionSnapshot {
 /// Shell-level server entry. Holds connection, config, and tools.
 /// Lifecycle state is owned by the surface owner, not by this struct.
 struct ServerEntry {
+    clear_env: bool,
     installed_attempt: Option<(McpAttachmentAttempt, u64)>,
     live_hold: Option<Box<dyn Send + Sync>>,
     config: McpServerConfig,
@@ -1639,7 +1658,7 @@ pub struct McpRouter {
 
     servers: HashMap<String, ServerEntry>,
     projection: Arc<RouterProjectionSnapshot>,
-    staged_payloads: HashMap<String, McpServerConfig>,
+    staged_payloads: HashMap<String, StagedLaunch>,
     /// The prepared attachment control of a governed staged add, owned with
     /// its staged payload under the same router borrow: a payload and its
     /// control are installed, replaced, withdrawn and applied together, and
@@ -2508,6 +2527,14 @@ impl McpRouter {
     /// The surface's refusal when the gate does not gate the server, and the
     /// refusals of [`Self::stage_add`].
     pub fn stage_add_gated(&mut self, config: McpServerConfig) -> Result<(), McpError> {
+        self.stage_gated_launch(config, false)
+    }
+
+    pub(crate) fn stage_gated_launch(
+        &mut self,
+        config: McpServerConfig,
+        clear_env: bool,
+    ) -> Result<(), McpError> {
         self.refuse_ungoverned_change(&config.name)?;
         Self::validate_tool_names(&config)?;
         let server_name = config.name.clone();
@@ -2517,7 +2544,8 @@ impl McpRouter {
         match self.surface_owner.apply_gated_add(sid) {
             Ok(_) => {
                 self.notify_lifecycle_connect_pending(&server_name)?;
-                self.staged_payloads.insert(server_name, config);
+                self.staged_payloads
+                    .insert(server_name, StagedLaunch { config, clear_env });
                 Ok(())
             }
             Err(error) => {
@@ -2659,7 +2687,7 @@ impl McpRouter {
                 // the owner-side staged intent then fails explicitly at
                 // `apply_staged` with a missing-payload protocol error.
                 self.notify_lifecycle_connect_pending(&server_name)?;
-                self.staged_payloads.insert(server_name, config);
+                self.staged_payloads.insert(server_name, config.into());
                 Ok(())
             }
             Err(error) => {
@@ -2831,10 +2859,11 @@ impl McpRouter {
                 // Lifecycle legality is owner-owned. Shell payload lookup is
                 // execution context only and does not decide whether StageReload
                 // is legal.
-                let payload = requested_payload.or_else(|| {
-                    self.servers
-                        .get(&server_name)
-                        .map(|entry| entry.config.clone())
+                let payload = requested_payload.map(StagedLaunch::from).or_else(|| {
+                    self.servers.get(&server_name).map(|entry| StagedLaunch {
+                        config: entry.config.clone(),
+                        clear_env: entry.clear_env,
+                    })
                 });
                 if let Some(payload) = payload {
                     self.staged_payloads.insert(server_name, payload);
@@ -3006,7 +3035,7 @@ impl McpRouter {
         &mut self,
         effects: &[ExternalToolSurfaceEffect],
         delta: &mut McpApplyDelta,
-        config: Option<&McpServerConfig>,
+        config: Option<&StagedLaunch>,
         mut control: Option<Arc<dyn McpAttachmentAuthority>>,
         mut attempt: Option<AttemptSender>,
         snapshot_alignment: &mut Option<SurfaceSnapshotAlignmentObligation>,
@@ -3129,7 +3158,7 @@ impl McpRouter {
     /// Spawn a background task to connect and enumerate tools for a server.
     fn spawn_pending(
         &mut self,
-        config: McpServerConfig,
+        StagedLaunch { config, clear_env }: StagedLaunch,
         control: Option<Arc<dyn McpAttachmentAuthority>>,
         attempt: Option<AttemptSender>,
         obligation: SurfaceCompletionObligation,
@@ -3191,7 +3220,11 @@ impl McpRouter {
         let auth_mode = self.mcp_auth_mode;
         let auth_resolver = self.mcp_auth_resolver.clone();
         let client_factory = self.client_service_factory.clone();
-        let stdio_profile = self.stdio_launch_profile.clone();
+        let stdio_profile = if clear_env {
+            self.stdio_launch_profile.clone().without_inherited_env()
+        } else {
+            self.stdio_launch_profile.clone()
+        };
         let http_egress = self.http_egress_profile.clone();
         // Only stdio attempts are guarded.
         let attempt_guards = self
@@ -3238,6 +3271,7 @@ impl McpRouter {
             };
             let sent = tx
                 .send(PendingResult {
+                    clear_env,
                     obligation,
                     config,
                     result,
@@ -3273,6 +3307,7 @@ impl McpRouter {
             // to close.
             let _ = tx
                 .send(PendingResult {
+                    clear_env: false,
                     obligation,
                     config,
                     result: Err(failure.into_error()),
@@ -3325,6 +3360,7 @@ impl McpRouter {
         result: PendingResult,
     ) -> Option<SurfaceSnapshotAlignmentObligation> {
         let PendingResult {
+            clear_env,
             obligation,
             config,
             result,
@@ -3432,6 +3468,7 @@ impl McpRouter {
                         });
                         let config = conn.config().clone();
                         let new_entry = ServerEntry {
+                            clear_env,
                             live_hold: attempt.as_mut().and_then(|a| a.live_hold.take()),
                             installed_attempt: attempt
                                 .as_ref()
@@ -3934,7 +3971,7 @@ impl McpRouter {
                 record.signed_in_during_release = false;
             }
             self.staged_payloads
-                .insert(server_name.clone(), awaiting.config);
+                .insert(server_name.clone(), awaiting.config.into());
             if let Some(control) = control {
                 self.staged_controls.insert(server_name.clone(), control);
             }
@@ -4028,7 +4065,7 @@ impl McpRouter {
         // record's control, is installed before the lifecycle mirror, so a
         // mirror fault cannot leave the boundary without it.
         self.staged_payloads
-            .insert(server_name.clone(), awaiting.config);
+            .insert(server_name.clone(), awaiting.config.into());
         if let Some(control) = control {
             self.staged_controls.insert(server_name.clone(), control);
         }
@@ -4199,6 +4236,23 @@ impl McpRouter {
         self.surface_owner.pending_count() > 0 || !self.completed_updates.is_empty()
     }
 
+    /// Sample the surface once per adapter refresh. Reading pending names,
+    /// the poll fast path and the cached snapshot separately would clone
+    /// the session machine three times and could observe different epochs.
+    pub(crate) fn adapter_surface_snapshot(
+        &self,
+    ) -> (ExternalToolSurfaceSnapshot, Arc<[String]>, bool) {
+        let snapshot = self.external_tool_surface_snapshot();
+        let pending: Arc<[String]> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.pending_op != ExternalToolSurfacePendingOp::None)
+            .map(|entry| entry.surface_id.clone())
+            .collect();
+        let has_pending_or_notices = !pending.is_empty() || !self.completed_updates.is_empty();
+        (snapshot, pending, has_pending_or_notices)
+    }
+
     /// Snapshot the names of tool sources still connecting/loading.
     pub fn pending_sources_snapshot(&self) -> Vec<String> {
         self.surface_owner
@@ -4336,6 +4390,7 @@ impl McpRouter {
         });
         let connect_error = result.as_ref().err().map(ToString::to_string);
         let snapshot_alignment = self.process_pending_result(PendingResult {
+            clear_env: false,
             obligation,
             config: config.clone(),
             result,
@@ -4642,12 +4697,13 @@ impl McpRouter {
     }
 
     fn publish_projection_snapshot(&mut self) -> bool {
-        let epoch = self.surface_owner.snapshot_epoch();
-        let server_names: BTreeSet<String> = self
-            .surface_owner
-            .visible_surfaces()
+        let snapshot = self.external_tool_surface_snapshot();
+        let epoch = snapshot.snapshot_epoch;
+        let server_names: BTreeSet<String> = snapshot
+            .entries
             .into_iter()
-            .map(|sid| sid.0)
+            .filter(|entry| entry.visible)
+            .map(|entry| entry.surface_id)
             .collect();
 
         let mut tool_routes: HashMap<String, McpToolRoute> = HashMap::new();
@@ -6415,6 +6471,7 @@ pub(crate) mod tests {
                     ))
                 };
                 router.process_pending_result(PendingResult {
+                    clear_env: false,
                     obligation: obligation.clone(),
                     config: McpServerConfig::stdio(
                         obligation.surface_id.clone(),
@@ -6452,6 +6509,7 @@ pub(crate) mod tests {
                 // The settled obligation is now stale. Even a typed error on
                 // its replay cannot publish a second refusal notice.
                 router.process_pending_result(PendingResult {
+                    clear_env: false,
                     config: McpServerConfig::stdio(
                         obligation.surface_id.clone(),
                         "/bin/true",
@@ -7000,6 +7058,7 @@ pub(crate) mod tests {
         router.servers.insert(
             server_name.to_string(),
             ServerEntry {
+                clear_env: false,
                 installed_attempt: None,
                 live_hold: None,
                 config: McpServerConfig::stdio(
@@ -7019,6 +7078,7 @@ pub(crate) mod tests {
         router.servers.insert(
             server_name.to_string(),
             ServerEntry {
+                clear_env: false,
                 installed_attempt: None,
                 live_hold: None,
                 config: McpServerConfig::stdio(
@@ -9120,7 +9180,10 @@ pub(crate) mod tests {
         );
         // The owner accepted the intent and its exact retained config is
         // staged for the boundary.
-        assert_eq!(router.staged_payloads.get("guarded"), Some(&retained));
+        assert_eq!(
+            router.staged_payloads.get("guarded").map(|p| &p.config),
+            Some(&retained)
+        );
         let applied = router.apply_staged().await.expect("the boundary applies");
         assert!(applied.delta.rejected_boundaries.is_empty());
         wait_for_phase(&mut router, McpLifecyclePhase::Applied).await;
@@ -9213,6 +9276,7 @@ pub(crate) mod tests {
         .expect("a real connection for the stale success");
         *resolver.stored_token_for_testing() = None;
         router.process_pending_result(PendingResult {
+            clear_env: false,
             obligation: first.clone(),
             config: other.clone(),
             result: Ok(stale_connection),
@@ -9230,6 +9294,7 @@ pub(crate) mod tests {
             }),
         ] {
             router.process_pending_result(PendingResult {
+                clear_env: false,
                 obligation: first.clone(),
                 config: other.clone(),
                 result: stale,
@@ -9327,6 +9392,7 @@ pub(crate) mod tests {
         .await
         .expect("a real connection for the stale success");
         router.process_pending_result(PendingResult {
+            clear_env: false,
             obligation: first,
             config: config.clone(),
             result: Ok(stale),

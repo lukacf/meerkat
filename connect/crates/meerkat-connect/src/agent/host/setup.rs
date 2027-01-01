@@ -201,17 +201,19 @@ fn append_public_choices(
 }
 
 pub(super) fn node_executable(path: &Path) -> Result<PathBuf> {
-    use nix::unistd::{AccessFlags, access};
     let invalid = "Supply an absolute path to a trusted Node executable";
     if !path.is_absolute() {
         return Err(invalid.into());
     }
+    #[cfg(windows)]
+    let _selected =
+        forge_windows::storage::trusted_executable_with_parents(path).map_err(|_| invalid)?;
     let resolved = path.canonicalize().map_err(|_| invalid)?;
     if !resolved.is_file()
         || resolved
             .to_str()
             .is_none_or(|name| name.contains('=') || name.chars().any(char::is_control))
-        || access(&resolved, AccessFlags::X_OK).is_err()
+        || !super::storage::executable(&resolved)
     {
         return Err(invalid.into());
     }
@@ -610,6 +612,27 @@ mod tests {
         assert!(recheck(0, &selected, &[choice(changed)]).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn selecting_node_requires_a_pinned_local_exe_without_running_it() -> Result<()> {
+        let dir = forge_windows::temp::private_tempdir("node-", None)?;
+        let script = dir.path().join("node.cmd");
+        let program = dir.path().join("node with spaces.exe");
+        std::fs::write(&script, b"not a native program")?;
+        std::fs::write(&program, b"inert fixture")?;
+        assert!(node_executable(Path::new("node.exe")).is_err());
+        assert!(node_executable(&script).is_err());
+        let checked = node_executable(&program)?;
+        let guard = forge_windows::storage::trusted_executable_with_parents(&checked)?;
+        assert!(std::fs::write(&program, b"substitution").is_err());
+        assert!(std::fs::rename(&program, dir.path().join("other.exe")).is_err());
+        drop(guard);
+        std::fs::hard_link(&program, dir.path().join("linked.exe"))?;
+        assert!(node_executable(&program).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn selecting_node_resolves_links_without_running_the_executable() {
         use std::os::unix::fs::{PermissionsExt, symlink};

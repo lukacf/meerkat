@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import re
 import stat
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -114,6 +115,12 @@ class SelectedGuideRuntime:
         if (type(self.gateway) is not ExactFile
                 or (self.gateway.path, self.gateway.sha256) != self._gateway_pin):
             raise CustodyError("Preserve the selected guide gateway's original byte pin.")
+        if sys.platform == "win32":
+            # Windows st_ctime records creation, so restoring mtime after an
+            # edit would defeat the POSIX observation cache. Use ExactFile's
+            # private handle, image and digest checks on every observation.
+            self.gateway.verify(executable=True)
+            return
         path = _path(self.gateway.path)
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:

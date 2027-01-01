@@ -470,12 +470,19 @@ pub fn pack(package: &str, version: &str, lock: &[u8], archives: &[Vec<u8>]) -> 
     let digest = ContentDigest::of_bytes(lock);
     let server = format!("npm-{}", &digest.as_str()[..24]);
     let description = format!("npm package {package}@{version}");
+    // Preserve existing Unix archive bytes and review pins. Windows imports
+    // require their own review and an explicit Windows compatibility declaration.
+    let platforms = if cfg!(windows) {
+        &["win32"][..]
+    } else {
+        &["linux", "darwin"][..]
+    };
     let manifest = json!({
         "manifest_version":"0.3", "name":server, "version":version,
         "description":description, "author":{"name":"local-npm-import"}, "license":license,
         "server":{"type":"node","entry_point":entrypoint,
                   "mcp_config":{"command":"node","args":[format!("${{__dirname}}/{entrypoint}")] }},
-        "compatibility":{"platforms":["linux","darwin"],"runtimes":{"node":format!(">={minimum}")}}
+        "compatibility":{"platforms":platforms,"runtimes":{"node":format!(">={minimum}")}}
     });
     add(
         "manifest.json",

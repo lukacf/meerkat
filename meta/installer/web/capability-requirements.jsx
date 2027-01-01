@@ -57,7 +57,7 @@ export function CapabilityRequirements({ plan, packageReason, editor }) {
   );
 }
 
-export function MemberReads({ plan, proposal = false, onDefer, disabled }) {
+export function MemberReads({ plan, proposal = false, onDefer, disabled, needsConnection }) {
   const members = Object.entries(plan.requirements || {});
   if (!members.some(([, requirements]) => requirementGroups.some(([group]) =>
     requirements[group]?.some(row => row.effect === "read")))) return null;
@@ -71,8 +71,11 @@ export function MemberReads({ plan, proposal = false, onDefer, disabled }) {
             <small>{row.operation} · {row.purpose}</small>
             {onDefer && group === "needs" && row.role === "service_connector" &&
               <button type="button" className="setup-action" disabled={disabled}
-                aria-label={`Ask Guide to make ${row.operation} on ${row.resource} optional for ${member}`}
-                onClick={() => onDefer(member, row)}>Ask Guide to make optional</button>}
+                aria-label={needsConnection ? `Connect guide to change timing for ${row.operation} on ${row.resource} for ${member}`
+                  : `Ask Guide to make ${row.operation} on ${row.resource} optional for ${member}`}
+                onClick={() => onDefer(member, row)}>
+                {needsConnection ? "Connect guide to change timing" : "Ask Guide to make optional"}
+              </button>}
           </li>
         )));
       return rows.length > 0 && <div key={group}>

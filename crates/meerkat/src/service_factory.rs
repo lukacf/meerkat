@@ -2544,29 +2544,14 @@ impl FactoryAgentBuilder {
             _ => None,
         };
 
-        let provider_error_context = build_config.provider.or_else(|| {
-            config
-                .model_registry(meerkat_models::canonical())
-                .ok()
-                .and_then(|registry| {
-                    registry
-                        .entry(&build_config.model)
-                        .map(|entry| entry.provider)
-                })
-        });
-        let auth_binding_error_context = provider_error_context.and_then(|provider| {
-            meerkat_core::resolve_auth_binding_candidates_for_provider(
-                &config,
-                provider,
-                build_config.auth_binding.as_ref(),
-                build_config.realm_id.as_ref(),
-                true,
-            )
-            .ok()
-            .and_then(|candidates| candidates.into_iter().next())
-            .filter(|target| !target.auth_binding.is_env_default())
-            .map(|target| target.auth_binding)
-        });
+        // Keep the original request identity for diagnostics. Looking up an
+        // implicit provider builds the full model registry, and resolving
+        // the binding walks the realm chain. Only a failed build needs this
+        // second resolution, against the same immutable configuration.
+        let provider = build_config.provider;
+        let model = build_config.model.clone();
+        let auth_binding = build_config.auth_binding.clone();
+        let realm_id = build_config.realm_id.clone();
 
         // Agent construction descends through provider resolution, tool
         // composition, and session-runtime registration; at opt-level=0
@@ -2589,7 +2574,7 @@ impl FactoryAgentBuilder {
             .with_auth_failure_detail_slot(auth_failure_detail.clone());
         let agent = meerkat_runtime::stack_relief::box_in_own_frame(move || {
             meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
-                match surface_gate {
+                let result = match surface_gate {
                     Some(gate) => {
                         meerkat_runtime::stack_relief::box_in_own_frame(|| {
                             factory.build_agent_through_surface_gate(
@@ -2606,18 +2591,43 @@ impl FactoryAgentBuilder {
                         })
                         .await
                     }
-                }
+                };
+                result.map_err(|error| {
+                    let provider_error_context = provider.or_else(|| {
+                        config
+                            .model_registry(meerkat_models::canonical())
+                            .ok()
+                            .and_then(|registry| registry.entry(&model).map(|entry| entry.provider))
+                    });
+                    let auth_binding_error_context = provider_error_context.and_then(|provider| {
+                        meerkat_core::resolve_auth_binding_candidates_for_provider(
+                            &config,
+                            provider,
+                            auth_binding.as_ref(),
+                            realm_id.as_ref(),
+                            true,
+                        )
+                        .ok()
+                        .and_then(|candidates| candidates.into_iter().next())
+                        .filter(|target| !target.auth_binding.is_env_default())
+                        .map(|target| target.auth_binding)
+                    });
+
+                    (error, provider_error_context, auth_binding_error_context)
+                })
             })
         })
         .await
-        .map_err(|error| {
-            build_agent_error_to_session_error(
-                error,
-                provider_error_context,
-                auth_binding_error_context.as_ref(),
-                auth_failure_detail.take(),
-            )
-        })?;
+        .map_err(
+            |(error, provider_error_context, auth_binding_error_context)| {
+                build_agent_error_to_session_error(
+                    error,
+                    provider_error_context,
+                    auth_binding_error_context.as_ref(),
+                    auth_failure_detail.take(),
+                )
+            },
+        )?;
         Ok(FactoryAgent {
             agent,
             session_context,

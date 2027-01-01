@@ -86,7 +86,7 @@ mod version_4_log_tests;
 
 use member_cut::{
     FrameVisibilityRead, MemberCut, capture_member_lineage_in, capture_member_provenance_in,
-    console_identity_record_visible_in, frame_matches_hidden_member_in, resolved_member_visible_in,
+    console_identity_record_visible_in, resolved_member_visible_in,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -495,16 +495,32 @@ struct AggregatorInner {
     send_admission_override: std::sync::Mutex<Option<Arc<dyn send_recovery::SendAdmissionReader>>>,
 }
 
+/// Published identity lists are replaced whole. A frame read keeps the
+/// two lists it observed without holding either lock during policy checks.
+type IdentityRows = Arc<Vec<ConsoleIdentityRecord>>;
+
+#[derive(Default)]
+struct FrameIdentities {
+    primary: IdentityRows,
+    mobs: IdentityRows,
+}
+
+impl FrameIdentities {
+    fn iter(&self) -> impl Iterator<Item = &ConsoleIdentityRecord> {
+        self.primary.iter().chain(self.mobs.iter())
+    }
+}
+
 #[derive(Clone)]
 struct ConsoleIdentityReadModel {
-    inner: Arc<tokio::sync::RwLock<Vec<ConsoleIdentityRecord>>>,
+    inner: Arc<tokio::sync::RwLock<IdentityRows>>,
     /// The records of the agents of the mobs the host serves beside its
     /// default mob, each under its mob's registration's runtime key. They
     /// are apart from `inner` on purpose: every list a console answers is
     /// the default mob's, and only a decision on a frame of such a mob reads
     /// these ([`Self::current_with_mobs`]). Each refresh that reads the
     /// default mob's records reads them too.
-    mobs: Arc<tokio::sync::RwLock<Vec<ConsoleIdentityRecord>>>,
+    mobs: Arc<tokio::sync::RwLock<IdentityRows>>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     primed: Arc<AtomicBool>,
 }
@@ -512,8 +528,8 @@ struct ConsoleIdentityReadModel {
 impl Default for ConsoleIdentityReadModel {
     fn default() -> Self {
         Self {
-            inner: Arc::new(tokio::sync::RwLock::new(Vec::new())),
-            mobs: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            inner: Arc::new(tokio::sync::RwLock::new(IdentityRows::default())),
+            mobs: Arc::new(tokio::sync::RwLock::new(IdentityRows::default())),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             primed: Arc::new(AtomicBool::new(false)),
         }
@@ -528,30 +544,30 @@ impl ConsoleIdentityReadModel {
         if !self.primed.load(Ordering::Acquire) {
             Box::pin(self.prime_now(inner)).await?;
         }
-        Ok(self.inner.read().await.clone())
+        Ok(self.inner.read().await.as_ref().clone())
     }
 
     /// The default mob's records as they are kept now, for the rows.
     #[cfg(test)]
     async fn current(&self) -> Vec<ConsoleIdentityRecord> {
-        self.inner.read().await.clone()
+        self.inner.read().await.as_ref().clone()
     }
 
     /// The default mob's records and, after them, the records of the agents
     /// of the other mobs: what a decision on a frame reads, since a frame
     /// may be of any mob. A record is found by its runtime key and its
     /// identity, so two mobs' agents of one name are two records.
-    async fn current_with_mobs(&self) -> Vec<ConsoleIdentityRecord> {
-        let mut records = self.inner.read().await.clone();
-        records.extend(self.mobs.read().await.iter().cloned());
-        records
+    async fn current_with_mobs(&self) -> FrameIdentities {
+        let primary = self.inner.read().await.clone();
+        let mobs = self.mobs.read().await.clone();
+        FrameIdentities { primary, mobs }
     }
 
     /// Read the records of the other mobs' agents again and keep them. A
     /// read that fails keeps the records it had.
     async fn refresh_mobs(&self, inner: &Arc<AggregatorInner>, mode: IdentityCollectionMode) {
         match Box::pin(collect_mob_identity_records(inner, mode)).await {
-            Ok(records) => *self.mobs.write().await = records,
+            Ok(records) => *self.mobs.write().await = Arc::new(records),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -595,7 +611,7 @@ impl ConsoleIdentityReadModel {
         ))
         .await?;
         Box::pin(self.refresh_mobs(&inner, IdentityCollectionMode::CachedOnly)).await;
-        *self.inner.write().await = identities;
+        *self.inner.write().await = Arc::new(identities);
         self.primed.store(true, Ordering::Release);
         Ok(())
     }
@@ -617,7 +633,7 @@ impl ConsoleIdentityReadModel {
             .await
             {
                 Ok(identities) => {
-                    *read_model.inner.write().await = identities;
+                    *read_model.inner.write().await = Arc::new(identities);
                     read_model.primed.store(true, Ordering::Release);
                 }
                 Err(err) => {
@@ -630,7 +646,7 @@ impl ConsoleIdentityReadModel {
     }
 
     async fn replace(&self, identities: Vec<ConsoleIdentityRecord>) {
-        *self.inner.write().await = identities;
+        *self.inner.write().await = Arc::new(identities);
         self.primed.store(true, Ordering::Release);
     }
 }
@@ -4081,39 +4097,6 @@ impl MetaConsoleAggregator {
         }
         self.reject_after_cursor_beyond_store_frontier(mob_scope, &query)
             .await?;
-        // The backfill below finds its member by name among the members of
-        // the mob the read names: a read of another mob's member asks for
-        // that mob's member, never for the default mob's member of that
-        // name.
-        if query.after.is_none()
-            && query.before.is_none()
-            && let Some(identity) = query.identity.clone()
-        {
-            let mut probe_query = query.clone();
-            probe_query.limit = TIMELINE_RAW_SCAN_PAGE_LIMIT;
-            let page = self.inner.store.query_windowed_frames(probe_query).await?;
-            if explicit_identity_query_needs_session_history_backfill(&page.frames) {
-                // The host's default mob named by its id is the default
-                // mob: its member is found among the runtimes registered
-                // for it.
-                let owner = self
-                    .inner
-                    .projection_owner
-                    .as_deref()
-                    .unwrap_or(&self.inner);
-                let mob = match (query.mob_id.as_ref(), owner.default_mob.get()) {
-                    (Some(mob), Some(default_mob)) => default_mob.stored(mob).cloned(),
-                    (mob, _) => mob.cloned(),
-                };
-                spawn_session_history_backfill_for_identity(
-                    self.inner.clone(),
-                    mob,
-                    identity,
-                    true,
-                    AssistantHistoryRefreshReason::Recovery,
-                );
-            }
-        }
         Box::pin(self.query_timeline_visible(
             mob_scope,
             query,
@@ -4223,6 +4206,24 @@ impl MetaConsoleAggregator {
                         .await?
                 }
             };
+            // The first raw page doubles as the history recovery probe.
+            // Check it even if empty, before visibility can hide evidence
+            // of a turn. Neither paging through hidden frames nor a caller
+            // resuming from a cursor should schedule another pass.
+            if scanned == 0
+                && query.after.is_none()
+                && query.before.is_none()
+                && let Some(identity) = &query.identity
+                && explicit_identity_query_needs_session_history_backfill(&page.frames)
+            {
+                spawn_session_history_backfill_for_identity(
+                    self.inner.clone(),
+                    self.mob_as_stored(query.mob_id.as_ref()),
+                    identity.clone(),
+                    true,
+                    AssistantHistoryRefreshReason::Recovery,
+                );
+            }
             latest_cursor = latest_cursor.or(page.latest_cursor.clone());
             // Older custom stores leave exhausted at its default even at the
             // frontier. An empty page is terminal; nonempty repeats still fail.
@@ -15430,7 +15431,7 @@ async fn frame_is_visible(
     inner: &AggregatorInner,
     frame: &ConsoleFrame,
     allow_historical_identity: bool,
-    identity_records: &[ConsoleIdentityRecord],
+    identity_records: &FrameIdentities,
 ) -> ConsoleLogResult<bool> {
     Box::pin(frame_is_visible_cached(
         inner,
@@ -15451,7 +15452,7 @@ async fn frame_is_visible_cached(
     frame: &ConsoleFrame,
     allow_historical_identity: bool,
     read: &mut FrameVisibilityRead,
-    identity_records: &[ConsoleIdentityRecord],
+    identity_records: &FrameIdentities,
 ) -> ConsoleLogResult<bool> {
     // An update marker cannot reveal a frame hidden by the same policy.
     if frame.kind == "frame_updated" {
@@ -15553,13 +15554,13 @@ async fn frame_is_visible_cached(
         };
         match identity_visibility {
             CachedIdentityVisibility::Visible => {
-                if Box::pin(frame_matches_hidden_member_in(&cut, frame)).await {
+                if Box::pin(read.frame_matches_hidden_member(&cut, frame)).await {
                     return Ok(false);
                 }
             }
             CachedIdentityVisibility::Hidden => return Ok(false),
             CachedIdentityVisibility::Missing => {
-                if Box::pin(frame_matches_hidden_member_in(&cut, frame)).await {
+                if Box::pin(read.frame_matches_hidden_member(&cut, frame)).await {
                     return Ok(false);
                 }
                 return Ok(
@@ -16390,6 +16391,7 @@ pub(crate) mod tests {
         inner: InMemoryConsoleLogStore,
         source_watermark_calls: AtomicUsize,
         record_watermark_calls: AtomicUsize,
+        window_reads: AtomicUsize,
         window_page_limit: usize,
         legacy_empty_page: bool,
         snapshot_append_gate: std::sync::Mutex<Option<Arc<HistoryReadGate>>>,
@@ -16401,6 +16403,7 @@ pub(crate) mod tests {
                 inner: InMemoryConsoleLogStore::new(),
                 source_watermark_calls: AtomicUsize::new(0),
                 record_watermark_calls: AtomicUsize::new(0),
+                window_reads: AtomicUsize::new(0),
                 window_page_limit: usize::MAX,
                 legacy_empty_page: false,
                 snapshot_append_gate: std::sync::Mutex::new(None),
@@ -17630,6 +17633,7 @@ pub(crate) mod tests {
             &self,
             mut query: ConsoleTimelineWindowQuery,
         ) -> ConsoleLogResult<ConsoleTimelineWindowPage> {
+            self.window_reads.fetch_add(1, Ordering::Relaxed);
             query.limit = query.limit.min(self.window_page_limit);
             let mut page = self.inner.query_windowed_frames(query).await?;
             if self.legacy_empty_page {
@@ -22247,10 +22251,32 @@ comms = true
     }
 
     #[tokio::test]
+    async fn frame_identities_share_rows_and_survive_independent_refreshes() {
+        let model = ConsoleIdentityReadModel::default();
+        let primary = identity_record_for_test("worker");
+        let mut other = primary.clone();
+        other.runtime_key = "other-mob".to_string();
+        model.replace(vec![primary.clone()]).await;
+        *model.mobs.write().await = Arc::new(vec![other.clone()]);
+
+        let original = model.current_with_mobs().await;
+        let same = model.current_with_mobs().await;
+        assert!(Arc::ptr_eq(&original.primary, &same.primary));
+        assert!(Arc::ptr_eq(&original.mobs, &same.mobs));
+        model.replace(Vec::new()).await;
+        let updated = model.current_with_mobs().await;
+        assert!(Arc::ptr_eq(&original.mobs, &updated.mobs));
+        assert_eq!(updated.iter().collect::<Vec<_>>(), vec![&other]);
+        *model.mobs.write().await = Arc::new(Vec::new());
+        assert_eq!(model.current_with_mobs().await.iter().count(), 0);
+        assert_eq!(original.iter().collect::<Vec<_>>(), vec![&primary, &other]);
+    }
+
+    #[tokio::test]
     async fn list_identities_serves_hot_cache_while_identity_refresh_is_in_flight() {
         let aggregator = MetaConsoleAggregator::in_memory();
         let record = identity_record_for_test("agent-cached");
-        *aggregator.inner.identity_read_model.inner.write().await = vec![record.clone()];
+        *aggregator.inner.identity_read_model.inner.write().await = Arc::new(vec![record.clone()]);
         aggregator
             .inner
             .identity_read_model
@@ -22295,7 +22321,7 @@ comms = true
         );
 
         let record = identity_record_for_test("agent-primed");
-        *aggregator.inner.identity_read_model.inner.write().await = vec![record.clone()];
+        *aggregator.inner.identity_read_model.inner.write().await = Arc::new(vec![record.clone()]);
         aggregator
             .inner
             .identity_read_model
@@ -24818,7 +24844,81 @@ comms = true
             .expect("large query");
 
         assert_eq!(page.frames.len(), 1_000);
+        assert_eq!(store.window_reads.load(Ordering::Relaxed), 1);
         assert_eq!(store.source_watermark_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn recent_identity_timeline_reuses_the_first_raw_page_for_recovery() {
+        let mut store = CountingConsoleLogStore::new();
+        store.window_page_limit = 2;
+        let store = Arc::new(store);
+        let aggregator = MetaConsoleAggregator::new_with_options(
+            store.clone(),
+            ConsoleAggregatorOptions {
+                session_history_backfill_enabled: false,
+                ..Default::default()
+            },
+        );
+        for seq in 1..=6 {
+            store
+                .append_if_absent(counterpart_lineage_frame(
+                    &format!("event-{seq}"),
+                    if (3..=4).contains(&seq) {
+                        "text_delta"
+                    } else {
+                        "tool_execution_started"
+                    },
+                    json!({ "id": seq }),
+                ))
+                .await
+                .expect("store timeline frame");
+        }
+        let query = ConsoleTimelineWindowQuery {
+            identity: Some("agent-a".to_string()),
+            mode: ConsoleTimelineMode::Recent,
+            limit: 2,
+            ..Default::default()
+        };
+        let visible = |frame: &ConsoleFrame| frame.cursor.seq().is_some_and(|seq| seq <= 4);
+        let recent = aggregator
+            .query_mob_timeline_windowed_for(query.clone(), Some(&visible))
+            .await
+            .expect("read across a hidden page");
+        assert_eq!(store.window_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            recent.latest_cursor.as_ref().and_then(ConsoleCursor::seq),
+            Some(6)
+        );
+        assert!(!recent.exhausted);
+        let older = aggregator
+            .query_mob_timeline_windowed_for(
+                ConsoleTimelineWindowQuery {
+                    before: Some(recent.frames[0].cursor.clone()),
+                    ..query
+                },
+                Some(&visible),
+            )
+            .await
+            .expect("continue before the visible page");
+        assert!(older.exhausted);
+        assert_eq!(store.window_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            older
+                .frames
+                .iter()
+                .chain(&recent.frames)
+                .filter_map(|frame| frame.cursor.seq())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            aggregator.history_passes_asked(),
+            [HistoryPassAsked::OfMember {
+                mob: None,
+                identity: "agent-a".to_string(),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -25636,7 +25736,7 @@ comms = true
                 &saved,
                 true,
                 &mut FrameVisibilityRead::default(),
-                &[],
+                &FrameIdentities::default(),
             )
             .await
             .expect("snapshot visibility"),

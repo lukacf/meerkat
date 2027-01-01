@@ -110,18 +110,29 @@ function rowGeometry(viewport: HTMLElement): ConversationRowGeometry[] {
   const rows: ConversationRowGeometry[] = [];
   for (const row of Array.from(viewport.querySelectorAll<HTMLElement>(ROW_SELECTOR))) {
     if (row.closest("details:not([open])")) continue;
-    const rect = row.getBoundingClientRect();
-    let bottom = rect.bottom;
+    const id = row.dataset.conversationRowId!;
     const parked = row.closest("[hidden]");
-    if (parked && viewport.contains(parked)) {
-      let end = placeholderEnds.get(parked);
-      if (end === undefined) {
-        end = parked.getBoundingClientRect().bottom;
-        placeholderEnds.set(parked, end);
-      }
-      bottom = Math.min(bottom, end);
+    if (!parked || !viewport.contains(parked)) {
+      const rect = row.getBoundingClientRect();
+      rows.push({ id, top: rect.top - top, bottom: rect.bottom - top });
+      continue;
     }
-    rows.push({ id: row.dataset.conversationRowId!, top: rect.top - top, bottom: bottom - top });
+    // Asking for a parked row's rect forces layout of the whole hidden
+    // turn. Read it only if it could be the anchor or a retained neighbor.
+    let rect: DOMRect | undefined;
+    const bounds = () => rect ??= row.getBoundingClientRect();
+    rows.push({
+      id,
+      get top() { return bounds().top - top; },
+      get bottom() {
+        let end = placeholderEnds.get(parked);
+        if (end === undefined) {
+          end = parked.getBoundingClientRect().bottom;
+          placeholderEnds.set(parked, end);
+        }
+        return (end <= top ? end : Math.min(bounds().bottom, end)) - top;
+      },
+    });
   }
   return rows;
 }

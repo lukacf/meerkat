@@ -404,7 +404,7 @@ pub(super) async fn serve(
         )?),
         _ => None,
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if inputs.browser() {
         // The unattended service path returned above. Browser commands
         // share this runtime and the same Core calendar as the terminal.

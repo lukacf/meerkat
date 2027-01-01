@@ -51,6 +51,19 @@ describe("planTurnWindow", () => {
     expect(far.range).not.toEqual(first.range);
   });
 
+  it("releases the provisional window after measuring a prepended page", () => {
+    const opening = planTurnWindow(input({
+      scrollTop: 400,
+      measurements: measurements(800, (i) => i === turns.length - 1),
+    }));
+    expect(opening.mounted).toHaveLength(turns.length);
+    const bottom = input({ scrollTop: topOf(turns.length) - 600, pinned: new Set([2]) });
+    const settled = planTurnWindow({ ...bottom, current: opening.range });
+    expect(settled).toEqual(planTurnWindow(bottom));
+    expect(settled.mounted).toContain(2);
+    expect(settled.mounted).not.toContain(0);
+  });
+
   it("mounts every turn without a measurement at the current width and content", () => {
     const unmeasured = planTurnWindow(input({ measurements: measurements(800, (i) => i !== 3) }));
     expect(unmeasured.mounted).toContain(3);

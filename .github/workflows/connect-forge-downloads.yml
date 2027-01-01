@@ -14,6 +14,16 @@ on:
         description: Full commit ID of the selected branch
         type: string
         required: true
+      native_set:
+        description: Build the standard pair or one additional native target in isolation
+        required: false
+        type: choice
+        default: standard
+        options:
+          - standard
+          - linux-arm64
+          - macos-x86_64
+          - windows-x86_64
 
 # Replace superseded PR rehearsals. Each release dispatch is independent.
 concurrency:
@@ -31,14 +41,26 @@ jobs:
     name: Build and smoke test ${{ matrix.target }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: linux-x86_64
-            runner: ubuntu-24.04
-            machine: Linux-x86_64
-          - target: macos-arm64
-            runner: macos-15
-            machine: Darwin-arm64
+      # A failed build blocks the entire attempt. Keep PRs and the normal
+      # prebuild on the standard pair. Dispatch each additional target alone.
+      # The signer uses the same rows but always runs on its own Ubuntu host.
+      matrix: &native_matrix
+        include: >-
+          ${{ fromJSON('{
+            "standard": [
+              {"target":"linux-x86_64", "runner":"ubuntu-24.04", "machine":"Linux-x86_64"},
+              {"target":"macos-arm64", "runner":"macos-15", "machine":"Darwin-arm64"}
+            ],
+            "linux-arm64": [
+              {"target":"linux-arm64", "runner":"ubuntu-24.04-arm", "machine":"Linux-aarch64"}
+            ],
+            "macos-x86_64": [
+              {"target":"macos-x86_64", "runner":"macos-15-intel", "machine":"Darwin-x86_64"}
+            ],
+            "windows-x86_64": [
+              {"target":"windows-x86_64", "runner":"windows-2025-vs2026", "machine":"Windows-X64"}
+            ]
+          }')[inputs.native_set || 'standard'] }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
     steps:
@@ -55,8 +77,17 @@ jobs:
               exit 1
             }
           fi
-          [[ "$(uname -s)-$(uname -m)" == "$EXPECTED_MACHINE" ]]
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            [[ "$RUNNER_OS-$RUNNER_ARCH" == "$EXPECTED_MACHINE" ]]
+          else
+            [[ "$(uname -s)-$(uname -m)" == "$EXPECTED_MACHINE" ]]
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        # Keep the Bash wrapper and renderer hash inputs at their Git bytes.
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
         with:
           ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
@@ -81,7 +112,11 @@ jobs:
           brew install pkg-config openssl@3 zstd
           printf 'OPENSSL_DIR=%s\n' "$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
       - name: Install the checkout's pinned Rust toolchain
+        if: runner.os != 'Windows'
         run: make install-build-deps
+      - name: Install Rust for the Windows companion
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
       # Only a same-repository PR rehearsal can populate or consume this
       # compiler cache. Dispatch and fork builds retain the original cold path.
       - name: Prepare the native PR compiler cache
@@ -137,6 +172,7 @@ jobs:
           path: ${{ runner.temp }}/forge-sccache
           key: forge-compiler-v1-${{ matrix.target }}-pr-${{ github.event.pull_request.number }}-${{ steps.compiler.outputs.fingerprint }}
       - name: Build the native tools, package Forge and test the installation
+        if: runner.os != 'Windows'
         env:
           COMPILER_CACHE: ${{ steps.compiler.outputs.path }}
           CARGO_BUILD_JOBS: '2'
@@ -159,14 +195,27 @@ jobs:
             fi
           fi
           python3 meta/scripts/connect-forge-downloads.py build --output "$RUNNER_TEMP/downloads"
+      - name: Build Windows tools and check the installed private package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ft
+          CARGO_BUILD_JOBS: '2'
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+          $output = Join-Path $env:RUNNER_TEMP 'downloads'
+          python -I -B -S meta/scripts/forge-windows-native.py package --sha $env:SOURCE_SHA --bash $bash --output $output
       - name: Check the exact archive, index and checksum inventory
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          python3 - <<'PY'
+          python -I -B -S - <<'PY'
           import hashlib, json, os, pathlib, tomllib
 
-          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "downloads"
           prefix = f"meerkat-connect-forge-{version}-{os.environ['TARGET']}"
           archive = root / (prefix + ".tar.gz")
@@ -202,7 +251,7 @@ jobs:
           retention-days: 7
 
   # No checkout and no execution of candidate code in the signing job. The
-  # attempt number binds both targets to this build. Re-run all jobs together.
+  # attempt number binds each target to this build. Re-run all jobs together.
   attest:
     name: Attest ${{ matrix.target }} candidate
     if: github.event_name == 'workflow_dispatch' && github.repository == 'lukacf/meerkat'
@@ -210,8 +259,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
-      matrix:
-        target: [linux-x86_64, macos-arm64]
+      matrix: *native_matrix
     permissions:
       actions: read
       contents: read

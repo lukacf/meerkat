@@ -32,6 +32,7 @@ import type { ConsoleDockTarget } from "./dock";
 import type {
   ConversationEmptySuggestion,
   ConversationIdentity,
+  ConversationMessageEntry,
   ConversationTimelineEntry,
   ConversationViewState,
 } from "./conversation";
@@ -1743,7 +1744,7 @@ function streamedTextMatchesTerminal(streamedText: string, terminalText: string)
     || normalizeTextWithoutWhitespace(streamed) === normalizeTextWithoutWhitespace(terminal);
 }
 
-function conversationEntryVisibleText(entry: ConversationTimelineEntry): string {
+export function conversationEntryVisibleText(entry: ConversationTimelineEntry): string {
   if (entry.kind !== "message") return "";
   if ("text" in entry && typeof entry.text === "string") return entry.text;
   if (!("blocks" in entry) || !Array.isArray(entry.blocks)) return "";
@@ -1763,48 +1764,145 @@ function conversationEntryVisibleText(entry: ConversationTimelineEntry): string 
 
 const UUID_FORM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function shouldSuppressRepeatedAssistantEntry(
+// Entries are appended during one fold. Keep separate cursors so checking
+// a run ID never requires extracting the text of unscoped messages.
+const DIRECT_REPLAY_SCAN = 8;
+type TextReplay = {
+  latest: ConversationMessageEntry;
+  legacy?: ConversationMessageEntry;
+  uuids?: Set<string>;
+};
+type TextReplayMap = Map<string, Map<string, TextReplay>>;
+type ReplayPrefix<T> = { end: number; keys: T };
+export type AssistantReplayIndex = {
+  byId?: ReplayPrefix<Set<string>>;
+  byText?: ReplayPrefix<TextReplayMap>;
+};
+
+function replayUuid(interactionId?: string): string {
+  const id = interactionId?.trim();
+  return id && UUID_FORM.test(id) ? id.toLowerCase() : "";
+}
+
+function rememberReply(keys: TextReplayMap, row: ConversationMessageEntry): void {
+  const text = normalizeComparableText(conversationEntryVisibleText(row));
+  if (!text) return;
+  let replies = keys.get(row.identity.id);
+  if (!replies) {
+    replies = new Map();
+    keys.set(row.identity.id, replies);
+  }
+  const match = replies.get(text);
+  if (!match) {
+    replies.set(text, { latest: row });
+    return;
+  }
+
+  // Only repeated replies need a summary behind the latest match.
+  // A UUID query skips other UUIDs but stops at the first legacy row,
+  // even when that row is outside the time window. No earlier UUID can win.
+  const previous = match.latest;
+  match.latest = row;
+  const uuid = replayUuid(previous.interactionId);
+  if (uuid) {
+    (match.uuids ??= new Set()).add(uuid);
+  } else {
+    match.legacy = previous;
+    match.uuids = undefined;
+  }
+}
+
+function replayTimeMatches(entryTs: number, prior: ConversationMessageEntry): boolean {
+  const priorTs = Date.parse(String(prior.createdAt || ""));
+  return !Number.isFinite(entryTs) || !Number.isFinite(priorTs) || Math.abs(entryTs - priorTs) <= 15_000;
+}
+
+function extendReplayPrefix(
+  prefix: ReplayPrefix<Set<string> | TextReplayMap>,
+  entries: ConversationTimelineEntry[],
+  end: number,
+  protectedIds: ReadonlySet<string>,
+): void {
+  // A first deep lookup can follow many short turns. Do not normalize
+  // replies before the latest visible prompt.
+  let start = end;
+  while (start > prefix.end) {
+    const row = entries[start - 1];
+    if (row.kind === "message" && row.identity.id === USER_IDENTITY.id
+      && !protectedIds.has(row.id) && conversationEntryVisibleText(row).trim()) {
+      prefix.keys.clear();
+      break;
+    }
+    start--;
+  }
+  for (let i = start; i < end; i++) {
+    const row = entries[i];
+    if (row.kind !== "message" || protectedIds.has(row.id)) continue;
+    if (row.identity.id === USER_IDENTITY.id || row.identity.id === SYSTEM_IDENTITY.id || row.identity.id === COMMS_IDENTITY.id) continue;
+    if (prefix.keys instanceof Set) {
+      if (row.runId?.trim()) prefix.keys.add(row.id);
+    } else if (!row.runId?.trim()) {
+      rememberReply(prefix.keys, row);
+    }
+  }
+  prefix.end = end;
+}
+
+export function shouldSuppressRepeatedAssistantEntry(
   entry: ConversationTimelineEntry,
   priorEntries: ConversationTimelineEntry[],
   protectedEntryIds: ReadonlySet<string>,
+  replayIndex?: AssistantReplayIndex,
 ): boolean {
   if (entry.kind !== "message" || protectedEntryIds.has(entry.id)) return false;
   if (entry.identity.id === USER_IDENTITY.id || entry.identity.id === COMMS_IDENTITY.id || entry.identity.id === SYSTEM_IDENTITY.id) {
     return false;
   }
-  const signature = normalizeComparableText(conversationEntryVisibleText(entry));
-  if (!signature) return false;
+  let signature: string | undefined;
   const entryRun = entry.runId?.trim() || "";
-  const entryInteraction = entry.interactionId?.trim() || "";
+  const entryUuid = entryRun ? "" : replayUuid(entry.interactionId);
   const entryTs = Date.parse(String(entry.createdAt || ""));
   for (let index = priorEntries.length - 1; index >= 0; index--) {
+    // Short turns stop at the user without building an index. The tail
+    // stays outside the indexed prefix because tool groups can still grow.
+    if (replayIndex && index === priorEntries.length - 1 - DIRECT_REPLAY_SCAN) {
+      if (!entryRun) {
+        signature ??= normalizeComparableText(conversationEntryVisibleText(entry));
+        if (!signature) return false;
+        const prefix = replayIndex.byText ??= { end: 0, keys: new Map() };
+        extendReplayPrefix(prefix, priorEntries, index + 1, protectedEntryIds);
+        const match = prefix.keys.get(entry.identity.id)?.get(signature);
+        if (!match) return false;
+        const latestUuid = entryUuid && replayUuid(match.latest.interactionId);
+        if (!latestUuid) return replayTimeMatches(entryTs, match.latest);
+        if (latestUuid === entryUuid || match.uuids?.has(entryUuid)) return true;
+        return !!match.legacy && replayTimeMatches(entryTs, match.legacy);
+      }
+      const prefix = replayIndex.byId ??= { end: 0, keys: new Set() };
+      extendReplayPrefix(prefix, priorEntries, index + 1, protectedEntryIds);
+      if (!prefix.keys.has(entry.id)) return false;
+    }
     const prior = priorEntries[index];
     if (prior.kind !== "message" || protectedEntryIds.has(prior.id)) continue;
     if (prior.identity.id === USER_IDENTITY.id) {
-      const userText = normalizeComparableText(conversationEntryVisibleText(prior));
-      if (userText) return false;
+      if (conversationEntryVisibleText(prior).trim()) return false;
       continue;
     }
     if (prior.identity.id !== entry.identity.id) continue;
-    const priorSignature = normalizeComparableText(conversationEntryVisibleText(prior));
-    if (priorSignature !== signature) continue;
+    // A run can have many assistant messages interleaved with tool calls.
+    // Only a replay of the same source frame can match. Check that before
+    // reading and normalizing every earlier reply again.
     const priorRun = prior.runId?.trim() || "";
-    const priorInteraction = prior.interactionId?.trim() || "";
-    if (entryRun || priorRun) {
-      // A run owns many committed messages. Only an actual source-frame
-      // replay can be discarded here; live/history occurrences join earlier.
-      if (entryRun === priorRun && entry.id === prior.id) return true;
-      continue;
-    }
-    if (UUID_FORM.test(entryInteraction) && UUID_FORM.test(priorInteraction)) {
-      if (entryInteraction.toLowerCase() === priorInteraction.toLowerCase()) return true;
-      continue;
-    }
-    const priorTs = Date.parse(String(prior.createdAt || ""));
-    if (Number.isFinite(entryTs) && Number.isFinite(priorTs) && Math.abs(entryTs - priorTs) > 15_000) {
-      return false;
-    }
-    return true;
+    if ((entryRun || priorRun) && (entryRun !== priorRun || entry.id !== prior.id)) continue;
+    // Distinct authoritative interactions cannot be replays, even if
+    // their reply text is identical. Avoid reading either body in that case.
+    const priorUuid = entryUuid && replayUuid(prior.interactionId);
+    if (priorUuid && priorUuid !== entryUuid) continue;
+    signature ??= normalizeComparableText(conversationEntryVisibleText(entry));
+    if (!signature) return false;
+    if (normalizeComparableText(conversationEntryVisibleText(prior)) !== signature) continue;
+    if (entryRun || priorUuid) return true;
+    return replayTimeMatches(entryTs, prior);
   }
   return false;
 }
@@ -3719,6 +3817,7 @@ export function mapFramesToTimelineEntries(
     : frames)), { unloadedBeforeMs: options.hasOlderHistory ? loadedTimelineStartMs(frames) : undefined });
   const canonicalToolCounterparts = canonicalAssistantToolCounterparts(orderedFrames);
   const realtimeHistoryIds = new Set(orderedFrames.filter(isRealtimeHistoryMessage).map(frame => frame.id));
+  const replayIndex: AssistantReplayIndex = {};
   const entries: ConversationTimelineEntry[] = [];
   const emittedOperationFeedback = new Set<string>();
   const emittedMcpApps = new Set<string>();
@@ -4218,7 +4317,7 @@ export function mapFramesToTimelineEntries(
       if (historyEntry) {
         historyEntry.interactionId = frame.interactionId?.trim() || undefined;
         if (historyEntry.kind === "message") historyEntry.runId = frame.runId?.trim() || undefined;
-        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(historyEntry, entries, realtimeHistoryIds)) {
+        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(historyEntry, entries, realtimeHistoryIds, replayIndex)) {
           continue;
         }
         if (conversationEntryVisibleText(historyEntry)) flushPendingText();
@@ -4282,7 +4381,7 @@ export function mapFramesToTimelineEntries(
       if (terminalEntry) {
         terminalEntry.interactionId = frame.interactionId?.trim() || undefined;
         if (terminalEntry.kind === "message") terminalEntry.runId = frame.runId?.trim() || undefined;
-        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(terminalEntry, entries, realtimeHistoryIds)) {
+        if (!hasAssistantMessageIdCarrier(frame) && shouldSuppressRepeatedAssistantEntry(terminalEntry, entries, realtimeHistoryIds, replayIndex)) {
           continue;
         }
         entries.push(terminalEntry);

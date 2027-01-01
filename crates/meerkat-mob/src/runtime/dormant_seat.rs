@@ -20,10 +20,10 @@
 //! 3. The actor commits the chunk in one step: on one prepared
 //!    authority, every identity's `AuthorizeSpawnProfile`, `BeginSpawnExec`
 //!    and `CommitDormantSeat` as one batch (when the machine refuses an
-//!    identity, the batch is undone and the chunk applied again one identity
-//!    at a time, so the refused one is answered alone), then one runtime
+//!    identity, the batch is undone and shorter prefixes are tried in order
+//!    until each refusal is isolated), then one runtime
 //!    obligation scan and the seated identities' `PlanBootMaterialization`
-//!    as one more batch, then the edges the definition declares for the
+//!    inputs in order, then the edges the definition declares for the
 //!    members it seats, as a spawn of each would be and, for an orchestrator
 //!    member, to the members that auto-wire to it (their `WireMembers`
 //!    inputs), then the `MemberSpawned` rows and the edges' `MembersWired`

@@ -241,6 +241,18 @@ describe("conversation scroll intent", () => {
     expect(viewport.scrollTop).toBe(900);
     expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
   });
+  test("capturing an anchor only lays out the nearby parked rows and retains their fallback offsets", () => {
+    const rows = Array.from({ length: 40 }, (_, i) => ({ id: String(i), height: 100, parked: 100 }));
+    const view = render(<Harness rows={rows} />);
+    const viewport = screen.getByTestId("viewport");
+    rowReads.clear();
+    userScroll(viewport, 2025);
+    expect([...rowReads.keys()].sort()).toEqual(["17", "18", "19", "20", "21", "22", "23"]);
+    // The closest preceding neighbor had its top at -125px. Preserve it
+    // after dropping the anchor and one earlier turn.
+    view.rerender(<Harness rows={rows.filter(row => row.id !== "20" && row.id !== "0")} />);
+    expect(viewport.scrollTop).toBe(1925);
+  });
   test("a parked turn's row reaching into the viewport past its placeholder never holds the reading position", () => {
     // Main CI run 38511905113: a scroll put the reading heading at the top
     // of a turn right below a parked turn whose content had outgrown its

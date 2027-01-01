@@ -1945,6 +1945,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
+name = "forge-windows"
+version = "0.9.17"
+dependencies = [
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3279,6 +3288,7 @@ dependencies = [
  "cookie",
  "dbus-secret-service",
  "flate2",
+ "forge-windows",
  "futures-util",
  "hmac 0.12.1",
  "http-body-util",
@@ -3309,6 +3319,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix 1.1.6",
+ "same-file",
  "semver",
  "serde",
  "serde_json",
@@ -6901,6 +6912,7 @@ dependencies = [
  "base64 0.22.1",
  "cap-std",
  "flate2",
+ "forge-windows",
  "hex",
  "libc",
  "rusqlite",

@@ -400,13 +400,14 @@ test("reaching the first-use footer or a stale guide target does not mark the sa
 test("the production notice passes only its exact publication on explicit click and rejects stale or failed state", () => {
   const key = guidePublicationKey(savedPublication), observed = [], props = {
     state: savedPublication, publicationKey: key, busy: false,
-    onReveal: (value) => observed.push(value), Icon: () => null };
+    onReveal: (value, trigger) => observed.push([value, trigger]), Icon: () => null };
   const element = GuideResponseNotice(props), html = renderToStaticMarkup(React.createElement(GuideResponseNotice, props));
   assert.match(html, /^<button type="button" class="setup-new-response">New response/);
   assert.doesNotMatch(html, /style=|dialog|first-use|saved design/);
   assert.deepEqual(observed, []);
-  element.props.onClick();
-  assert.deepEqual(observed, [key]);
+  const currentTarget = {};
+  element.props.onClick({ currentTarget });
+  assert.deepEqual(observed, [[key, currentTarget]]);
   for (const changes of [{ publicationKey: null }, { publicationKey: "old-publication" }, { busy: true },
     { state: { ...savedPublication, id: "other-guide" } },
     { state: { ...savedPublication, operation: { ...savedPublication.operation, status: "failed" } } }]) {

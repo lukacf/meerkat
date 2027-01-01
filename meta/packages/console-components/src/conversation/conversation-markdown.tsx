@@ -1,6 +1,9 @@
 import { Fragment, memo, useMemo, useRef, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { type Components, type Options } from "react-markdown";
+import { gfmTable } from "micromark-extension-gfm-table";
+import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
 import remarkGfm from "remark-gfm";
+import type {} from "remark-parse"; // Registers the parser extension types on unified's Data.
 
 import type { ConversationRichMarkdownBlock } from "@console-core";
 import { ScrollablePre, TableWrap } from "./scrollable-content";
@@ -56,6 +59,21 @@ function sourcePosition(node: PositionedNode, base = 0) {
 }
 
 const plugins = [remarkGfm];
+const tables: Options["remarkPlugins"] = [function remarkTables() {
+  const data = this.data();
+  (data.micromarkExtensions ??= []).push(gfmTable());
+  (data.fromMarkdownExtensions ??= []).push(gfmTableFromMarkdown());
+}];
+
+// The GFM autolinker tries ordinary words as email addresses and then
+// walks the tree for links. Keep all extensions for possible autolinks,
+// footnotes, task lists and strikethrough. Escapes and entities can
+// spell a URL after decoding.
+function markdownPlugins(source: string) {
+  if (/[~@\\]|\[[\s^x]|&#|&[a-z\d]+;|www\.|:\/\//iu.test(source)) return plugins;
+  // An aligned single-column table can omit every pipe.
+  return /\||:-|-:/u.test(source) ? tables : undefined;
+}
 
 /** A run of whole Markdown blocks within a document source. */
 export interface MarkdownChunk {
@@ -134,6 +152,13 @@ function countParsedSource(length: number): void {
   if (sink) sink.MarkdownSourceChars = (sink.MarkdownSourceChars ?? 0) + length;
 }
 
+// Start with a letter to rule out block markers on this single line.
+// Exclude inline syntax, GFM web links and trailing whitespace so the
+// text and offsets are identical to the parsed paragraph.
+function isPlainParagraph(source: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9 ',.!?-]*$/u.test(source) && !source.endsWith(" ") && !/www\./iu.test(source);
+}
+
 function isJsonDocument(source: string): boolean {
   if (!/^\s*[\[{]/u.test(source)) return false;
   try { return typeof JSON.parse(source) === "object"; } catch { return false; }
@@ -197,7 +222,7 @@ interface MarkdownPartProps {
 const MarkdownPart = memo(function MarkdownPart({ source, base, urlPolicy, clobberPrefix }: MarkdownPartProps) {
   countParsedSource(source.length);
   const components = useMemo(() => markdownComponents(urlPolicy, base), [urlPolicy, base]);
-  return <ReactMarkdown remarkPlugins={plugins} remarkRehypeOptions={{ clobberPrefix }} components={components} urlTransform={(url) => url}>{source}</ReactMarkdown>;
+  return <ReactMarkdown remarkPlugins={markdownPlugins(source)} remarkRehypeOptions={{ clobberPrefix }} components={components} urlTransform={(url) => url}>{source}</ReactMarkdown>;
 });
 
 export interface ConversationMarkdownProps {
@@ -213,7 +238,9 @@ export const ConversationMarkdown = memo(function ConversationMarkdown({ block, 
   const streamed = useRef(false);
   if (block.streaming) streamed.current = true;
   let content: ReactNode;
-  if (isJsonDocument(block.source)) {
+  if (!streamed.current && isPlainParagraph(block.source)) {
+    content = <p className="cc-rich-paragraph" data-source-start={0} data-source-end={block.source.length}>{block.source}</p>;
+  } else if (isJsonDocument(block.source)) {
     content = (
       <CodeCard language="json" text={block.source}>
         <ScrollablePre className="cc-rich-code-body" data-source-start={0} data-source-end={block.source.length}><code className="language-json">{block.source}</code></ScrollablePre>

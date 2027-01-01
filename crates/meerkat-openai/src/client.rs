@@ -1937,11 +1937,14 @@ impl OpenAiClient {
 
         let mut body = serde_json::json!({
             "model": self.wire_model_for(&request.model),
-            "input": input,
+            "input": null,
             "max_output_tokens": request.max_tokens,
             "stream": true,
             "store": false,
         });
+        // Preserve field order but move the already rendered input. Passing
+        // it to json! would recursively copy all of the transcript values.
+        body["input"] = Value::Array(input);
 
         if reasoning_enabled {
             // Request encrypted_content for stateless replay.
@@ -1988,13 +1991,15 @@ impl OpenAiClient {
                     // Responses may otherwise normalize optional parameters into
                     // required fields. Preserve the authored ToolDef contract;
                     // the dispatcher remains the argument-validation owner.
-                    Ok(serde_json::json!({
-                        "type": "function",
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": parameters,
-                        "strict": false
-                    }))
+                    // Insert each key once in wire order. Move rewritten schemas
+                    // and clone borrowed ones directly.
+                    let mut tool = serde_json::Map::with_capacity(5);
+                    tool.insert("type".into(), Value::String("function".into()));
+                    tool.insert("name".into(), serde_json::json!(t.name));
+                    tool.insert("description".into(), Value::String(t.description.clone()));
+                    tool.insert("parameters".into(), parameters.into_owned());
+                    tool.insert("strict".into(), Value::Bool(false));
+                    Ok(Value::Object(tool))
                 })
                 .collect::<Result<Vec<Value>, LlmError>>()?;
             body["tools"] = Value::Array(tools);
@@ -2222,8 +2227,8 @@ impl OpenAiClient {
                 .map(|body| (body, None));
         };
 
-        let mut continuation_request = request.clone();
-        continuation_request.messages = request.messages[plan.replay_from_message_index..].to_vec();
+        let continuation_request = request
+            .clone_with_messages(request.messages[plan.replay_from_message_index..].to_vec());
         // The suffix holds no call, only results of the step the plan
         // names, which the service holds under the ids it issued: they are
         // written as stored. The full replay below, and the one a refused
@@ -2433,10 +2438,15 @@ impl OpenAiClient {
                 "text": text
             }),
             ContentBlock::Image { media_type, data } => match data {
-                ImageData::Inline { data } => serde_json::json!({
-                    "type": "input_image",
-                    "image_url": format!("data:{media_type};base64,{data}")
-                }),
+                ImageData::Inline { data } => {
+                    // Move the data URL into the part. Interpolating the formatted
+                    // string in json! copies the whole inline image a second time.
+                    let url = ["data:", media_type.as_str(), ";base64,", data.as_str()].concat();
+                    let mut part = serde_json::Map::new();
+                    part.insert("type".into(), "input_image".into());
+                    part.insert("image_url".into(), Value::String(url));
+                    Value::Object(part)
+                }
                 ImageData::Blob { .. } => serde_json::json!({
                     "type": "input_text",
                     "text": block.text_projection()
@@ -3542,8 +3552,9 @@ impl OpenAiClient {
     ) -> LlmStream<'a> {
         let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
             let continuity = self.decided_continuity(prepared);
-            let mut projected = request.clone();
-            projected.messages = self.project_replay_messages_for(&request.messages, &continuity)?;
+            let projected = request.clone_with_messages(
+                self.project_replay_messages_for(&request.messages, &continuity)?,
+            );
             let events = self.stream_projected_request(&projected, prepared, &continuity);
             let mut received = self.record_received_continuity(events, &projected.messages);
             while let Some(event) = received.next().await {
@@ -4536,9 +4547,8 @@ impl OpenAiClient {
         request: &LlmRequest,
         continuity: &meerkat_core::OpenAiContinuityTarget,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let mut projected_request = request.clone();
-        projected_request.messages =
-            self.project_replay_messages_for(&request.messages, continuity)?;
+        let projected_request = request
+            .clone_with_messages(self.project_replay_messages_for(&request.messages, continuity)?);
         let (body, continuation_plan) =
             self.build_request_body_with_continuation_for(&projected_request, continuity)?;
         self.request_pressure_of(
@@ -4578,9 +4588,10 @@ impl OpenAiClient {
         // Validate the exact full lowering first. Boundary evidence is minted
         // only if the same renderer successfully authored the body.
         let body = self.lower_request_body(request, Some(continuity))?;
-        let encoded_body = serde_json::to_vec(&body).map_err(|error| LlmError::InvalidRequest {
-            message: format!("failed to serialize OpenAI cache evidence body: {error}"),
-        })?;
+        let (encoded_body, offsets) =
+            Self::encode_cache_body(&body).map_err(|error| LlmError::InvalidRequest {
+                message: format!("failed to serialize OpenAI cache evidence body: {error}"),
+            })?;
         let system_mode = if self.is_chatgpt_backend_wire() {
             Self::validate_chatgpt_system_messages(&request.messages)?;
             SystemMessageMode::ExtractToInstructions
@@ -4614,53 +4625,121 @@ impl OpenAiClient {
                 None => ProviderCacheTtl::ProviderDefault,
             }
         };
+        if boundaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let invalid_prefix = |error| LlmError::InvalidRequest {
+            message: format!("failed to serialize OpenAI rendered cache prefix: {error}"),
+        };
+        let (mut head, suffix) =
+            Self::cache_prefix_envelope(&body, system_mode).map_err(invalid_prefix)?;
+        let mut claims = meerkat_core::provider_evidence::ProviderCacheBreakpointClaims::new(
+            Provider::OpenAI,
+            &request.model,
+            canonical_messages,
+            meerkat_core::LoweredRequestEncoding::OpenAiResponsesJson,
+            &encoded_body,
+        );
+        let mut previous = offsets[0];
         boundaries
             .into_iter()
             .map(|(boundary, input_item_count)| {
-                let input = body
-                    .get("input")
-                    .and_then(Value::as_array)
-                    .and_then(|items| items.get(..input_item_count))
+                let end = offsets
+                    .get(input_item_count)
+                    .copied()
+                    .filter(|end| previous <= *end)
                     .ok_or_else(|| LlmError::InvalidRequest {
                         message: "OpenAI cache breakpoint did not map to lowered input items"
                             .to_string(),
                     })?;
-                let rendered_prefix = serde_json::to_vec(&serde_json::json!({
-                    "renderer_mode": match system_mode {
-                        SystemMessageMode::IncludeInInput => "responses_full_replay_input_system_v1",
-                        SystemMessageMode::ExtractToInstructions => "responses_full_replay_instructions_v1",
-                    },
-                    "model": body.get("model"),
-                    "instructions": body.get("instructions"),
-                    "tools": body.get("tools"),
-                    "tool_choice": body.get("tool_choice"),
-                    "parallel_tool_calls": body.get("parallel_tool_calls"),
-                    "prompt_cache_key": body.get("prompt_cache_key"),
-                    "prompt_cache_retention": body.get("prompt_cache_retention"),
-                    "prompt_cache_options": body.get("prompt_cache_options"),
-                    "input": input,
-                }))
-                .map_err(|error| LlmError::InvalidRequest {
-                    message: format!("failed to serialize OpenAI rendered cache prefix: {error}"),
-                })?;
-                meerkat_core::provider_cache_breakpoint_claim(
-                    meerkat_core::ProviderCacheBreakpointClaimRequest {
-                        provider: Provider::OpenAI,
-                        model: &request.model,
-                        messages: canonical_messages,
-                        boundary,
-                        ttl,
-                        rendered_prefix: &rendered_prefix,
-                        lowered_request_encoding:
-                            meerkat_core::LoweredRequestEncoding::OpenAiResponsesJson,
-                        lowered_request_body: &encoded_body,
-                    },
-                )
-                .map_err(|error| LlmError::InvalidRequest {
-                    message: format!("invalid OpenAI cache-breakpoint evidence: {error}"),
-                })
+                let chunk = &encoded_body[previous..end];
+                previous = end;
+                // Only the first claim needs the cache envelope's opening fields.
+                let additional = if head.is_empty() {
+                    chunk
+                } else {
+                    head.extend_from_slice(chunk);
+                    &head
+                };
+                let claim = claims
+                    .claim(boundary, ttl, additional, &suffix)
+                    .map_err(|error| LlmError::InvalidRequest {
+                        message: format!("invalid OpenAI cache-breakpoint evidence: {error}"),
+                    })?;
+                head.clear();
+                Ok(claim)
             })
             .collect()
+    }
+
+    /// Serialize the fixed fields on either side of the growing input array.
+    /// Use the JSON map's iteration order, including with `preserve_order`,
+    /// so each completed prefix matches serializing the whole object.
+    fn cache_prefix_envelope(
+        body: &Value,
+        system_mode: SystemMessageMode,
+    ) -> Result<(Vec<u8>, Vec<u8>), serde_json::Error> {
+        let fields = serde_json::json!({
+            "renderer_mode": match system_mode {
+                SystemMessageMode::IncludeInInput => "responses_full_replay_input_system_v1",
+                SystemMessageMode::ExtractToInstructions => "responses_full_replay_instructions_v1",
+            },
+            "model": body.get("model"),
+            "instructions": body.get("instructions"),
+            "tools": body.get("tools"),
+            "tool_choice": body.get("tool_choice"),
+            "parallel_tool_calls": body.get("parallel_tool_calls"),
+            "prompt_cache_key": body.get("prompt_cache_key"),
+            "prompt_cache_retention": body.get("prompt_cache_retention"),
+            "prompt_cache_options": body.get("prompt_cache_options"),
+            "input": [],
+        });
+        Self::input_envelope(&fields)
+    }
+
+    /// Encode the complete lowered body for provenance. The rendered cache
+    /// prefix has different surrounding fields, but the same input items.
+    /// Offset n is just after n items, before the next comma or closing ']'.
+    fn encode_cache_body(body: &Value) -> Result<(Vec<u8>, Vec<usize>), serde_json::Error> {
+        let items = body.get("input").and_then(Value::as_array).ok_or_else(|| {
+            <serde_json::Error as serde::ser::Error>::custom("expected cache input array")
+        })?;
+        let (mut bytes, tail) = Self::input_envelope(body)?;
+        let mut offsets = Vec::with_capacity(items.len() + 1);
+        offsets.push(bytes.len());
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            serde_json::to_writer(&mut bytes, item)?;
+            offsets.push(bytes.len());
+        }
+        bytes.extend_from_slice(&tail);
+        Ok((bytes, offsets))
+    }
+
+    fn input_envelope(fields: &Value) -> Result<(Vec<u8>, Vec<u8>), serde_json::Error> {
+        let mut head = vec![b'{'];
+        let mut tail = vec![b']'];
+        let mut out = &mut head;
+        let fields = fields.as_object().ok_or_else(|| {
+            <serde_json::Error as serde::ser::Error>::custom("expected cache prefix object")
+        })?;
+        for (index, (key, value)) in fields.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, key)?;
+            out.push(b':');
+            if key == "input" {
+                out.push(b'[');
+                out = &mut tail;
+            } else {
+                serde_json::to_writer(&mut *out, value)?;
+            }
+        }
+        tail.push(b'}');
+        Ok((head, tail))
     }
 }
 
@@ -8709,6 +8788,80 @@ mod tests {
             client.build_request_body(&enabled),
             Err(LlmError::InvalidRequest { .. })
         ));
+    }
+
+    #[test]
+    fn encoded_cache_body_indexes_exact_input_prefixes() {
+        for input in [
+            serde_json::json!([]),
+            serde_json::json!([
+                {"content": "λ\n🧩\t\"input\":[]"},
+                {"arguments": "{\"n\":-0.0}"},
+                {"output": [{"input": [null, false, 1, -0.0]}]},
+            ]),
+        ] {
+            let body = serde_json::json!({
+                "model": "fixture",
+                "input": input,
+                "tools": [{"parameters": {"input": []}}],
+                "include": ["reasoning.encrypted_content"],
+            });
+            let (bytes, offsets) = OpenAiClient::encode_cache_body(&body).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&body).unwrap());
+            let items = input.as_array().unwrap();
+            assert_eq!(offsets.len(), items.len() + 1);
+            for (count, &end) in offsets.iter().enumerate() {
+                let array = serde_json::to_vec(&items[..count]).unwrap();
+                assert_eq!(&bytes[offsets[0]..end], &array[1..array.len() - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_cache_prefix_encloses_exact_input_bytes_in_both_system_modes() {
+        let body = serde_json::json!({
+            "model": "fixture",
+            "instructions": "λ\n\"input\":[]",
+            "tools": [{"type": "function", "parameters": {"properties": {"input": []}}}],
+            "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+            "input": [
+                {"role": "user", "content": "🍏\n\t"},
+                {"type": "function_call", "arguments": "{\"n\":1}"},
+                {"type": "function_call_output", "output": "done"}
+            ]
+        });
+        let inputs = body["input"].as_array().unwrap();
+        for (mode, renderer) in [
+            (
+                SystemMessageMode::IncludeInInput,
+                "responses_full_replay_input_system_v1",
+            ),
+            (
+                SystemMessageMode::ExtractToInstructions,
+                "responses_full_replay_instructions_v1",
+            ),
+        ] {
+            let (head, tail) = OpenAiClient::cache_prefix_envelope(&body, mode).unwrap();
+            for count in 0..=inputs.len() {
+                let prefix = &inputs[..count];
+                let expected = serde_json::json!({
+                    "renderer_mode": renderer,
+                    "model": body["model"],
+                    "instructions": body["instructions"],
+                    "tools": body["tools"],
+                    "tool_choice": null,
+                    "parallel_tool_calls": null,
+                    "prompt_cache_key": null,
+                    "prompt_cache_retention": null,
+                    "prompt_cache_options": body["prompt_cache_options"],
+                    "input": prefix,
+                });
+                let array = serde_json::to_vec(prefix).unwrap();
+                let actual =
+                    [head.as_slice(), &array[1..array.len() - 1], tail.as_slice()].concat();
+                assert_eq!(actual, serde_json::to_vec(&expected).unwrap());
+            }
+        }
     }
 
     #[test]

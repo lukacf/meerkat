@@ -4,7 +4,9 @@ use crate::{
     local_artifacts::{inspect_zip_selection, materialize_inspection_zip},
 };
 use flate2::{Compression, write::GzEncoder};
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 const NAME: &str = "@example/server";
 const VERSION: &str = "1.2.3";
@@ -117,7 +119,8 @@ fn scoped_cli_and_nested_dependency_survive_offline_listing_materialization() {
             .unwrap()
             .is_empty()
     );
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = super::super::tests::TestRoot::new();
+    #[cfg(unix)]
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let dir = cap_std::fs::Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap();
     let pin = ContentDigest::of_bytes(&packed.bytes);

@@ -88,6 +88,10 @@ async def test_guide_only_offers_local_deployment_with_a_host(studio):
     assert all(command not in captured[-1] for command in commands)
     assert "browser cannot approve chat-only builds" in captured[-1]
     browser_prompt = " ".join(captured[-1].split())
+    assert "In the publication's message, answer the person's latest question first" in browser_prompt
+    assert "Skip a recap of the visible plan" in browser_prompt
+    assert "Put the follow-up and its choices in the question field" in browser_prompt
+    assert "Keep material risks, access limits and required approvals explicit" in browser_prompt
     assert "private_revision.source_html" in browser_prompt and "private_revision.feedback" in browser_prompt
     assert "Run revision once shares the complete private HTML and feedback with every step" in browser_prompt
 

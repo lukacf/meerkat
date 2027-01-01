@@ -8,6 +8,14 @@ pub struct MachineDef {
     pub version: u32,
     pub rust_crate: String,
     pub rust_module: String,
+    /// Share immutable authority versions until a guarded transition writes.
+    pub shared_authority_state: bool,
+    /// Optional runtime implementation of a guard's batch-local read index.
+    /// (input variant, indexed helper name, index type).
+    pub batch_guard: Option<(Ident, Ident, Ident)>,
+    /// Optional runtime signal index, discarded on non-preserving events.
+    pub signal_guard: Option<(Ident, Ident, Ident)>,
+    pub undo_prefix: Option<UndoPrefix>,
     pub state_fields: Vec<FieldDef>,
     pub init_phase: Ident,
     pub init_fields: Vec<InitFieldDef>,
@@ -22,6 +30,19 @@ pub struct MachineDef {
     pub invariants: Vec<InvariantDef>,
     pub transitions: Vec<TransitionDef>,
     pub dispositions: Vec<DispositionDef>,
+}
+
+/// One key's rollback footprint before the last input of a fixed sequence.
+/// A prefix input may require an optional binding to be absent.
+#[derive(Debug)]
+pub struct UndoPrefix {
+    pub marker: Ident,
+    pub callback: Ident,
+    pub key: Ident,
+    pub phase: Ident,
+    pub inputs: Vec<(Ident, Option<Ident>)>,
+    pub sets: Vec<Ident>,
+    pub maps: Vec<Ident>,
 }
 
 impl MachineDef {
@@ -59,7 +80,7 @@ pub struct FieldDef {
     pub redacted: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeDef {
     Bool,
     U32,

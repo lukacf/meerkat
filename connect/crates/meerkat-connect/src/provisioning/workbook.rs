@@ -2,7 +2,9 @@
 //! Building a package neither starts a server nor authorizes writing a report.
 
 use super::{ContentDigest, DeclaredEffect, Id, proposal::LocalSetup, recipe::Recipe};
-use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::Path};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::{collections::BTreeMap, path::Path};
 use toolkit_package::{canonical_json, local_artifacts::pack_node_mcpb};
 use url::Url;
 
@@ -82,10 +84,19 @@ pub fn package_with_source(
             return Err(WorkbookError::Path);
         }
     }
+    #[cfg(windows)]
+    for path in [output, mirror] {
+        forge_windows::storage::verify_private_dir(path).map_err(|_| WorkbookError::Output)?;
+    }
+    #[cfg(unix)]
     let meta = output.metadata().map_err(|_| WorkbookError::Path)?;
+    #[cfg(unix)]
     if meta.uid() != mirror.metadata().map_err(|_| WorkbookError::Path)?.uid()
         || meta.mode() & 0o077 != 0
-        || !matches!(output.join("report.xlsx").symlink_metadata(),
+    {
+        return Err(WorkbookError::Output);
+    }
+    if !matches!(output.join("report.xlsx").symlink_metadata(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
         return Err(WorkbookError::Output);
@@ -180,6 +191,7 @@ pub fn package_with_source(
 mod tests {
     use super::*;
     use crate::provisioning::{Catalog, proposal::Proposal};
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -229,15 +241,23 @@ mod tests {
         assert!(!setup.matches_proposal(&proposal));
     }
 
+    fn private_dir(path: &Path) {
+        #[cfg(windows)]
+        forge_windows::storage::create_private_dir(path).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
     #[test]
     fn only_the_recipe_depends_on_the_output_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("mirror");
+        private_dir(&root);
         let output = root.join("private report");
-        std::fs::create_dir(&output).unwrap();
-        for path in [&output, &root] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        private_dir(&output);
         let (a, bytes) = package(&output, &root).unwrap();
         let (b, second) = package(&root, &root).unwrap();
         let setup = setup().unwrap();
@@ -269,13 +289,18 @@ mod tests {
         assert!(a.requires_mirror());
         assert!(package(Path::new("relative"), &root).is_err());
         assert!(package(&root.join("missing"), &root).is_err());
+        std::fs::write(output.join("report.xlsx"), b"existing").unwrap();
+        assert!(matches!(
+            package(&output, &root),
+            Err(WorkbookError::Output)
+        ));
     }
 
     #[test]
     fn checked_writer_binds_one_public_digest_without_embedding_it_in_the_archive() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = dir.path().canonicalize().unwrap().join("mirror");
+        private_dir(&root);
         let a = ContentDigest::of_bytes(b"one");
         let b = ContentDigest::of_bytes(b"two");
         let (plain, _) = package(&root, &root).unwrap();
@@ -299,6 +324,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires Node 22.2+"]
     fn packaged_writer_refuses_a_transcription_error_before_creating_any_file() {
@@ -363,6 +389,7 @@ mod tests {
         assert!(output.join("report.xlsx").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn reject_shared_alias_or_occupied_destination() {
         let dir = tempfile::tempdir().unwrap();

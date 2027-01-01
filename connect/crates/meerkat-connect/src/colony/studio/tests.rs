@@ -14,6 +14,23 @@ fn policy() -> Policy {
 const GAME: &str = "<!doctype html><html><title>Rainbow</title><button>Tap</button></html>";
 const REVISION: &str = "<!doctype html><html><title>Rainbow</title><button>Jump</button></html>";
 
+#[cfg(windows)]
+#[test]
+fn studio_lease_is_exclusive_reusable_and_rejects_hard_links() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().canonicalize()?;
+    let binding = policy().binding;
+    let (first, _) = Store::open(&path, &binding)?;
+    assert!(Store::open(&path, &binding).is_err());
+    let dir = path.join(".studio");
+    assert!(std::fs::rename(&dir, path.join("moved")).is_err());
+    drop(first);
+    drop(Store::open(&path, &binding)?);
+    std::fs::hard_link(dir.join(".lease"), dir.join("alias"))?;
+    assert!(Store::open(&path, &binding).is_err());
+    Ok(())
+}
+
 #[test]
 fn limits_exclude_public_or_unbounded_campaigns() {
     let mut p = policy();

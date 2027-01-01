@@ -20,7 +20,30 @@ whether to publish, which platforms to include and when to announce them.
 The normal Meerkat prebuild (`make release-prebuild VERSION=vX.Y.Z`)
 starts Connect and Forge alongside Core and both Meta tiers. Record the
 `connect-forge-downloads.yml` run for the same commit. A prebuild never
-publishes downloads.
+publishes downloads. The default `standard` set builds Linux x86_64 and
+Apple silicon. PRs rehearse that same pair.
+
+For an additional platform, the release owner selects `linux-arm64`,
+`macos-x86_64` or `windows-x86_64` in the workflow's `native_set` input at the same commit.
+Each selection builds and attests just that target. Keep its run ID,
+attempt, ref, files and receipt together under the same private workspace.
+Verify native installation and the target's reviewed scan pins before
+publishing. An ad hoc Mac signature does not establish Developer ID
+signing or notarization.
+
+For Windows x64 the download workflow calls
+`meta/scripts/forge-windows-native.py package`. This builds the three
+MSVC tools from the selected commit, packages Forge and its Python
+dependencies and runs the included unpacker. It checks the extracted
+launcher version, worker imports and preparation in a disposable home.
+These checks leave Start menu installation, browser reopening, live
+deployment, recovery and upgrade to the desktop journey. The separate
+Windows import job produces no package. GitHub artifact provenance and
+Windows publisher signatures are separate checks.
+
+For 0.9.44 collect all five targets from four selections at the same
+commit. Exercise the full journeys on one Linux host, Apple silicon and
+Windows x64. Retain separate results for each platform.
 
 Use Bash, Python 3.12, Git and a GitHub CLI with attestation support in a
 clean, trusted checkout of the chosen commit at the repository root. Use
@@ -37,38 +60,50 @@ sha=$(git rev-parse HEAD)
 tag="colony-v${VERSION:?}"
 REF=refs/heads/main
 work=$(mktemp -d)
+targets=()
+NATIVE_SET=standard
 tool=meta/scripts/verify-colony-release.py
 gh run list --repo "$repo" --workflow connect-forge-downloads.yml \
   --event workflow_dispatch --commit "$sha" --json databaseId,attempt,headBranch,status,conclusion,url
 ```
 
-**Recovery only.** If the dispatch is missing, start just this workflow.
+For each selected run, set `NATIVE_SET` to `standard`, `linux-arm64`,
+`macos-x86_64` or `windows-x86_64`. Keep the same shell and workspace for the whole release.
+
+**Recovery only.** If a selected dispatch is missing, start just that set.
 Do not repeat the whole prebuild. If main has already advanced, use an
 existing paired tag on the selected commit and set `REF` to its full
 ref, for example `refs/tags/v$VERSION`.
 
 ```bash
 gh workflow run connect-forge-downloads.yml --repo "$repo" \
-  --ref "${REF#refs/*/}" -f source_sha="$sha"
+  --ref "${REF#refs/*/}" -f source_sha="$sha" -f native_set="${NATIVE_SET:?}"
 ```
 
-Record the selected run ID and attempt in `RUN` and `ATTEMPT`. For an
-existing tag dispatch, set `REF` to `refs/tags/<headBranch>` from the
-selected run instead of the main default.
+Repeat the following block once for each selected run. Set `RUN`,
+`ATTEMPT`, `NATIVE_SET` and `REF` for that run. Use `refs/heads/main` for
+main or `refs/tags/<headBranch>` for an existing tag dispatch.
 A pull request build cannot sign the files. For a new attempt rerun all
 jobs, including the builds. The workflow's attestation proves where the
 candidate came from. Release requires the private owner checks below.
 
 ```bash
 gh run view "${RUN:?}" --attempt "${ATTEMPT:?}" --repo "$repo"
-targets=(linux-x86_64 macos-arm64) # Use only the platforms selected by the release owner.
+case "${NATIVE_SET:?}" in
+  standard) batch=(linux-x86_64 macos-arm64) ;; # Keep only owner-selected targets.
+  linux-arm64|macos-x86_64|windows-x86_64) batch=("$NATIVE_SET") ;;
+  *) exit 1 ;;
+esac
 common=(--sha "$sha" --ref "$REF" --run-id "$RUN" --attempt "$ATTEMPT")
-for target in "${targets[@]}"; do
+for target in "${batch[@]}"; do
   dir="$work/$target"
+  mkdir -m 700 "$dir"
   gh run download "$RUN" --repo "$repo" --dir "$dir" \
     --name "connect-forge-$target-$sha-$RUN-$ATTEMPT"
   python3 -IB "$tool" inspect "$dir" --target "$target" --sha "$sha"
   python3 -IB "$tool" candidate "$dir" --target "$target" "${common[@]}"
+  printf '%s %s %s\n' "$REF" "$RUN" "$ATTEMPT" > "$work/$target.source"
+  targets+=("$target")
 done
 ```
 
@@ -93,8 +128,8 @@ to resolve findings. Keep all inputs, reports, receipts and logs private.
 
 The [companion pins](../../../connect/release/colony/upload-receipt-pins.json)
 govern each target. The writer and checker both require `--companion` for
-this release. The receipt identifies the platform as `colony-linux-x86_64`
-or `colony-macos-arm64`. A standalone Connect receipt cannot authorize this
+this release. The receipt identifies the platform as `colony-` followed by
+the exact target name. A standalone Connect receipt cannot authorize this
 download, even if the same operator scanned both products.
 
 Derive the withheld member list from the companion's actual inputs for each
@@ -149,7 +184,7 @@ git push origin "refs/tags/$tag:refs/tags/$tag"
 
 Prepare a reviewed, public Markdown file at `$NOTES`. Include the full source
 commit, paired release tags, supported targets, CPython 3.12 prerequisite,
-candidate run and attempt, and a link to the
+candidate run and attempt for each target, and a link to the
 [verification and startup instructions](colony/README.md) at that commit.
 Describe platform limitations including signing or notarization status.
 Do not promise a platform until its own checks have passed.
@@ -162,10 +197,13 @@ Keep the public inventory limited to the selected archive, index and
 checksum per target.
 
 ```bash
+[[ ${#targets[@]} -gt 0 ]]
 assets=()
 for target in "${targets[@]}"; do
   select_files "$target"
-  python3 -IB "$tool" release "$dir" --target "$target" "${common[@]}" \
+  read -r ref run attempt < "$work/$target.source"
+  python3 -IB "$tool" release "$dir" --target "$target" --sha "$sha" \
+    --ref "$ref" --run-id "$run" --attempt "$attempt" \
     --receipt "$work/owner-$target/receipt.json" \
     --ci-run-id "${CI_RUN:?}" --ci-attempt "${CI_ATTEMPT:?}" \
     > "$work/owner-$target/verified.json"

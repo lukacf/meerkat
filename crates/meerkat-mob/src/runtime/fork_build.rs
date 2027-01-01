@@ -605,43 +605,47 @@ pub(crate) fn order_fork_sources_first<T>(
     mob_id: &MobId,
     entry: impl Fn(&T) -> &RosterEntry,
 ) {
-    let sources: BTreeMap<AgentIdentity, Option<AgentIdentity>> = items
+    // Most rosters have no forks. They already have the right order.
+    if items.len() < 2 || items.iter().all(|item| entry(item).fork_source.is_none()) {
+        return;
+    }
+
+    let indices: BTreeMap<AgentIdentity, usize> = items
         .iter()
-        .map(|item| {
-            let entry = entry(item);
-            (
-                entry.agent_identity.clone(),
-                entry
-                    .fork_source
-                    .as_ref()
-                    .and_then(|source| fork_source_in_mob(source, mob_id)),
-            )
-        })
+        .enumerate()
+        .map(|(index, item)| (entry(item).agent_identity.clone(), index))
         .collect();
-    // Hops to the first ancestor outside `items`, bounded by the item count
-    // so a malformed cycle cannot loop.
-    let depth = |identity: &AgentIdentity| {
-        let mut depth = 0_usize;
-        let mut current = identity;
-        while let Some(Some(source)) = sources.get(current) {
-            if !sources.contains_key(source) || depth >= sources.len() {
-                break;
+    // Walk each link once, reusing the depth of an already resolved ancestor.
+    // The old walk capped a cycle (and every path into one) at the number of
+    // identities. Use that same depth for an unfinished path until unwinding.
+    let limit = indices.len();
+    let mut depths = vec![None; items.len()];
+    let mut path = Vec::new();
+    for &index in indices.values() {
+        let mut current = index;
+        let mut depth = loop {
+            if let Some(depth) = depths[current] {
+                break depth;
             }
-            depth += 1;
-            current = source;
+            let Some(&parent) = entry(&items[current])
+                .fork_source
+                .as_ref()
+                .filter(|source| source.source_member.mob_id == mob_id.as_str())
+                .and_then(|source| indices.get(source.source_member.member.as_str()))
+            else {
+                depths[current] = Some(0);
+                break 0;
+            };
+            depths[current] = Some(limit);
+            path.push(current);
+            current = parent;
+        };
+        while let Some(child) = path.pop() {
+            depth = (depth + 1).min(limit);
+            depths[child] = Some(depth);
         }
-        depth
-    };
-    let depths: BTreeMap<AgentIdentity, usize> = sources
-        .keys()
-        .map(|identity| (identity.clone(), depth(identity)))
-        .collect();
-    items.sort_by_key(|item| {
-        depths
-            .get(&entry(item).agent_identity)
-            .copied()
-            .unwrap_or(0)
-    });
+    }
+    items.sort_by_cached_key(|item| depths[indices[&entry(item).agent_identity]]);
 }
 
 /// Why a fork-derived member's link to the member it was forked from is
@@ -2027,6 +2031,46 @@ mod tests {
             dispatch_admission_lineage: false,
         });
         roster.get(&identity).cloned().expect("the entry is seated")
+    }
+
+    #[test]
+    fn fork_order_preserves_ties_missing_sources_and_the_cycle_bound() {
+        let fork = |member: &str, parent: &str| {
+            let mut parent_source = source();
+            parent_source.source_member.member = parent.to_owned();
+            roster_entry(member, Some(parent_source))
+        };
+        let mut remote = source();
+        remote.source_member.mob_id = "elsewhere".into();
+        let mut entries = vec![
+            fork("grandchild", "first"),
+            fork("tail", "cycle-a"),
+            fork("first", "domain-calendar"),
+            fork("missing", "gone"),
+            fork("cycle-b", "cycle-a"),
+            roster_entry("remote", Some(remote)),
+            fork("second", "domain-calendar"),
+            roster_entry("domain-calendar", None),
+            fork("cycle-a", "cycle-b"),
+        ];
+        order_fork_sources_first(&mut entries, &MobId::from("home"), |entry| entry);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.agent_identity.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "missing",
+                "remote",
+                "domain-calendar",
+                "first",
+                "second",
+                "grandchild",
+                "tail",
+                "cycle-b",
+                "cycle-a",
+            ]
+        );
     }
 
     /// Rewrites every input of a resume request it can reach, for the

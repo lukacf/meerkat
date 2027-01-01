@@ -240,10 +240,13 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::super::AcquisitionError;
     use super::*;
+    #[cfg(unix)]
     use crate::public_https::tests::{Server, response};
     use serde_json::json;
+    #[cfg(unix)]
     use std::{path::Path, process::Command};
 
     fn proposal(url: &str, digest: &ContentDigest) -> Proposal {
@@ -262,6 +265,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn inputs() -> ReviewInputs {
         ReviewInputs {
             publisher: Id::new("reviewed").unwrap(),
@@ -341,6 +345,7 @@ mod tests {
         assert!(Release::from_citation(&citation, &verified).is_err());
     }
 
+    #[cfg(unix)]
     fn fixtures() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
@@ -365,6 +370,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn citation_preview_preserves_the_original_and_pins_the_host_contract() {
         let dir = fixtures();
@@ -425,6 +431,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn inspected_https_archive_yields_a_bound_selection_before_installation() {
         let dir = fixtures();

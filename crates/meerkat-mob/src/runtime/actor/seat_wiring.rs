@@ -29,12 +29,11 @@
 //! base-checked commit. A seat is therefore never durable without its
 //! declared edges, and a store failure fails the seats and their edges
 //! together. The step stays linear in the chunk's edges: the new edges come
-//! from one pass over MobMachine's active members, and a refused batch of
-//! edges leaves the prepared authority as it was and is applied again one
-//! edge at a time. A declared edge MobMachine refuses refuses the step
-//! typed, as does a wire whose transition MobMachine answers with neither a
-//! new edge nor a repair: no seat is committed without an edge it declares,
-//! and no edge without its row.
+//! from one pass over MobMachine's active members. The caller discards the
+//! entire prepared authority on any staging error. A refused wire or one
+//! that answers with neither a new edge nor a repair fails the whole step
+//! with a typed error. Each seat commits with all its declared edges, and
+//! each new edge commits with its row.
 //!
 //! Every such edge joins a member that is not materialized (the seated
 //! member, whose wake can only start after this step), so MobMachine
@@ -582,14 +581,16 @@ impl MobActor {
                 },
             ]
         });
-        let verdicts = authority.apply_batch(verdict_inputs).map_err(|error| {
-            MobError::MobMachineRejected {
+        let verdicts = authority
+            .apply_independent(verdict_inputs)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| MobError::MobMachineRejected {
                 context: SEAT_WIRING,
                 reason: format!(
                     "MobMachine classified no lifecycle notice of the declared edges: {error}"
                 ),
-            }
-        })?;
+            })?;
         let mut kept = Vec::with_capacity(edges.len());
         let mut verdicts = verdicts.into_iter();
         for batched in edges {
@@ -673,94 +674,65 @@ impl MobActor {
         Ok(staged)
     }
 
-    /// Apply `edges` on the prepared `authority`: every `WireMembers`, then
-    /// every live end's `AuthorizeMemberTrustWiring`, as one batch. A refused
-    /// batch left the authority as it was: each edge's wire is then applied
-    /// alone, in order, and one MobMachine refuses refuses the step typed;
-    /// then each live end's authorization alone, and a refused one leaves
-    /// the edge owed a repair once the step committed.
+    /// Apply every wire before authorizing any live end, so every trust
+    /// permission names the final topology epoch. A wire refusal discards
+    /// the entire prepared step at the caller. A trust refusal leaves that
+    /// edge owed a repair after commit. Neither needs a separate rollback
+    /// checkpoint of the seated state.
     fn apply_declared_edges(
         &self,
         authority: &mut mob_dsl::MobMachinePreparedAuthority,
         edges: Vec<BatchedDeclaredEdge>,
     ) -> Result<Vec<AppliedDeclaredEdge>, MobError> {
-        let wire = |batched: &BatchedDeclaredEdge| mob_dsl::MobMachineInput::WireMembers {
-            edge: batched.edge.clone(),
-        };
-        let authorize =
-            |batched: &BatchedDeclaredEdge| mob_dsl::MobMachineInput::AuthorizeMemberTrustWiring {
+        let wires = authority.apply_independent(edges.iter().map(|batched| {
+            mob_dsl::MobMachineInput::WireMembers {
                 edge: batched.edge.clone(),
-                a_identity: batched.edge.a.clone(),
-                b_identity: batched.edge.b.clone(),
-            };
-        let live_end = |batched: &BatchedDeclaredEdge| {
-            matches!(batched.realization, DeclaredEdgeRealization::LiveEnd(_))
-        };
-        let no_transition = |batched: &BatchedDeclaredEdge| {
-            MobError::Internal(format!(
-                "{SEAT_WIRING}: MobMachine applied no transition for the declared edge {} - {}",
-                batched.local, batched.peer
-            ))
-        };
-        let inputs = edges
-            .iter()
-            .map(wire)
-            .chain(
-                edges
-                    .iter()
-                    .filter(|batched| live_end(batched))
-                    .map(authorize),
-            )
-            .collect::<Vec<_>>();
-        if let Ok(transitions) = authority.apply_batch(inputs) {
-            let mut transitions = transitions.into_iter();
-            let wired = edges.iter().map(|_| transitions.next()).collect::<Vec<_>>();
-            return edges
-                .into_iter()
-                .zip(wired)
-                .map(|(batched, wired)| {
-                    let wired = wired.ok_or_else(|| no_transition(&batched))?;
-                    let authorized = if live_end(&batched) {
-                        transitions.next()
-                    } else {
-                        None
-                    };
-                    Ok(AppliedDeclaredEdge {
-                        batched,
-                        wired,
-                        authorized,
-                    })
-                })
-                .collect();
-        }
-
-        // One input's refusal: each edge alone, in order, then each live
-        // end's authorization over the topology all of them leave.
+            }
+        }));
+        let mut wires = wires.into_iter();
         let mut applied = Vec::with_capacity(edges.len());
         for batched in edges {
-            let wired = authority
-                .apply_batch([wire(&batched)])
-                .map_err(|error| MobError::MobMachineRejected {
-                    context: SEAT_WIRING,
-                    reason: format!(
-                        "MobMachine refused the declared edge {} - {}: {error}",
-                        batched.local, batched.peer
-                    ),
-                })?
-                .pop()
-                .ok_or_else(|| no_transition(&batched))?;
+            let wire = wires.next().ok_or_else(|| {
+                MobError::Internal(format!(
+                    "{SEAT_WIRING}: MobMachine applied no transition for the declared edge {} - {}",
+                    batched.local, batched.peer
+                ))
+            })?;
+            let wired = wire.map_err(|error| MobError::MobMachineRejected {
+                context: SEAT_WIRING,
+                reason: format!(
+                    "MobMachine refused the declared edge {} - {}: {error}",
+                    batched.local, batched.peer
+                ),
+            })?;
             applied.push(AppliedDeclaredEdge {
                 batched,
                 wired,
                 authorized: None,
             });
         }
-        for entry in &mut applied {
-            if !live_end(&entry.batched) {
-                continue;
+        let live_end = |entry: &AppliedDeclaredEdge| {
+            matches!(
+                entry.batched.realization,
+                DeclaredEdgeRealization::LiveEnd(_)
+            )
+        };
+        let inputs = applied.iter().filter(|entry| live_end(entry)).map(|entry| {
+            let edge = &entry.batched.edge;
+            mob_dsl::MobMachineInput::AuthorizeMemberTrustWiring {
+                edge: edge.clone(),
+                a_identity: edge.a.clone(),
+                b_identity: edge.b.clone(),
             }
-            entry.authorized = match authority.apply_batch([authorize(&entry.batched)]) {
-                Ok(mut transitions) => transitions.pop(),
+        });
+        let authorizations = authority.apply_independent(inputs);
+        for (entry, authorization) in applied
+            .iter_mut()
+            .filter(|entry| live_end(entry))
+            .zip(authorizations)
+        {
+            entry.authorized = match authorization {
+                Ok(transition) => Some(transition),
                 Err(error) => {
                     tracing::warn!(
                         mob_id = %self.definition.id,

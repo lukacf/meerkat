@@ -221,6 +221,43 @@ fn damaged_receipt_cannot_restore_permission_to_act() {
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn private_ledger_serializes_registration_and_refuses_linked_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = WriteLedger::open(root.path()).unwrap();
+    let directory = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("connect-write-ledger");
+    assert!(std::fs::rename(&directory, root.path().join("moved")).is_err());
+    let guard = forge_windows::storage::open_private_file(
+        &directory.join("registration.lock"),
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true),
+    )
+    .unwrap();
+    guard.try_lock().unwrap();
+    let route = WriteRoute::new(destination(URL), &definition()).unwrap();
+    assert!(matches!(
+        ledger.register(route.clone()),
+        Err(WriteError::Storage)
+    ));
+    assert!(ledger.routes().unwrap().is_empty());
+    drop(guard);
+    ledger.register(route).unwrap();
+    let row = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    std::fs::hard_link(row, directory.join("alias")).unwrap();
+    assert!(matches!(ledger.routes(), Err(WriteError::Storage)));
+}
+
 #[cfg(unix)]
 #[test]
 fn private_ledger_refuses_a_symlink_or_shared_directory() {

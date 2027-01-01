@@ -1,7 +1,12 @@
 use super::retained::Entry;
-use super::{Connector, HttpOffer, Installation, Options, Path, Result, Software, Terminal};
+use super::{
+    Connector, HttpOffer, Installation, Options, Path, Result, Software, Terminal, storage,
+};
 use meerkat_connect::provisioning::{ContentDigest, acquisition::ReviewedBundle, workbook};
-use std::{fs::File, io::Read, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
 
 pub(super) enum Candidate {
     Local(Box<Local>),
@@ -25,7 +30,7 @@ impl Candidate {
     fn from_package(
         software: Software,
         pin: String,
-        private_mirror: Option<tempfile::TempDir>,
+        private_mirror: Option<storage::TempDir>,
     ) -> Self {
         Self::Local(Box::new(Local {
             software,
@@ -39,29 +44,25 @@ impl Candidate {
     /// Only trusted terminal input supplies the directory. The writer
     /// rechecks the directory and refuses to replace a file at delivery.
     pub(super) fn workbook(output: &Path, root: &Path, source: Option<&str>) -> Result<Self> {
-        let mirror = tempfile::Builder::new()
-            .prefix("workbook-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(root)?;
+        #[cfg(windows)]
+        let _directories = forge_windows::storage::private_directory(output)?;
+        #[cfg(windows)]
+        let canonical_output = output.canonicalize()?;
+        #[cfg(windows)]
+        let output = canonical_output.as_path();
+        let mirror = storage::private_tempdir("workbook-", Some(root))?;
         let directory = mirror.path().canonicalize()?;
         let digest = source.map(|text| ContentDigest::of_bytes(text.as_bytes()));
         let (recipe, archive) = workbook::package_with_source(output, &directory, digest.as_ref())?;
         if let Some(text) = source {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&recipe.configuration["source_file"])?
+            storage::create_private(Path::new(&recipe.configuration["source_file"]))?
                 .write_all(text.as_bytes())?;
         }
         let bytes = toolkit_package::canonical_json(&recipe)?;
         let pin = ContentDigest::of_bytes(&bytes);
         let bundle = ReviewedBundle::from_recipe(&bytes, &pin)?;
-        std::fs::write(
-            directory.join(format!("{}.mcpb", bundle.archive_digest())),
-            archive,
-        )?;
+        storage::create_private(&directory.join(format!("{}.mcpb", bundle.archive_digest())))?
+            .write_all(&archive)?;
         Ok(Self::from_package(
             Software::new(bundle),
             pin.to_string(),
@@ -69,8 +70,13 @@ impl Candidate {
         ))
     }
 
-    pub(super) fn reopen(path: &Path, uid: u32, pin: String, node: &Path) -> Result<Self> {
-        let (entry, software, installation) = Entry::reopen(path, uid, &pin, node)?;
+    pub(super) fn reopen(
+        path: &Path,
+        owner: &storage::Owner,
+        pin: String,
+        node: &Path,
+    ) -> Result<Self> {
+        let (entry, software, installation) = Entry::reopen(path, owner, &pin, node)?;
         Ok(Self::Local(Box::new(Local {
             software,
             pin,
@@ -105,7 +111,7 @@ impl Candidate {
     pub(super) fn from_review(path: &Path, pin: &str) -> Result<Self> {
         let digest = ContentDigest::parse(pin)?;
         let mut bytes = Vec::new();
-        File::open(path)?
+        crate::agent::review_input(path)?
             .take(HttpOffer::MAX_REVIEW_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         Ok(Self::Http(Arc::new(HttpOffer::reviewed(&bytes, &digest)?)))
@@ -165,7 +171,7 @@ pub(super) struct Local {
     pin: String,
     software: Software,
     // A built-in package is independent of any external recipe mirror.
-    private_mirror: Option<tempfile::TempDir>,
+    private_mirror: Option<storage::TempDir>,
     pub(super) installed: Option<Arc<Installation>>,
     pub(super) retained: Option<Entry>,
 }
@@ -219,15 +225,11 @@ impl Local {
         let entry = options
             .keep_installed
             .as_deref()
-            .map(|dir| Entry::new(dir, std::os::unix::fs::MetadataExt::uid(&root.metadata()?)))
+            .map(|dir| Entry::new(dir, &storage::owner(root)?))
             .transpose()?;
         let slot = match &entry {
             Some(entry) => entry.artifact(),
-            None => tempfile::Builder::new()
-                .prefix("connector-")
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir_in(root)?
-                .keep(),
+            None => storage::private_tempdir("connector-", Some(root))?.keep(),
         };
         let installation = self
             .software
@@ -259,12 +261,10 @@ mod tests {
 
     #[test]
     fn verified_source_stays_in_the_private_offer_until_cancellation() {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let root = tempfile::tempdir().unwrap();
-        let output = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let root = storage::private_tempdir("test-", None).unwrap();
+        let output = storage::private_tempdir("output-", None).unwrap();
         let text = "Snapshot\nZürich 🚂";
         let candidate = Candidate::workbook(
             &output.path().canonicalize().unwrap(),
@@ -282,6 +282,9 @@ mod tests {
         let recipe = bundle.recipe();
         let path = std::path::PathBuf::from(&recipe.configuration["source_file"]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        #[cfg(windows)]
+        forge_windows::storage::verify_private_file(&std::fs::File::open(&path).unwrap()).unwrap();
+        #[cfg(unix)]
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(
             recipe.configuration["source_sha256"],
@@ -293,11 +296,8 @@ mod tests {
 
     #[test]
     fn dropping_a_workbook_offer_removes_its_uninstalled_archive() {
-        let root = tempfile::tempdir().unwrap();
-        let output = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
+        let root = storage::private_tempdir("test-", None).unwrap();
+        let output = storage::private_tempdir("output-", None).unwrap();
         let output_path = output.path().canonicalize().unwrap();
         let candidate = Candidate::workbook(&output_path, root.path(), None).unwrap();
         let name = "excel_save_workbook";

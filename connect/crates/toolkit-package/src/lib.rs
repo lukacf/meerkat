@@ -46,6 +46,6 @@ pub use value::*;
 /// Local byte preparation only; no execution, activation or authorization.
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 pub mod local_artifacts;

@@ -21,10 +21,10 @@ use meerkat_core::{
 };
 use std::{
     future::Future,
+    io::Read,
     path::{Path, PathBuf},
     pin::Pin,
 };
-use tokio::io::AsyncReadExt;
 
 const AGENTS_MD_INCLUDE_MAX_DEPTH: usize = 4;
 const AGENTS_MD_INCLUDE_MAX_FILES: usize = 32;
@@ -438,9 +438,17 @@ fn append_with_budget(output: &mut String, remaining_bytes: &mut usize, text: &s
 }
 
 async fn read_utf8_file_capped(path: &Path, max_bytes: usize) -> Result<String, std::io::Error> {
-    let file = tokio::fs::File::open(path).await?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64).read_to_end(&mut bytes).await?;
+    // Keep the capped read on one blocking worker. AsyncReadExt::read_to_end
+    // can otherwise hand off each growth of the destination buffer separately.
+    let path = path.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(max_bytes as u64)
+            .read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    })
+    .await??;
     match std::str::from_utf8(&bytes) {
         Ok(content) => Ok(content.to_string()),
         Err(error) if bytes.len() == max_bytes && error.error_len().is_none() => {
@@ -475,6 +483,27 @@ mod tests {
 
     fn default_config() -> Config {
         Config::default()
+    }
+
+    #[tokio::test]
+    async fn capped_instruction_read_distinguishes_truncation_from_invalid_utf8() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("AGENTS.md");
+        tokio::fs::write(&path, "a🤖b").await.unwrap();
+        for cap in 1..=4 {
+            assert_eq!(read_utf8_file_capped(&path, cap).await.unwrap(), "a");
+        }
+        assert_eq!(read_utf8_file_capped(&path, 5).await.unwrap(), "a🤖");
+        assert_eq!(read_utf8_file_capped(&path, 6).await.unwrap(), "a🤖b");
+
+        tokio::fs::write(&path, [b'a', 0xff]).await.unwrap();
+        assert_eq!(read_utf8_file_capped(&path, 1).await.unwrap(), "a");
+        for cap in [2, 3] {
+            assert_eq!(
+                read_utf8_file_capped(&path, cap).await.unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
     }
 
     // --- Precedence level 1: per-request override ---

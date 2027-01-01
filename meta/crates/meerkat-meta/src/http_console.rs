@@ -2787,7 +2787,7 @@ async fn console_document_of(
         &state.session_fences,
         request,
         resolved_auth,
-        live_snapshot.as_ref(),
+        live_snapshot,
         snapshot_rows,
         state.access.as_ref(),
         caller.map(|caller| &caller.audience),
@@ -17629,11 +17629,20 @@ fn replace_image_upload_placeholders(
 }
 
 fn response_value(id: Value, result: Option<Value>, error: Option<JsonRpcError>) -> Value {
+    // Results such as a timeline page are already JSON. Let the typed
+    // response place or omit the field, then move the result into its
+    // slot without serializing the whole tree a second time.
     serde_json::to_value(JsonRpcResponse {
         jsonrpc: JSONRPC_VERSION.to_string(),
         id,
-        result,
+        result: result.as_ref().map(|_| Value::Null),
         error,
+    })
+    .map(|mut response| {
+        if let Some(result) = result {
+            response["result"] = result;
+        }
+        response
     })
     .unwrap_or_else(|_| {
         serde_json::json!({
@@ -30482,6 +30491,41 @@ mod tests {
     mod purge;
     mod refusal_form;
     mod retirement;
+
+    #[test]
+    fn response_value_moves_the_result_and_preserves_the_rpc_shape() {
+        let page = json!({"frames": [{"payload": {"text": "hello"}}], "exhausted": true});
+        let error = crate::rpc::JsonRpcError::new(-32602, "Invalid params")
+            .with_data(json!({"field": "cursor"}));
+        for result in [None, Some(Value::Null), Some(page)] {
+            for error in [None, Some(error.clone())] {
+                let id = json!("read-1");
+                let expected = serde_json::to_value(crate::rpc::JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: id.clone(),
+                    result: result.clone(),
+                    error: error.clone(),
+                })
+                .expect("response");
+                let owned = result.clone();
+                let frames = owned
+                    .as_ref()
+                    .and_then(|value| value["frames"].as_array())
+                    .map(Vec::as_ptr);
+                let actual = super::response_value(id, owned, error);
+                assert_eq!(actual, expected);
+                if let Some(frames) = frames {
+                    assert_eq!(
+                        actual["result"]["frames"]
+                            .as_array()
+                            .expect("frames")
+                            .as_ptr(),
+                        frames
+                    );
+                }
+            }
+        }
+    }
 
     /// §10.3 fail-closed panel guard. Operator-scope rows are cross-mob
     /// personal facts, so they need their OWN grant: folding the operator

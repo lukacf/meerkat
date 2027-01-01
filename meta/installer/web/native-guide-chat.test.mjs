@@ -11,13 +11,13 @@ const built = await build({
   entryPoints: [fileURLToPath(new URL("native-guide-chat.mjs", import.meta.url))],
   bundle: true, write: false, format: "esm", platform: "node", logLevel: "silent",
 });
-const { createGuideFrameLog, ingestGuideTimeline, guideConversation, nextGuideTimelineCursor, guideCurrentToolActivity } =
+const { createGuideFrameLog, ingestGuideTimeline, guideConversation, guideTranscriptSections, nextGuideTimelineCursor, guideCurrentActivity, guideCurrentToolActivity } =
   await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString("base64")}`);
 
 const require = createRequire(import.meta.url);
 const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
 const mountedBundle = await build({
-  stdin: { contents: 'export * from "./native-guide-chat.jsx"; export { ConversationTranscript } from "../../packages/console-components/src/conversation/conversation-transcript";',
+  stdin: { contents: 'export * from "./native-guide-chat.jsx"; export { GuideWaitStatus } from "./guide-wait.jsx"; export { ConversationTranscript } from "../../packages/console-components/src/conversation/conversation-transcript";',
     resolveDir: fileURLToPath(new URL(".", import.meta.url)), loader: "jsx" },
   bundle: true, write: false, format: "esm", platform: "node", jsx: "automatic", logLevel: "silent",
   loader: { ".css": "empty" }, nodePaths: [fileURLToPath(new URL("node_modules", import.meta.url))],
@@ -27,7 +27,7 @@ const mountedBundle = await build({
       path: pathToFileURL(require.resolve(args.path)).href, external: true }));
   } }],
 });
-const { NativeGuideChat, useGuideTimeline, ConversationTranscript } =
+const { NativeGuideChat, useGuideTimeline, GuideWaitStatus, ConversationTranscript } =
   await import(`data:text/javascript;base64,${Buffer.from(mountedBundle.outputFiles[0].text).toString("base64")}`);
 
 const frame = (id, kind, payload, offset = 0) => ({
@@ -42,6 +42,18 @@ const state = {
     started_at: binding.operation_started_at}, messages: [],
 };
 const allBlocks = (entries) => entries.flatMap((entry) => entry.blocks || []);
+
+test("only the initial Guide invitation is omitted, without renumbering saved messages", () => {
+  const greeting = { role: "assistant", action: "start", text: "Welcome" };
+  const user = { role: "user", text: "Plan our reviews" };
+  const reply = { ...greeting, action: "chat" };
+  const ids = (...messages) => guideConversation({ state: { id: "saved", messages } })
+    .entries.map(entry => entry.id);
+  assert.deepEqual(ids(greeting), []);
+  assert.deepEqual(ids(greeting, user, reply), ["setup-message:1", "setup-message:2"]);
+  assert.deepEqual(ids(reply), ["setup-message:0"]);
+  assert.deepEqual(ids(user, greeting), ["setup-message:0", "setup-message:1"]);
+});
 
 test("wait activity projects only the exactly bound request's public tool name and checked status", () => {
   const log = createGuideFrameLog();
@@ -152,21 +164,27 @@ test("current phase follows only the exactly bound attempt while every older act
   ]});
   let result = guideConversation({state: current, frames, bindings: [binding]});
   assert.equal(result.phase, "waiting", "Neither an older identical request nor an unbound current frame establishes progress");
+  assert.equal(guideCurrentActivity({state: current, frames, bindings: [binding]}), null);
   assert.ok(JSON.stringify(result.entries).includes("Earlier unfinished activity."));
+  const progress = () => guideCurrentActivity({state: current, frames, bindings: [binding, currentBinding]});
   result = guideConversation({state: current, frames, bindings: [binding, currentBinding]});
   assert.equal(result.phase, "tool-executing", "Later old reasoning cannot replace the current tool phase");
+  assert.deepEqual(progress(), {phase: result.phase, tool: {name: "inspect_blueprint", status: "pending"}});
   frames = ingestGuideTimeline(log, {frames: [
     {...frame("current-text", "text_delta", {delta: "The current reply."}, 3), interaction_id: "turn-two"},
     frame("old-tool", "tool_call_requested", {id: "old-call", name: "read_design_reference", args: {}}, 4),
   ]});
   result = guideConversation({state: current, frames, bindings: [binding, currentBinding]});
   assert.equal(result.phase, "generating", "A later historical tool cannot replace current streaming");
+  assert.deepEqual(progress(), {phase: result.phase, tool: {name: "inspect_blueprint", status: "pending"}},
+    "The current phase can advance past an unresolved tool without exposing text or arguments");
   assert.equal(allBlocks(result.entries).filter(block => block.type === "tool-call").length, 2);
   frames = ingestGuideTimeline(log, {frames: [
     {...frame("current-done", "interaction_complete", {}, 5), interaction_id: "turn-two"},
     frame("old-text", "text_delta", {delta: "Earlier late output."}, 6),
   ]});
   assert.equal(guideConversation({state: current, frames, bindings: [binding, currentBinding]}).phase, "waiting");
+  assert.equal(progress().phase, null, "Terminal activity releases the phase even before the saved operation settles");
   assert.equal(guideConversation({state: {...current, operation: {...current.operation, status: "completed"}},
     frames, bindings: [binding, currentBinding]}).phase, null);
 });
@@ -181,6 +199,7 @@ test("legacy, mismatched and ambiguous bindings preserve activity without claimi
     [binding, {...binding, interaction_id: "ambiguous-turn"}]]) {
     const result = guideConversation({state, frames, bindings});
     assert.equal(result.phase, "waiting");
+    assert.equal(guideCurrentActivity({state, frames, bindings}), null);
     assert.equal(allBlocks(result.entries).filter(block => block.type === "tool-call").length, 1);
   }
   assert.equal(guideConversation({state, frames, bindings: [binding, {...binding}]}).phase, "tool-executing",
@@ -210,6 +229,7 @@ test("validated saved prose reconciles with native activity without duplicate us
     frame("reply", "text_delta", {delta: "INTERNAL_STRUCTURED_OUTPUT"}, 3),
   ]});
   const saved = {...state, operation: {status: "completed"}, messages: [
+    {role: "assistant", action: "start", text: "Opening invitation"},
     {id: "saved-user", role: "user", text: "Help my team", created_at: new Date(1000).toISOString()},
     {id: "saved-assistant", role: "assistant", text: "An office agent owns office context.", created_at: new Date(1010).toISOString()},
   ]};
@@ -217,11 +237,93 @@ test("validated saved prose reconciles with native activity without duplicate us
     bindings: [{...binding, assistant_message_id: "saved-assistant"}],
   });
   assert.equal(result.entries.filter((entry) => entry.identity.role === "user").length, 1);
+  assert.ok(!JSON.stringify(result.entries).includes("Opening invitation"));
   assert.ok(!JSON.stringify(result.entries).includes("INTERNAL_STRUCTURED_OUTPUT"));
   assert.ok(JSON.stringify(result.entries).includes("An office agent owns office context."));
   assert.equal(allBlocks(result.entries).filter((block) => block.type === "thinking").length, 1);
   assert.equal(allBlocks(result.entries).filter((block) => block.type === "tool-call").length, 1);
   assert.equal(result.phase, null);
+});
+
+const publicationMissing = { ...state, operation: { ...state.operation, status: "failed",
+  failure: { phase: "publication", category: "publication_missing" } } };
+const nativeAttempt = () => ingestGuideTimeline(createGuideFrameLog(), { frames: [
+  frame("input", "user_input", { content: binding.user_text }),
+  frame("tool", "tool_call_requested", { id: "inspect", name: "inspect_blueprint", args: {} }, 1),
+  frame("prose", "text_delta", { delta: "I saved the revised plan." }, 2),
+] });
+
+test("a missing publication keeps native prose available outside the saved conversation and stops streaming", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const snapshot = { frames: nativeAttempt(), bindings: [binding], available: true };
+  const guide = { ...publicationMissing, messages: [
+    { id: "old-user", role: "user", text: "Earlier request", created_at: new Date(100).toISOString() },
+    { id: "old-reply", role: "assistant", text: "Earlier published reply", created_at: new Date(200).toISOString() },
+  ] };
+  const before = structuredClone({ guide, snapshot });
+  const result = guideConversation({ state: guide, ...snapshot });
+  assert.equal(result.phase, null);
+  assert.ok(allBlocks(result.entries).every(block => !block.streaming));
+  const dom = new JSDOM(renderToStaticMarkup(React.createElement(NativeGuideChat, { state: guide, snapshot })));
+  try {
+    const doc = dom.window.document;
+    const current = doc.querySelector("[data-current-guide-transcript]");
+    const unsaved = current.querySelector("[data-guide-unsaved-reply]");
+    assert.ok(unsaved);
+    assert.equal(unsaved.open, false);
+    assert.match(unsaved.querySelector("summary").textContent, /Unsaved guide reply/);
+    assert.match(unsaved.textContent, /I saved the revised plan/);
+    assert.doesNotMatch(unsaved.textContent, /inspect_blueprint|Earlier published reply|Help my team/);
+    assert.match(current.querySelector("[data-guide-technical-activity]").textContent, /inspect_blueprint/);
+    unsaved.remove();
+    assert.doesNotMatch(doc.body.textContent, /I saved the revised plan/);
+    assert.match(doc.body.textContent, /Earlier published reply.*Help my team/s);
+    assert.deepEqual({ guide, snapshot }, before);
+  } finally { dom.window.close(); }
+});
+
+test("a retry keeps only the previous unsaved reply separate while the new reply streams and publishes", () => {
+  const later = "2026-10-04T09:01:00Z";
+  const retry = { ...state, operation: { ...state.operation, started_at: later } };
+  const second = { ...binding, operation_started_at: later, interaction_id: "retry", user_message_id: "new-user" };
+  const frames = [...nativeAttempt(), ...ingestGuideTimeline(createGuideFrameLog(), { frames: [
+    { ...frame("new-input", "user_input", { content: binding.user_text }, 4), interaction_id: "retry" },
+    { ...frame("new-prose", "text_delta", { delta: "Revising your plan." }, 5), interaction_id: "retry" },
+  ] })];
+  const result = guideConversation({ state: retry, frames, bindings: [binding, second] });
+  assert.equal(result.phase, "generating");
+  const live = guideTranscriptSections(result.viewState.groups);
+  assert.match(JSON.stringify(live.unsaved), /I saved the revised plan/);
+  assert.doesNotMatch(JSON.stringify(live.conversation), /I saved the revised plan/);
+  assert.ok(allBlocks(live.conversation.flatMap(group => group.entries))
+    .some(block => block.streaming && block.text === "Revising your plan."));
+  const saved = { ...retry, operation: { ...retry.operation, status: "completed" }, messages: [
+    { id: "new-user", role: "user", text: binding.user_text },
+    { id: "new-reply", role: "assistant", text: "The updated plan needs your review." },
+  ] };
+  const published = guideConversation({ state: saved, frames,
+    bindings: [binding, { ...second, assistant_message_id: "new-reply" }] });
+  const done = guideTranscriptSections(published.viewState.groups);
+  assert.match(JSON.stringify(done.unsaved), /I saved the revised plan/);
+  assert.match(JSON.stringify(done.conversation), /The updated plan needs your review/);
+  assert.doesNotMatch(JSON.stringify(done), /Revising your plan/);
+});
+
+test("only a confirmed, exactly bound missing publication reclassifies current live prose", () => {
+  const frames = nativeAttempt();
+  for (const [guide, bindings] of [
+    [state, [binding]],
+    [{ ...state, operation: { ...publicationMissing.operation, status: "running" } }, [binding]],
+    [publicationMissing, []],
+    [publicationMissing, [{ ...binding, operation_request_id: "b".repeat(64) }]],
+    [publicationMissing, [{ ...binding, operation_started_at: "2026-10-04T09:01:00Z" }]],
+    [publicationMissing, [binding, { ...binding, interaction_id: "ambiguous" }]],
+  ]) {
+    const result = guideConversation({ state: guide, frames, bindings });
+    const sections = guideTranscriptSections(result.viewState.groups);
+    assert.equal(sections.unsaved.length, 0);
+    assert.match(JSON.stringify(sections.conversation), /I saved the revised plan/);
+  }
 });
 
 test("a repeated short answer remains visible until its own native interaction arrives", () => {
@@ -511,4 +613,59 @@ test("returning to the original expired tab checks its timeline once and never r
     view.dispatchEvent(new view.Event('focus'));
     assert.equal(calls.length, 2);
   }, { authenticationRequired: true });
+});
+
+test("past decisions retain their questions and only the changes published in that turn", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const state = { id: "decisions", question: { title: "Where should it run?" }, changes: ["Unrelated update"],
+    messages: [
+      { role: "assistant", action: "start", text: "Opening invitation" },
+      { role: "user", text: "Prepare a briefing.", changes: ["User text"] },
+      { role: "assistant", text: "We can pick the time later.", question: { title: "When?" } },
+      { role: "assistant", text: "I can add a reviewer.", question: { title: "Should I?" },
+        changes: ["Agent roles updated", "Agent responsibilities updated"] },
+      { role: "user", text: "Yes." },
+      { role: "assistant", text: "Which days?", question: { title: "Which days?" } },
+      { role: "user", text: "Every weekday." },
+      { role: "assistant", text: "Weekdays it is.", question: { title: "Where should it run?" } },
+    ].map((row, i) => ({ ...row, id: row.changes ? undefined : String(i), created_at: `2026-10-26T10:0${i}:00Z` })) };
+  const before = structuredClone(state);
+  const html = renderToStaticMarkup(React.createElement(NativeGuideChat,
+    { state, snapshot: { frames: [], bindings: [], available: true } }));
+  const dom = new JSDOM(html);
+  const doc = dom.window.document;
+  const turns = [...doc.querySelectorAll("[data-guide-turn]")];
+  assert.equal(turns[0].querySelector(".setup-past-question")?.textContent, "Should I?");
+  assert.match(turns[1].textContent, /Yes/);
+  assert.deepEqual([...turns[0].querySelectorAll(".setup-plan-changes li")].map(li => li.textContent),
+    state.messages[3].changes);
+  assert.equal(turns.length, 3);
+  assert.doesNotMatch(doc.body.textContent, /Opening invitation/);
+  assert.equal(doc.querySelectorAll(".setup-plan-changes").length, 1);
+  assert.equal(doc.querySelectorAll(".setup-past-question").length, 1);
+  assert.doesNotMatch(doc.body.textContent, /Unrelated update|User text|Where should it run|When\?/);
+  assert.deepEqual(state, before);
+  dom.window.close();
+});
+
+test("one owner announces a reconnect while startup details and recovery actions remain available", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  for (const activityStatusExternal of [false, true]) {
+    const render = patch => {
+      const snapshot = { guideId: state.id, frames: [], bindings: [], error: "Interrupted", ...patch };
+      return renderToStaticMarkup(React.createElement(React.Fragment, null,
+        activityStatusExternal && React.createElement(GuideWaitStatus, { state, snapshot }),
+        React.createElement(NativeGuideChat, { state, snapshot, activityStatusExternal })));
+    };
+    const reconnecting = render({});
+    assert.equal(reconnecting.match(/Live updates interrupted/g)?.length, 1);
+    assert.equal(reconnecting.match(/role="status"/g)?.length, 1);
+    const starting = render({ startup: { status: "starting", phase: "readiness_check" } });
+    assert.equal(starting.match(/Checking that your guide is ready/g)?.length, 1);
+    assert.match(starting, /can accept your next message/);
+    assert.match(render({ startup: { retryRequired: true } }), /Retry setup team/);
+    assert.match(render({ startup: { available: false } }), /Check setup team status/);
+    assert.match(render({ retrying: true }), /Retrying setup team/);
+    assert.match(render({ authenticationRequired: true }), /Sign in to continue/);
+  }
 });

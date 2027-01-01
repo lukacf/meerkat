@@ -154,10 +154,14 @@ impl Inspect {
 // working directory independent of both the release and the operator's team.
 async fn probe(node: &Path) -> Result<Runtime> {
     let path = node.to_owned();
-    let digest = spawn_blocking(move || Runtime::checked_digest(&path)).await??;
+    let (digest, _node) = spawn_blocking(move || Runtime::checked_digest(&path)).await??;
+    #[cfg(unix)]
+    let cwd = Path::new("/");
+    #[cfg(windows)]
+    let cwd = node.parent().ok_or("Missing executable directory.")?;
     let mut child = Command::new(node)
         .arg("--version")
-        .current_dir("/")
+        .current_dir(cwd)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -175,8 +179,10 @@ async fn probe(node: &Path) -> Result<Runtime> {
     let version = version
         .strip_suffix('\n')
         .filter(|_| status.success())
-        .ok_or("Could not determine the host Node version.")?
-        .to_owned();
+        .ok_or("Could not determine the host Node version.")?;
+    #[cfg(windows)]
+    let version = version.strip_suffix('\r').unwrap_or(version);
+    let version = version.to_owned();
     let node = node.to_owned();
     let runtime = spawn_blocking(move || Runtime::checked(&node, &version)).await??;
     if runtime.digest() != &digest {

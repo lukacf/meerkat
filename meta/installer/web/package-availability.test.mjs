@@ -18,6 +18,7 @@ const { JSDOM } = createRequire(join(web, '../../console/package.json'))('jsdom'
 const { renderToStaticMarkup } = require('react-dom/server');
 const built = await build({ stdin: { contents: `
   export {GuidedSetup, NativeTeamPackage} from './guided.jsx';
+  export {GuideFileNotice, GuideRequestButton, guideFileNotice} from './guide-request-button.jsx';
   export {ImplementationPanel} from './implementation-panel.jsx';
   export {EvolvingPlan, AcquisitionReview} from './evolving-plan.jsx';
   export {setupProgress} from './setup-progress.mjs';
@@ -46,6 +47,7 @@ const bundlePath = join(bundleDirectory, 'controls.mjs');
 await writeFile(bundlePath, built.outputFiles[0].text);
 after(() => rm(bundleDirectory, {recursive:true, force:true}));
 const { GuidedSetup, NativeTeamPackage, ImplementationPanel, AcquisitionReview, EvolvingPlan,
+  GuideFileNotice, GuideRequestButton, guideFileNotice,
   setupProgress, nativeTeamCanInstall, canonicalJson } = await import(pathToFileURL(bundlePath).href);
 const reason = 'This plan selects a connection setup helper. Installation support for that choice is not ready in this Forge build yet. Your proposed helper and tools are preserved. You can keep refining the design while support is completed.';
 const Icon = () => null;
@@ -68,9 +70,13 @@ function bind(state, blocked) {
     blueprint_hash:createHash('sha256').update(canonicalJson(plan)).digest('hex'),available:!blocked,status:blocked?'pending-integration':'ready',reason:blocked?reason:null};
 }
 const byText=(document,text)=>[...document.querySelectorAll('button')].find(button=>button.textContent.includes(text));
-async function mounted(node, read, verify, state) {
+async function mounted(node, read, verify, state, files = []) {
   const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost/',pretendToBeVisual:true});
   if(state)dom.window.localStorage.setItem('mobkit-launch-guide-v1',state.id);
+  if (files.length) {
+    const { createGuideAttachmentStore } = await import('./guided-attachments.mjs');
+    createGuideAttachmentStore(() => dom.window.sessionStorage).add(state.id, files);
+  }
   const calls=[], prior=new Map();
   const values={window:dom.window,document:dom.window.document,navigator:dom.window.navigator,HTMLElement:dom.window.HTMLElement,
     localStorage:dom.window.localStorage,sessionStorage:dom.window.sessionStorage,IS_REACT_ACT_ENVIRONMENT:true,
@@ -348,4 +354,45 @@ test('passive status observation keeps loading/unknown guidance without promisin
       assert.equal(calls.filter(call=>call.method==='POST').length,0);
     });
   }
+});
+
+
+test('the review action explains file sharing even when plan details are collapsed', async () => {
+  const { state } = fixture(true, 'review');
+  const file = { id: '1'.repeat(64), filename: 'notes.md', media_type: 'text/markdown', size: 12,
+    sha256: 'a'.repeat(64), url: `/api/guide/${state.id}/attachments/${'1'.repeat(64)}` };
+  const read = readControls(state, { post: async () => ({ httpError: 409, detail: 'Version changed.' }) });
+  await mounted(React.createElement(GuidedSetup, { active: true, bp: null, Icon, onBlueprint: () => {},
+    config: { architect: { available: true } } }), read, async (document, calls) => {
+    const card = document.querySelector('.setup-readiness');
+    const revise = byText(card, 'Revise with guide');
+    const note = document.getElementById(revise.getAttribute('aria-describedby'));
+    assert.ok(note && card.contains(note), 'disclosure stays with the action');
+    assert.match(note.textContent, /your attached file/);
+    assert.match(note.textContent, /draft stays here/);
+    await act(async () => revise.click());
+    const sent = calls.filter(c => c.url.endsWith('/respond'));
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].body.attachments, [file]);
+  }, state, [file]);
+});
+
+test('each guide action describes only its own current files and connection state', async () => {
+  const controls = (count, disconnected) => React.createElement(GuideFileNotice.Provider,
+    { value: guideFileNotice(count, disconnected) },
+    React.createElement(GuideRequestButton, null, 'Revise'),
+    React.createElement('div', { role: 'dialog' }, React.createElement(GuideRequestButton, null, 'Refine')));
+  await mounted(controls(2, false), () => null, async (document, calls, render) => {
+    const described = label => document.getElementById(byText(document, label).getAttribute('aria-describedby'));
+    const refine = described('Refine');
+    assert.ok(refine.closest('[role=dialog]'));
+    assert.ok(described('Revise') && described('Revise') !== refine);
+    assert.match(refine.textContent, /2 attached files/);
+    await render(controls(2, true));
+    assert.match(described('Refine').textContent, /without sending files to the guide/);
+    await render(controls(0, false));
+    assert.ok(!byText(document, 'Refine').hasAttribute('aria-describedby'));
+    assert.equal(document.querySelector('.setup-guide-file-notice') === null, true);
+    assert.deepEqual(calls, []);
+  });
 });

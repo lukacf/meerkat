@@ -3920,6 +3920,12 @@ fn load_source_watermarks(
     Ok(watermarks)
 }
 
+struct RecentProvenance {
+    json: String,
+    id: Option<i64>,
+    frame_index: usize,
+}
+
 fn query_sql_frames<P: rusqlite::Params + Clone>(
     conn: &Connection,
     sql: &str,
@@ -3929,7 +3935,36 @@ fn query_sql_frames<P: rusqlite::Params + Clone>(
         // The cache key is the rendered SQL, so a mob-keyed page cannot
         // reuse the old schema's statement. Keep the per-read schema check.
         let mut statement = conn.prepare_cached(sql)?;
-        statement.query_map(params.clone(), row_to_frame)?.collect()
+        let mut rows = statement.query(params.clone())?;
+        let mut frames = Vec::new();
+        // Startup and replay read one mob in cursor order, so deltas of
+        // several members can interleave. Retain exact JSON and positions
+        // in this statement's append-only result, never access decisions.
+        const MAX_KEYS: usize = 64;
+        const MAX_OLDER_KEY_BYTES: usize = 8 * 1024;
+        const MAX_OLDER_BYTES: usize = 56 * 1024;
+        let mut older_bytes = 0;
+        let mut recent = Vec::<RecentProvenance>::new();
+        while let Some(row) = rows.next()? {
+            let (frame, new_key) = row_to_frame_after(row, &frames, &mut recent)?;
+            if let Some(key) = new_key {
+                // Only the newest insertion may have arbitrary length.
+                // On the next miss drop it or charge it to the older keys.
+                if let Some(last) = recent.last() {
+                    if last.json.len() > MAX_OLDER_KEY_BYTES {
+                        recent.pop();
+                    } else {
+                        older_bytes += last.json.len();
+                    }
+                }
+                while recent.len() == MAX_KEYS || older_bytes > MAX_OLDER_BYTES {
+                    older_bytes -= recent.remove(0).json.len();
+                }
+                recent.push(key);
+            }
+            frames.push(frame);
+        }
+        Ok(frames)
     })
     .map_err(into_boxed)
 }
@@ -4032,13 +4067,42 @@ fn latest_matching_cursor(
 }
 
 fn row_to_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsoleFrame> {
+    row_to_frame_after(row, &[], &mut []).map(|(frame, _)| frame)
+}
+
+/// Return a new provenance key only when this row supplied a fresh parse.
+/// An inline value can override even a matching normalized id. Validate
+/// every reference and rehydrate every update marker independently.
+fn row_to_frame_after(
+    row: &rusqlite::Row<'_>,
+    frames: &[ConsoleFrame],
+    recent: &mut [RecentProvenance],
+) -> rusqlite::Result<(ConsoleFrame, Option<RecentProvenance>)> {
     let seq: i64 = row.get(0)?;
     let payload_json: String = row.get(12)?;
     let mut payload = serde_json::from_str(&payload_json).unwrap_or(serde_json::Value::Null);
     let source_kind: String = row.get(13)?;
-    let provenance_json: Option<String> = row.get(21)?;
-    let provenance_id: Option<i64> = row.get(22)?;
-    if provenance_id.is_some() && provenance_json.is_none() {
+    // A hit compares SQLite TEXT with the entire previously validated
+    // String. Only misses need UTF-8 validation and an owned cache key.
+    let provenance_bytes = match row.get_ref(21)? {
+        rusqlite::types::ValueRef::Null => None,
+        rusqlite::types::ValueRef::Text(bytes) => Some(bytes),
+        value => {
+            return Err(rusqlite::Error::InvalidColumnType(
+                21,
+                row.as_ref().column_name(21)?.into(),
+                value.data_type(),
+            ));
+        }
+    };
+    let provenance_text =
+        |bytes| std::str::from_utf8(bytes).map_err(|err| rusqlite::Error::Utf8Error(21, err));
+    let provenance_id: Option<i64> = row.get(22).or_else(|err| {
+        // Preserve the first conversion error if both columns are corrupt.
+        provenance_bytes.map(provenance_text).transpose()?;
+        Err(err)
+    })?;
+    if provenance_id.is_some() && provenance_bytes.is_none() {
         return Err(rusqlite::Error::FromSqlConversionFailure(
             22,
             rusqlite::types::Type::Integer,
@@ -4047,17 +4111,43 @@ fn row_to_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsoleFrame> {
             )),
         ));
     }
-    let member_provenance: Option<super::types::ConsoleFrameMemberProvenance> = provenance_json
-        .map(|json| {
-            serde_json::from_str(&json).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    21,
-                    rusqlite::types::Type::Text,
-                    Box::new(err),
-                )
-            })
-        })
-        .transpose()?;
+    let prior = provenance_bytes.and_then(|json| {
+        // Check the nearest eight even for legacy inline values. Extend
+        // the search only for a matching normalized id to avoid scanning
+        // long common prefixes on unique rows. Always compare exact JSON.
+        let near = recent.len().saturating_sub(8);
+        let position = recent.iter().enumerate().rposition(|(i, key)| {
+            (i >= near || (provenance_id.is_some() && key.id == provenance_id))
+                && key.json.as_bytes() == json
+        })?;
+        let index = recent[position].frame_index;
+        // Promote older hits without moving the unbudgeted last key.
+        let newest = recent.len() - 1;
+        if position + 1 < newest {
+            recent[position..newest].rotate_left(1);
+        }
+        frames.get(index)?.source.member_provenance.as_ref()
+    });
+    let (member_provenance, new_key) = if let Some(prior) = prior {
+        (Some(prior.clone()), None)
+    } else if let Some(bytes) = provenance_bytes {
+        let json = provenance_text(bytes)?;
+        let parsed = serde_json::from_str(json).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                21,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })?;
+        let key = RecentProvenance {
+            json: json.to_owned(),
+            id: provenance_id,
+            frame_index: frames.len(),
+        };
+        (Some(parsed), Some(key))
+    } else {
+        (None, None)
+    };
     let kind: String = row.get(8)?;
     let update_marker_shares_provenance: bool = row.get(23)?;
     if update_marker_shares_provenance {
@@ -4093,7 +4183,7 @@ fn row_to_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsoleFrame> {
             })?,
         );
     }
-    Ok(ConsoleFrame {
+    let frame = ConsoleFrame {
         cursor: ConsoleCursor::from_seq(seq as u64),
         id: row.get(1)?,
         dedupe_key: row.get(2)?,
@@ -4119,7 +4209,8 @@ fn row_to_frame(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConsoleFrame> {
         caused_by_frame_id: row.get(18)?,
         turn_id: row.get(19)?,
         run_id: row.get(20)?,
-    })
+    };
+    Ok((frame, new_key))
 }
 
 fn normalize_limit(limit: usize) -> usize {
@@ -4587,6 +4678,214 @@ mod tests {
                 .frames
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_page_reuses_only_the_exact_provenance_of_an_adjacent_row() {
+        let store = SqliteConsoleLogStore::in_memory().expect("store");
+        let witness = provenance_witness();
+        let mut changed = witness.clone();
+        changed.source_mob_id = "nested".into();
+        for key in ["first", "same", "inline", "original"] {
+            let mut frame = sample_frame(key, "worker");
+            frame.source.member_provenance = Some(witness.clone());
+            store.append_if_absent(frame).await.expect("append");
+        }
+        // The legacy inline value has priority over the same normalized
+        // reference as its neighbours, including when the value is broken.
+        let set_inline = |json: &str| {
+            store.conn.lock().expect("connection").execute(
+                "UPDATE console_frames SET member_provenance_json = ?1 WHERE dedupe_key = 'inline'",
+                params![json],
+            ).expect("set inline provenance");
+        };
+        set_inline(&serde_json::to_string(&changed).expect("json"));
+        for mode in [ConsoleTimelineMode::Since, ConsoleTimelineMode::Recent] {
+            let page = store
+                .query_windowed_frames(ConsoleTimelineWindowQuery {
+                    mode,
+                    ..Default::default()
+                })
+                .await
+                .expect("page");
+            assert_eq!(
+                page.frames
+                    .iter()
+                    .map(|frame| frame.source.member_provenance.as_ref())
+                    .collect::<Vec<_>>(),
+                [
+                    Some(&witness),
+                    Some(&witness),
+                    Some(&changed),
+                    Some(&witness)
+                ]
+            );
+        }
+        set_inline("broken");
+        assert!(
+            store
+                .query_windowed_frames(ConsoleTimelineWindowQuery {
+                    limit: 2,
+                    ..Default::default()
+                })
+                .await
+                .is_err(),
+            "a malformed lookahead still fails the whole page"
+        );
+    }
+
+    #[test]
+    fn sqlite_interleaved_provenance_survives_eviction_and_marker_rehydration() {
+        let mut conn = Connection::open_in_memory().expect("connection");
+        let tx = conn.transaction().expect("transaction");
+        initialize_v4_console_schema(&tx).expect("schema");
+        let mut expected = Vec::new();
+        // Reuse two witnesses, pass more distinct keys than the cache can hold,
+        // then revisit the first pair in the same statement.
+        for (index, member) in [0, 1, 0, 1]
+            .into_iter()
+            .chain(2..80)
+            .chain([0, 1, 0])
+            .enumerate()
+        {
+            let identity = format!("worker-{member}");
+            let mut frame = sample_frame(&format!("delta-{index}"), &identity);
+            let mut witness = provenance_witness();
+            witness.identity.identity = identity.clone();
+            witness.identity.runtime_member_id = identity.clone();
+            witness.member.agent_identity = identity;
+            // Cross the oversized-key and aggregate byte limits before
+            // the remaining small keys fill the entry limit.
+            if member == 2 {
+                witness.identity.display_name = "x".repeat(8193);
+            } else if (3..=10).contains(&member) {
+                witness.identity.display_name = "x".repeat(7 * 1024);
+            }
+            if member == 0 && index != 0 {
+                frame.kind = "frame_updated".into();
+                frame.payload = json!({"frame":{"source":{"member_provenance":witness}}});
+            }
+            frame.source.member_provenance = Some(witness);
+            expected.push(insert_sql_frame(&tx, frame).expect("insert"));
+        }
+        tx.commit().expect("commit");
+        for mode in [ConsoleTimelineMode::Since, ConsoleTimelineMode::Recent] {
+            let sql = timeline_page_sql(false, true, false, &mode);
+            let mut frames =
+                query_sql_frames(&conn, &sql, params![0, i64::MAX, "", 1001]).expect("page");
+            if mode == ConsoleTimelineMode::Recent {
+                frames.reverse();
+            }
+            assert_eq!(frames, expected);
+        }
+    }
+
+    #[test]
+    fn sqlite_recent_page_rechecks_distant_provenance_at_the_lookahead() {
+        let mut conn = Connection::open_in_memory().expect("connection");
+        meerkat_sqlite::apply_domain_migrations(&mut conn, &META_CONSOLE_DOMAIN).expect("schema");
+        let tx = conn.transaction().expect("transaction");
+        // Reading newest first, eight other witnesses separate delta-1
+        // from the cached normalized value with its same id.
+        for i in 0..12 {
+            let mut witness = provenance_witness();
+            if (2..10).contains(&i) {
+                witness.identity.display_name = format!("worker-{i}");
+            }
+            let mut frame = sample_frame(&format!("delta-{i}"), "worker");
+            frame.source.member_provenance = Some(witness);
+            insert_sql_frame(&tx, frame).expect("insert");
+        }
+        tx.commit().expect("commit");
+        let conn = Mutex::new(conn);
+        let read = |limit| {
+            SqliteConsoleLogStore::read_window_page(
+                &conn,
+                Path::new(":memory:"),
+                "",
+                &ConsoleTimelineWindowQuery {
+                    mode: ConsoleTimelineMode::Recent,
+                    limit,
+                    ..Default::default()
+                },
+                &Caller(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            )
+        };
+        let replace = |value: rusqlite::types::Value| {
+            conn.lock().expect("lock").execute(
+                "UPDATE console_frames SET member_provenance_json = ?1 WHERE dedupe_key = 'delta-1'",
+                params![value],
+            ).expect("override");
+        };
+        let original = provenance_witness();
+        let mut changed = original.clone();
+        changed.identity.display_name = "Åsa B".to_string();
+        replace(rusqlite::types::Value::Text(
+            serde_json::to_string(&changed).expect("json"),
+        ));
+        let page = read(11).expect("inline witness");
+        assert_eq!(
+            page.frames[0].source.member_provenance.as_ref(),
+            Some(&changed)
+        );
+        assert_eq!(
+            page.frames[10].source.member_provenance.as_ref(),
+            Some(&original)
+        );
+        // A blob with the cached bytes is invalid even as the lookahead.
+        replace(rusqlite::types::Value::Blob(
+            serde_json::to_vec(&original).expect("json"),
+        ));
+        assert!(read(10).is_err());
+        assert_eq!(read(9).expect("outside scan").frames.len(), 9);
+        replace(rusqlite::types::Value::Null);
+        let repaired = read(11).expect("normalized witness");
+        assert_eq!(
+            repaired.frames[0].source.member_provenance.as_ref(),
+            Some(&original)
+        );
+        assert_eq!(repaired.next_cursor, page.next_cursor);
+        assert_eq!(repaired.latest_cursor, page.latest_cursor);
+        assert!(!repaired.exhausted);
+    }
+
+    #[test]
+    fn sqlite_repeated_provenance_requires_valid_text() {
+        let mut conn = Connection::open_in_memory().expect("connection");
+        let tx = conn.transaction().expect("transaction");
+        initialize_v4_console_schema(&tx).expect("schema");
+        for key in ["first", "second"] {
+            let mut frame = sample_frame(key, "worker");
+            frame.source.member_provenance = Some(provenance_witness());
+            insert_sql_frame(&tx, frame).expect("insert");
+        }
+        tx.commit().expect("commit");
+        let sql = timeline_page_sql(false, true, false, &ConsoleTimelineMode::Since);
+        let read_error = || {
+            query_sql_frames(&conn, &sql, params![0, i64::MAX, "", 2])
+                .expect_err("invalid second witness")
+                .downcast::<rusqlite::Error>()
+                .expect("SQLite error")
+        };
+        // Even a blob containing the exact bytes of the cached JSON is invalid.
+        conn.execute(
+            "UPDATE console_frames SET member_provenance_json = CAST(
+                (SELECT payload_json FROM console_member_provenance WHERE id = member_provenance_id)
+                AS BLOB) WHERE dedupe_key = 'second'",
+            [],
+        )
+        .expect("blob override");
+        assert!(matches!(
+            *read_error(),
+            rusqlite::Error::InvalidColumnType(21, _, rusqlite::types::Type::Blob)
+        ));
+        conn.execute(
+            "UPDATE console_frames SET member_provenance_json = CAST(X'80' AS TEXT),
+                member_provenance_id = 'invalid' WHERE dedupe_key = 'second'",
+            [],
+        )
+        .expect("invalid UTF-8 and id");
+        assert!(matches!(*read_error(), rusqlite::Error::Utf8Error(21, _)));
     }
 
     #[tokio::test]

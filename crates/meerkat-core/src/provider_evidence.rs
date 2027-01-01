@@ -643,6 +643,19 @@ pub(crate) fn classify_cache_breakpoint_binding_failure(
 }
 
 impl AuthoredCacheBreakpoint {
+    /// Check rendered identity first, then both canonical prefix fields.
+    pub(crate) fn bind_to_prefix(
+        &self,
+        identity: impl FnOnce(u64) -> Result<(String, u64), CacheBreakpointEvidenceError>,
+    ) -> Result<(), CacheBreakpointEvidenceError> {
+        self.validate_rendered_identity()?;
+        let (digest, bytes) = identity(self.boundary().message_count())?;
+        if self.canonical_prefix_sha256() != digest || self.canonical_prefix_bytes() != bytes {
+            return Err(CacheBreakpointEvidenceError::CanonicalPrefixMismatch);
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_provider_claim(claim: ProviderCacheBreakpointClaim) -> Self {
         claim.evidence
     }
@@ -917,6 +930,248 @@ pub fn provider_cache_breakpoint_claim(
     };
     evidence.validate_rendered_identity()?;
     Ok(ProviderCacheBreakpointClaim { evidence })
+}
+
+/// The bytes up to, but not including, a prefix's closing delimiters.
+/// Each finalization works on a copy so later items extend the same prefix.
+#[derive(Clone, Default)]
+struct CachePrefix {
+    digest: Sha256,
+    bytes: u64,
+}
+
+impl CachePrefix {
+    fn append(&mut self, bytes: &[u8]) {
+        self.digest.update(bytes);
+        self.bytes += bytes.len() as u64;
+    }
+
+    fn identity(&self, suffix: &[u8]) -> (String, u64) {
+        let mut complete = self.clone();
+        complete.append(suffix);
+        (
+            format!("sha256:{:x}", complete.digest.finalize()),
+            complete.bytes,
+        )
+    }
+}
+
+/// Computes canonical identities for one immutable transcript. A caller
+/// can visit boundaries in any order without changing the order of proofs.
+pub(crate) struct CanonicalCachePrefixes<'a> {
+    messages: &'a [Message],
+    covered: usize,
+    canonical: CachePrefix,
+}
+
+impl<'a> CanonicalCachePrefixes<'a> {
+    pub(crate) fn new(messages: &'a [Message]) -> Self {
+        Self {
+            messages,
+            covered: 0,
+            canonical: CachePrefix::default(),
+        }
+    }
+
+    fn extended(&self, message_count: u64) -> Result<Self, CacheBreakpointEvidenceError> {
+        let prefix = usize::try_from(message_count)
+            .ok()
+            .and_then(|end| self.messages.get(..end))
+            .ok_or(CacheBreakpointEvidenceError::BoundaryOutOfRange {
+                message_count,
+                message_len: self.messages.len(),
+            })?;
+
+        // The canonical transcript is the JSON array of the individually
+        // canonicalized messages. Keep counts in the same domain as
+        // canonical_cache_prefix_identity, including both array delimiters.
+        let (mut canonical, start) = if self.covered > 0 && self.covered <= prefix.len() {
+            (self.canonical.clone(), self.covered)
+        } else {
+            let mut empty = CachePrefix::default();
+            empty.append(b"[");
+            (empty, 0)
+        };
+        let mut bytes = Vec::new();
+        for (i, message) in prefix.iter().enumerate().skip(start) {
+            if i > 0 {
+                canonical.append(b",");
+            }
+            bytes.clear();
+            serde_json::to_writer(
+                &mut bytes,
+                &crate::session::canonicalize_message_for_digest(message),
+            )
+            .map_err(|error| {
+                CacheBreakpointEvidenceError::CanonicalEncodingFailed {
+                    detail: error.to_string(),
+                }
+            })?;
+            canonical.append(&bytes);
+        }
+        Ok(Self {
+            messages: self.messages,
+            covered: prefix.len(),
+            canonical,
+        })
+    }
+
+    fn identity(&self) -> (String, u64) {
+        self.canonical.identity(b"]")
+    }
+
+    pub(crate) fn bind(
+        &mut self,
+        breakpoint: &AuthoredCacheBreakpoint,
+    ) -> Result<(), CacheBreakpointEvidenceError> {
+        breakpoint.bind_to_prefix(|count| {
+            *self = self.extended(count)?;
+            Ok(self.identity())
+        })
+    }
+}
+
+/// Adapter-local builder for successive breakpoints in one lowered request.
+/// Like [`provider_cache_breakpoint_claim`], it takes the exact bytes and
+/// produces non-authoritative claims. No caller-supplied digests are accepted.
+pub struct ProviderCacheBreakpointClaims<'a> {
+    model: &'a str,
+    provenance: LoweredRequestProvenance,
+    canonical: CanonicalCachePrefixes<'a>,
+    rendered: CachePrefix,
+}
+
+impl<'a> ProviderCacheBreakpointClaims<'a> {
+    pub fn new(
+        provider: Provider,
+        model: &'a str,
+        messages: &'a [Message],
+        encoding: LoweredRequestEncoding,
+        lowered_request_body: &[u8],
+    ) -> Self {
+        Self {
+            model,
+            provenance: LoweredRequestProvenance::from_body(
+                provider,
+                encoding,
+                lowered_request_body,
+            ),
+            canonical: CanonicalCachePrefixes::new(messages),
+            rendered: CachePrefix::default(),
+        }
+    }
+
+    /// Extend the rendered prefix with `additional_bytes` and close this
+    /// claim with `suffix`. The next claim extends the unclosed prefix.
+    /// A failed claim advances neither prefix.
+    pub fn claim(
+        &mut self,
+        boundary: CacheBreakpointBoundary,
+        ttl: ProviderCacheTtl,
+        additional_bytes: &[u8],
+        suffix: &[u8],
+    ) -> Result<ProviderCacheBreakpointClaim, CacheBreakpointEvidenceError> {
+        let canonical = self.canonical.extended(boundary.message_count())?;
+        let mut rendered = self.rendered.clone();
+        rendered.append(additional_bytes);
+        let (canonical_prefix_sha256, canonical_prefix_bytes) = canonical.identity();
+        let (rendered_prefix_sha256, rendered_prefix_bytes) = rendered.identity(suffix);
+        let evidence = AuthoredCacheBreakpoint {
+            provider: self.provenance.provider,
+            model: self.model.to_string(),
+            boundary,
+            canonical_prefix_sha256,
+            canonical_prefix_bytes,
+            rendered_prefix_sha256,
+            rendered_prefix_bytes,
+            lowered_request_provenance: self.provenance,
+            ttl,
+        };
+        evidence.validate_rendered_identity()?;
+        self.canonical = canonical;
+        self.rendered = rendered;
+        Ok(ProviderCacheBreakpointClaim { evidence })
+    }
+}
+
+#[cfg(test)]
+mod cache_claim_tests {
+    use super::*;
+    use crate::types::{
+        AssistantBlock, BlockAssistantMessage, ContentBlock, StopReason, SystemMessage, ToolResult,
+        UserMessage,
+    };
+
+    #[test]
+    fn successive_claims_match_independent_full_encodings() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let messages = [
+            Message::System(SystemMessage::new("system".to_string())),
+            Message::User(UserMessage::with_blocks(vec![
+                ContentBlock::Text {
+                    text: "λ\n\"💡".into(),
+                },
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "YWJj".to_string().into(),
+                },
+            ])),
+            Message::BlockAssistant(BlockAssistantMessage::new(
+                vec![AssistantBlock::ToolUse {
+                    id: "call".into(),
+                    name: "tool".into(),
+                    args: serde_json::value::RawValue::from_string(r#"{ "z": 0, "a": 1 }"#.into())?,
+                    meta: None,
+                }],
+                StopReason::ToolUse,
+            )),
+            Message::ToolResults {
+                results: vec![ToolResult::new("call".into(), "ok".into(), false)],
+                created_at: crate::types::message_timestamp_now(),
+            },
+        ];
+        let provider = Provider::OpenAI;
+        let encoding = LoweredRequestEncoding::OpenAiResponsesJson;
+        let ttl = ProviderCacheTtl::ThirtyMinutes;
+        let model = "test";
+        let body = br#"{"body":"fixture"}"#;
+        let mut claims =
+            ProviderCacheBreakpointClaims::new(provider, model, &messages, encoding, body);
+        let at_end = CacheBreakpointBoundary::TranscriptAfter { message_count: 4 };
+        assert!(matches!(
+            claims.claim(at_end, ttl, b"", b""),
+            Err(CacheBreakpointEvidenceError::RenderedPrefixMalformed)
+        ));
+        let mut rendered = String::new();
+        for count in [0, 1, 4, 4, 2, 3] {
+            let invalid = CacheBreakpointBoundary::TranscriptAfter {
+                message_count: u64::MAX,
+            };
+            assert!(matches!(
+                claims.claim(invalid, ttl, b"discard", b"!"),
+                Err(CacheBreakpointEvidenceError::BoundaryOutOfRange { .. })
+            ));
+            let boundary = CacheBreakpointBoundary::TranscriptAfter {
+                message_count: count,
+            };
+            let extra = format!("item {count}");
+            let suffix = format!("-{count}");
+            rendered.push_str(&extra);
+            let expected = provider_cache_breakpoint_claim(ProviderCacheBreakpointClaimRequest {
+                provider,
+                model,
+                messages: &messages,
+                boundary,
+                ttl,
+                rendered_prefix: format!("{rendered}{suffix}").as_bytes(),
+                lowered_request_encoding: encoding,
+                lowered_request_body: body,
+            })?;
+            let actual = claims.claim(boundary, ttl, extra.as_bytes(), suffix.as_bytes())?;
+            assert_eq!(actual.evidence, expected.evidence);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

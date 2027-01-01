@@ -9,13 +9,7 @@ use meerkat_connect::provisioning::{
     research::registry::PackageListing,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    fs::{self, File},
-    io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
-};
+use std::{collections::BTreeMap, fs::File, io, path::Path};
 use tokio::task::spawn_blocking;
 
 fn verify_source(
@@ -41,10 +35,7 @@ pub(super) fn node_digest(path: &Path) -> Result<ContentDigest> {
     if setup::node_executable(path)? != path {
         return Err("Check the selected Node executable".into());
     }
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
+    let mut file = super::storage::open_regular(path)?;
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     Ok(ContentDigest::parse(format!("{:x}", hash.finalize()))?)
@@ -58,15 +49,17 @@ pub(super) async fn list_once(
     node: &Path,
     expected_node: ContentDigest,
 ) -> Result<(File, BTreeMap<String, String>)> {
+    // Keep the checked executable and its ancestors fixed from digest
+    // comparison through version discovery and the one approved launch.
+    #[cfg(windows)]
+    let _node_guard = forge_windows::storage::trusted_executable_with_parents(node)?;
     let root = root.to_owned();
     let path = node.to_owned();
     let (scratch, listing) = spawn_blocking(move || -> Result<_> {
-        let scratch = Scratch(
-            tempfile::Builder::new()
-                .prefix("connector-listing-")
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(root)?,
-        );
+        let scratch = Scratch(super::storage::private_tempdir(
+            "connector-listing-",
+            Some(&root),
+        )?);
         let listing = archive.prepare(scratch.0.path())?;
         if node_digest(&path)? != expected_node {
             return Err("Node changed since review".into());
@@ -289,10 +282,7 @@ impl Session<'_> {
             terminal
                 .confirm(&format!("inspect mirror for {hostname}"))
                 .await?;
-            File::options()
-                .read(true)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                .open(path)?
+            super::storage::open_regular(&path)?
         } else {
             eprintln!(
                 "Download the exact archive for inspection. Only direct HTTPS downloads are supported."
@@ -720,9 +710,8 @@ mod tests {
     #[ignore = "requires Python 3 and an absolute CONNECT_FIXTURE_NODE path to Node 22.2+"]
     async fn list_and_review_the_local_fixture_without_installing_it() -> Result<()> {
         use meerkat_connect::provisioning::{DeclaredEffect, acquisition::preview::ReviewInputs};
-        let root = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+        use std::fs;
+        let root = super::super::storage::private_tempdir("listing-test-", None)?;
         let python =
             std::env::var("CONNECT_FIXTURE_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
         assert!(Path::new(&python).is_absolute());

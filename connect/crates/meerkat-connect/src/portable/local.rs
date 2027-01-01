@@ -134,6 +134,37 @@ fn destination_directory(root: &Path, project: &str, base: Option<&ContentDigest
     project_directory(root, project).join(digest.as_str())
 }
 
+// Check existing selection files before SQLite may open them for writing.
+// Missing directories and files remain observations, never initialization.
+#[cfg(windows)]
+fn verify_selection_files(directory: &Path) -> Result<()> {
+    use forge_windows::storage::{open_private_file, verify_private_dir};
+    use std::io::ErrorKind;
+    for dir in [
+        directory.parent().ok_or("missing project directory")?,
+        directory,
+    ] {
+        match verify_private_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for name in [
+        "selection.sqlite",
+        "selection.sqlite-wal",
+        "selection.sqlite-shm",
+        "selection.sqlite-journal",
+    ] {
+        match open_private_file(&directory.join(name), fs::File::options().read(true)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 fn selected_store(directory: &Path) -> Result<Option<SqliteStore>> {
     for dir in [
         directory.parent().ok_or("missing project directory")?,
@@ -194,6 +225,8 @@ pub async fn pinned_additions(
     base: Option<&ContentDigest>,
 ) -> Result<Option<(TeamSelection, Vec<ContentDigest>)>> {
     let directory = destination_directory(root, project, base);
+    #[cfg(windows)]
+    verify_selection_files(&directory)?;
     let Some(store) = selected_store(&directory)? else {
         return Ok(None);
     };
@@ -258,6 +291,8 @@ pub async fn sole_destination_pin(
             .into_string()
             .map_err(|_| "invalid destination")?,
     )?;
+    #[cfg(windows)]
+    verify_selection_files(&entry.path())?;
     let store = SqliteStore::open_existing(entry.path().join("selection.sqlite"))?;
     let selected = TeamSelector::new(&store, "local", project)?
         .current()
@@ -559,6 +594,8 @@ impl<'a> LocalDeployment<'a> {
         launch: Launch<'_>,
         mut resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
     ) -> Result<LocalTeam> {
+        #[cfg(windows)]
+        let browser = matches!(launch, Launch::Reviewed(_));
         let resume = matches!(launch, Launch::Resume(_));
         let extended = self.extended_plan.is_some();
         let existing = extended || resume || matches!(launch, Launch::Reviewed(Some(_)));
@@ -587,6 +624,11 @@ impl<'a> LocalDeployment<'a> {
             .definition;
 
         let directory = self.directory(root);
+        #[cfg(windows)]
+        if browser {
+            forge_windows::storage::verify_private_dir(root)?;
+            verify_selection_files(&directory)?;
+        }
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true);
         #[cfg(unix)]
@@ -635,6 +677,10 @@ impl<'a> LocalDeployment<'a> {
             }
         } else {
             dirs.create(&state)?;
+        }
+        #[cfg(windows)]
+        if browser {
+            forge_windows::storage::verify_private_dir(&state)?;
         }
         let state = fs::canonicalize(state)?;
         let builder = UnifiedRuntime::builder()
@@ -786,6 +832,13 @@ impl<'a> LocalDeployment<'a> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn private_root() -> std::io::Result<forge_windows::temp::TempDir> {
+        forge_windows::temp::private_tempdir("local-", None)
+    }
+    #[cfg(not(windows))]
+    use tempfile::tempdir as private_root;
+
     const TEAM: &str = include_str!("../../tests/fixtures/portable/team.json");
     const BASE: &str = include_str!("../../examples/portable_team/launch-brief.history.json");
     const EXTRA: &str = include_str!("../../examples/portable_team/launch-brief.decision.json");
@@ -794,9 +847,26 @@ mod tests {
         panic!("snapshot deployment must not open accounts")
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn observing_windows_selection_does_not_create_or_follow_linked_state() -> Result<()> {
+        let root = forge_windows::temp::private_tempdir("selection-", None)?;
+        let dir = destination_directory(root.path(), "test", None);
+        verify_selection_files(&dir)?;
+        assert!(!dir.parent().unwrap().exists());
+        fs::create_dir_all(&dir)?;
+        let db = dir.join("selection.sqlite");
+        fs::write(&db, b"unchanged")?;
+        verify_selection_files(&dir)?;
+        fs::hard_link(&db, dir.join("alias"))?;
+        assert!(verify_selection_files(&dir).is_err());
+        assert_eq!(fs::read(&db)?, b"unchanged");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn observation_neither_initializes_nor_repairs_a_selection() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_root().unwrap();
         let root = temp.path().join("missing");
         let team = ContentDigest::of_bytes(TEAM.as_bytes());
         let observe = || pinned_additions(&root, "launch-brief", &team, None);
@@ -818,7 +888,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn orphaned_generation_prevents_reactivation_with_an_empty_or_missing_store() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_root().unwrap();
         let root = temp.path();
         let project = "launch-brief";
         let team = ContentDigest::of_bytes(TEAM.as_bytes());
@@ -857,7 +927,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn base_only_resume_requires_a_committed_definition() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_root().unwrap();
         let root = temp.path();
         let project = "base-only-resume";
         let [design, history] = [TEAM, BASE].map(|file| file.replace("launch-brief", project));
@@ -931,7 +1001,7 @@ mod tests {
     #[cfg(feature = "colony-host")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_reads_survive_restart_and_exclude_conflicting_stopped_additions() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = private_root()?;
         let root = temp.path();
         let project = "live-read-replay";
         let data = [TEAM, BASE, EXTRA].map(|file| file.replace("launch-brief", project));
@@ -1084,7 +1154,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn account_gates_survive_resume_and_claim_the_owner_before_the_first_route() -> Result<()>
     {
-        let temp = tempfile::tempdir()?;
+        let temp = private_root()?;
         let root = temp.path();
         let project = "account-read-replay";
         let [design, history] = [TEAM, BASE].map(|file| file.replace("launch-brief", project));
@@ -1174,7 +1244,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_resume_rechecks_the_generation_exact_pins_and_committed_definition() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_root().unwrap();
         let root = &temp.path().join("host");
         let project = "cold-resume";
         let data = [TEAM, BASE, EXTRA].map(|file| file.replace("launch-brief", project));

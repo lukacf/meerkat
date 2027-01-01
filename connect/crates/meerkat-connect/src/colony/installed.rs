@@ -16,11 +16,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, Metadata},
+    fs::File,
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+
+#[cfg(unix)]
+use std::{
+    fs::{self, Metadata},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use forge_windows::storage::{create_private_dir, verify_private_dir as private_dir};
+#[cfg(windows)]
+pub(super) use forge_windows::temp::TempDir as PrivateTempDir;
+#[cfg(windows)]
+pub(super) use windows::canonical_node;
+
+#[cfg(windows)]
+pub(super) fn private_tempdir(root: Option<&Path>) -> io::Result<PrivateTempDir> {
+    forge_windows::temp::private_tempdir(".install-", root)
+}
+
+#[cfg(unix)]
+pub(super) type RuntimeGuard = File;
+#[cfg(windows)]
+pub(super) type RuntimeGuard = (File, Vec<File>);
+
+type CheckedRead = (Installation, String, Value, RuntimeGuard);
 
 // The receipt is embedded verbatim. Allow room for the escaped runtime path.
 const MAX_ENVELOPE: u64 =
@@ -38,6 +63,10 @@ impl Runtime {
     /// The host supplies the version from a separate trusted Node probe.
     /// This check is inert. Dispatch verifies the version again before use.
     pub(super) fn checked(node: &Path, version: &str) -> Result<Self> {
+        Ok(Self::checked_with_file(node, version)?.0)
+    }
+
+    fn checked_with_file(node: &Path, version: &str) -> Result<(Self, RuntimeGuard)> {
         let mut parts = version.strip_prefix('v').unwrap_or_default().split('.');
         if !node.is_absolute()
             || parts.clone().count() != 3
@@ -49,17 +78,24 @@ impl Runtime {
         {
             return Err("Expected an absolute Node executable and a version like v22.2.0".into());
         }
+        #[cfg(unix)]
         let node = node.canonicalize()?;
-        let sha256 = Self::checked_digest(&node)?;
-        Ok(Self {
-            node,
-            sha256,
-            version: version.to_owned(),
-        })
+        #[cfg(windows)]
+        let node = canonical_node(node)?;
+        let (sha256, file) = Self::checked_digest(&node)?;
+        Ok((
+            Self {
+                node,
+                sha256,
+                version: version.to_owned(),
+            },
+            file,
+        ))
     }
 
     /// Check the canonical host path before probing Node for its version.
-    pub(super) fn checked_digest(node: &Path) -> Result<ContentDigest> {
+    #[cfg(unix)]
+    pub(super) fn checked_digest(node: &Path) -> Result<(ContentDigest, RuntimeGuard)> {
         if !node.is_absolute() || node.canonicalize()?.as_os_str() != node.as_os_str() {
             return Err("Expected a canonical absolute Node executable".into());
         }
@@ -82,12 +118,15 @@ impl Runtime {
         let identity = |m: &Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
         let mut hash = Sha256::new();
         if identity(&observed) != identity(&file.metadata()?)
-            || io::copy(&mut file.take(observed.len() + 1), &mut hash)? != observed.len()
+            || io::copy(&mut (&file).take(observed.len() + 1), &mut hash)? != observed.len()
             || identity(&observed) != identity(&node.symlink_metadata()?)
         {
             return Err("Node changed during verification".into());
         }
-        Ok(ContentDigest::parse(format!("{:x}", hash.finalize()))?)
+        Ok((
+            ContentDigest::parse(format!("{:x}", hash.finalize()))?,
+            file,
+        ))
     }
 
     pub(super) fn node(&self) -> &Path {
@@ -114,11 +153,14 @@ impl Runtime {
         })
     }
 
-    pub(super) fn recheck(&self) -> Result<()> {
-        if Self::checked(&self.node, &self.version)? != *self {
+    // Keep this handle alive through launch. On Windows it excludes writers
+    // and replacement of the reviewed image while the process starts.
+    pub(super) fn recheck(&self) -> Result<RuntimeGuard> {
+        let (runtime, file) = Self::checked_with_file(&self.node, &self.version)?;
+        if runtime != *self {
             return Err("The approved Node runtime changed".into());
         }
-        Ok(())
+        Ok(file)
     }
 }
 
@@ -169,16 +211,36 @@ struct Approval {
 }
 
 impl Approval {
-    fn reopen(&self) -> Result<Installation> {
-        self.runtime.recheck()?;
+    fn reopen(&self) -> Result<(Installation, RuntimeGuard)> {
+        let node = self.runtime.recheck()?;
         private_dir(&self.bundle)?;
-        Ok(self
-            .software
-            .clone()
-            .reopen(&self.bundle, &self.runtime.node, &self.evidence)?)
+        let installation =
+            self.software
+                .clone()
+                .reopen(&self.bundle, &self.runtime.node, &self.evidence)?;
+        Ok((installation, node))
     }
 }
 
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(unix)]
+pub(super) type PrivateTempDir = tempfile::TempDir;
+
+#[cfg(unix)]
+pub(super) fn private_tempdir(root: Option<&Path>) -> io::Result<PrivateTempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    match root {
+        Some(root) => builder.tempdir_in(root),
+        None => builder.tempdir(),
+    }
+}
+
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<()> {
     let meta = path.symlink_metadata()?;
     if !meta.is_dir()
@@ -192,6 +254,7 @@ fn private_dir(path: &Path) -> Result<()> {
 
 // Toolkit seals its directories read-only. Allow TempDir to discard an
 // unpublished attempt, including a duplicate of an existing installation.
+#[cfg(unix)]
 pub(super) fn unseal_attempt(path: &Path) -> io::Result<()> {
     File::options()
         .read(true)
@@ -224,7 +287,7 @@ impl Store {
         let state = self.state.canonicalize()?;
         let root = state.join("installed");
         if create
-            && let Err(error) = fs::DirBuilder::new().mode(0o700).create(&root)
+            && let Err(error) = create_private_dir(&root)
             && error.kind() != io::ErrorKind::AlreadyExists
         {
             return Err(error.into());
@@ -245,12 +308,15 @@ impl Store {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             check_recipe(&software, &schema)?;
-            runtime.recheck()?;
+            let _node = runtime.recheck()?;
             let root = store.root(true)?;
-            let attempt = tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(&root)?;
-            let result = store.publish(attempt.path(), software, archive, runtime, schema);
+            let attempt = private_tempdir(Some(&root))?;
+            // Windows publication consumes its pinned directory. Unix needs
+            // the original path to unseal incomplete and duplicate attempts.
+            #[cfg(unix)]
+            let attempt = &attempt;
+            let result = store.publish(attempt, software, archive, runtime, schema);
+            #[cfg(unix)]
             if attempt.path().exists() {
                 unseal_attempt(attempt.path())?;
             }
@@ -261,17 +327,19 @@ impl Store {
 
     fn publish(
         &self,
-        attempt: &Path,
+        #[cfg(unix)] attempt: &PrivateTempDir,
+        #[cfg(windows)] attempt: PrivateTempDir,
         software: ReviewedBundle,
         archive: File,
         runtime: Runtime,
         schema: Value,
     ) -> Result<ContentDigest> {
-        let bundle = attempt.join("bundle");
-        fs::DirBuilder::new().mode(0o700).create(&bundle)?;
+        let bundle = attempt.path().join("bundle");
+        create_private_dir(&bundle)?;
         let installed = software.clone().stage(archive, &bundle, &runtime.node)?;
         installed.check_fixed_read(runtime.version(), &json!({}))?;
         let receipt = software.receipt(&installed)?;
+        drop(installed);
         let bytes = serde_json::to_vec(&Envelope {
             schema_version: 2,
             runtime,
@@ -283,24 +351,34 @@ impl Store {
             return Err("Installation receipt exceeds its size limit".into());
         }
         let pin = ContentDigest::of_bytes(&bytes);
-        draft::save_private(&attempt.join("receipt.json"), &bytes)?;
-        File::open(attempt)?.sync_all()?;
+        draft::save_private(&attempt.path().join("receipt.json"), &bytes)?;
+        #[cfg(unix)]
+        File::open(attempt.path())?.sync_all()?;
 
         // Publish the entire directory at once. Serialize host publishers,
         // never replace an old entry and verify even on an identical retry.
         let root = self.root(false)?;
+        #[cfg(unix)]
         let guard = File::open(&root)?;
+        #[cfg(windows)]
+        let guard = windows::publication_lock(&root)?;
         guard.try_lock()?;
         let destination = root.join(pin.as_str());
         match destination.symlink_metadata() {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::rename(attempt, destination)?
+                #[cfg(unix)]
+                fs::rename(attempt.path(), destination)?;
+                #[cfg(windows)]
+                attempt.publish_directory(&destination)?;
             }
             Err(error) => return Err(error.into()),
         }
-        guard.sync_all()?;
-        File::open(&self.state)?.sync_all()?;
+        #[cfg(unix)]
+        {
+            guard.sync_all()?;
+            File::open(&self.state)?.sync_all()?;
+        }
         self.approval(&pin)?.reopen()?;
         Ok(pin)
     }
@@ -363,7 +441,7 @@ impl Store {
         &self,
         scope: &SnapshotScope,
         read: &InstalledRead,
-    ) -> Option<(Installation, String, Value)> {
+    ) -> Option<CheckedRead> {
         let (store, scope, read) = (self.clone(), scope.clone(), read.clone());
         tokio::task::spawn_blocking(move || store.checked_read(&scope, &read))
             .await
@@ -375,16 +453,12 @@ impl Store {
         self.reopen_read(scope, read).await.is_some()
     }
 
-    fn checked_read(
-        &self,
-        scope: &SnapshotScope,
-        read: &InstalledRead,
-    ) -> Result<(Installation, String, Value)> {
+    fn checked_read(&self, scope: &SnapshotScope, read: &InstalledRead) -> Result<CheckedRead> {
         let (approval, arguments) = self.approved_read(scope, read)?;
-        let installed = approval.reopen()?;
+        let (installed, node) = approval.reopen()?;
         check_offer(installed.offer(), read)?;
         installed.check_fixed_read(approval.runtime.version(), &arguments)?;
-        Ok((installed, approval.runtime.version, arguments))
+        Ok((installed, approval.runtime.version, arguments, node))
     }
 }
 
@@ -395,13 +469,13 @@ impl InstalledReadSource for Store {
     }
 
     async fn read(&self, scope: &SnapshotScope, read: &InstalledRead) -> Option<Value> {
-        let (installed, version, arguments) = self.reopen_read(scope, read).await?;
+        let (installed, version, arguments, _node) = self.reopen_read(scope, read).await?;
         installed.read_fixed(&version, arguments).await.ok()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use tests::{test_archive, unseal_test_dir};

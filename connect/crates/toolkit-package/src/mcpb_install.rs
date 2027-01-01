@@ -3,7 +3,7 @@
 
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 use crate::local_artifacts::{LocalArtifactLayout, PreparedLocalArtifact};
 use crate::local_install::independent_local_selection;
@@ -13,7 +13,7 @@ use crate::{
 };
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 use crate::{ImportedMcpbManifest, McpbRuntime, McpbValueType};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 use std::collections::BTreeSet;
 
@@ -93,7 +93,7 @@ impl McpbInstallPlan {
 
     #[cfg(all(
         feature = "local-artifacts",
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub fn new(
         package: &IntegrationPackage,
@@ -209,7 +209,7 @@ fn validate_public_config(config: &BTreeMap<String, String>) -> Result<(), Valid
 
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 impl ImportedMcpbManifest {
     /// Check an untrusted Node declaration before requesting any public inputs.
@@ -319,7 +319,9 @@ impl ImportedMcpbManifest {
         }
         let platforms: Vec<String> = serde_json::from_value(compatibility["platforms"].clone())
             .map_err(|_| invalid("invalid MCPB platforms"))?;
-        let host = if cfg!(target_os = "macos") {
+        let host = if cfg!(windows) {
+            "win32"
+        } else if cfg!(target_os = "macos") {
             "darwin"
         } else {
             "linux"
@@ -348,7 +350,7 @@ impl ImportedMcpbManifest {
 
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 /// Accept literal JavaScript paths, including an npm scope directly beneath
 /// node_modules. Keep the same check at recipe review and at launch.
@@ -385,7 +387,7 @@ pub fn check_mcpb_script_path(path: &str) -> Result<(), ValidationError> {
 
 #[cfg(all(
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 fn substitute(
     template: &str,
@@ -515,7 +517,7 @@ fn invalid(message: &str) -> ValidationError {
 #[cfg(all(
     test,
     feature = "local-artifacts",
-    any(target_os = "linux", target_os = "macos")
+    any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod tests {
     use super::*;
@@ -548,7 +550,7 @@ mod tests {
             "server":{"type":"node","entry_point":"dist/index.js",
                 "mcp_config":{"command":"node",
                     "args":["${__dirname}/dist/index.js", "--tag=${user_config.tag}"]}},
-            "compatibility":{"platforms":["linux","darwin"], "runtimes":{"node":">=22.2.0"}},
+            "compatibility":{"platforms":["linux","darwin","win32"], "runtimes":{"node":">=22.2.0"}},
             "user_config":{"tag":{"title":"Tag","type":"string"}}
         })
     }
@@ -582,7 +584,14 @@ mod tests {
             ("/server/mcp_config/args/1", json!("${user_config.unknown}")),
             ("/server/mcp_config/args/1", json!("${env.TAG}")),
             ("/server/mcp_config/command", json!("other")),
-            ("/compatibility/platforms", json!(["win32"])),
+            (
+                "/compatibility/platforms",
+                if cfg!(windows) {
+                    json!(["linux", "darwin"])
+                } else {
+                    json!(["win32"])
+                },
+            ),
             ("/compatibility/runtimes/node", json!("latest")),
             ("/user_config/tag/type", json!("directory")),
         ] {

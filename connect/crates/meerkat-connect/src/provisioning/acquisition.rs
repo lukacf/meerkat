@@ -397,7 +397,9 @@ impl Installation {
 mod tests {
     use super::*;
     use crate::provisioning::{DeclaredEffect, Id};
+    #[cfg(unix)]
     use crate::public_https::tests::{Server, response};
+    #[cfg(unix)]
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
     pub(super) fn selection(archive_url: String, archive_digest: ContentDigest) -> Selection {
@@ -434,7 +436,12 @@ mod tests {
     #[tokio::test]
     async fn local_provenance_never_drives_a_fetch() {
         let pin = ContentDigest::of_bytes(b"local");
-        let recipe = selection(format!("file:///mirror/{pin}.mcpb"), pin).recipe;
+        let mirror = if cfg!(windows) {
+            "file:///C:/mirror"
+        } else {
+            "file:///mirror"
+        };
+        let recipe = selection(format!("{mirror}/{pin}.mcpb"), pin).recipe;
         let bytes = serde_json::to_vec(&recipe).unwrap();
         let bundle = ReviewedBundle::from_recipe(&bytes, &ContentDigest::of_bytes(&bytes)).unwrap();
         let path = Path::new("/unused");
@@ -538,6 +545,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     pub(super) fn fixture_directory() -> tempfile::TempDir {
         let private = tempfile::tempdir().unwrap();
         let root = private.path();
@@ -563,6 +571,7 @@ mod tests {
         private
     }
 
+    #[cfg(unix)]
     #[test]
     fn receipt_reopens_only_the_pinned_review_and_verified_tree() {
         use serde_json::{Value, json};
@@ -690,6 +699,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn downloaded_archive_passes_directly_to_local_verification() {
         let private = fixture_directory();

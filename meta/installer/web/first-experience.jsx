@@ -73,7 +73,7 @@ export function ForgeWelcomeIntro({ colony = false }) {
     </div>
     <span className="forge-welcome-purpose"><i aria-hidden="true" />YOUR FORGE GUIDE</span>
     <h1 ref={heading} tabIndex={-1}>What would you like to get done?</h1>
-    <p>Turn a task, a frustration, or an idea into your own team of AI agents. Your guide will work out what you need, one question at a time.</p>
+    <p>Start with a task you often do. Forge will help you design a team of AI agents, one question at a time.</p>
     <dialog ref={preview} id={previewId} className="forge-welcome-dialog"
       aria-label="Explore the Forge illustration"
       onClose={() => {
@@ -85,7 +85,7 @@ export function ForgeWelcomeIntro({ colony = false }) {
         target?.focus({ preventScroll: true });
       }}
       onClick={event => { if (event.target === event.currentTarget) preview.current?.close(); }}>
-      <div className="forge-welcome-dialog-header"><span>YOUR IDEA, TAKING SHAPE</span>
+      <div className="forge-welcome-dialog-header"><span>MEERKAT BASICS</span>
         <button type="button" aria-label="Close illustration" onClick={() => preview.current?.close()}>Close <span aria-hidden="true">&#215;</span></button>
       </div>
       <ForgeWelcomePortrait />
@@ -95,10 +95,9 @@ export function ForgeWelcomeIntro({ colony = false }) {
 
 export function ForgeWelcomeNext({ needsConnection = false, choicesOnly = false }) {
   return <div id="setup-after-send" className="forge-welcome-next" aria-label={needsConnection ? "What happens next" : "What happens after you send"}>
-    {needsConnection && <span>First, connect your guide</span>}
-    <p>{needsConnection ? "Connect a model for your guide next. You may need an API key from a model provider. Your idea stays here. Nothing is sent yet."
+    <p>{needsConnection ? "First, connect your guide to an AI model. You may need your provider’s API key. Your idea stays in draft."
       : choicesOnly ? "Your two answers stay here until you send."
-      : "Nothing is sent until you choose Send."}</p>
+      : "Send shares your idea and attached files with the guide."}</p>
   </div>;
 }
 
@@ -120,12 +119,87 @@ export function ForgeWelcomePortrait({ draft = "", caption = "Preview illustrati
   const hasIdea = typeof draft === "string" && !!draft.trim();
   const energy = hasIdea ? 0.7 + Math.min(draft.trim().length / 240, 1) * 0.25 : 0.7;
   return <section className="forge-welcome-portrait" aria-label="Illustration of a system taking shape">
-    <span className="forge-portrait-eyebrow">YOUR IDEA, TAKING SHAPE</span>
+    <span className="forge-portrait-eyebrow">MEERKAT BASICS</span>
     <div className="forge-portrait-art"><OrbitalIllustration energy={energy} still={motion.paused} /></div>
-    <div className="forge-portrait-caption"><h2>Your team takes shape here.</h2>
-      <p>Watch your agents and the work between them<br />take shape as we talk.</p>
+    <div className="forge-portrait-caption"><h2>What’s a colony?</h2>
+      <p>A Meerkat colony is a team of AI agents that can keep working between conversations. One might collect updates while another writes your morning briefing.</p>
       <small>{caption}</small>
       <MotionButton {...motion} />
     </div>
   </section>;
+}
+
+// Reading a worked example is entirely local. Keep the reader's place even
+// when the guide finishes a turn while the dialog is open.
+const lessons = [
+  {
+    id: "idea", title: "What can I ask for?",
+    body: "Start with a job you do regularly. Tell Forge who needs the result, when they need it and what you want to check yourself.",
+    example: "Every morning, collect the team’s updates and draft a briefing for me. Let me review it before anyone else sees it.",
+  },
+  {
+    id: "shape", title: "How does a colony work?",
+    body: "An agent is an AI teammate with a job, instructions and tools. A colony is a team of these agents. Ask Forge to change their roles or decide who can talk to whom.",
+    example: "One agent collects updates. A writer turns them into a briefing. A reviewer flags missing sources and sends the draft back to you.",
+  },
+  {
+    id: "services", title: "What can agents access?",
+    body: "Connect helps agents find tools for services they need. Review the software and the access it requests separately. Use the sign-in controls for credentials. Keep passwords and keys out of chat.",
+    example: "The collector needs to read updates. Check whether it also asks to post messages. The writer may only need the notes the collector shares.",
+  },
+  {
+    id: "deploy", title: "When does work start?",
+    body: "Saving a plan doesn’t start your team. Before deploying, check where it will run and which actions need approval. Once your local team is running, you can set a daily schedule if the host supports it.",
+    example: "Set the briefing for 9 am and check the time zone. For a private draft, leave out the tool that publishes it.",
+  },
+  {
+    id: "console", title: "How do I stay involved?",
+    body: "Meta Console is where you follow a running colony. You can talk to agents, inspect their activity and review actions held for your approval in Needs you.",
+    example: "If a briefing misses a project, ask the collector which sources it checked. Use the timeline to see what happened.",
+  },
+];
+
+export function ForgeLearningGuide({ phase }) {
+  const dialog = useRef(null), trigger = useRef(null), headingId = useId();
+  const [open, setOpen] = useState(false);
+  const [topic, setTopic] = useState(null);
+  // Native close events are queued. Clear the open state synchronously so
+  // an immediate keyboard reopen cannot be lost behind an older close.
+  function dismiss() {
+    dialog.current.close();
+    setOpen(false);
+    trigger.current?.focus({ preventScroll: true });
+  }
+  const panelId = id => `${headingId}-${id}`;
+  useEffect(() => {
+    if (open) dialog.current.showModal();
+  }, [open]);
+  return <>
+    <button type="button" ref={trigger} className="forge-learn" aria-label="Learn how Meerkat works"
+      aria-haspopup="dialog" onClick={() => {
+        setTopic(phase);
+        setOpen(true);
+      }}>
+      <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none"
+        stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round">
+        <path d="M10 5Q6 2 1.5 4v12q4.5-2 8.5 1 4-3 8.5-1V4Q14 2 10 5v12" />
+      </svg>Learn
+    </button>
+    {open && <dialog ref={dialog} className="forge-lessons" aria-labelledby={headingId}
+      onCancel={event => { event.preventDefault(); dismiss(); }}>
+      <div className="forge-lessons__heading">
+        <h2 id={headingId}>How Meerkat works</h2>
+        <button type="button" onClick={dismiss}>Close</button>
+      </div>
+      {lessons.map(({id, title, body, example}) => <section key={id}>
+        <h3><button type="button" aria-expanded={id === topic} aria-controls={panelId(id)}
+          onClick={() => setTopic(topic === id ? null : id)}>{title}
+          <span aria-hidden="true">{topic === id ? "−" : "+"}</span></button></h3>
+        <div id={panelId(id)} hidden={topic !== id}>
+          <p>{body}</p>
+          <p className="forge-lessons__example"><b>Example · Morning briefing</b>{example}</p>
+        </div>
+      </section>)}
+    </dialog>}
+  </>;
 }

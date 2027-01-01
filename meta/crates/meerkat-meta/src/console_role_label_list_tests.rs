@@ -296,7 +296,7 @@ async fn a_label_named_role_is_not_a_members_role_in_the_identity_list() -> Test
     const FRANK: &str = "frank@example.test";
     const GRACE: &str = "grace@example.test";
     let root = tempfile::tempdir()?;
-    let runtime = runtime("role-label", root.path()).await?;
+    let runtime = runtime("lists-role-label", root.path()).await?;
     seat(&runtime.handle(), "worker", "claimant", role_label()).await?;
     let aggregator = aggregator_over(&runtime);
     let mut wrong = Vec::new();
@@ -356,7 +356,7 @@ async fn a_rule_on_a_label_named_role_decides_the_identity_lists_no_wider_than_t
     const MEMBER: &str = "claimant";
     const PLAIN: &str = "plain";
     let root = tempfile::tempdir()?;
-    let runtime = runtime("role-label-lists", root.path()).await?;
+    let runtime = runtime("lists-role-label-lists", root.path()).await?;
     seat(&runtime.handle(), "worker", MEMBER, role_label()).await?;
     seat(&runtime.handle(), "worker", PLAIN, BTreeMap::new()).await?;
     let alice = bearer(alice_claims());
@@ -458,7 +458,7 @@ async fn a_console_with_no_runtime_of_its_own_decides_its_sidebar_no_wider_than_
     const MEMBER: &str = "claimant";
     const PLAIN: &str = "plain";
     let root = tempfile::tempdir()?;
-    let runtime = runtime("role-label-aggregate", root.path()).await?;
+    let runtime = runtime("lists-role-label-aggregate", root.path()).await?;
     seat(&runtime.handle(), "worker", MEMBER, role_label()).await?;
     seat(&runtime.handle(), "delegate", PLAIN, BTreeMap::new()).await?;
     let alice = bearer(alice_claims());
@@ -559,10 +559,10 @@ async fn a_console_with_no_runtime_of_its_own_decides_its_sidebar_no_wider_than_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deny_on_a_label_only_the_cache_holds_keeps_a_member_out_of_the_identity_lists()
 -> TestResult {
-    const TEAM: &str = "label-in-the-cache-team";
+    const TEAM: &str = "lists-label-in-the-cache-team";
     const MEMBER: &str = "helper";
     let root = tempfile::tempdir()?;
-    let runtime = runtime("label-in-the-cache", root.path()).await?;
+    let runtime = runtime("lists-label-in-the-cache", root.path()).await?;
     let primary = runtime.handle();
     seat(&primary, "worker", "planner", BTreeMap::new()).await?;
     let team = mob_owned_by(&runtime, TEAM, session_of(&primary, "planner").await?).await?;
@@ -658,7 +658,7 @@ fn experience_of(
             auth: None,
         },
         None,
-        Some(snapshot),
+        Some(snapshot.clone()),
         rows,
         access,
         audience,
@@ -679,7 +679,7 @@ fn experience_of(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_record_rows_are_shown_to_no_caller_the_route_did_not_resolve() -> TestResult {
     let root = tempfile::tempdir()?;
-    let runtime = runtime("record-rows-no-caller", root.path()).await?;
+    let runtime = runtime("lists-record-rows-no-caller", root.path()).await?;
     seat(&runtime.handle(), "worker", "helper", BTreeMap::new()).await?;
     let listed = snapshot(&runtime).await;
     let of_rosters = agent_ids(&experience_of(&listed, SnapshotRows::OfRosters, None, None));

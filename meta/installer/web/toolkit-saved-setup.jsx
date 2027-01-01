@@ -17,7 +17,7 @@ export function savedToolsGuideMessage(selection, review) {
 }
 
 /** A host-selected historical request stays separate from the chat draft. */
-export function ToolkitSavedSetup({ guideId, version, disabled, onDiscuss, onClose }) {
+export function ToolkitSavedSetup({ guideId, version, disabled, onDiscuss, onConnect, onClose }) {
   const [state, setState] = useState(null), [preview, setPreview] = useState(null);
   const [approved, setApproved] = useState(false), [pending, setPending] = useState(null);
   const [error, setError] = useState("");
@@ -152,7 +152,9 @@ export function ToolkitSavedSetup({ guideId, version, disabled, onDiscuss, onClo
         {current.help && <details><summary>Current tool documentation</summary><pre>{pretty(current.help)}</pre></details>}
         <p>This review has not installed a connector, signed into an account, or granted tools to an agent.</p>
         {current.status === "review_required" && onDiscuss && <button type="button" className="setup-action" disabled={blocked || waiting}
-          onClick={() => { onDiscuss(savedToolsGuideMessage(state.selection, current)); onClose(); }}>Discuss how this fits my mob</button>}
+          onClick={onConnect || (() => { onDiscuss(savedToolsGuideMessage(state.selection, current)); onClose(); })}>
+          {onConnect ? "Connect to discuss this tool" : "Discuss how this fits my mob"}
+        </button>}
       </div>}
     </>}
     {state?.error && <p role="alert">{savedToolkitErrorMessage(state.error)}</p>}

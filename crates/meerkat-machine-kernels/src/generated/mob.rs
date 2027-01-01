@@ -11482,12 +11482,6 @@ pub mod inputs {
         pub frame_id: FrameId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct ClassifyScheduledFlowRecovery {
-        pub run_id: RunId,
-        pub status: Option<FlowRunStatus>,
-        pub replay_safe: bool,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyFlowRunPublicResult {
         pub run_id: RunId,
         pub status: FlowRunStatus,
@@ -13056,6 +13050,12 @@ pub mod inputs {
         pub build_release_owed: bool,
         pub registered: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyScheduledFlowRecovery {
+        pub run_id: RunId,
+        pub status: Option<FlowRunStatus>,
+        pub replay_safe: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13076,7 +13076,6 @@ pub enum Input {
     ClassifyFlowRunTerminality(inputs::ClassifyFlowRunTerminality),
     ClassifyFlowStepTerminality(inputs::ClassifyFlowStepTerminality),
     ClassifyFlowFrameTerminalStatus(inputs::ClassifyFlowFrameTerminalStatus),
-    ClassifyScheduledFlowRecovery(inputs::ClassifyScheduledFlowRecovery),
     ClassifyFlowRunPublicResult(inputs::ClassifyFlowRunPublicResult),
     BeginSpawnExec(inputs::BeginSpawnExec),
     CommitSpawnMembership(inputs::CommitSpawnMembership),
@@ -13345,6 +13344,7 @@ pub enum Input {
     BeginPlacedMemberRetirementQuiesce(inputs::BeginPlacedMemberRetirementQuiesce),
     ResolvePlacedMemberRetirementQuiesce(inputs::ResolvePlacedMemberRetirementQuiesce),
     ClassifyMemberBuildDelivery(inputs::ClassifyMemberBuildDelivery),
+    ClassifyScheduledFlowRecovery(inputs::ClassifyScheduledFlowRecovery),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13369,7 +13369,6 @@ impl Input {
             Self::ClassifyFlowRunTerminality(_) => InputKind::ClassifyFlowRunTerminality,
             Self::ClassifyFlowStepTerminality(_) => InputKind::ClassifyFlowStepTerminality,
             Self::ClassifyFlowFrameTerminalStatus(_) => InputKind::ClassifyFlowFrameTerminalStatus,
-            Self::ClassifyScheduledFlowRecovery(_) => InputKind::ClassifyScheduledFlowRecovery,
             Self::ClassifyFlowRunPublicResult(_) => InputKind::ClassifyFlowRunPublicResult,
             Self::BeginSpawnExec(_) => InputKind::BeginSpawnExec,
             Self::CommitSpawnMembership(_) => InputKind::CommitSpawnMembership,
@@ -13716,6 +13715,7 @@ impl Input {
                 InputKind::ResolvePlacedMemberRetirementQuiesce
             }
             Self::ClassifyMemberBuildDelivery(_) => InputKind::ClassifyMemberBuildDelivery,
+            Self::ClassifyScheduledFlowRecovery(_) => InputKind::ClassifyScheduledFlowRecovery,
         }
     }
 }
@@ -13737,7 +13737,6 @@ pub enum InputKind {
     ClassifyFlowRunTerminality,
     ClassifyFlowStepTerminality,
     ClassifyFlowFrameTerminalStatus,
-    ClassifyScheduledFlowRecovery,
     ClassifyFlowRunPublicResult,
     BeginSpawnExec,
     CommitSpawnMembership,
@@ -13994,6 +13993,7 @@ pub enum InputKind {
     BeginPlacedMemberRetirementQuiesce,
     ResolvePlacedMemberRetirementQuiesce,
     ClassifyMemberBuildDelivery,
+    ClassifyScheduledFlowRecovery,
 }
 
 pub mod signals {

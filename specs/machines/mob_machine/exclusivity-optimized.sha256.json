@@ -8,8 +8,8 @@
     "disposition": "optimized",
     "model_sha256": "0197ed91a97e54c41c9a2d695157625212144107fb84c39f802792197c9d0621",
     "config_sha256": "ab82e27daea5c7bc7ddd1c9a0c2525f49f746870339b8fad3571a12b50dc7819",
-    "incoming_companion_sha256": "babf6078fc93bd834dde0667e6638234cd73618aa952f02e6a6c51edaccb5938",
-    "output_companion_sha256": "7c301d5725bfc0a5b496d134525bd731159461cd871c229a44ae91dad4e3162c",
+    "incoming_companion_sha256": "31bb540174c3a6527baf4f9764b0b742c906e73408194a5efa90c79c977f567f",
+    "output_companion_sha256": "daae3a8afcdb8ae887bd4cae13bc77dae6e4800a689419cf2340d0ce2e403a75",
     "admitted_transitions": {
       "AbortSpawnExecDestroyed": [
         "AgentIdentityValues"
@@ -4582,8 +4582,8 @@
     "disposition": "optimized",
     "model_sha256": "0197ed91a97e54c41c9a2d695157625212144107fb84c39f802792197c9d0621",
     "config_sha256": "048979d5d6dd90acd03c62a72ee32aa601e0841e365b6f3db6c039101fa88695",
-    "incoming_companion_sha256": "babf6078fc93bd834dde0667e6638234cd73618aa952f02e6a6c51edaccb5938",
-    "output_companion_sha256": "8517eb66602cba3729ea8d928286c2c9c7c6a28b6c9900871ea9d7a0245f9018",
+    "incoming_companion_sha256": "31bb540174c3a6527baf4f9764b0b742c906e73408194a5efa90c79c977f567f",
+    "output_companion_sha256": "cd04e93dae1ca37f7ef6137bd40e297adfc2fffe15f4d7292d35a119ec37474d",
     "admitted_transitions": {
       "AbandonMemberWakeBrokenRunning": [
         "AgentIdentityValues",

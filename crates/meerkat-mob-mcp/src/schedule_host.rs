@@ -1083,6 +1083,14 @@ impl MobMcpScheduleHost {
         }
     }
 
+    fn begin_unavailable(error: MobError) -> ScheduleDomainError {
+        ScheduleDomainError::DeliveryRepairDeferred {
+            detail: format!(
+                "durable mob external-delivery Begin is unavailable before target effect: {error}"
+            ),
+        }
+    }
+
     async fn admission(
         &self,
         intent: &MobExternalDeliveryIntent,
@@ -1093,9 +1101,7 @@ impl MobMcpScheduleHost {
                 .runtime
                 .begin_external_delivery(intent)
                 .await
-                .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
-                    detail: format!("durable Mob delivery Begin unavailable: {error}"),
-                });
+                .map_err(Self::begin_unavailable);
         };
         if &record.intent != intent {
             return Err(ScheduleDomainError::DeliveryRepairDeferred {
@@ -1875,26 +1881,15 @@ impl MobMcpScheduleHost {
             .runtime
             .begin_external_delivery(&delivery_intent)
             .await
-            .map_err(|error| ScheduleDomainError::DeliveryRepairDeferred {
-                detail: format!(
-                    "durable mob external-delivery Begin is unavailable before target effect: {error}"
-                ),
-            })?
+            .map_err(Self::begin_unavailable)?
         {
-            MobExternalDeliveryBeginOutcome::Begun => {
-                (ScheduleAdmissionOutcome::Accepted, None)
-            }
+            MobExternalDeliveryBeginOutcome::Begun => (ScheduleAdmissionOutcome::Accepted, None),
             MobExternalDeliveryBeginOutcome::ExistingBegun { repair }
-                if self
-                    .runtime
-                    .supports_external_delivery_redrive(
-                        MobExternalDeliveryTargetKind::MemberSend,
-                    ) =>
+                if self.runtime.supports_external_delivery_redrive(
+                    MobExternalDeliveryTargetKind::MemberSend,
+                ) =>
             {
-                (
-                    ScheduleAdmissionOutcome::Deduplicated,
-                    Some(repair),
-                )
+                (ScheduleAdmissionOutcome::Deduplicated, Some(repair))
             }
             // A begun delivery with no terminal that may not be carried out
             // again ends as refused, as a fired occurrence's does.

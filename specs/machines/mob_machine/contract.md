@@ -422,7 +422,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyFlowRunTerminality`(run_id: RunId, status: FlowRunStatus)
 - `ClassifyFlowStepTerminality`(run_id: RunId, step_id: StepId, status: StepRunStatus)
 - `ClassifyFlowFrameTerminalStatus`(frame_id: FrameId)
-- `ClassifyScheduledFlowRecovery`(run_id: RunId, status: Option<FlowRunStatus>, replay_safe: Bool)
 - `ClassifyFlowRunPublicResult`(run_id: RunId, status: FlowRunStatus)
 - `BeginSpawnExec`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Generation, profile_material_digest: String, external_addressable: Bool, runtime_mode: SpawnPolicyRuntimeMode, bridge_session_id: Option<SessionId>, replacing: Option<SessionId>, placement: Option<HostId>, workgraph_required: Bool, rust_bundles_present: Bool, per_spawn_external_tools_present: Bool, mob_default_external_tools_present: Bool, default_llm_client_override_present: Bool, host_surface_mcp_allowlist_present: Bool, inherited_tool_filter_present: Bool, shell_env_present: Bool, mcp_stdio_env_present: Bool, mcp_http_headers_present: Bool, memory_required: Bool, mcp_required: Bool, resume_session_id: Option<SessionId>, placed_spawn_id: Option<PlacedSpawnId>, placed_provision_operation_id: Option<String>, placed_operation_owner_session_id: Option<SessionId>, effective_profile_override_present: Bool, effective_model_override_present: Bool, entry_custody: Bool, created_custody: Bool, member_work_orders_required: Bool)
 - `CommitSpawnActivation`(agent_identity: AgentIdentity)
@@ -644,6 +643,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `BeginPlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
 - `ResolvePlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, outcome: PlacedRetirementQuiesce)
 - `ClassifyMemberBuildDelivery`(agent_identity: AgentIdentity, build_release_owed: Bool, registered: Bool)
+- `ClassifyScheduledFlowRecovery`(run_id: RunId, status: Option<FlowRunStatus>, replay_safe: Bool)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)

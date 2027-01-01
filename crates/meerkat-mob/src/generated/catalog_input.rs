@@ -20,7 +20,6 @@ pub enum MobMachineCatalogInput {
     ClassifyFlowRunTerminality,
     ClassifyFlowStepTerminality,
     ClassifyFlowFrameTerminalStatus,
-    ClassifyScheduledFlowRecovery,
     ClassifyFlowRunPublicResult,
     BeginSpawnExec,
     CommitSpawnMembership,
@@ -277,6 +276,7 @@ pub enum MobMachineCatalogInput {
     BeginPlacedMemberRetirementQuiesce,
     ResolvePlacedMemberRetirementQuiesce,
     ClassifyMemberBuildDelivery,
+    ClassifyScheduledFlowRecovery,
 }
 
 impl MobMachineCatalogInput {
@@ -297,7 +297,6 @@ impl MobMachineCatalogInput {
         Self::ClassifyFlowRunTerminality,
         Self::ClassifyFlowStepTerminality,
         Self::ClassifyFlowFrameTerminalStatus,
-        Self::ClassifyScheduledFlowRecovery,
         Self::ClassifyFlowRunPublicResult,
         Self::BeginSpawnExec,
         Self::CommitSpawnMembership,
@@ -554,6 +553,7 @@ impl MobMachineCatalogInput {
         Self::BeginPlacedMemberRetirementQuiesce,
         Self::ResolvePlacedMemberRetirementQuiesce,
         Self::ClassifyMemberBuildDelivery,
+        Self::ClassifyScheduledFlowRecovery,
     ];
 
     #[must_use]
@@ -577,7 +577,6 @@ impl MobMachineCatalogInput {
             Self::ClassifyFlowRunTerminality => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyFlowRunTerminality,
             Self::ClassifyFlowStepTerminality => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyFlowStepTerminality,
             Self::ClassifyFlowFrameTerminalStatus => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyFlowFrameTerminalStatus,
-            Self::ClassifyScheduledFlowRecovery => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyScheduledFlowRecovery,
             Self::ClassifyFlowRunPublicResult => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyFlowRunPublicResult,
             Self::BeginSpawnExec => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginSpawnExec,
             Self::CommitSpawnMembership => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::CommitSpawnMembership,
@@ -834,6 +833,7 @@ impl MobMachineCatalogInput {
             Self::BeginPlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::BeginPlacedMemberRetirementQuiesce,
             Self::ResolvePlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePlacedMemberRetirementQuiesce,
             Self::ClassifyMemberBuildDelivery => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyMemberBuildDelivery,
+            Self::ClassifyScheduledFlowRecovery => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyScheduledFlowRecovery,
         }
     }
 
@@ -856,7 +856,6 @@ impl MobMachineCatalogInput {
             Self::ClassifyFlowRunTerminality => "ClassifyFlowRunTerminality",
             Self::ClassifyFlowStepTerminality => "ClassifyFlowStepTerminality",
             Self::ClassifyFlowFrameTerminalStatus => "ClassifyFlowFrameTerminalStatus",
-            Self::ClassifyScheduledFlowRecovery => "ClassifyScheduledFlowRecovery",
             Self::ClassifyFlowRunPublicResult => "ClassifyFlowRunPublicResult",
             Self::BeginSpawnExec => "BeginSpawnExec",
             Self::CommitSpawnMembership => "CommitSpawnMembership",
@@ -1143,6 +1142,7 @@ impl MobMachineCatalogInput {
             Self::BeginPlacedMemberRetirementQuiesce => "BeginPlacedMemberRetirementQuiesce",
             Self::ResolvePlacedMemberRetirementQuiesce => "ResolvePlacedMemberRetirementQuiesce",
             Self::ClassifyMemberBuildDelivery => "ClassifyMemberBuildDelivery",
+            Self::ClassifyScheduledFlowRecovery => "ClassifyScheduledFlowRecovery",
         }
     }
 }

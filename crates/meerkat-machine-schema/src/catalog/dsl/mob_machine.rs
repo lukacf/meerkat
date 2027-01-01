@@ -1528,10 +1528,6 @@ macro_rules! mob_catalog_machine_dsl {
             ClassifyFlowRunTerminality { run_id: RunId, status: Enum<FlowRunStatus> },
             ClassifyFlowStepTerminality { run_id: RunId, step_id: StepId, status: Enum<StepRunStatus> },
             ClassifyFlowFrameTerminalStatus { frame_id: FrameId },
-            // A scheduled Flow already holds durable Begin. The target supplies
-            // the replay contract and the observation of its exact run. None
-            // means no trustworthy read, Absent is a successful negative read.
-            ClassifyScheduledFlowRecovery { run_id: RunId, status: Option<Enum<FlowRunStatus>>, replay_safe: bool },
             ClassifyFlowRunPublicResult { run_id: RunId, status: Enum<FlowRunStatus> },
             // Spawn-execution phase ladder (machine owns the phase ORDER).
             // A lightweight 3-step ladder, NOT a per-obligation drain: the
@@ -2679,6 +2675,10 @@ macro_rules! mob_catalog_machine_dsl {
             // the committed row and whether that exact registration is still
             // present. Already admitted work and its completions can drain.
             ClassifyMemberBuildDelivery { agent_identity: AgentIdentity, build_release_owed: bool, registered: bool },
+            // A scheduled Flow already holds durable Begin. The target supplies
+            // the replay contract and the observation of its exact run. None
+            // means no trustworthy read, Absent is a successful negative read.
+            ClassifyScheduledFlowRecovery { run_id: RunId, status: Option<Enum<FlowRunStatus>>, replay_safe: bool },
         }
 
         surface_only [

@@ -95,7 +95,11 @@
 }
 .forge-guide .forge-figure > * { margin-block: 0; min-width: 0; }
 .forge-guide .forge-figure img {
-  padding: 10px;
+  /* Mintlify sets an inline aspect ratio in production. Keep the frame outside it. */
+  --forge-inset: 10px;
+  box-sizing: content-box;
+  width: calc(100% - 2 * var(--forge-inset));
+  padding: var(--forge-inset);
   background: #fffefa;
   box-shadow: 0 2px 5px #40251c0a, 0 0 0 1px #49200a0e;
 }
@@ -117,7 +121,7 @@
 }
 @container (max-width: 740px) {
   .forge-guide .forge-stages, .forge-guide .forge-pair { grid-template-columns: minmax(0,1fr); gap: 22px; }
-  .forge-guide .forge-figure img { padding: 6px; }
+  .forge-guide .forge-figure img { --forge-inset: 6px; }
   .forge-guide .forge-actions { gap: 4px 14px; }
   .forge-guide .forge-actions a { font-size: 14px; gap: 8px; }
 }

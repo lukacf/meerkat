@@ -1386,6 +1386,12 @@ export interface WireDecisionErrorDataNoDecisionStore {
 
 export type WireDecisionErrorData = WireDecisionErrorDataDecisionRefused | WireDecisionErrorDataDecisionNotFound | WireDecisionErrorDataDecisionUnreadable | WireDecisionErrorDataCandidateLaunch | WireDecisionErrorDataNoDecisionStore;
 
+export interface WireSkillRef {
+  skill_name: SkillName;
+  source_uuid: SourceUuid;
+  kind: "structured";
+}
+
 export interface ActivateInstructionParams {
   activation: Record<string, unknown>;
   session_id: string;
@@ -1575,7 +1581,7 @@ export interface CreateSessionParams {
   reasoning_effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
   session_events?: boolean | null;
   shell_env?: Record<string, string> | null;
-  skill_refs?: SkillKey[] | null;
+  skill_refs?: WireSkillRef[] | null;
   structured_output_retries?: number | null;
   system_prompt?: string | { action: "disable" } | null;
   tool_filter?: WireToolFilter | null;
@@ -1759,7 +1765,7 @@ export interface StartTurnParams {
   self_hosted_server_id?: string | null;
   session_events?: boolean | null;
   session_id: string;
-  skill_refs?: SkillKey[] | null;
+  skill_refs?: WireSkillRef[] | null;
   structured_output_retries?: null;
   system_prompt?: string | null;
   transient_turn_context?: string | null;

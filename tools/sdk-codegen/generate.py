@@ -2269,6 +2269,21 @@ def _build_contract_schema_roots(
         *wire_schema.get("__promoted_defs", set()),
         *runtime_host_schema.get("__promoted_defs", set()),
     }
+    # Schemars emits the structured discriminator beside a SkillKey $ref.
+    # Keep that overlay in a named request type, leaving preload_skills bare.
+    for request in ("CreateSessionParams", "StartTurnParams"):
+        if request not in params_schema:
+            continue
+        schema = params_schema[request]
+        defs = schema["$defs"]
+        variant, = defs["SkillRef"]["oneOf"]
+        tagged = _merge_ref_variant(schema, variant)
+        tagged["description"] = "Tagged skill reference for session and turn requests."
+        if params_schema.setdefault("WireSkillRef", tagged) != tagged:
+            raise ValueError("Session and turn skill reference schemas differ")
+        schema["properties"]["skill_refs"]["items"] = {"$ref": "#/$defs/WireSkillRef"}
+        params_schema["$defs"]["WireSkillRef"] = tagged
+
     roster = _sdk_contract_type_roster()
     params_report = _promote_inline_object_defs(params_schema, roster, roster)
     wire_report = _promote_inline_object_defs(wire_schema, roster, roster)
@@ -4711,6 +4726,8 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
             append_python_contract_dataclass(dependency)
         alias_root = params_schema if name in PARAMS_UNION_ALIAS_TYPES else wire_schema
         append_python_alias(name, alias_root, f"Wire payload for {name}.")
+    if "WireSkillRef" in params_schema:
+        append_python_typed_dict("WireSkillRef", params_schema, "Tagged skill reference.")
     for name in PUBLIC_RPC_CATALOG_OBJECT_TYPES:
         if name in {"CreateSessionParams", "StartTurnParams"}:
             # Session sends are dictionaries, including on the streaming path.
@@ -5660,6 +5677,8 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
             append_typescript_contract_interface(dependency)
         alias_root = params_schema if name in PARAMS_UNION_ALIAS_TYPES else wire_schema
         append_typescript_alias(name, alias_root)
+    if "WireSkillRef" in params_schema:
+        append_typescript_interface("WireSkillRef", params_schema)
     for name in PUBLIC_RPC_CATALOG_OBJECT_TYPES:
         append_typescript_contract_interface(name)
     for name in JOBS_RPC_CONTRACT_ALIAS_TYPES:

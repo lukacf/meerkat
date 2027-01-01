@@ -264,6 +264,11 @@ pub enum InitialTurn {
 /// creation via the JSON-RPC surface. Optional fields default to `None`/`false`
 /// so callers only need to provide `prompt`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+// Keep unknown fields open, except the retired spelling rejected by serde.
+#[cfg_attr(
+    feature = "schema",
+    schemars(extend("not" = {"required": ["skill_references"]}))
+)]
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionParams {
     pub prompt: ContentInput,

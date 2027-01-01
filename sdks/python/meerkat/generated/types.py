@@ -1621,6 +1621,13 @@ class WireDecisionErrorDataNoDecisionStore(TypedDict, total=False):
 
 WireDecisionErrorData = WireDecisionErrorDataDecisionRefused | WireDecisionErrorDataDecisionNotFound | WireDecisionErrorDataDecisionUnreadable | WireDecisionErrorDataCandidateLaunch | WireDecisionErrorDataNoDecisionStore
 
+# Tagged skill reference for session and turn requests.
+class WireSkillRef(TypedDict, total=False):
+    skill_name: Required[SkillName]
+    source_uuid: Required[SourceUuid]
+    kind: Required[Literal['structured']]
+
+
 @dataclass
 class ActivateInstructionParams:
     """Request payload for `session/activate_instruction`."""
@@ -1870,7 +1877,7 @@ class CreateSessionParams(TypedDict, total=False):
     reasoning_effort: NotRequired[Optional[Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']]]
     session_events: NotRequired[Optional[bool]]
     shell_env: NotRequired[Optional[dict[str, str]]]
-    skill_refs: NotRequired[Optional[list[SkillKey]]]
+    skill_refs: NotRequired[Optional[list[WireSkillRef]]]
     structured_output_retries: NotRequired[Optional[int]]
     system_prompt: NotRequired[Optional[str | dict[str, Literal['disable']]]]
     tool_filter: NotRequired[Optional[WireToolFilter]]
@@ -2135,7 +2142,7 @@ class StartTurnParams(TypedDict, total=False):
     self_hosted_server_id: NotRequired[Optional[str]]
     session_events: NotRequired[Optional[bool]]
     session_id: Required[str]
-    skill_refs: NotRequired[Optional[list[SkillKey]]]
+    skill_refs: NotRequired[Optional[list[WireSkillRef]]]
     structured_output_retries: NotRequired[None]
     system_prompt: NotRequired[Optional[str]]
     transient_turn_context: NotRequired[Optional[str]]

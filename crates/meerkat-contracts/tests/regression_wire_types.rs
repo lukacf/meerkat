@@ -2050,6 +2050,9 @@ fn session_and_turn_request_schemas_match_rpc_ingress() {
             true,
         ),
         (json!({"prompt":"hello","initial_turn":"invalid"}), false),
+        (json!({"prompt":"hi","skill_references":null}), false),
+        (json!({"prompt":"hi","skill_references":[]}), false),
+        (json!({"prompt":"hi","future_field":true}), true),
     ]);
     check::<StartTurnParams>(&[
         (json!({"prompt":"hello"}), false),

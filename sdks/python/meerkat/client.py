@@ -75,6 +75,7 @@ from .generated.rpc_contracts import RpcRequest
 from .generated.types import (
     CreateSessionParams,
     StartTurnParams,
+    WireSkillRef,
     CONTRACT_VERSION,
     ApprovalDecideParams,
     ApprovalGetParams,
@@ -994,7 +995,7 @@ def _skill_keys_to_wire(refs: list[SkillRef] | None) -> list[dict[str, str]] | N
     ]
 
 
-def _skill_refs_to_wire(refs: list[SkillRef] | None) -> list[dict[str, str]] | None:
+def _skill_refs_to_wire(refs: list[SkillRef] | None) -> list[WireSkillRef] | None:
     """Convert SkillRef values to the tagged wire format for skill_refs."""
     keys = _skill_keys_to_wire(refs)
     if keys is None:
@@ -1002,7 +1003,8 @@ def _skill_refs_to_wire(refs: list[SkillRef] | None) -> list[dict[str, str]] | N
     return [
         {
             "kind": "structured",
-            **key,
+            "source_uuid": key["source_uuid"],
+            "skill_name": key["skill_name"],
         }
         for key in keys
     ]

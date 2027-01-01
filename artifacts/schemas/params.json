@@ -25586,6 +25586,11 @@
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Parameters for `session/create`.\n\nMirrors the fields of `AgentBuildConfig` that are relevant for session\ncreation via the JSON-RPC surface. Optional fields default to `None`/`false`\nso callers only need to provide `prompt`.",
+    "not": {
+      "required": [
+        "skill_references"
+      ]
+    },
     "properties": {
       "additional_instructions": {
         "description": "Additional instruction sections appended to the system prompt.",

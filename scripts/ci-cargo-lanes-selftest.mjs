@@ -405,12 +405,18 @@ function metaRowRule(step) {
   const end = start < 0 ? -1 : step.indexOf("          fi", start);
   return { start: end < 0 ? -1 : start, lines: end < 0 ? [] : step.slice(start, end + 1) };
 }
+const releasePrPrefix =
+  "github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('[\"self-hosted\",\"meerkat-gcp\"]') || ";
 function assertUnitJobsMatch(workflow, label) {
   const unit = jobLines(workflow, "unit");
   const main = jobLines(workflow, "main-unit");
   assert.equal(unit.length, main.length, `${label}: the unit and main-unit jobs have the same lines`);
   unit.forEach((line, index) => {
     if (line === main[index]) return;
+    if (line.startsWith("    runs-on: ${{ " + releasePrPrefix)) {
+      assert.equal(line.replace(releasePrPrefix, ""), main[index], "unit has the same fallback as main-unit");
+      return;
+    }
     const allowed = UNIT_JOB_LINES_THAT_DIFFER.some((pattern) => pattern.test(line) && pattern.test(main[index]));
     assert.ok(allowed, `${label}: the unit and main-unit jobs differ in a line that is not a lane name: ${JSON.stringify(line)} / ${JSON.stringify(main[index])}`);
   });
@@ -2659,10 +2665,24 @@ if (section()) {
       assert.fail(`${job}: the rest wave differs from the job in ${JSON.stringify(line)} / ${JSON.stringify(twin)}`);
     });
   }
-  // Only the release classifier may use the main-push form. All other
-  // reads in runs-on must match one of the two Cargo forms. A pull
-  // request resolves to ubuntu-24.04 or the Meta unit runner. This keeps
-  // fork code off the push pool. The attestation records the selector.
+  // Bind the ordinary runner lines and the narrow prefix on release PR
+  // workloads separately. In particular a retry can reuse classifier
+  // outputs, so its current attempt and actor must be checked on the job.
+  const releasePrJobs = [
+    "tlc-audits", "clippy", "clippy-rest", "unit", "integration",
+    "feature-check", "feature-check-rest", "wasm-check", "example-web",
+  ];
+  for (const name of releasePrJobs) {
+    const lines = jobLines(workflow, name).filter((line) => line.startsWith("    runs-on:"));
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0].startsWith("    runs-on: ${{ " + releasePrPrefix), name);
+    if (name === "wasm-check") {
+      assert.equal(lines[0], "    runs-on: ${{ " + releasePrPrefix + "'ubuntu-24.04' }}");
+    }
+  }
+  assert.equal(workflow.split("needs.changes.outputs.release_pr == ").length - 1, releasePrJobs.length);
+  assert.equal(workflow.split('fromJSON(\'["self-hosted","meerkat-gcp"]\')').length - 1, releasePrJobs.length);
+  assert.ok(jobLines(workflow, "changes").includes("      release_pr: ${{ steps.release_pool.outputs.eligible }}"));
   const pushRunnerLines = new Set([
     "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}",
     "    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04') }}",
@@ -2683,12 +2703,13 @@ if (section()) {
   assert.equal(pushRunnerReads.filter((line) => line === releaseClassifier).length, 1);
   assert.equal(pushRunnerJobs.length, 17, "seventeen Cargo jobs choose the push runner");
   for (const line of pushRunnerJobs) {
-    assert.ok(pushRunnerLines.has(line), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
+    assert.ok(pushRunnerLines.has(line.replace(releasePrPrefix, "")), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
   }
   assert.deepEqual(
     pushRunnerReads.filter((line) => !line.startsWith("    runs-on: ")),
-    ["          CARGO_LANE_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}"],
-    "the only other read of the push runner is the attestation's record of it",
+    ["          PUSH_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}",
+     "          CARGO_LANE_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}"],
+    "only the hosted release PR policy and the attestation also read the push runner",
   );
   // The feature-check rows are compile-only, but a row whose objects are not
   // in sccache yet runs long: the rkat+6 matrix row took 41m23s cold on

@@ -1,6 +1,6 @@
 name: CI
 
-# Pull-request CI: Cargo only, on GitHub-hosted runners. The lanes are
+# Pull-request CI: Cargo only, hosted by default. The lanes are
 # selected from the changed paths by scripts/ci-cargo-lanes.mjs, which fails
 # closed: any change that can alter what Cargo compiles yields at least one
 # clippy lane and one unit lane (or a named deferral), and the aggregate gate
@@ -379,6 +379,7 @@ jobs:
     # parent's CI run to complete before it can reuse it.
     timeout-minutes: 50
     outputs:
+      release_pr: ${{ steps.release_pool.outputs.eligible }}
       event: ${{ steps.plan.outputs.event }}
       rust_changed: ${{ steps.plan.outputs.rust_changed }}
       mode: ${{ steps.plan.outputs.mode }}
@@ -464,6 +465,25 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2
+
+      # Use the merge base's policy before running anything from the PR.
+      # A missing policy or any uncertain input leaves the default runner.
+      - id: release_pool
+        if: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.actor_id == '364880095' && github.event.sender.id == 364880095 }}
+        working-directory: .
+        shell: bash
+        env:
+          PUSH_RUNNER: ${{ vars.MEERKAT_CI_PUSH_RUNNER }}
+        run: |
+          if git show HEAD^1:scripts/ci-release-pr-runner.py > "${RUNNER_TEMP}/release-pr-runner.py" &&
+             python3 -IS "${RUNNER_TEMP}/release-pr-runner.py"; then
+            echo "eligible=true" >> "${GITHUB_OUTPUT}"
+          fi
+      # Visible to the separate capacity observer in this run's job steps.
+      - name: Builder release PR eligible for meerkat-gcp
+        if: steps.release_pool.outputs.eligible == 'true'
+        working-directory: .
+        run: echo "Builder release PR runner policy passed"
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust-ci
@@ -1237,7 +1257,7 @@ jobs:
     name: Bounded TLC audits (${{ matrix.part }})
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority == 'true' }}
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # On a pull request a shard past about 17.5 minutes fails the execution
     # budget anyway (CI_MAX_EXEC_SECONDS, 1080 s, less about 30 s of change
     # classification), but a budget failure is reported while a cancelled
@@ -1306,9 +1326,10 @@ jobs:
     # audits) carry this line: on a push or a dispatch they run on the runner
     # the repository variable MEERKAT_CI_PUSH_RUNNER names, one JSON value (a
     # label string or a list of labels), and on ubuntu-24.04 while it is
-    # unset. A pull request never reads it: its jobs run on ubuntu-24.04
-    # whatever the variable holds, so code from a fork never reaches a runner
-    # the variable names. Setting it is the repository owner's decision; the
+    # unset. For pull requests only the hosted classifier can authorize
+    # the fixed GCP pool, on a first-attempt Builder release. Recheck the
+    # attempt and triggering actor on each job in case only a failed job
+    # reruns. Setting the variable is the repository owner's decision. The
     # runner must be x64 Linux with the tools these jobs do not install
     # themselves (a C toolchain, git, curl, tar, sudo without a password).
     # The hosted account runs 40 jobs at a time on 4 vCPUs each, which made a
@@ -1317,7 +1338,7 @@ jobs:
     # confinement, wasm, the SDK and web suites, the floors, Connect's checks
     # and the gate) fit inside that limit. The attestation names the variable's
     # value as cargo_lane_runner when one is set.
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A push lints every target of a whole product or chain head, and
     # splitting such a row saves little: every split row lints the library
     # first. Meta's row lints meerkat-meta's library (14-16 minutes) before
@@ -1629,7 +1650,7 @@ jobs:
     # The rest wave of `clippy` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.shard_rest_count != '0') }}
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: ${{ contains(matrix.packages, '-p meerkat-meta') && contains(matrix.targets, '--all-targets') && 300 || (github.event_name == 'pull_request' && 90 || 120) }}
     strategy:
       fail-fast: false
@@ -1853,7 +1874,7 @@ jobs:
     # The runner of a row that builds meerkat-meta can be named by a
     # repository variable (see main-unit); unset, every row runs on
     # ubuntu-24.04.
-    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -2423,7 +2444,7 @@ jobs:
     # selected by changed paths in a plan with no Rust change (xtask's
     # workflow pins, a docs edit).
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.integration_count != '0') }}
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A suite whose package compiles meerkat-mob runs on the push only, and
     # the first build of a tree that changes meerkat-core compiles that chain
     # cold. On dispatch 39211283488, whose cache is read-only so every lane
@@ -2941,8 +2962,8 @@ jobs:
     # MEERKAT_CI_META_UNIT_RUNNER is read on a pull request too, so its label
     # must be a GitHub-hosted x64 Linux one, such as a larger runner of the
     # account: these jobs' sccache key prefix is linux-x64. Nothing checks
-    # the values. The unit and main-unit-rest jobs carry the same line, which
-    # the lanes self-test compares.
+    # the values. The unit job tries the trusted PR route first. The
+    # lanes self-test binds both forms and the main-unit-rest selector.
     runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04') }}
     # Connect's rows compile the longest: cold, as after a release version
     # bump, the connect[console] and toolkit-mobkit[native-host] rows were
@@ -4026,7 +4047,7 @@ jobs:
     # Push only: a pull request plans no rows (on run 38859112297 the 16 jobs
     # of a whole-workspace plan took 119-1303 s).
     if: ${{ needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_first_count != '0' }}
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A row whose objects are not in sccache yet runs long: the rkat+6 matrix
     # row (402-1054 s warm) hit a 30-minute timeout on main push run
     # 39186529346 and on release-branch dispatches. Cold after a change to
@@ -4109,7 +4130,7 @@ jobs:
     # The rest wave of `feature-check` (long rows first, scripts/ci-cargo-lanes.mjs):
     # a copy of that job, which scripts/ci-cargo-lanes-selftest.mjs checks.
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && (needs.changes.outputs.rust_changed == 'true' && needs.changes.outputs.feature_check_rest_count != '0') }}
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -4183,7 +4204,7 @@ jobs:
     # the web runtime and the provider crates it links caught breaks only
     # after merge before (#1108).
     if: ${{ (github.event_name == 'push' && needs.changes.outputs.core_changed == 'true') || needs.changes.outputs.wasm == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || 'ubuntu-24.04' }}
     timeout-minutes: 20
     env:
       RUSTC_WRAPPER: sccache
@@ -4369,7 +4390,7 @@ jobs:
     # version bump had run 49 minutes when the old cap cancelled the job
     # (main push 47526839753), and the job failed 52 minutes in with that
     # step unfinished and no log (dispatch 47868667867).
-    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]') || github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # Sized from measurement (2026-09-29). Warm (sccache 100% hits, e.g. job
     # 109577859270): 4.5 min, 2 min of it the wasm build. Cold, a pull request
     # that changes meerkat-core, so all 27 workspace crates of the wasm graph
@@ -5494,7 +5515,7 @@ jobs:
         # reports, and a failure to measure is a warning.
         #
         # Three numbers per lane, from the Actions jobs API:
-        #   queued    created_at to started_at: waiting for a hosted runner
+        #   queued    created_at to started_at: waiting for a runner
         #   ran       started_at to completed_at: the lane's own execution
         #   terminal  completed_at, timed from the start of the run attempt
         #             the lane ran in
@@ -5743,12 +5764,22 @@ jobs:
                   if ran < attempt:
                       created_at = own_created[ran].get((job["name"], job["started_at"])) or created_at
                   created = ts(created_at) if created_at else started
+                  # A path can cross pools. Classify only known API labels,
+                  # never assume a job's runner from the event or current config.
+                  labels = job.get("labels")
+                  labels = labels if isinstance(labels, list) else []
+                  runner = "unknown"
+                  if "self-hosted" in labels:
+                      runner = "meerkat-gcp" if "meerkat-gcp" in labels else "self-hosted"
+                  elif labels == ["ubuntu-24.04"]:
+                      runner = "GitHub-hosted"
                   lanes.append(
                       {
                           "name": job["name"],
                           "attempt": ran,
                           "created": created,
                           "completed": completed,
+                          "runner": runner,
                           "queued": max(0, int((started - created).total_seconds())),
                           "duration": int((completed - started).total_seconds()),
                           "terminal": int((completed - clock).total_seconds()),
@@ -5852,9 +5883,8 @@ jobs:
               lane["exec_path"] = lane["duration"] + sum(job["duration"] for job in upstream)
               # A lane re-run in a later attempt did not wait for the
               # carried-over upstream jobs' runners.
-              lane["path_queued"] = lane["queued"] + sum(
-                  job["queued"] for job in upstream if job["attempt"] == lane["attempt"]
-              )
+              lane["queue_path"] = [(job["runner"], job["queued"]) for job in [lane, *upstream]
+                                    if job["attempt"] == lane["attempt"]]
               if lane["name"] in run_names:
                   # Each partition needs every build. The longest compile
                   # sets the execution path. The last build to finish freed
@@ -5863,7 +5893,8 @@ jobs:
                   lane["exec_path"] += max(job["duration"] for job in builds)
                   last = max(builds, key=lambda job: (job["completed"], job["duration"]))
                   if last["attempt"] == lane["attempt"]:
-                      lane["path_queued"] += last["queued"]
+                      lane["queue_path"].append((last["runner"], last["queued"]))
+              lane["path_queued"] = sum(seconds for _, seconds in lane["queue_path"])
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
               # budgeted. Neither is the attempt's held time, before its first
@@ -5903,9 +5934,10 @@ jobs:
                   longest = max(ahead, key=lambda other: other["exec_path"])
                   if lane["duration"] + longest["exec_path"] > lane["exec_path"]:
                       lane["exec_path"] = lane["duration"] + longest["exec_path"]
-                      lane["path_queued"] = lane["queued"] + (
-                          longest["path_queued"] if longest["attempt"] == lane["attempt"] else 0
-                      )
+                      lane["queue_path"] = [(lane["runner"], lane["queued"])]
+                      if longest["attempt"] == lane["attempt"]:
+                          lane["queue_path"].extend(longest["queue_path"])
+                      lane["path_queued"] = sum(seconds for _, seconds in lane["queue_path"])
                       lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
                       extended = True
               if not extended:
@@ -5936,6 +5968,10 @@ jobs:
           exec_path = exec_critical["exec_path"]
           terminal = critical["terminal"]
           queued = critical["path_queued"]
+          by_runner = {}
+          for runner, seconds in critical["queue_path"]:
+              by_runner[runner] = by_runner.get(runner, 0) + seconds
+          queue_detail = ", ".join(f"{runner} {seconds} s" for runner, seconds in sorted(by_runner.items()))
           held = critical["held"]
           exec_terminal = runaway_critical["exec_terminal"]
 
@@ -5992,6 +6028,7 @@ jobs:
               + "".join(f"; outside the budget: {lane['name']}, ran {lane['duration']} s" for lane in outside)
           )
           print(verdict)
+          print(f"Critical-path runner queue by label: {queue_detail}")
           print("\n".join(table))
           for note in held_notes:
               print(note)
@@ -6002,6 +6039,7 @@ jobs:
               with open(summary, "a", encoding="utf-8") as handle:
                   handle.write(
                       f"### Lane execution budget\n\n{verdict}\n\n"
+                      f"Critical-path runner queue by label: {queue_detail}\n\n"
                       + "".join(f"Guard lane outside the budget: {note}\n\n" for note in outside_notes)
                       + "\n".join(table)
                       + "\n"
@@ -6035,9 +6073,9 @@ jobs:
                   )
           if queued >= queue_warn:
               print(
-                  f"::warning title=CI runner queue wait::{critical['name']} waited {queued} s for hosted "
-                  f"runners on the critical path (classification included); runner queue is reported, "
-                  f"not budgeted."
+                  f"::warning title=CI runner queue wait::{critical['name']} waited {queued} s for "
+                  f"runners on the critical path (classification included, {queue_detail}). "
+                  f"Runner queue is excluded from the budget."
               )
           if held >= queue_warn:
               print(

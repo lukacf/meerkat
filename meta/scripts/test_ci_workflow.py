@@ -289,11 +289,18 @@ PINNED_RUNNER = re.compile(r"^(ubuntu-\d\d\.\d\d(-arm)?|macos-\d+|windows-\d{4}(
 # test_the_release_build_legs_run_on_pinned_runner_images reads.
 MATRIX_RUNS_ON = "${{ matrix.runs-on }}"
 RELEASE_BUILD_MATRIX = "${{ fromJSON(needs.resolve_release.outputs.build_matrix) }}"
-# The one other expression, ci.yml's own: on a push or a dispatch the job
-# runs on the runner the repository variable MEERKAT_CI_PUSH_RUNNER names,
-# and on a pull request, or with the variable unset, on the pinned hosted
-# image the expression itself names. The variable names a runner the
-# repository registered, not an image GitHub moves.
+# Keep the hosted fallback and require a fresh, trusted event at every job.
+# A failed-job rerun can still see the original classifier's outputs.
+RELEASE_POOL_IF = (
+    "${{ github.event_name == 'pull_request' && github.run_attempt == 1 && "
+    "github.actor_id == '364880095' && github.event.sender.id == 364880095 }}"
+)
+RELEASE_PR_PREFIX = (
+    "github.event_name == 'pull_request' && github.run_attempt == 1 && "
+    "github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && "
+    "fromJSON('[\"self-hosted\",\"meerkat-gcp\"]') || "
+)
+PR_RUNNER_RUNS_ON = "${{ " + RELEASE_PR_PREFIX + "'ubuntu-24.04' }}"
 PUSH_RUNNER_RUNS_ON = ("${{ github.event_name != 'pull_request' && "
                        "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}")
 PUSH_RUNNER_FALLBACK = "ubuntu-24.04"
@@ -305,9 +312,8 @@ PAIRED_CLASSIFIER = (
     "contains(github.event.head_commit.message, 'CI-Plan: workspace') && "
     "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
 )
-# The jobs of meta-ci.yml that carry the push runner expression: every job that compiles Rust on a
-# push or a dispatch. The jobs a pull request alone runs keep the hosted
-# image, since a pull request never reads the variable.
+SHARED_RUNS_ON = PUSH_RUNNER_RUNS_ON.replace("${{ ", "${{ " + RELEASE_PR_PREFIX)
+# All but warm-cache can also run on a release PR.
 PUSH_RUNNER_JOBS = ["console-backends", "console-fixtures", "flow-editor", "rust-examples",
                     "rust-extension-state", "rust-features-check", "rust-voice", "test-python",
                     "warm-cache"]
@@ -352,7 +358,8 @@ def runner_problems(root: Path) -> tuple[list[str], list[str]]:
                     problems.append(f"{where}: runs-on {value} names no matrix label this check can read")
             elif path == CI_WORKFLOW and name == "changes" and value == PAIRED_CLASSIFIER:
                 values = [PUSH_RUNNER_FALLBACK]
-            elif value == PUSH_RUNNER_RUNS_ON:
+            elif value == PUSH_RUNNER_RUNS_ON or (
+                    path == CI_WORKFLOW and value in (PR_RUNNER_RUNS_ON, SHARED_RUNS_ON)):
                 values = [PUSH_RUNNER_FALLBACK]
             elif "${{" in value:
                 problems.append(f"{where}: runs-on {value} is an expression this check cannot read")
@@ -692,30 +699,121 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual([key for key, job in jobs.items()
                                   if job.get("runs-on") == PAIRED_CLASSIFIER], ["changes"])
 
-    def test_the_jobs_that_compile_rust_on_a_push_take_the_named_runner(self):
-        """The jobs of meta-ci.yml that compile Rust on a push or a dispatch
-        carry ci.yml's push-runner line, so one repository variable moves the
-        long jobs of both workflows to a runner the repository registered. No
-        other job of a Meta workflow carries it, a pull request never reads
-        the variable, and the line is the root CI's own, byte for byte."""
-        carrying = {}
+    def test_runner_selectors_are_limited_to_the_reviewed_jobs(self):
+        expected = {name: SHARED_RUNS_ON for name in PUSH_RUNNER_JOBS}
+        expected["warm-cache"] = PUSH_RUNNER_RUNS_ON
+        expected.update({name: PR_RUNNER_RUNS_ON for name in PULL_REQUEST_ONLY_JOBS})
+        expected["changes"] = PAIRED_CLASSIFIER
         for path in meta_workflow_files(ROOT):
             for name, job in (load(path).get("jobs") or {}).items():
-                if isinstance(job, dict) and job.get("runs-on") == PUSH_RUNNER_RUNS_ON:
-                    carrying.setdefault(path.name, []).append(name)
-        self.assertEqual({name: sorted(jobs) for name, jobs in carrying.items()},
-                         {CI_WORKFLOW.name: PUSH_RUNNER_JOBS})
-        line = f"    runs-on: {PUSH_RUNNER_RUNS_ON}\n"
-        self.assertEqual(CI_WORKFLOW.read_text().count(line), len(PUSH_RUNNER_JOBS))
-        self.assertIn(line, ROOT_CI_WORKFLOW.read_text())
-        self.assertTrue(PUSH_RUNNER_RUNS_ON.startswith("${{ github.event_name != 'pull_request' && "))
+                actual = job.get("runs-on", "")
+                if path == CI_WORKFLOW and name in expected:
+                    self.assertEqual(actual, expected.pop(name), name)
+                else:
+                    self.assertNotIn("MEERKAT_CI_PUSH_RUNNER", actual)
+                    self.assertNotIn("meerkat-gcp", actual)
+                    self.assertNotIn("outputs.release_pr", actual)
+        self.assertEqual(expected, {})
+        self.assertIn(f"    runs-on: {SHARED_RUNS_ON}\n", ROOT_CI_WORKFLOW.read_text())
         self.assertTrue(PINNED_RUNNER.match(PUSH_RUNNER_FALLBACK))
-        # A job a pull request alone runs keeps the hosted image.
         jobs = load(CI_WORKFLOW)["jobs"]
-        for name in ("rust-unit-build", "rust-unit", "rust-integration", "rust-conformance",
-                     "rust-extension-state-lib", "rust-voice-lib"):
-            self.assertEqual(jobs[name]["runs-on"], PUSH_RUNNER_FALLBACK, name)
+        for name in PULL_REQUEST_ONLY_JOBS:
             self.assertIn("github.event_name == 'pull_request'", jobs[name]["if"], name)
+        disk, = [s for s in steps_of(jobs["rust-integration"]) if s.get("name") == "Free runner disk"]
+        self.assertEqual(disk["if"], "runner.environment == 'github-hosted'")
+
+    def test_release_pr_policy_is_from_the_base_and_fails_to_hosted(self):
+        # Exercise the step as Actions runs it, including loading the base
+        # copy and the no-output fallback. No network or repository writes.
+        for path in (ROOT_CI_WORKFLOW, CI_WORKFLOW):
+            job = load(path)["jobs"]["changes"]
+            self.assertEqual(job["outputs"]["release_pr"], "${{ steps.release_pool.outputs.eligible }}")
+            checkout, policy, receipt = steps_of(job)[:3]
+            self.assertEqual(uses_of(checkout), "actions/checkout")
+            self.assertEqual(policy["id"], "release_pool")
+            self.assertEqual(policy["if"], RELEASE_POOL_IF)
+            self.assertEqual(policy["env"], {"PUSH_RUNNER": "${{ vars.MEERKAT_CI_PUSH_RUNNER }}"})
+            self.assertEqual(policy["working-directory"], ".")
+            self.assertEqual(receipt["name"], "Builder release PR eligible for meerkat-gcp")
+            self.assertEqual(receipt["if"], "steps.release_pool.outputs.eligible == 'true'")
+            if path == ROOT_CI_WORKFLOW:
+                route = policy["run"]
+            self.assertEqual(policy["run"], route)
+
+        bot = {"login": "meerkat-builder[bot]", "id": 364880095, "type": "Bot"}
+        repo = {"full_name": "lukacf/meerkat", "id": 1139800076, "fork": False}
+        event = {"action": "opened", "sender": bot, "repository": repo,
+                 "pull_request": {"state": "open", "number": 42, "draft": False, "user": bot,
+                                  "head": {"ref": "prep/paired-0.9.43-rc2", "sha": "c"*40, "repo": repo},
+                                  "base": {"ref": "main", "sha": "b"*40, "repo": repo}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "output"
+            payload = root / "event"
+            policy_file = MONOREPO / "scripts/ci-release-pr-runner.py"
+            env = {
+                "PATH": tmp + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": tmp,
+                "GITHUB_OUTPUT": str(output), "GITHUB_EVENT_PATH": str(payload), "GITHUB_SHA": "a"*40,
+                "GITHUB_REPOSITORY": repo["full_name"], "GITHUB_REPOSITORY_ID": str(repo["id"]),
+                "GITHUB_EVENT_NAME": "pull_request", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/pull/42/merge",
+                "GITHUB_ACTOR": bot["login"], "GITHUB_ACTOR_ID": str(bot["id"]),
+                "GITHUB_TRIGGERING_ACTOR": bot["login"], "PUSH_RUNNER": '["self-hosted","meerkat-gcp"]',
+                "POLICY": str(policy_file), "PARENTS": " ".join(char*40 for char in "abc"),
+            }
+            stub = root / "git"
+            stub.write_text("""#!/bin/sh
+case "$*" in
+  "show HEAD^1:scripts/ci-release-pr-runner.py") cat "$POLICY" ;;
+  "--no-replace-objects show -s --format=%H %P HEAD") echo "$PARENTS" ;;
+  "--no-replace-objects diff --name-only --no-renames HEAD^1 HEAD -- .github scripts/ci-release-pr-runner.py") printf %s "$CHANGED" ;;
+  "--no-replace-objects show HEAD:ci/release-candidate") echo 0.9.43-rc.2 ;;
+  "--no-replace-objects show HEAD^1:ci/release-candidate") echo 0.9.42-rc.1 ;;
+  "--no-replace-objects show HEAD:artifacts/schemas/version.json") echo '{"contract_version":"0.9.43"}' ;;
+  "--no-replace-objects show HEAD^1:artifacts/schemas/version.json") echo '{"contract_version":"0.9.42"}' ;;
+  *) exit 1 ;;
+esac
+""")
+            stub.chmod(0o700)
+
+            def check(expected, field=None, value=None, **overrides):
+                obj = json.loads(json.dumps(event))
+                if field:
+                    item = obj
+                    *parts, key = field.split(".")
+                    for part in parts:
+                        item = item[part]
+                    item[key] = value
+                payload.write_text(json.dumps(obj))
+                output.write_text("")
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", route], cwd=tmp, env=env | overrides,
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text(), "eligible=true\n" if expected else "", result.stderr)
+
+            check(True)
+            check(True, "action", "synchronize")
+            for field, value in (("action", "reopened"), ("action", "ready_for_review"), ("sender", None),
+                                 ("pull_request.state", "closed"), ("pull_request.draft", True),
+                                 ("pull_request.base.ref", "develop"), ("pull_request.head.ref", "topic"),
+                                 ("pull_request.head.ref", "prep/paired-0.9.43-rc2/test"),
+                                 ("pull_request.head.ref", "prep/paired-0.9.43-rc1"),
+                                 ("pull_request.head.ref", "prep/paired-0.9.44-rc2")):
+                with self.subTest(field=field, value=value):
+                    check(False, field, value)
+            for who in ("sender", "pull_request.user"):
+                for field, value in (("login", "other[bot]"), ("type", "User"), ("id", 1)):
+                    check(False, f"{who}.{field}", value)
+            for source in ("repository", "pull_request.head.repo", "pull_request.base.repo"):
+                for field, value in (("fork", True), ("id", 1), ("full_name", "other/meerkat")):
+                    check(False, f"{source}.{field}", value)
+            for key, value in (("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_TRIGGERING_ACTOR", "other"),
+                               ("GITHUB_ACTOR", "other"), ("GITHUB_ACTOR_ID", "1"),
+                               ("GITHUB_EVENT_NAME", "pull_request_target"), ("GITHUB_REF", "refs/heads/main"),
+                               ("PUSH_RUNNER", ""), ("PUSH_RUNNER", '["self-hosted","other"]'),
+                               ("PARENTS", " ".join(char*40 for char in "acb")),
+                               ("CHANGED", ".github/workflows/ci.yml"), ("POLICY", "missing")):
+                with self.subTest(key=key, value=value):
+                    check(False, **{key: value})
 
     def test_the_release_build_legs_run_on_pinned_runner_images(self):
         """build_binaries takes runs-on from matrix data: the resolver's
@@ -1796,7 +1894,7 @@ class CiWorkflowTests(unittest.TestCase):
         # neither job can fail without failing the run. Only the build's
         # three measurement steps carry a condition or continue-on-error
         # (test_the_four_compile_paths_are_measured_in_steps_of_their_own),
-        # and its swap step continue-on-error alone
+        # and its hosted-only swap step continue-on-error
         # (test_the_unit_build_adds_swap_before_its_compile).
         for owner in (build, job):
             self.assertNotIn("continue-on-error", owner)
@@ -2176,7 +2274,7 @@ class CiWorkflowTests(unittest.TestCase):
         for name, (test_name, tests) in LIB_TEST_STEPS.items():
             with self.subTest(job=name):
                 job = workflow["jobs"][name]
-                self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 150))
+                self.assertEqual((job["runs-on"], job["timeout-minutes"]), (PR_RUNNER_RUNS_ON, 150))
                 self.assertNotIn("continue-on-error", job)
                 parts, part_name, _ = LIB_LAYOUTS[name]
                 variable, _ = LIB_FEATURES[name]
@@ -2306,9 +2404,8 @@ class CiWorkflowTests(unittest.TestCase):
         GiB free, else no swap and a warning. It is the build's step alone:
         no leg and no other job adds swap. It stands before the statistics
         step that precedes the compile, changes no command of the job, and
-        carries continue-on-error and nothing else: a failure here leaves the
-        compile to run as it did without it, and nothing lets the step be
-        skipped. The step's script is run here, as the runner runs a
+        carries continue-on-error. Only a hosted runner adds swap and a
+        failure here leaves the compile to run as it did without it. The step's script is run here, as the runner runs a
         `shell: bash` step, with stand-ins for the commands that read the
         disk and the ones that need root."""
         workflow = load(CI_WORKFLOW)
@@ -2326,7 +2423,8 @@ class CiWorkflowTests(unittest.TestCase):
         at = names.index(SWAP_PREFLIGHT)
         self.assertEqual(names[at + 1:at + 3], [MEASURE_BEFORE, "Build the lib test archive"])
         step = steps[at]
-        self.assertEqual(sorted(step), ["continue-on-error", "name", "run", "shell"])
+        self.assertEqual(sorted(step), ["continue-on-error", "if", "name", "run", "shell"])
+        self.assertEqual(step["if"], "runner.environment == 'github-hosted'")
         self.assertIs(step["continue-on-error"], True)
         self.assertEqual(step["shell"], "bash")
         lines = [line.strip() for line in step["run"].splitlines() if line.strip()]
@@ -3251,7 +3349,9 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("git show HEAD^1:meta/scripts/ci-changes.py", block)
         self.assertIn('--monorepo --event "${EVENT}"', block)
         self.assertNotIn("python3 scripts/ci-changes.py", block)
-        self.assertNotIn("    if:", block)
+        self.assertEqual([line for line in block.splitlines() if "    if:" in line],
+                         ["        if: " + RELEASE_POOL_IF,
+                          "        if: steps.release_pool.outputs.eligible == 'true'"])
         self.assertIn("- run: python3 scripts/test_ci_changes.py\n", job_block("meta-checks"))
         # Every other job waits for it and skips when Meta is not reached.
         workflow = load(CI_WORKFLOW)

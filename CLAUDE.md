@@ -750,11 +750,14 @@ lanes (Clippy, the unit lanes of a push, the closure tests and check, the
 feature checks, rustdoc, the integration suites, the governed JSONL lane,
 the TLC audits and the example web suites) run on the runner the repository
 variable
-`MEERKAT_CI_PUSH_RUNNER` names when the owner has set it (a pull request never
-reads it; Meta CI's jobs that compile Rust on a push or a dispatch read the
-same variable; see `docs/reference/build-and-ci.mdx`, which also says how a
-dispatch on a `rel/**` branch fills the compile cache before a release
-merge). A candidate's pull request runs what fits the 20-minute cap from
+`MEERKAT_CI_PUSH_RUNNER` names when the owner has set it. Meta CI shares
+that setting. The two hosted PR classifiers also check for first-attempt
+Builder release PRs against the base commit's runner policy. Only an exact
+`["self-hosted","meerkat-gcp"]` setting and a verified event, branch,
+merge and candidate can route those heavy jobs to GCP. Forks and reruns
+use the hosted fallback. See `docs/reference/build-and-ci.mdx` for the
+trust checks and how a dispatch on a `rel/**` branch fills the compile
+cache before a release merge. A candidate's pull request runs what fits the 20-minute cap from
 the start of the pre-push hook to a green `CI gate`; its push runs every lane,
 and a release tag needs that run green, or failed or capped only in rows the
 release's product does not depend on (`require_ci_green`):

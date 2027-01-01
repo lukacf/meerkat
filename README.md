@@ -30,14 +30,14 @@ execution, typed events, providers, tools, persistence, runtime control and
 multi-agent orchestration, and every surface and product builds on its
 contracts.
 
-This repository holds the whole platform in one Cargo workspace. Core and
-Meta share a release version. Connect and Forge have their own packages.
-See [Releases](#releases).
+This repository holds the platform in one Cargo workspace. Starting with
+0.9.44, Core, Meta, Connect and Forge ship together at the same version.
+See [Releases](#releases) for the packages.
 
-**[Build a colony or give one agent new tools](meta/installer/COLONY.md)**.
-Choose the [prebuilt Connect and Forge package](meta/installer/release/colony/README.md)
-when your platform is listed, or use the source quickstart. Both include
-Forge's local interview, the Connect agent CLI and the standalone colony host.
+**[Design your first team in Forge](#meta-forge)** or
+[give a running agent a missing tool with Connect](connect/README.md#give-a-running-agent-a-missing-tool).
+The [Connect and Forge download](meta/installer/release/colony/README.md)
+includes the browser interface, Connect agent CLI and colony host.
 
 ## Products
 
@@ -45,8 +45,8 @@ Forge's local interview, the Connect agent CLI and the standalone colony host.
 |---------|-----------|--------------|-------------|------|-------------|
 | **Meerkat Core** | [`crates/`](crates), [`sdks/`](sdks) | The agent runtime, with the `rkat` CLI, the REST, JSON-RPC and MCP servers, and the Rust, Python, TypeScript and Web SDKs | [Quick start](#quick-start) | [Core docs](https://docs.rkat.ai/introduction) | [`v<version>`](https://github.com/lukacf/meerkat/releases/latest) |
 | **Meerkat Meta** | [`meta/`](meta) | Applications around agents: lasting identities, memory, routing, access policy, approvals and a console | [Start a runtime](#meerkat-meta) | [Meta docs](https://docs.rkat.ai/meta/introduction) | [`meta-v<version>`](#releases) |
-| **Meerkat Connect** | [`connect/`](connect) | Agent-led discovery, installation and setup of integrations | [Install](#meerkat-connect) | [Connect docs](https://docs.rkat.ai/connect/introduction) | [`connect-v<version>`](#releases) |
-| **Meta Forge** | [`meta/installer/`](meta/installer) | A guided conversation that designs, builds and packages an agent application (developer alpha) | [Open Forge](#meta-forge) | [Forge guide](meta/installer/README.md) | [`meta-installer-v<version>`](#releases) |
+| **Meerkat Connect** | [`connect/`](connect) | Agent-led discovery, installation and setup of integrations | [Install](#meerkat-connect) | [Connect docs](https://docs.rkat.ai/connect/introduction) | [`colony-v<version>`](#releases) |
+| **Meta Forge** | [`meta/installer/`](meta/installer) | Design a team, review its access and deploy it from your browser | [Open Forge](#meta-forge) | [Forge guide](meta/installer/README.md) | [`colony-v<version>`](#releases) |
 
 Core runs agents and mobs on its own. Meta composes Core agents into
 applications. Connect adds agent-led integration setup for Core agents and Meta
@@ -55,16 +55,18 @@ packaging of agent applications built on Meta.
 
 ## Releases
 
-Each product has a separate release workflow and tag. A Core tag includes
-the workspace source. Check each product's release for the published
-archives, supported platforms and compatible versions.
+Choose one release number across the tags below. The Core tag includes
+the workspace source. Check the published assets for your platform
+before installing.
 
 | Product | Tag | Publishes |
 |---------|-----|-----------|
 | Core | `v<version>` | `rkat`, `rkat-rpc`, `rkat-rest` and `rkat-mcp` archives with `checksums.sha256`, the Homebrew formula, the Core crates on crates.io, `meerkat-sdk` on PyPI, and `@rkat/sdk` and `@rkat/web` on npm |
 | Meta | `meta-v<version>` | `meta-gateway`, `meta-rpc-gateway` and `meta-repair` archives, `meerkat-meta` and `meta-extension-state` on crates.io, `meerkat-meta` on PyPI and `@rkat/meta-sdk` on npm |
-| Connect | `connect-v<version>` | Release assets only: the Connect CLI and gateway archives and the Connect SDK packages |
-| Meta Forge | `meta-installer-v<version>` | A prepared package per platform, published as a prerelease on Forge's own version line |
+| Connect and Forge | `colony-v<version>` | Desktop package with Forge, the Connect agent and the colony host. Download the archive, index and checksum for one target. |
+
+Older `connect-v` packages and `meta-installer-v` application ZIPs use
+their original version numbers and installation instructions.
 
 Each product publishes on this repository's
 [Releases](https://github.com/lukacf/meerkat/releases) page, where Core's
@@ -404,12 +406,18 @@ of more than 100 integrations with agent-led discovery and installation beyond
 it: describe a task, review the proposed software and access, and let Connect
 guide the setup. Core and `rkat` do not depend on Connect.
 
-For an agent that discovers missing tools and asks for access during the
-same session, [build and run `meerkat-connect agent`](meta/installer/COLONY.md#give-one-agent-a-missing-tool)
-from this checkout. This works independently of Forge.
+For a running agent that needs a new tool, use the
+[Connect and Forge download](connect/README.md#choose-a-connect-and-forge-build).
+From the verified installation folder, run `./bin/meerkat-connect agent --help`
+on Linux or macOS, or `.\bin\meerkat-connect.exe agent --help` in PowerShell.
+[Try the Excel writer](connect/README.md#give-a-running-agent-a-missing-tool)
+or [run the agent from source](meta/installer/COLONY.md#give-one-agent-a-missing-tool).
+You can do this without starting Forge.
 
-For the separate realm setup workflow, use a Connect release that has an
-archive for your platform and follow its version requirements.
+### Earlier Connect realm CLI
+
+The following commands apply only to the older standalone `connect-v`
+packages with realm support. The companion uses the `agent` command above.
 
 1. Download the archive for your platform
    (`meerkat-connect-<version>-<platform>.tar.gz`) and its `.sha256` file from
@@ -440,33 +448,24 @@ an application's integrated Console.
 
 ## Meta Forge
 
-Meta Forge turns an idea into an agent application through a guided
-conversation: answer one focused question at a time, inspect the proposed team
-and behavior, and build a deployment package you can review and install. Forge
-is the setup and application authoring tool in Meerkat Meta. It is a developer
-alpha and keeps its own version line.
+Describe a recurring job and review the team Forge proposes. Decide what
+each member may read, deploy the colony on your computer and open it in
+Meta Console. To explore without a model key, choose **Review game studio
+plan** with the message box empty.
 
-To interview the Guide and run a local colony, follow the
-[download guide](meta/installer/release/colony/README.md) for an available
-`colony-v` release or the [source quickstart](meta/installer/COLONY.md)
-for a clean Git checkout.
+[![Forge offers a task editor, two guided questions and a game studio example.](meta/docs/images/forge/welcome.png)](meta/installer/README.md#create-your-first-colony)
 
-To use the packaged application wizard, download a prepared ZIP for your
-platform from a Forge release. Unpack it into a new folder you will keep,
-open a terminal there and run the launcher.
+1. [Find the Connect and Forge package](meta/installer/release/colony/README.md#choose-a-download)
+   for your Meerkat version and platform. Verify it and install the desktop
+   shortcut. Use CPython 3.12 for the same processor as the download.
+2. Open **Meerkat Forge**. Follow the [illustrated walkthrough](meta/installer/README.md#create-your-first-colony)
+   to inspect a proposal, connect services and decide when to start.
+3. After **Deploy**, wait for **Your colony is running**. Choose **Open in Meta Console**
+   and try one task before scheduling recurring work.
 
-```bash
-bash start.sh
-```
-
-Open the address it prints, normally `http://127.0.0.1:8787`, and keep the
-terminal open. Forge needs Python 3.11 or later with `venv` and `ensurepip`,
-and internet access for its initial pinned dependencies. Applications install
-into Forge's own Python, and the [Forge guide](meta/installer/README.md#open-the-wizard)
-names the CPython version they need and how to select it. Continue with [your
-first setup](meta/installer/GETTING_STARTED.md); the [Forge
-guide](meta/installer/README.md) is the full reference, including platform
-prerequisites.
+For a Git checkout use the [source guide](meta/installer/COLONY.md).
+If you already have a standalone application ZIP with `start.sh`, use
+[the application wizard instructions](meta/installer/README.md#open-the-wizard).
 
 ## Repository layout
 
@@ -507,7 +506,7 @@ generated from [`meta/docs`](meta/docs). Forge's documentation is in
 | Meta | Rust | `meerkat-meta` on crates.io | [`meta/crates/meerkat-meta`](meta/crates/meerkat-meta) | [Rust](https://docs.rkat.ai/meta/sdks/rust) |
 | Meta | Python | `pip install meerkat-meta` | [`meta/sdk/python`](meta/sdk/python) | [Python](https://docs.rkat.ai/meta/sdks/python) |
 | Meta | TypeScript | `npm install @rkat/meta-sdk` | [`meta/sdk/typescript`](meta/sdk/typescript) | [TypeScript](https://docs.rkat.ai/meta/sdks/typescript) |
-| Connect | Python, TypeScript | Connect release assets | [`connect/sdk`](connect/sdk) | [Connect SDKs](https://docs.rkat.ai/connect/sdks/python) |
+| Connect | Python, TypeScript | Earlier `connect-v` release assets | [`connect/sdk`](connect/sdk) | [Connect SDKs](https://docs.rkat.ai/connect/sdks/python) |
 
 Core's Python and TypeScript SDKs drive `rkat-rpc`; Meta's drive Meta's
 `rpc_gateway`.

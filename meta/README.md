@@ -89,8 +89,10 @@ workers can still appear and retire for individual tasks.
   and the Meta console, without a user-managed Connect server.
 
 The [Meerkat introduction](https://docs.rkat.ai/introduction) explains how the parts fit.
-**Meta Forge** guides application setup, authoring and deployment packaging.
-It is not required to use Meta.
+[Meta Forge](installer/README.md#create-your-first-colony) guides you
+through designing a team, reviewing its access and deploying it on your
+computer. Follow the [illustrated quickstart](https://docs.rkat.ai/meta/forge/quickstart)
+or use the Meta SDKs directly.
 
 ## Examples and documentation
 

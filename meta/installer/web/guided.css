@@ -773,7 +773,7 @@
 }
 .setup-earlier {
   margin: 24px 0 0 41px;
-  color: #8d7d66;
+  color: var(--setup-muted);
   font-size: 10px;
 }
 .setup-earlier summary {

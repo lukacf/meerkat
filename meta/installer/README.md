@@ -1,49 +1,156 @@
 # Meta Forge
 
-Turn an idea into an agent application through a guided conversation. Answer
-one focused question at a time, inspect the proposed team and behavior, and
-build a deployment package you can review and install.
+Describe a job and Forge helps you design a team of agents to do it.
+A **colony** is a team that runs on your computer. You can ask it a
+question in Meta Console, run a workflow once, or schedule it for every
+morning. Forge is where you review the team, decide what it can access
+and start or stop it.
 
-**[Run Forge, Connect and a local colony from source](COLONY.md)** for the
-0.9.29 browser workflow. If you use 0.9.28, follow the
-[0.9.28 terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
+| What you have | Where to start |
+| --- | --- |
+| **Meerkat Forge** in your applications | [Create your first colony](#create-your-first-colony) in the browser. |
+| A Meerkat release listing a Connect and Forge download for your platform | [Verify and install the Connect and Forge download](release/colony/README.md). Forge needs CPython 3.12 for the same CPU as the download. |
+| A private Linux or macOS computer and a Git checkout | [Install the shortcut from source](#start-a-local-colony-from-source). |
+| A prepared application ZIP with `start.sh` | [Open the wizard](#open-the-wizard) to build a custom application or install an agent team. Follow the ZIP’s generated README for the platform and runtime. |
+| A running colony | [Manage access, workflows and schedules](#manage-a-running-colony) or [return after a restart](COLONY.md#returning-to-your-colony). |
 
-Forge is a developer alpha. The current Meta 0.9 preview opens from a complete,
-prepared product archive. Its generated README and manifest identify the
-selected platform, SDKs and native runtime. A source checkout alone is not that
-archive. Guided design, application setup and installed execution are separate
-steps; use the controls actually offered by your package.
-
-Forge is the setup and application authoring tool in Meerkat Meta.
-Core runs agents and mobs; Meta composes applications around
-that runtime with identity, policy and Console. Forge guides design, authoring
-and packaging. See the [Meta/MobKit documentation](https://docs.rkat.ai/mobkit/introduction)
-for the application layer and its relationship to Core.
+Starting with 0.9.44, Core, Meta, Connect and Forge share one release
+and version number. Earlier downloads can carry different version numbers
+or use a separate `colony-v` tag. Follow the guide shipped with your copy.
+For 0.9.28, use the [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
 
 ## Start a local colony from source
 
-On a private Linux or macOS computer, [prepare a trusted checkout](COLONY.md#prepare-the-checkout).
-Install the shortcut once from the repository root. The initial build can
-take several minutes.
+[Prepare a trusted Git checkout](COLONY.md#prepare-the-checkout) on a
+private Linux or macOS desktop. From the repository root, run this once.
 
 ```sh
 ./meta/installer/meta-forge serve --colony --install-shortcut
 ```
 
-Open **Meerkat Forge** from your applications. Choose a Guide provider and
-describe the job. For example, ask for a producer who makes a private web
-game each day and a second agent who checks it. Review the design and
-choose **Use this plan**.
+The first build can take tens of minutes. Wait for the shortcut path.
+Keep the checkout, Python environment and private Forge home in place.
+[Other launch options](COLONY.md#other-launch-options) cover using your
+own model configuration, starting without a shortcut and reviewing in a
+terminal.
 
-In **Connect services**, set up the team's model access and choose
-**Review team and services**. Check what each member can read and approve
-the required connections. Choose **Deploy** to start the team on this
-computer, then **Open in Meta Console** to talk to it. Use **My deployments**
-in Forge to review optional access, run a workflow, set a daily schedule
-or stop the team. Closing Forge leaves the team running in the background.
+## Create your first colony
 
-See the [local walkthrough](COLONY.md#start-a-colony-with-forge) for
-startup reviews and private HTML deliveries. Publishing a site is separate.
+Open **Meerkat Forge** from your applications. The shortcut opens a
+private browser session. Use the shortcut again to reconnect, even if
+you bookmarked the address.
+
+### Describe the job
+
+For your own team, choose **In my own words** or **Answer two questions**.
+If you see **Connect your guide**, choose a model and follow the sign-in
+prompts. Enter API keys only in the protected fields. **Continue** returns
+to your unsent draft. Choose **Send to guide** when ready. Model calls
+can cost money and send your input to the provider.
+
+For this walkthrough, start with the message box empty and choose
+**Review game studio plan**. This opens a ready-made proposal for a
+producer and an independent reviewer. For an example that needs no
+service connection, try [summarizing a project update](GETTING_STARTED.md#start-a-local-colony).
+
+![Forge offers a place to describe a task, two starting questions and a Review game studio plan button below the message box](../docs/images/forge/welcome.png)
+
+### Refine the plan
+
+In **Live game studio**, the producer creates a browser game. A second
+agent reads the source and proposes a test you can repeat. Check the
+`prototype` and `improve` workflows and which member needs access to
+play counts. To change the design, use **Connect to chat** if prompted
+and tell the Guide what makes a game worth playing.
+
+![The Live game studio plan lists two agents and a required read of arcade usage by the producer](../docs/images/forge/review.png)
+
+Choose **Use this plan** when the roles and workflows fit. This saves
+the design. You still decide whether to grant access and start the team.
+
+### Connect services
+
+Choose **Connect services or manage colony**. Check **Model access on
+this computer**. The colony has its own settings, separate from the
+Guide. If needed, enter each provider key and choose **Save key**.
+Choose **Review team and services**.
+
+![The colony’s model settings show a missing provider key, a Save key button and Review team and services](../docs/images/forge/services.png)
+
+Under **Required services**, select **Game studio usage** for the
+producer. This lets the producer and its model read aggregate visits,
+replays, experiment results and the selected game’s source from the
+first turn. Choose **Review service access**.
+
+![The selected Game studio usage source identifies the producer and the data it can read](../docs/images/forge/source.png)
+
+Check the member, operation and resource. If you agree, type the
+displayed confirmation and choose **Approve service setup**. The host
+keeps these choices even if you cancel deployment. For other teams,
+follow any sign-in prompts. Optional reads need a separate grant after
+deployment. The destination host checks each operation and Core
+enforces access when the agent uses it.
+
+### Deploy and open Meta Console
+
+Choose **Deploy** to authorize the host to start the team in the
+background. On a returning team, saved schedules can resume.
+
+![Deploy on this computer explains background operation, model charges and startup access](../docs/images/forge/deploy.png)
+
+Wait for **Your colony is running** and choose **Open in Meta Console**.
+Try asking the producer “Suggest two ideas for a one-minute game about
+rescuing a lighthouse keeper. What choice would the player make?”
+
+![The running colony offers Open in Meta Console while the separate Game studio publishing controls are still stopped](../docs/images/forge/running.png)
+
+The colony is running even when **Game studio** says **Stopped**.
+That control governs automatic publishing and the private player.
+You can test the team before enabling either.
+
+## Manage a running colony
+
+Open **My deployments** and choose **Manage colony**. If you see **Open
+and manage**, select it first and check the team and revision.
+
+### Test one game before scheduling work
+
+1. Under **Run a workflow once**, select `prototype` and enter a theme
+   such as “Rescue the lighthouse keeper before the tide rises.”
+2. Choose **Review one-time run**. Both agents receive the theme and
+   the reviewer receives the producer’s output. Choose **Run once**
+   if the inputs and recipients match.
+3. In **Recent workflow runs**, choose **View results** when available.
+   Check the producer’s game and the reviewer’s verdict. A one-time run
+   does not publish to the player.
+
+If a run’s outcome is unclear, use **Find a run by ID** with the ID
+from its receipt. The recent list may be incomplete. Check the outcome
+before trying again to avoid duplicate work and model charges.
+
+### Decide what runs in the background
+
+| Goal | What to do |
+| --- | --- |
+| Publish privately | Follow the [private game studio guide](COLONY.md#operate-a-private-game-studio) to review the player’s audience, duration and release limit. Only eligible scheduled runs can publish while the studio has approval. |
+| Repeat a job | Under **Daily schedules**, choose a workflow, time and time zone. **Review daily schedule** shows what gets shared. Choose **Schedule daily run** to confirm. Every run reuses the same input. |
+| Change access | Check **Service access** for optional grants. Scheduling does not renew them. Where the host supports it, you can [add a read](COLONY.md#add-a-read-without-stopping), [retire a read](COLONY.md#retire-a-read-without-stopping) or [review a proposed write](COLONY.md#review-a-proposed-change-to-a-service). |
+| Stop scheduled work | Use **Review removal** and **Remove schedule** for each schedule you want to end. Stopping the player alone leaves schedules running. |
+| Stop the colony | Check for active work and a newer saved plan, then choose **Stop colony** and **Confirm stop**. Forge cannot restart an older revision once the setup changes. |
+
+Closing the tab or choosing **Quit Forge** leaves the colony and schedules
+running. Runs can overlap and incur model charges. A stopped host cannot
+run scheduled work. After a stop or reboot, [review the restart](COLONY.md#returning-to-your-colony)
+and review studio access again before publishing.
+
+## Reference
+
+| Topic | Guides |
+| --- | --- |
+| Local tools and teams | [Give an agent a missing tool](COLONY.md#give-one-agent-a-missing-tool) · [Run an exported team](COLONY.md#run-an-exported-team) · [Source hosts](#options-for-source-hosts) |
+| Application wizard | [First setup](GETTING_STARTED.md) · [Build](#build-the-application) · [Try](#try-the-design) · [Install](#install-on-this-computer) · [Return](#return-to-your-saved-application) |
+| Operations | [Terminal commands](#from-a-terminal) · [Exported projects](#run-an-exported-project) · [Console channels](#set-up-an-installed-applications-channels) · [Saved tool settings](#review-saved-tool-settings) |
+| Development | [Architecture](#architecture-and-development) · [Runtime selection](DEVELOPMENT.md) · [Package preparation](#maintainer-preparation) · [Frontend integration](FRONTEND_INTEGRATION.md) |
 
 ### Options for source hosts
 
@@ -68,14 +175,6 @@ startup reviews and private HTML deliveries. Publishing a site is separate.
   comparisons. It cannot establish that a process is running or that a state
   migration is safe.
 
-**First time here? Start with [the short setup walkthrough](GETTING_STARTED.md)**
-for the path from an idea to a useful installed job, and how to return safely.
-The reference below covers platform prerequisites, advanced configuration and
-development.
-
-Source contributors should read [the development notes](DEVELOPMENT.md) for
-shared Console builds and the separate SDK/runtime selections.
-
 Historical local verification records and `.artifacts` directories remain
 private. They are not part of this source tree or a standalone ZIP. Current
 repository validation is recorded in the pull request and CI.
@@ -86,9 +185,11 @@ the existing application hook, protected proposal flow and recovery ownership.
 
 ## Open the wizard
 
-Use the complete prepared Meta 0.9 product ZIP and the operating system named in
-its generated README. Unpack it into a new folder you will keep, open a terminal
-there, and run:
+This section covers the separate application wizard. Use a complete
+prepared Meta 0.9 product ZIP on the platform named in its generated
+README. The manifest identifies the SDKs and native runtime for that
+package. Unpack it into a new folder you will keep. Open a terminal
+there and run the launcher.
 
 ```bash
 bash start.sh
@@ -104,13 +205,15 @@ The prepared package includes the frontend and its selected runtime; opening it
 does not require Node.js, npm or a source checkout. You need Python 3.11+ with
 `venv` and `ensurepip`, plus internet for initial pinned Python dependencies.
 
-Applications install into Forge's own Python, and the Toolkit packages in this
-release are built for CPython 3.11. On another CPython, Forge refuses the install
-before installing anything and names the version it needs. On Ubuntu 24.04, whose
+Applications install into Forge’s own Python. Match the CPython version
+in the ZIP’s README. If the Toolkit wheels require CPython 3.11 and you
+use another version, Forge stops before installing anything and names
+the required version. On Ubuntu 24.04, whose
 `python3` is 3.12, install CPython 3.11 with `uv python install 3.11` (or
 `python3.11` and `python3.11-venv` from the deadsnakes PPA). If Forge already ran
-in this folder, stop it and move only its `.venv` aside; saved setups are kept.
-Then start Forge with `PYTHON_BIN` set to that interpreter:
+in this folder, stop it and move only its `.venv` aside. Your saved setups
+stay in place. With `uv`, use the following commands to keep a backup and
+start Forge on CPython 3.11.
 
 ```bash
 test ! -e .venv.previous && test ! -L .venv.previous && mv .venv .venv.previous
@@ -165,8 +268,8 @@ describes the commands, the JSON output and the exit codes.
 ### Maintainer preparation
 
 For the local colony launcher, run `./meta-forge serve --colony --prepare-only`
-from this folder to build and verify both executables without starting a
-team. If a previous Python or frontend setup was interrupted, run
+from this folder to build and verify the Guide gateway, colony host and
+Connect CLI without starting a team. If a previous Python or frontend setup was interrupted, run
 `bash start.sh --prepare-only` here before retrying. Commit any local
 Core and Meta runtime edits first so the Guide can identify its revision.
 
@@ -290,9 +393,9 @@ packages install the published Meta release of the Meerkat release this Forge
 is built from instead (see **Install agent team**). The bundle downloads no native runtime of its own: each exported
 package installs its runtime and checks the release checksums itself.
 
-This is a developer alpha bundle. Dependency verification establishes the
-selected artifact identities, not a complete application or animation acceptance
-result. Previously created 0.8.42 bundles retain their local development SDK
+The 0.8 bundle shipped for early developer testing. Dependency verification
+identifies its selected artifacts. It does not test a complete application
+or animation. Previously created 0.8.42 bundles retain their local development SDK
 source binding and original native pin. They are not silently upgraded.
 
 After unpacking the standalone ZIP into a new folder:
@@ -1289,17 +1392,17 @@ computer's service manager; background mode alone does not promise operation
 after logout or reboot. If the response is lost, check the same installation's
 status before issuing another command.
 
-That completed-setup background control has passed source review but is not yet
-enabled in the served alpha. Its real service operation remains unproved. Keep
-using the available interactive startup controls until the option is offered.
+Only use background mode when the installation offers it. The source
+includes this control, but operation with a real service manager still
+needs verification for the selected package and host. Otherwise use the
+interactive start controls.
 
-The interactive setup controls are locally served, and the backend includes the trusted
-host wiring. The default launcher selects no Meta/Toolkit application host.
-The matching qualified runtime, actual host selection and complete setup journey
-remain unfinished in this developer alpha. If **Setup pending** remains, preserve
-the same folder and saved settings. **Check setup status** only reads availability;
-connecting the guide or saving private settings does not enable this setup path.
-Ordinary supported packages retain their **Install and start** path.
+A prepared product ZIP selects its application runtime. An unconfigured
+source checkout supplies no Meta/Toolkit application host. If **Setup
+pending** remains, keep the same folder and saved settings. **Check setup
+status** reads availability. Connecting the Guide or saving private
+settings cannot enable a missing runtime. Ordinary supported packages
+retain their **Install and start** path.
 
 Installation runs the fixed pinned installer, local/application checks and any
 selected connection checks. Native readiness requires the owned application's
@@ -1581,9 +1684,9 @@ verify authenticated access after its Docker Compose, Git, source-access and
 credential prerequisites pass. A Meta/Toolkit product installation stays stopped;
 after saving private settings, **Prepare application setup** attempts this work.
 Forge shows the result in the installation's activity and any reported error.
-Actual local knowledge operation remains unaccepted in this alpha. Once running,
-the knowledge service remains running on application stop and has its own
-management CLI.
+Live operation of the local knowledge service remains unverified. Check
+a real query before relying on it. Stopping the application leaves that
+service running. Manage it separately with its own CLI.
 
 For an owned installation, **Use your application** shows the entrypoints and
 first-task choices from that exact installed package. Optional choices come from
@@ -2090,9 +2193,9 @@ repository access, and the configured pipeline provider/embedding credentials.
 Generated applications support static durable identities, native flows and Console,
 scoped tools, local notes and an optional knowledge service. Installation depends on the
 selected runtime and destination. The source includes Mac/Linux service controls
-and SSH/GCP transport paths. A prepared Meta preview names its supported platform
-in its generated manifest and README; remote startup needs its own original native
-setup owner and verified destination. A local package does not select those inputs.
+and SSH/GCP transport paths. A prepared Meta application ZIP names its supported
+platform in its generated manifest and README. Remote startup needs its
+own original native setup owner and verified destination. A local package does not select those inputs.
 Authenticated end-user apps, inbound messaging adapters, automatic recurring
 triggers, data-driven rosters, ephemeral worker fleets, and synchronized ingestion
 are application extensions that the implementation agent can build as ordinary

@@ -241,8 +241,8 @@
 .forge-portrait-caption h2 { font-family: Newsreader, Georgia, "Times New Roman", serif; font-size: clamp(24px, 2.3vw, 32px); font-weight: 400; line-height: 1.2; letter-spacing: -.025em; margin: 0 0 12px; text-wrap: balance; }
 .forge-portrait-caption p { font-size: 14px; line-height: 1.65; color: #646258; margin: 0; }
 .forge-portrait-caption small { display: block; font-size: 12px; color: #646258; margin-top: 21px; }
-.setup-welcome .forge-portrait-caption small { margin-top: 12px; font-size: 11px; color: #777164; }
-.setup-shell .forge-motion-toggle { min-height: 44px; padding: 10px 12px; margin-top: 8px; border: 0; border-radius: 6px; background: transparent; color: #777164; font-size: 11px; }
+.setup-welcome .forge-portrait-caption small { margin-top: 12px; font-size: 11px; }
+.setup-shell .forge-motion-toggle { min-height: 44px; padding: 10px 12px; margin-top: 8px; border: 0; border-radius: 6px; background: transparent; color: var(--setup-muted); font-size: 11px; }
 .setup-shell .forge-motion-toggle:hover { color: #994523; background: #e8e4d94d; }
 .forge-motion-toggle:focus-visible { outline: 2px solid #a54e2d; outline-offset: 2px; }
 .ep-illustrated { height: 100%; }
@@ -251,7 +251,7 @@
 .ep-illustrated .ep-adjust { flex-shrink: 0; border: 0; }
 .ep-illustrated .ep-adjust > span { display: none; }
 .ep-illustrated .ep-adjust button { margin-left: auto; }
-.setup-shell.setup-welcome .ep-adjust { flex-shrink: 0; padding-top: 18px; font-size: 10px; color: #8a867a; border: 0; }
+.setup-shell.setup-welcome .ep-adjust { flex-shrink: 0; padding-top: 18px; font-size: 10px; color: var(--setup-muted); border: 0; }
 .setup-welcome .ep-adjust > span { display: none; }
 .setup-welcome .ep-adjust button { margin-left: auto; font-size: 11px; }
 .setup-shell.setup-welcome-provider .setup-conversation { padding: 24px; justify-content: flex-start; }

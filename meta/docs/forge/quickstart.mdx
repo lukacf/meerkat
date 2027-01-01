@@ -1,408 +1,156 @@
 ---
-title: "Forge quickstart"
-description: "Install the desktop shortcut, explore a game studio without a model key, then review access, deploy a team and open Meta Console."
+title: "Start your first colony"
+sidebarTitle: "Quickstart"
+description: "Try the game studio. One agent makes a game, another tests it, and you decide what gets published."
 icon: "play"
+mode: "wide"
 ---
 
-Already have **Meerkat Forge** in your applications? [Try the game studio](#explore-the-game-studio)
-or [describe your own job](#describe-your-own-job). Returning to a project?
-[Resume your setup](#return-to-a-saved-plan).
+<div className="forge-guide">
+  <div className="forge-actions">
+    <a href="#explore-the-game-studio">Preview the plan <span aria-hidden="true">↓</span></a>
+    <a href="#describe-your-own-job">Use your own idea</a>
+  </div>
 
 ## Run a local colony
 
-Use a private desktop. The Connect and Forge package includes the runtime
-components you need. You can start without installing Core or Meta separately.
+  [Install Forge](/forge/install) if you haven’t already. Open **Meerkat Forge** from your applications. Use this shortcut each time you return.
 
-For Meerkat 0.9.44 and later, Connect and Forge
-use the same release and version as Core and Meta. On the
-[Meerkat releases page](https://github.com/lukacf/meerkat/releases),
-find `colony-v<version>` matching your Core `v<version>` and Meta
-`meta-v<version>`. Look for the matching tag in the list even if a different
-download is marked **Latest**. Check that the release lists your platform.
+  <div className="forge-pair">
+    <div>
+      <span className="forge-label">01 · Preview</span>
+## Explore the game studio
 
-| Computer | Target in the filenames |
-| --- | --- |
-| Ubuntu 24.04 on x86-64 | `linux-x86_64` |
-| Linux on ARM64 | `linux-arm64` |
-| macOS 15 on Apple silicon | `macos-arm64` |
-| macOS on Intel | `macos-x86_64` |
-| Windows x64 | `windows-x86_64` |
+      Leave the message box empty. Select **Review game studio plan** below it. You can preview the team without a model key.
 
-1. Install **CPython 3.12** for the same processor as your download and
-   the **GitHub CLI** with `gh attestation verify` support.
-2. Save the **archive** (`.tar.gz`), **checksum** (`.tar.gz.sha256`) and
-   **index** (`-index.json`) for that one version and target. Keep their
-   filenames and the original archive intact.
-3. Follow the release’s verification and shortcut instructions for
-   [Windows](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#windows-x64)
-   or [Linux and macOS](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#linux-and-macos).
-   On Windows use the included private installer. Keep the installation
-   directory and Python in place after setup.
-4. Open **Meerkat Forge** from Start on Windows, Applications on Linux,
-   or `~/Applications` on macOS. Use the shortcut each time you return so
-   your browser gets access to the local host.
+      When **Plan ready** appears, choose **Review proposal**. Look for two agents and one required read, **arcade-usage**.
 
-If you cannot find an exact match, avoid mixing releases. On Linux or
-macOS you can [prepare a clean checkout of your release](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#prepare-the-checkout)
-and [install the shortcut from source](https://github.com/lukacf/meerkat/blob/main/meta/installer/COLONY.md#start-a-colony-with-forge).
-If you have an older application ZIP containing `start.sh`, follow the
-[standalone ZIP instructions](#choose-a-standalone-zip).
+      Choose **Use this plan** to save it. You can stop here without a model call, a grant or a running team.
+    </div>
+    <div className="forge-figure">
 
-### Explore the game studio
+      ![Review game studio plan appears below the empty message box.](/images/forge/example.png)
 
-Leave the message box empty and choose **Review game studio plan**.
-This opens a built-in example without a Guide model call. You can stop
-after inspecting the plan. No team is running and nothing has been published.
 
-![The Live game studio proposal shows a producer, an independent review step and a required read of arcade usage.](/images/forge/review.png)
+      ![The proposal shows two agents, the producer’s required read and the Use this plan button.](/images/forge/review.png)
 
-Look for **Plan ready**. Choose **Review proposal** to jump to the details.
-The producer creates a game and the reviewer checks it. Under **Required at
-startup**, the producer requests a read of `arcade-usage`. Decide whether
-you want its model to see play counts and game source before you proceed.
+    </div>
+  </div>
 
-Scroll down and choose **Use this plan** to save it and
-[review the team’s access](#connect-services). To change the design first,
-choose **Connect to chat** if prompted and ask the Guide for a revision.
+  <div className="forge-pair">
+    <div>
+      <span className="forge-label">02 · Models</span>
+## Connect services
 
-### Describe your own job
+      Choose **Connect services or manage colony**. Each agent needs model access, even if the Guide already has a key.
 
-Choose **In my own words** or **Answer two questions**. Try a task you can
-check without connecting any external accounts.
+      Enter missing keys under **Model access on this computer** and choose **Save key**. Keep keys out of chat.
 
-> I’ll paste my project notes. Have one agent extract decisions, dates and
-> owners. Have a second check each detail against the notes and flag anything
-> missing. Give me a draft here. Ask me before posting anywhere.
+      Select **Review team and services**. You can still inspect the team without a key.
+    </div>
+    <div className="forge-figure">
 
-If you see **Connect your guide**, choose a provider and model. Enter your
-key in the provider field. **Save locally** and **Continue** leave the
-draft unsent. Check it, then choose **Send to guide**. Model calls can
-incur charges. Keep passwords and keys out of the conversation.
+      ![The team’s OpenAI key field is empty. You can save a key or review the team first.](/images/forge/services.png)
 
-Review the proposed roles and handoffs. If the Guide proposes a service
-you do not need yet, ask it to remove the read or choose **Ask Guide to
-make optional**. Check the revised proposal before selecting **Use this plan**.
+    </div>
+  </div>
 
-### Connect services
+  <div className="forge-pair">
+    <div>
+      <span className="forge-label">03 · Access</span>
+## Review the producer’s read
 
-Open **Connect services or manage colony**. The Guide designs your team.
-Each member needs its own working model route when the team runs.
-Under **Model access on this computer**, enter each missing provider key
-in its dedicated field and choose **Save key**. You can inspect the team
-without a key, but a member without model access cannot complete a task.
-Choose **Review team and services**.
+      Under **Required services**, choose **Game studio usage**, then **Review service access**.
 
-![The game studio’s model access screen shows no OpenAI key detected and offers Review team and services.](/images/forge/services.png)
+      The producer and its model will see play counts and game source from the first turn. Publication needs separate approval.
 
-Check who can message whom, which member uses each service, and the exact
-operation and resource.
+      Check the recipient and data. If they match, type the project name exactly as shown and choose **Approve service setup**.
 
-- **No requested reads?** Skip service setup and [review deployment](#deploy-and-open-meta-console).
-- **Only optional sources?** Choose **Continue without optional sources**
-  if you want to leave them off for now.
-- **Game studio example?** Select **Game studio usage** as the producer’s
-  source under **Required services**.
+      These choices persist even if you cancel deployment. Use **Edit sources** first if you need a change.
+    </div>
+    <div className="forge-figure">
 
-![The producer requests arcade usage. The selected source explains which metrics and source code the model can read.](/images/forge/source.png)
+      ![The producer’s Game studio usage source lists the data its model can read before you review access.](/images/forge/source.png)
 
-- **Required at startup** means the named member can use that approved read
-  from its first turn. Review the account and data before you approve.
-- **Optional** reads need a separate grant after deployment. Signing in
-  alone does not grant access. For Slack, choose **Check account** after
-  returning from sign-in. [Troubleshoot Slack sign-in](/forge/troubleshooting#slack-still-shows-sign-in-required).
-- **Writes** such as publishing a game have their own review. Approving the
-  usage read leaves automatic publishing off.
+    </div>
+  </div>
 
-Choose **Review service access**. If everything matches, enter the project
-name exactly as shown and choose **Approve service setup**. These choices
-can persist even if you cancel deployment. If something looks wrong, choose
-**Edit sources** before approving. Replacing an approved startup source
-requires a separate project.
+  <div className="forge-pair">
+    <div>
+      <span className="forge-label">04 · Start</span>
+## Deploy and open Meta Console
 
-### Deploy and open Meta Console
+      **Deploy** starts the team in the background. Saved schedules can resume and model calls can cost money.
 
-**Deploy** starts the team in the background. Saved schedules can resume
-and model calls can cost money. If you only want to inspect the design,
-stop here.
+      When you see **Your colony is running**, choose **Open in Meta Console**.
 
-![The Deploy button and the notice about background operation and saved schedules.](/images/forge/deploy.png)
+      **Game studio · Stopped** refers to automatic publishing. Your team can work while publishing stays off.
+    </div>
+    <div className="forge-figure">
 
-After deployment, wait for **Your colony is running**, then choose
-**Open in Meta Console**. In this example, **Game studio · Stopped** means
-automatic publishing is still off. The team itself is running.
+      ![Deploy starts the team on this computer with the approved startup access.](/images/forge/deploy.png)
 
-![The running team offers Open in Meta Console. Game studio publishing is stopped and player access is set to This computer only.](/images/forge/running.png)
 
-Try **one task** before you schedule it. For the briefing, send “Ada owns
-the launch checklist. The review is Tuesday. The release date is undecided.”
-Check that the team keeps Tuesday as the review date and flags the missing
-release date. For the game studio, ask the producer to propose one game
-and the reviewer to describe a test before enabling
-[studio automation](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#run-a-private-game-studio).
+      ![Your colony is running. Open in Meta Console is now available.](/images/forge/running.png)
 
-If your plan has a workflow, return to **My deployments** → **Manage colony**
-→ **Run a workflow once**. Choose a workflow, enter the input and select
-**Review one-time run**. Check who receives the input before choosing
-**Run once**.
+    </div>
+  </div>
 
-To end background work, choose **Stop colony**, review active
-work and schedules, then **Confirm stop**. Closing the browser leaves the
-colony running.
+## Try one task
 
-### Return to a saved plan
+  Send the producer a small request in Meta Console.
 
-Reopen the shortcut on the same computer with the same Forge home.
-Check the setup name under **Pick up where you left off** and choose
-**Resume**. For another project, open **Your setups**.
+  <p className="forge-prompt">
+    Propose a one-button game. Ask the reviewer for one test I can repeat. Send me the idea and the test. Keep it private.
+  </p>
 
-![The saved Live game studio has the status Design ready to review and a Resume button above the editor.](/images/forge/resume.png)
+  Look for one idea, a test you can repeat and a result you can check. Try it yourself before [scheduling the studio](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/colony/README.md#run-a-private-game-studio).
 
-| What happened | What to do |
-| --- | --- |
-| The Guide is offline | With the local Forge host available you can inspect a saved proposal. If **Use this plan** is enabled, you can accept it. Reconnect the Guide to request changes. |
-| A save was interrupted | Choose **Check saved plan** before retrying. It reads the saved version without accepting again. |
-| You closed the browser during a reply | Check the latest saved messages first. Review any text and files in **Retry saved answer** before sending. A second call can incur charges. |
-| The team was already running | Go to **My deployments** → **Manage colony** and open Meta Console. |
+  <AccordionGroup>
+    <Accordion title="Run a workflow once">
+      In **My deployments**, choose **Manage colony** → **Run a workflow once**. Choose a workflow and enter your input. Select **Review one-time run**, check who receives it, then choose **Run once**.
+    </Accordion>
+    <Accordion title="Stop the colony">
+      Closing the browser leaves the team running. Choose **Stop colony**, check active work and schedules, then choose **Confirm stop**. Saved schedules and grants remain in place.
+    </Accordion>
+  </AccordionGroup>
 
-See [colony troubleshooting](/forge/troubleshooting#local-colonies) for
-startup and recovery. Older releases can have different controls. Follow
-the guide bundled with your download.
+## Describe your own job
+
+  Choose **In my own words** or **Answer two questions**. Start with one outcome and a limit. Try this example with notes you can share.
+
+  <p className="forge-prompt">
+    I’ll paste project notes. Have one agent list decisions, owners and dates. Have a second check the list against the notes. Return a draft here and ask me before posting anywhere.
+  </p>
+
+  If **Connect your guide** appears, choose a provider and model. Enter the key in the provider field. **Save locally** and **Continue** leave your draft unsent. **Send to guide** makes a model call that can incur charges.
+
+  Ask for changes before selecting **Use this plan**. Then [review the team](#connect-services).
+
+  <Accordion title="What if my team uses different services?">
+    - **No reads.** Go straight to [deployment](#deploy-and-open-meta-console).
+    - **Optional reads.** Choose **Continue without optional sources**. Grant access to each member later. Signing in alone gives no access.
+    - **Unnecessary requirement.** Before saving the plan, choose **Ask Guide to make optional** and check the revision. Replacing an approved startup source requires a separate project.
+    - **Slack.** Choose **Check account** after sign-in. [Get help with Slack](/forge/troubleshooting#slack-still-shows-sign-in-required).
+  </Accordion>
+
+  <div className="forge-pair">
+    <div>
+## Return to a saved plan
+
+      Use the shortcut on the same computer. Choose **Resume** or open **Your setups** to find another plan.
+
+      For a running team, choose **My deployments** → **Manage colony**. [Recover an interrupted setup](/forge/troubleshooting#local-colonies).
+    </div>
+    <div className="forge-figure">
+
+      ![Resume opens the saved Live game studio design for review.](/images/forge/resume.png)
+
+    </div>
+  </div>
 
 ## Choose a standalone ZIP
 
-The rest of this page covers **older application ZIPs**. Use it if you
-already have one or need that application builder. For a new local colony,
-[use the matching Connect and Forge download](#run-a-local-colony).
-
-| Destination | Download | Application Meta and Toolkit |
-| --- | --- | --- |
-| Linux x86_64 with exactly glibc 2.39 | [Meta installer 0.3.2](https://github.com/lukacf/meerkat/releases/tag/meta-installer-v0.3.2) | 0.9.10 |
-| Apple Silicon macOS 13.5 or newer | [Meta Forge 0.3.0](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0) | 0.9.4 |
-
-On Linux, the guide runs on Core and Meta 0.9.32. Agent teams built with
-this ZIP install Meta 0.9.32. On Apple Silicon, the guide runs on Core and
-Meta 0.9.3 and agent teams install Meta 0.9.6.
-
-The last column lists the SDK versions for custom applications. A source
-checkout can select different runtimes. See [release packages](/forge/reference#releases).
-
-## Before you start
-
-- A complete CPython 3.11 installation with `venv` and `ensurepip`.
-  Applications install into Forge's own Python, and the packages in this
-  release are built for CPython 3.11.
-- Internet access for the first start, which installs Forge's pinned Python
-  dependencies. Node.js, npm and a source checkout are not needed to open
-  Forge.
-- An API key for OpenAI, Anthropic or Gemini.
-- `unzip`, to extract the package.
-
-Building a custom application (rather than an agent team) has extra
-[isolation prerequisites](#build-a-custom-application-instead) on Linux.
-
-## Install Forge and a first agent team
-
-<Steps>
-  <Step title="Download and verify the package">
-    Run **one** block in a new download directory. Keep the same terminal
-    open for extraction. Stop if a download fails or the checksum does not
-    report `OK`.
-
-    **Linux x86_64**
-
-    ```sh
-    repo=lukacf/meerkat
-    release=https://github.com/$repo/releases/download/meta-installer-v0.3.2
-    archive=meta-installer-0.3.2-linux-x86_64.zip
-    workflow=meta-installer-release.yml
-    source_sha=07baa1e767ead14f6dbb8bf5777ce2845e353848
-    curl -fLO "$release/$archive" &&
-      curl -fLO "$release/$archive.sha256" &&
-      sha256sum -c "$archive.sha256"
-    ```
-
-    **Apple Silicon macOS**
-
-    ```sh
-    repo=lukacf/meerkat-meta
-    release=https://github.com/$repo/releases/download/forge-v0.3.0
-    archive=meta-forge-0.3.0-macos-arm64.zip
-    workflow=forge-release.yml
-    source_sha=174dce50b292e730f9b03603d73d6325743019ad
-    curl -fLO "$release/$archive" &&
-      curl -fLO "$release/$archive.sha256" &&
-      shasum -a 256 -c "$archive.sha256"
-    ```
-
-    To verify the GitHub build attestation, use the GitHub CLI with the
-    values from the same block. Do not continue if verification fails.
-
-    ```sh
-    gh attestation verify "$archive" --repo "$repo" \
-      --signer-workflow "$repo/.github/workflows/$workflow" \
-      --source-ref refs/heads/main --source-digest "$source_sha"
-    ```
-
-  </Step>
-  <Step title="Unpack it into a folder you will keep">
-    The archive has no top-level folder, so extract it into a new one:
-
-    ```sh
-    mkdir ~/MetaForge &&
-      unzip "$archive" -d ~/MetaForge &&
-      cd ~/MetaForge
-
-    ```
-
-    Keep this folder. Forge saves your setups inside it, in `.studio`. On
-    macOS, keep it outside Desktop, Documents, Downloads, iCloud Drive, cloud
-    storage folders and other volumes if you want installed applications to
-    run in the background.
-  </Step>
-  <Step title="Start Forge">
-    ```sh
-    bash start.sh
-    ```
-
-    The first start creates Forge's private Python environment in `.venv`,
-    installs the pinned dependencies and the bundled SDKs, and checks the
-    bundled Meta and Connect runtime. It then prints the address, normally
-    `http://127.0.0.1:8787`. Keep the terminal open while you use Forge, and
-    press Ctrl+C to stop it.
-
-    If your `python3` is not CPython 3.11 (Ubuntu 24.04's is 3.12), install
-    3.11 and start Forge with it:
-
-    ```sh
-    uv python install 3.11
-    PYTHON_BIN="$(uv python find 3.11)" bash start.sh
-    ```
-
-    To prepare everything without starting the web server or any agents, run
-    `bash start.sh --prepare-only`.
-  </Step>
-  <Step title="Connect a model provider">
-    Open the printed address. Open **Guide settings**, select your provider,
-    paste its API key in the key field and choose **Save locally**, then
-    **Continue**. This takes you back to your idea without sending it. Your
-    first message starts the guide and may download its runtime.
-
-    The key powers Forge's own agents: the guide, the application builder and
-    the animation programmer. It is saved privately on the computer running
-    Forge and never enters the conversation or downloaded packages. Saving it
-    does not test it; your first message does. You can instead start Forge
-    with `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` set.
-  </Step>
-  <Step title="Describe one useful job">
-    At **What would you like to get done?**, describe one job, project or
-    recurring task in your own words, or choose **Answer two questions** for a
-    guided starting point. Nothing is sent until you choose **Send to guide**.
-
-    Answer the guide's questions. Select the answer cards that fit, add
-    context in the composer if you like, and choose **Send answer**. Say that
-    the team should run on this computer. The proposal and its animation take
-    shape on the right; the animation illustrates the design and does not run
-    your agents.
-
-    When the design fits and no necessary decisions remain open, choose
-    **Use this plan**. This saves the design and creates no infrastructure.
-  </Step>
-  <Step title="Install the agent team">
-    Choose **Install agent team**. When the plan's destination matches this
-    computer, Forge opens private setup:
-
-    - **Project folder**: a new empty folder, for example `~/my-app`.
-    - **Console port** and the private settings the plan needs, such as model
-      provider keys. To reuse the provider key you gave Forge, select that
-      option explicitly.
-
-    Choose **Install and start**. Forge installs the pinned Meta runtime,
-    checks the selected tool connections, and waits for the agents to start
-    and the Console to report healthy. Private values go to a mode-600 `.env`
-    in the project folder.
-  </Step>
-  <Step title="Try a real task">
-    Choose **Open agent team Console**. Sign in if asked, with the Console
-    password you chose during private setup, and select the conversation owner
-    Forge names. Send a small real request and check the answer. Correct a
-    fact and ask a follow-up in the same conversation.
-  </Step>
-  <Step title="Stop and come back">
-    **Stop agent team** keeps the installed files, private settings and saved
-    state. Stopping Forge with Ctrl+C also stops an application that Forge
-    supervises interactively.
-
-    Next time, run `bash start.sh` again in the same folder, choose the setup
-    under **Your setups**, and choose **Start installed agent team**. Starting
-    it again resumes the same configured identities.
-  </Step>
-</Steps>
-
-## Build a custom application instead
-
-Use a custom application when your outcomes need custom screens or
-application code. The agent team package does not implement them.
-
-1. On Linux, install the isolation that application checks need: working
-   unprivileged user namespaces, bubblewrap, libseccomp and the runtime
-   libraries of the checker. On Debian 12 the packages are `bubblewrap`,
-   `libseccomp2`, `libatomic1` and `libstdc++6`. On Ubuntu 24.04 and later,
-   also load the distribution's AppArmor profile for bubblewrap:
-
-   ```bash
-   sudo apt-get install --no-install-recommends -y python3-venv unzip bubblewrap \
-     libseccomp2 libatomic1 libstdc++6 apparmor apparmor-profiles
-   sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
-   sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
-   ```
-
-   On macOS, checks use the system's `sandbox-exec`.
-2. Open **Build and checks**. If Forge asks for it, choose **Prepare app
-   checks**. Forge downloads a private, checksum-verified Node.js checker into
-   its own folder and confirms that it starts inside the isolation. This does
-   not start an agent.
-3. Choose **Build application**. The builder writes application code and
-   tests, and an independent reviewer checks them. The builder can repair the
-   reviewer's findings automatically, for up to two rounds.
-4. Optionally, open **Try with sample data (optional)** and run an
-   **Agent design** or **Built application** trial.
-5. In the installation panel, under **What to install**, choose
-   **Custom application - independently checked build**, a project folder and
-   the private settings. Then follow the action Forge offers: **Install and
-   start**, or **Install application** followed by **Prepare application
-   setup** and **Set up and start application** when they are offered.
-
-## Install an agent team package yourself
-
-**Download agent team package** gives you a ZIP to install yourself, for
-example on a Linux computer when you prepared a Linux plan on a Mac. Extract it
-into a new empty folder on the destination, open the folder that contains
-`install.sh` and `start.sh`, and run:
-
-```bash
-bash install.sh && \
-bash start.sh --doctor && \
-bash start.sh --connections-check && \
-bash start.sh
-```
-
-`install.sh` needs Python 3.11 or newer. It installs the pinned Meta release,
-checked against its published SHA-256 values, asks for credentials and keeps
-them in a private `.env`. If installation stops, follow its printed recovery
-steps and retry from the same folder. After startup, open the Console URL
-printed in the terminal. The package's own `README.md` lists its exact steps,
-and the [reference](/forge/reference#generated-package-commands) describes
-every command.
-
-A custom application built on the release's selected Meta and Toolkit runtime
-cannot be installed this way: its `install.sh` and `start.sh` refuse and send
-you back to Forge. Install, set up, update and recover it from its saved setup
-in Forge.
-
-## Next steps
-
-- [Concepts](/forge/concepts): what Forge saves, builds and checks, and how
-  updates work.
-- [Reference](/forge/reference): settings, files and blueprint fields.
-- [Troubleshooting](/forge/troubleshooting): startup, build and installation
-  messages.
+  <span id="build-a-custom-application-instead"></span>
+  Working with an older ZIP or a custom application? [Open the standalone guide](/forge/standalone).
+</div>

@@ -283,7 +283,7 @@
       "removed_by": "the change that removes the standalone repositories' workflow copies under connect/.github and meta/.github"
     },
     {
-      "path": "meta/docs/forge/quickstart.mdx",
+      "path": "meta/docs/forge/standalone.mdx",
       "match": "release forge-v0\\.3\\.0$|^meta-forge-0\\.3\\.0$",
       "reason": "Forge's install page downloads Forge 0.3.0 from the standalone repository; Forge 0.3.1 is released here as meta-installer-v0.3.1.",
       "removed_by": "the change that points Forge's install docs at its meta-installer releases in this repository"

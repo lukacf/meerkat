@@ -1,105 +1,82 @@
 ---
-title: "Meta Forge"
-description: "Describe a recurring job, review the team and its access, then deploy a colony you can run from Meta Console."
+title: "Build a team with Forge"
+sidebarTitle: "Overview"
+description: "Describe a job in your own words. Forge helps you choose the agents, connect their tools and run them on your computer."
 icon: "hammer"
+mode: "wide"
 ---
 
-What would you like a team of agents to take care of every day? Start with
-the job, even if you have no idea how many agents it needs or what tools
-they should use.
+<div className="forge-guide">
+  <div className="forge-actions">
+    <a href="/forge/install">Install Forge <span aria-hidden="true">→</span></a>
+    <a href="/forge/quickstart#explore-the-game-studio">Try the game studio</a>
+  </div>
 
-**Forge** is where you design the team and decide when it can start. A
-**colony** is the running system. Its members can work together, keep
-their own histories and pick up new work while your browser is closed.
+  <div className="forge-window forge-wide">
 
-![Forge welcome screen with a task editor, Answer two questions and Review game studio plan. The progress bar ends at Meta Console.](/images/forge/welcome.png)
+    ![The Forge start screen offers a free-form description, two guided questions or a ready-made game studio plan.](/images/forge/welcome.png)
 
-<CardGroup cols={2}>
-  <Card title="Explore a ready-made plan" icon="gamepad" href="/forge/quickstart#explore-the-game-studio">
-    See how a producer and a reviewer work together. You can inspect the
-    plan before connecting a model or giving the team access.
-  </Card>
-  <Card title="Start with your own idea" icon="pen" href="/forge/quickstart#describe-your-own-job">
-    Turn a recurring task into a working brief. Decide who gets the
-    result and which actions should wait for you.
-  </Card>
-</CardGroup>
+  </div>
 
-Need the desktop shortcut first? [Install Forge for your Meerkat version](/forge/quickstart#run-a-local-colony).
+  <div className="forge-window forge-compact">
 
-## The guided workflow
+    ![Forge in a narrow browser window with Review game studio plan below the empty editor.](/images/forge/welcome-narrow.png)
 
-Imagine you want a morning briefing. One agent collects project updates.
-A second checks the dates and writes a draft. You want to read it before
-anyone posts it to the team.
+  </div>
 
-| In Forge | A decision you make |
-| --- | --- |
-| **Describe** | What counts as a useful briefing? Give the Guide one example and a deadline. |
-| **Refine** | Does the writer need access to the original channel, or just the collector’s notes? |
-| **Connect services** | Which account and channel may the collector read? Leave posting out of a draft-only job. |
-| **Deploy** | Are you ready for the team to run on this computer, including any saved schedules? |
-| **Meta Console** | Does the first draft match the source? Ask the writer to correct a date and check the result. |
+## What will your team do?
 
-Open **Learn** in the Forge header. It explains the decision in front
-of you. Close it to go back to your draft.
+  Try a brief like this one. Give the team a goal and tell it when to ask for your approval.
 
-<Frame>
-  <img src="/images/forge/learn.png" width="530" alt="Learn explains the difference between reading updates and posting them, using a morning briefing as an example." />
-</Frame>
+  <p className="forge-prompt">
+    Make one small browser game a day. Have a second agent test it.
+    Use play counts to decide which game to improve. Ask me before publishing.
+  </p>
 
-## How Forge fits with Core, Meta and Connect
+  <div className="forge-stages">
+    <div>
+      <span className="forge-label">01</span>
+      <h3>Design the team</h3>
+      <p>The Guide proposes a producer and a reviewer. Change their roles or save the plan. No agents start yet.</p>
+    </div>
+    <div>
+      <span className="forge-label">02</span>
+      <h3>Choose their access</h3>
+      <p>Connect helps find missing tools. Let the producer read play counts while keeping publishing under your control.</p>
+    </div>
+    <div>
+      <span className="forge-label">03</span>
+      <h3>Run the colony</h3>
+      <p>A running team is a <strong>colony</strong>. Open Meta Console to talk to the agents, check a result and decide what to run next.</p>
+    </div>
+  </div>
 
-- **Forge** helps you describe the job, inspect the proposal, review
-  access and manage deployments on your computer.
-- **Connect** helps agents find and set up missing tools. Installing a
-  tool and granting an agent access to data are separate decisions.
-- **Core** runs the agents and workflows. Core and the destination host
-  enforce what each member can do.
-- **Meta** gives the team lasting identities and a place to operate.
-  In [Meta Console](/guides/console) you can talk to the team, follow its
-  work and review actions that need a person.
+  <div className="forge-pair">
+    <div>
+      <span className="forge-label">Inside Forge</span>
+## Help as you go
 
-## What you can build
+      Choose **Learn** in the header for an explanation of the decision in front of you. Close it to return to your draft.
 
-**A local colony** is the shortest route to a team that keeps working.
-Start with one workflow. Try it once, review the result, then decide whether
-it should run on a schedule. [See how local colonies work](/forge/concepts#local-colonies).
+      [See what each approval does →](/forge/concepts#local-colonies)
+    </div>
+    <div className="forge-figure">
 
-**An installable application** is useful when you need your own screens,
-application logic or a package you can take to another computer. The
-[standalone application wizard](/forge/quickstart#choose-a-standalone-zip)
-can assemble an agent team directly or have a builder write custom code
-and tests for an independent reviewer to check. Follow the runtime and
-platform requirements of that specific ZIP.
+      ![Learn explains how an agent can read updates without permission to post messages.](/images/forge/learn.png)
 
-If you prefer to compose an application in code, start with the
-[Meta SDK quickstart](/quickstart).
+    </div>
+  </div>
 
-## What Forge checks and what you still verify
+## Already have a team?
 
-| What you see | What you know | What to do next |
-| --- | --- | --- |
-| A proposal or an animation | You can inspect the proposed roles and handoffs. | Check the recipients, tools and timing before accepting. |
-| An accepted plan | Forge saved your design. | Review service access and decide whether to deploy. |
-| **Your colony is running** | The host started the team. | Try one task with known inputs. Check the output and which agents received the data. |
-| A successful trial or reviewed application build | The design or code passed its checks under the trial conditions. | Verify your own services and try the installed application after a restart. |
+  <CardGroup cols={2}>
+    <Card title="Continue a setup" icon="rotate-left" href="/forge/quickstart#return-to-a-saved-plan">
+      Recover a saved plan or reconnect to a running colony.
+    </Card>
+    <Card title="Work in Meta Console" icon="comments" href="/guides/console">
+      Talk to your agents, follow their work and review requests.
+    </Card>
+  </CardGroup>
 
-## Current scope
-
-Run Forge on a private computer. Its browser interface listens on
-`127.0.0.1`. Reopen the desktop shortcut to reconnect. See the
-[platform table](/forge/quickstart#run-a-local-colony) for the download
-that matches your system.
-
-The application wizard can also deploy some ordinary packages over SSH
-or to a Google Cloud VM. Applications that require a selected Meta and
-Toolkit runtime must stay on the supported installation path in Forge.
-Check the [destination requirements](/forge/reference) before planning a
-remote installation.
-
-## Next steps
-
-- [Walk through a first deployment](/forge/quickstart) and learn how to stop it.
-- [Look up colony controls](/forge/reference#colony-controls), settings and files.
-- [Recover a setup or troubleshoot a deployment](/forge/troubleshooting#local-colonies).
+  Building an application in code? Try the [Meta SDK](/quickstart). If you have a ZIP with `start.sh`, use the [standalone guide](/forge/standalone).
+</div>

@@ -246,7 +246,7 @@ qualified.
 ## Refresh the published downloads
 
 After verifying the public Linux ZIP, update the installer links and archive
-names in `meta/docs/forge/quickstart.mdx` and `meta/docs/forge/reference.mdx`.
+names in `meta/docs/forge/standalone.mdx` and `meta/docs/forge/reference.mdx`.
 In the Linux example, update the download URL in `release`, the ZIP name
 in `archive` and the attested source commit in `source_sha`.
 Check the runtime versions against the extracted package and update the

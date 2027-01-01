@@ -11,3 +11,8 @@ python main.py
 A keep-alive session needs a comms name. Session creation returns when the session is built; the agent may not have called the tool yet. The example gives the agent a future UTC time. On the scheduled turn it must join two random fragments and reply with the result. The completed occurrence attests delivery only. The separate output check requires a committed assistant message after the matching delivered prompt in the same session; an initial answer, prompt echo, or receipt alone is insufficient.
 
 The temporary realm is removed when the client closes. No production schedule, recurrence, offline catch-up or restart is involved. A timeout means the example could not establish the expected evidence within its bounds, not that the scheduler necessarily failed.
+
+If the check fails, distinguish creation from delivery. The model can submit
+invalid arguments or change the requested text. A completed occurrence with a
+different prompt does not pass this example. Check the reported mismatch before
+starting a fresh run; do not resend a prompt merely because a receipt is late.

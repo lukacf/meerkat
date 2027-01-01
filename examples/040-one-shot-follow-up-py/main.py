@@ -1,5 +1,6 @@
 """An agent schedules a second turn; Python never sends that turn."""
 import asyncio
+import json
 import os
 import secrets
 import tempfile
@@ -28,9 +29,14 @@ async def run(root):
         expected = left + right
         follow = f'Join {left} and {right} without a separator. Reply only with the joined string.'
         due = (datetime.now(timezone.utc) + timedelta(seconds=45)).isoformat(timespec='seconds')
+        target_spec = {
+            'target_kind': 'session', 'type': 'current_session',
+            'action': {'type': 'prompt', 'prompt': follow},
+        }
         session = await client.create_session(
-            f'Call meerkat_schedule_create exactly once: schedule a one-time prompt at {due} '
-            f'for your current_session. Use this exact action prompt: {follow}\n'
+            'Call meerkat_schedule_create exactly once. Copy these arguments verbatim:\n'
+            f'target: {json.dumps(target_spec)}\n'
+            f'trigger: {json.dumps({"type": "once", "due_at_utc": due})}\n'
             'Use skip_if_running, skip on misfire, and mark_misfired if the target is missing. '
             'After creation reply only Scheduled. Do not do the scheduled task now.',
             model='claude-haiku-5-5', enable_schedule=True, enable_shell=False,
@@ -42,8 +48,10 @@ async def run(root):
             first = (await session.history()).messages
             calls = {b.id for row in first for b in row.blocks if b.name == 'meerkat_schedule_create'}
             results = [r for row in first for r in row.results if r.tool_use_id in calls]
-            if len(schedules) > 1 or len(calls) > 1 or any(r.is_error for r in results):
-                raise ValueError('Duplicate schedule/create call or failed tool result')
+            if len(schedules) > 1 or len(calls) > 1:
+                raise ValueError('Multiple create calls or schedules observed')
+            if any(r.is_error for r in results):
+                raise ValueError('The schedule creation tool returned an error')
             if schedules and results:
                 schedule = schedules[0]
                 sid = schedule['schedule_id']
@@ -60,10 +68,12 @@ async def run(root):
             if len(rows) == 1 and rows[0]['phase'] == 'completed':
                 occ = rows[0]
                 target = occ['target_snapshot']
-                if (occ['schedule_id'] != sid or target.get('session_id') != session.id or
-                        target.get('action', {}).get('prompt') != follow or
-                        schedule['trigger']['type'] != 'once'):
-                    raise ValueError('Completed occurrence does not match the expected one-shot target/prompt')
+                if occ['schedule_id'] != sid or target.get('session_id') != session.id:
+                    raise ValueError('Occurrence belongs to a different schedule or session')
+                if schedule['trigger']['type'] != 'once':
+                    raise ValueError('Created schedule is not a one-shot')
+                if target.get('action', {}).get('prompt') != follow:
+                    raise ValueError('Scheduled prompt differs from the exact text requested')
                 page = await session.history()
                 delivered = [i for i, m in enumerate(page.messages) if m.role == 'user' and text(m.content) == follow]
                 if len(delivered) != 1 or page.has_more:

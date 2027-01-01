@@ -87,6 +87,16 @@ them.
   planned occurrence returns `ScheduleDomainError::DeliveryRepairDeferred`,
   even when recording the same session again. Stop before submitting work
   if the dispatch loses its claim.
+- **Rust RPC types.** The definitions of `InitialTurn`, `CreateSessionParams`
+  and `StartTurnParams` moved to `meerkat_contracts::wire`. Existing imports
+  from `meerkat_rpc::handlers::session` for the first two and
+  `meerkat_rpc::handlers::turn` for the third still work through public
+  re-exports. Update tools that track types by their defining crate.
+- **Schedule effect positions.** In `meerkat_schedule::OccurrenceLifecycleEffect`,
+  the implicit discriminant of `LateCompletionResolutionRecorded` changed
+  from 22 to 24 and `StaleCompletionArrivalClassified` from 23 to 25.
+  Match variants by name. Rebuild positional tables and decode saved
+  ordinals with the version that wrote them before migrating.
 - **Schedules and councils.** Handle `OccurrenceLifecycleEffect::ResidentSessionResolved`,
   `OccurrenceLifecycleEffect::DeferredRedriveClassified`,
   `OccurrenceLifecycleError::InvalidDeferredRedriveClassification` and
@@ -282,6 +292,15 @@ them.
       `DecideWakeReportGone`.
     - Ordinal changes affect `TransitionId::*`.
 
+### Fixed
+
+- The Core Python and TypeScript clients now use generated request types
+  that match the server's `session/create` and `turn/start` parameters.
+  The SDKs include `CreateSessionParams` and `StartTurnParams`. The accepted
+  JSON is unchanged. The TypeScript client also handles read-only inline
+  media in prompts and injected context without changing the caller's
+  data. (#4249)
+
 ### Upgrade notes
 
 - Drain outstanding effects with their original owners. Stop all clients
@@ -290,7 +309,7 @@ them.
   can reject newly approved grants and older workers cannot resume new
   member bindings even when job targets still use arrays.
 - Update repair automation to review `repair.plan_token` on a
-  `would_repair` preview. Follow the [recovery guide](https://docs.rkat.ai/guides/upgrading#unreleased-changes-to-recovery)
+  `would_repair` preview. Follow the [recovery guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-43)
   for adapter contracts, checks and rollback from a compatible snapshot.
 
 ## [0.9.42] - 2026-12-31

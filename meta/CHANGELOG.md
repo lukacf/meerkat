@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   versions. Keep explicit-empty recipient writes disabled. Verify pending
   work against original receipts. For rollback, restore the complete
   compatible backup with its matching software and reconcile external
-  effects before restarting. See the [recovery guide](https://docs.rkat.ai/guides/upgrading#unreleased-changes-to-recovery).
+  effects before restarting. See the [recovery guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-43).
 
 ## [0.9.42] - 2026-12-31
 

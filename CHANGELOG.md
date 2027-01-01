@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.43] - 2027-01-01
+
 ### Breaking
 
 - **Session repair.** `rkat session resolve-held-tail` now requires a
@@ -65064,7 +65066,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.42...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.43...HEAD
+[0.9.43]: https://github.com/lukacf/meerkat/compare/v0.9.42...v0.9.43
 [0.9.42]: https://github.com/lukacf/meerkat/compare/v0.9.41...v0.9.42
 [0.9.41]: https://github.com/lukacf/meerkat/compare/v0.9.40...v0.9.41
 [0.9.40]: https://github.com/lukacf/meerkat/compare/v0.9.39...v0.9.40

@@ -319,6 +319,51 @@ impl WorkExecutionMachine {
         validate_projection(binding)
     }
 
+    /// Classify an observed delivery without advancing the durable binding.
+    /// The caller verifies the complete intent and run identity before
+    /// supplying facts, and performs only the emitted owner operation.
+    pub fn classify_delivery(
+        binding: &WorkExecutionBinding,
+        delivery: execution_dsl::WorkExecutionDelivery,
+        observed_run: execution_dsl::WorkExecutionRun,
+        realizing_run_id: String,
+        after_repair: bool,
+    ) -> Result<execution_dsl::WorkExecutionDeliveryAction, WorkGraphError> {
+        validate_projection(binding)?;
+        let mut authority =
+            execution_dsl::WorkExecutionLifecycleMachineAuthority::recover_from_state(
+                binding.machine_state.clone(),
+            )
+            .map_err(|error| {
+                WorkGraphError::InvalidTransition(format!(
+                    "work execution {} refused delivery recovery: {error:?}",
+                    binding.binding_id
+                ))
+            })?;
+        let transition = execution_dsl::WorkExecutionLifecycleMachineMutator::apply(
+            &mut authority,
+            execution_dsl::WorkExecutionLifecycleInput::ClassifyDelivery {
+                delivery,
+                observed_run,
+                realizing_run_id,
+                after_repair,
+            },
+        )
+        .map_err(|error| {
+            WorkGraphError::InvalidTransition(format!(
+                "work execution {} refused delivery classification: {error:?}",
+                binding.binding_id
+            ))
+        })?;
+        match exactly_one_effect(transition.effects())? {
+            WorkExecutionLifecycleEffect::DeliveryClassified { action } => Ok(action),
+            effect => Err(WorkGraphError::Store(format!(
+                "work execution {} delivery classifier emitted unexpected effect {effect:?}",
+                binding.binding_id
+            ))),
+        }
+    }
+
     /// The lifecycle authority's single retry/supersession classifier.
     pub fn retry_eligible(binding: &WorkExecutionBinding) -> Result<bool, WorkGraphError> {
         validate_projection(binding)?;
@@ -492,6 +537,90 @@ mod tests {
             machine_state,
             created_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn delivery_classifier_fences_repair_and_recovery_without_advancing_the_attempt() {
+        use execution_dsl::{
+            WorkExecutionDelivery as Delivery, WorkExecutionDeliveryAction as Action,
+            WorkExecutionRun as Run,
+        };
+        let requested = binding();
+        let (uncertain, _) = WorkExecutionMachine::observe(
+            requested.clone(),
+            1,
+            WorkExecutionObservation::LaunchUncertain {
+                detail: "lost reply".into(),
+            },
+        )
+        .expect("uncertain");
+        let exact = requested.target.run_id();
+        for (delivery, first, recovery) in [
+            (Delivery::Absent, Action::Begin, Action::Await),
+            (Delivery::Begun, Action::Await, Action::Await),
+            (Delivery::Realizing, Action::Quarantine, Action::Await),
+            (Delivery::Completed, Action::ReportMissingRun, Action::Await),
+            (
+                Delivery::Failed,
+                Action::ReportFailure,
+                Action::ReportFailure,
+            ),
+        ] {
+            for (binding, expected) in [(&requested, first), (&uncertain, recovery)] {
+                let action = WorkExecutionMachine::classify_delivery(
+                    binding,
+                    delivery,
+                    Run::Absent,
+                    exact.into(),
+                    false,
+                )
+                .expect("classify absent run");
+                assert_eq!(action, expected, "{delivery:?}");
+            }
+        }
+        let classify = |delivery, run, realizing: &str, repaired| {
+            WorkExecutionMachine::classify_delivery(
+                &uncertain,
+                delivery,
+                run,
+                realizing.into(),
+                repaired,
+            )
+            .expect("classify exact run")
+        };
+        assert_eq!(
+            classify(Delivery::Absent, Run::Started, "", false),
+            Action::RejectUntrackedRun
+        );
+        assert_eq!(
+            classify(Delivery::Begun, Run::Pending, "", false),
+            Action::Repair
+        );
+        assert_eq!(
+            classify(Delivery::Begun, Run::Started, "", true),
+            Action::Quarantine
+        );
+        for (run, realizing, repaired, expected) in [
+            (Run::Pending, exact, false, Action::Quarantine),
+            (Run::Started, "foreign", false, Action::Quarantine),
+            (Run::Started, exact, true, Action::Quarantine),
+            (Run::Started, exact, false, Action::CompleteRealization),
+        ] {
+            assert_eq!(
+                classify(Delivery::Realizing, run, realizing, repaired),
+                expected
+            );
+        }
+        assert_eq!(
+            classify(Delivery::Completed, Run::Started, "", true),
+            Action::Admit
+        );
+        assert_eq!(
+            classify(Delivery::Failed, Run::Started, "", true),
+            Action::ReportFailure
+        );
+        assert_eq!(requested.machine_state.revision, 1);
+        assert_eq!(uncertain.machine_state.revision, 2);
     }
 
     #[test]

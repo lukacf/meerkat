@@ -1418,6 +1418,28 @@ if run_part audits-u; then
   TLC_WORKERS="${tlc_workers}" "${writer_fence_audit}" "${WRITER_FENCE_AUDIT_MAX_STEPS:-15}" --mutants
 fi
 
+# The dispatch contract uses the generated writer fence. Keep both on
+# audits-u so affected-tests selects them together for fence changes.
+stopped_writer_audit="${workspace_root}/specs/machines/host_store_writer_fence/stopped_writer_dispatch.sh"
+if [[ ! -x "${stopped_writer_audit}" ]]; then
+  echo "error: stopped writer dispatch runner is missing from workspace runfiles: ${stopped_writer_audit}" >&2
+  exit 1
+fi
+if run_part audits-u; then
+  echo "running bounded stopped writer dispatch TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${stopped_writer_audit}"
+fi
+
+dormant_demand_audit="${workspace_root}/specs/machines/mob_store_restore_lifecycle/dormant_demand.sh"
+if [[ ! -f "${dormant_demand_audit}" || ! -x "${dormant_demand_audit}" ]]; then
+  echo "error: dormant demand runner is missing from workspace runfiles: ${dormant_demand_audit}" >&2
+  exit 1
+fi
+if run_part audits-u; then
+  echo "running bounded dormant Mob demand TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${dormant_demand_audit}"
+fi
+
 # The MobMachine member lifecycle (roster recovery and reset, session
 # binding, progress observations, the local Retire arms, RetireMember, the
 # session ingress detach, the runtime retirement, destroy and archive
@@ -1482,6 +1504,18 @@ fi
 if run_part audits-e; then
   echo "running member lifecycle TLC audit"
   TLC_WORKERS="${tlc_workers}" "${member_lifecycle_audit}" --mutants
+fi
+
+# Exercise the generated observation, replay and deferral arms before
+# counting them in the MobMachine arm coverage gate on the same shard.
+scheduled_flow_recovery_audit="${workspace_root}/specs/machines/mob_machine/scheduled_flow_recovery_audit.sh"
+if [[ ! -f "${scheduled_flow_recovery_audit}" || ! -x "${scheduled_flow_recovery_audit}" ]]; then
+  echo "error: scheduled flow recovery runner is missing or not executable: ${scheduled_flow_recovery_audit}" >&2
+  exit 1
+fi
+if run_part audits-e; then
+  echo "running scheduled flow recovery TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${scheduled_flow_recovery_audit}" --mutants
 fi
 
 # MobMachine member residency (Dormant, Waking, Live) is empty in the ci
@@ -1696,6 +1730,18 @@ fi
 if run_part audits-o; then
   echo "running bounded identity entry declared apply hosted TLC audit"
   TLC_WORKERS="${tlc_workers}" "${identity_entry_audit}" --mutants --part hosted
+fi
+
+# Share the apply shard with identity_entry_audit so affected-tests runs
+# this composition for changes to either durable_decision or mob_machine.
+identity_joint_audit="${workspace_root}/specs/machines/durable_decision/identity_joint.sh"
+if [[ ! -f "${identity_joint_audit}" || ! -x "${identity_joint_audit}" ]]; then
+  echo "error: decision and identity joint runner is missing from workspace runfiles: ${identity_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-k; then
+  echo "running bounded decision and identity joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${identity_joint_audit}"
 fi
 
 # The SessionDocumentMachine operator-instruction region: a hand-written
@@ -2083,7 +2129,7 @@ fi
 # fact, expiry, withdrawal, the requester notice an ended decision owes, and
 # an executed decision's cleanup and its one reply) is model-checked by a
 # hand-written audit over the generated model: every input in every phase,
-# through one wrapper per arm, under every generated invariant plus sixteen
+# through one wrapper per arm, under every generated invariant plus eighteen
 # step properties (terminals latch; approvals and rejections attested;
 # execution only from Approved with the held binding; expiry only at the
 # deadline and, for an approved decision, only without an outstanding permit
@@ -2093,10 +2139,11 @@ fi
 # decision decided only when observed at or after its first presentation,
 # and refused for the order only before it; a permit only for an approver
 # still current; a cleanup opened only under a permit and settled only after
-# the end; one reply settled) and two state invariants (an owner's commit
-# stays settleable; the first presentation time is the earliest). It
-# requires every wrapper to fire, twenty-two witnesses reached and refuses
-# thirty-five seeded defects (a thirty-sixth from 7 steps). 6
+# the end; one reply settled; planning and unavailable receipts preserve
+# state) and four state invariants (a commit stays settleable, the earliest
+# presentation wins, the exact executor step is enabled and an outstanding
+# permit prevents retry). The audit requires every wrapper to fire,
+# reaches 28 witnesses and rejects 45 defects (46 from 7 steps). 6
 # steps reach every witness. The lane runs it in three parts, each run in
 # exactly one of them: its whole-space run in shard audits-j (--part space),
 # its witness runs in shard audits-z (--part witnesses) and its seeded
@@ -2117,6 +2164,20 @@ fi
 if run_part audits-a; then
   echo "running bounded durable decision seeded-defect TLC audit"
   TLC_WORKERS="${tlc_workers}" "${durable_decision_audit}" "${DURABLE_DECISION_AUDIT_MAX_STEPS:-6}" --part mutants
+fi
+
+# Check permit settlement against the actual tool grant model. The joint
+# runner checks safety, reaches its witnesses and rejects the seeded defects.
+# Share the expiry shard so affected-tests selects this joint check for
+# edits to either durable_decision or tool_grant_lifecycle.
+tool_grant_joint_audit="${workspace_root}/specs/machines/durable_decision/tool_grant_joint.sh"
+if [[ ! -x "${tool_grant_joint_audit}" ]]; then
+  echo "error: decision and tool grant joint runner is missing from workspace runfiles: ${tool_grant_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-u; then
+  echo "running bounded decision and tool grant joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${tool_grant_joint_audit}"
 fi
 
 # The host's continuity witness of one attention weighing ledger
@@ -2175,9 +2236,21 @@ if [[ ! -x "${approval_grant_audit}" ]]; then
   echo "error: approval grant audit runner is missing from workspace runfiles: ${approval_grant_audit}" >&2
   exit 1
 fi
-if run_part audits-c; then
+if run_part audits-b; then
   echo "running bounded approval grant TLC audit"
   TLC_WORKERS="${tlc_workers}" "${approval_grant_audit}" "${APPROVAL_GRANT_AUDIT_MAX_STEPS:-6}" --mutants
+fi
+
+# Keep this with approval_grant_audit so affected-tests selects the joint
+# check on changes to either durable_decision or grant_authority.
+approval_joint_audit="${workspace_root}/specs/machines/durable_decision/approval_joint.sh"
+if [[ ! -x "${approval_joint_audit}" ]]; then
+  echo "error: decision and approval grant joint runner is missing from workspace runfiles: ${approval_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-b; then
+  echo "running bounded decision and approval grant joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${approval_joint_audit}"
 fi
 
 # The latest-wins rule for peer messages (a later peer message supersedes
@@ -2338,6 +2411,109 @@ if run_part audits-aq; then
   TLC_WORKERS="${tlc_workers}" "${guidance_region_audit}" --mutants
 fi
 
+# Joint audits include their safety sweep, reachability checks and seeded
+# defects in one invocation. Keep the literal assignments and run_part
+# blocks visible to scripts/affected-tests.mjs.
+recovery_joint_audit="${workspace_root}/specs/machines/meerkat_machine/recovery_joint.sh"
+if [[ ! -f "${recovery_joint_audit}" || ! -x "${recovery_joint_audit}" ]]; then
+  echo "error: recovery_joint runner is missing or not executable: ${recovery_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-ax; then
+  echo "running bounded recovery_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${recovery_joint_audit}"
+fi
+
+job_recipient_joint_audit="${workspace_root}/specs/machines/runtime_delivery/job_recipient_joint.sh"
+if [[ ! -f "${job_recipient_joint_audit}" || ! -x "${job_recipient_joint_audit}" ]]; then
+  echo "error: job_recipient_joint runner is missing or not executable: ${job_recipient_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-an; then
+  echo "running bounded job_recipient_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${job_recipient_joint_audit}"
+fi
+
+runtime_admission_joint_audit="${workspace_root}/specs/machines/occurrence_lifecycle/runtime_admission_joint.sh"
+if [[ ! -f "${runtime_admission_joint_audit}" || ! -x "${runtime_admission_joint_audit}" ]]; then
+  echo "error: runtime_admission_joint runner is missing or not executable: ${runtime_admission_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-as; then
+  echo "running bounded runtime_admission_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${runtime_admission_joint_audit}"
+fi
+
+dispatch_joint_audit="${workspace_root}/specs/machines/tool_grant_lifecycle/dispatch_joint.sh"
+if [[ ! -f "${dispatch_joint_audit}" || ! -x "${dispatch_joint_audit}" ]]; then
+  echo "error: dispatch_joint runner is missing or not executable: ${dispatch_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-ab; then
+  echo "running bounded dispatch_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${dispatch_joint_audit}"
+fi
+
+council_fork_joint_audit="${workspace_root}/specs/machines/temporary_council_lifecycle/council_fork_joint.sh"
+if [[ ! -f "${council_fork_joint_audit}" || ! -x "${council_fork_joint_audit}" ]]; then
+  echo "error: council_fork_joint runner is missing or not executable: ${council_fork_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-ao; then
+  echo "running bounded council_fork_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${council_fork_joint_audit}"
+fi
+
+flow_joint_audit="${workspace_root}/specs/machines/work_execution_lifecycle/flow_joint.sh"
+if [[ ! -f "${flow_joint_audit}" || ! -x "${flow_joint_audit}" ]]; then
+  echo "error: flow_joint runner is missing or not executable: ${flow_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-au; then
+  echo "running bounded flow_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${flow_joint_audit}"
+fi
+
+attention_retry_joint_audit="${workspace_root}/specs/machines/work_attention_lifecycle/attention_retry_joint.sh"
+if [[ ! -f "${attention_retry_joint_audit}" || ! -x "${attention_retry_joint_audit}" ]]; then
+  echo "error: attention_retry_joint runner is missing or not executable: ${attention_retry_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-ae; then
+  echo "running bounded attention_retry_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${attention_retry_joint_audit}"
+fi
+
+wait_timer_joint_audit="${workspace_root}/specs/machines/work_wait_lifecycle/wait_timer_joint.sh"
+if [[ ! -f "${wait_timer_joint_audit}" || ! -x "${wait_timer_joint_audit}" ]]; then
+  echo "error: wait_timer_joint runner is missing or not executable: ${wait_timer_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-ay; then
+  echo "running bounded wait_timer_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${wait_timer_joint_audit}"
+fi
+
+order_seat_joint_audit="${workspace_root}/specs/machines/work_order_lifecycle/order_seat_joint.sh"
+if [[ ! -f "${order_seat_joint_audit}" || ! -x "${order_seat_joint_audit}" ]]; then
+  echo "error: order_seat_joint runner is missing or not executable: ${order_seat_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-ap; then
+  echo "running bounded order_seat_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${order_seat_joint_audit}"
+fi
+
+instruction_placement_joint_audit="${workspace_root}/specs/machines/mob_machine/instruction_placement_joint.sh"
+if [[ ! -f "${instruction_placement_joint_audit}" || ! -x "${instruction_placement_joint_audit}" ]]; then
+  echo "error: instruction_placement_joint runner is missing or not executable: ${instruction_placement_joint_audit}" >&2
+  exit 1
+fi
+if run_part audits-aq; then
+  echo "running bounded instruction_placement_joint TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${instruction_placement_joint_audit}"
+fi
+
 # Broad composition full-TLC skips are CI-time/memory-budget exceptions, NOT
 # codegen defects. `machine-verify` still validates drift and the generated
 # ci.cfg structural-invariant contract before honoring these skips. The earlier
@@ -2423,7 +2599,10 @@ run_machine_verify() {
 # 181-200 s alone locally with 8 TLC workers on a loaded host, against
 # 138-146 s before (two readings under load 294 and 200 at their end, not
 # counted), 43-54 s more; the two audits then take about 225-260 s locally,
-# about 220-340 s hosted at the same factors (an estimate, not a measurement);
+# about 220-340 s hosted at the same factors (an estimate, not a measurement).
+# The approval grant audit moves here from audits-c with its new joint
+# decision audit. They took 17 and 11 s locally with four workers. At the
+# historical upper factor of 3.8, that adds about 106 s to this estimate;
 # audits-c = materialization-rollback keep with --mutants 267-309, live
 # worker start after close 25-29, approval entered-step with --mutants
 # 20-24: 656-663 s with the run-start hold audit (242-293), which moved to
@@ -2438,8 +2617,8 @@ run_machine_verify() {
 # 60 s locally with 4 TLC workers, not yet measured on a hosted runner,
 # about 70-230 s at the 1.2-3.8x below): about 455-785 s, whose upper end
 # is past the 720 s target below;
-# audits-e = member lifecycle with --mutants and the MobMachine arm coverage
-# gate. On run 50781230460, job 156708661629 spent 815 s on lifecycle and
+# audits-e = member lifecycle and scheduled flow recovery with --mutants,
+# plus MobMachine arm coverage. Job 156708661629 spent 815 s on lifecycle and
 # under 1 s on arm coverage. The three audits moved to audits-as took
 # another 338 s, taking the old shard past the pull request budget.
 # audits-f = requeue-across-stop 222-303, live media health 125-176,
@@ -2715,7 +2894,10 @@ run_machine_verify() {
 # to 137-185 s locally with 4 TLC workers, on a host that other builds
 # loaded; it has not run on a hosted runner. An estimate, not a
 # measurement: about 170-230 s at the 1.25x its earlier hosted runs took
-# over that local time, so about 595-665 s for the shard;
+# over that local time, so about 595-665 s for the shard before adding the
+# decision and tool grant joint audit (twelve TLC runs, 8 s locally with
+# four workers, about 30 s at the historical upper factor of 3.8) and the
+# stopped writer dispatch check (23 TLC runs, 14 s locally with four workers);
 # audits-v = its reseat and names runs: 500-665, the shard 525-690 s;
 # audits-d also runs the durable multi-steer audit with --mutants (eleven
 # runs of the MeerkatMachine model: 75 s locally with 4 TLC workers, beside
@@ -2729,7 +2911,9 @@ run_machine_verify() {
 # runner. An estimate, not a measurement: about 53-71 s at the 1.90-2.52x
 # the durable decision audit's seeded defects, also thirty-five runs, took
 # hosted over their local time (139 s and 184 s against 73 s), so about
-# 450-555 s for the shard.
+# 450-555 s for the shard before the joint identity audit. Its six runs
+# took 24 s locally with four workers, adding about 91 s at the historical
+# upper factor of 3.8.
 # The "about" figures are those runs' job times with the moved audit's own
 # time added or taken away, not yet measured as one job. Hosted time ran
 # about 1.2-3.8x the local times with 4 TLC workers recorded for these

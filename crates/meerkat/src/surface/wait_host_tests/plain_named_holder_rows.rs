@@ -3170,6 +3170,14 @@ mod undecided_holder {
         WhetherItKeepsAudiences,
         /// The read that judges a reader of one item fails.
         TheReadOfTheItem,
+        /// The host cannot obtain a grant for a reader of a private item.
+        Membership,
+        /// The recipient admitted its input but recording it failed.
+        DeliveryRecord,
+        /// The record is still unavailable when the audience read fails.
+        DeliveryRecordAndAudience,
+        /// Fail only the next carrier registration, after schedule creation.
+        NextCarrierRecord,
     }
 
     /// The rows and waits of another store, read and written as they are,
@@ -3189,6 +3197,21 @@ mod undecided_holder {
 
         fn undecided_now(&self) -> Option<Undecided> {
             *self.undecided.lock().expect("the switch")
+        }
+    }
+
+    #[async_trait]
+    impl meerkat_workgraph::WorkGraphAudienceMembership for StoreThatCannotDecideForAWhile {
+        async fn grant_for(
+            &self,
+            _caller: &WorkOwnerKey,
+        ) -> Result<WorkGraphAudienceGrant, WorkGraphError> {
+            if self.undecided_now() == Some(Undecided::Membership) {
+                return Err(WorkGraphError::Store("membership unavailable".into()));
+            }
+            Ok(WorkGraphAudienceGrant::member_of([
+                meerkat_workgraph::WorkAudience::new("finance").expect("audience"),
+            ]))
         }
     }
 
@@ -3293,7 +3316,10 @@ mod undecided_holder {
         }
 
         fn audience_keeping(&self) -> WorkGraphAudienceKeeping {
-            if self.undecided_now() == Some(Undecided::WhetherItKeepsAudiences) {
+            if matches!(
+                self.undecided_now(),
+                Some(Undecided::WhetherItKeepsAudiences | Undecided::DeliveryRecordAndAudience)
+            ) {
                 return WorkGraphAudienceKeeping::NotKnown;
             }
             self.rows.audience_keeping()
@@ -3356,6 +3382,12 @@ mod undecided_holder {
             wait_id: &WorkWaitId,
             recipient: WorkWaitWakeRecipientKind,
         ) -> Result<Option<(WorkWait, WorkWaitWakeDeliveryOutcome)>, WorkGraphError> {
+            if matches!(
+                self.undecided_now(),
+                Some(Undecided::DeliveryRecord | Undecided::DeliveryRecordAndAudience)
+            ) {
+                return Err(WorkGraphError::Store("delivery record lost".into()));
+            }
             self.rows
                 .record_wait_wake_delivered_atomically(realm_id, namespace, wait_id, recipient)
                 .await
@@ -3427,6 +3459,12 @@ mod undecided_holder {
             wait_id: &WorkWaitId,
             carrier_schedule_id: Option<&str>,
         ) -> Result<Option<WorkWait>, WorkGraphError> {
+            if carrier_schedule_id.is_some()
+                && self.undecided_now() == Some(Undecided::NextCarrierRecord)
+            {
+                self.cannot_decide(None);
+                return Err(WorkGraphError::Store("lost carrier registration".into()));
+            }
             self.rows
                 .record_wait_wake_carrier_atomically(
                     realm_id,
@@ -3514,37 +3552,50 @@ mod undecided_holder {
 
     /// The holder `holder` holds an item on a store the host opted into
     /// named audiences, and a session waits on the item past its deadline.
-    /// The item has no audience, so the holder is given it wherever that
-    /// can be decided. The holder's host takes no delivery until the wait
+    /// The holder may read the item whenever the host can decide access.
+    /// The holder's host takes no delivery until the wait
     /// has timed out and the schedule host has stopped. One pass is then
     /// made by hand inside the timer's fired occurrence while the store
     /// cannot decide in the way `way`, and one more once it can.
     async fn two_passes_for_a_holder(holder: Holder, way: Undecided) -> TwoPasses {
         let realm = realm_of("crew");
-        let rows = MemoryWorkGraphStore::new();
+        let dir = tempfile::tempdir().expect("private workgraph");
+        let path = dir.path().join("wakes.sqlite3");
+        let rows: Arc<dyn WorkGraphStore> = if way == Undecided::Membership {
+            Arc::new(meerkat_workgraph::SqliteWorkGraphStore::open(&path).expect("open"))
+        } else {
+            Arc::new(MemoryWorkGraphStore::new())
+        };
         rows.opt_into_named_audiences()
             .await
             .expect("the host's opt-in");
-        let rows: Arc<dyn WorkGraphStore> = Arc::new(rows);
         let fx = fixture_over_in(Arc::clone(&rows), &realm);
-        let store = Arc::new(StoreThatCannotDecideForAWhile {
-            rows,
-            undecided: Mutex::new(None),
-        });
-        // The wait host reads and judges through the store that a row can
-        // switch; no membership source, so every recipient belongs to no
-        // audience.
-        let judging = WorkGraphService::with_scope(
-            Arc::clone(&store) as Arc<dyn WorkGraphStore>,
-            &realm,
-            WorkNamespace::new(NAMESPACE).expect("namespace"),
-        );
-        let session_host: Arc<dyn SurfaceScheduleSessionHost> = fx.sessions.clone();
-        let mob_host: Arc<dyn SurfaceScheduleMobHost> = fx.mobs.clone();
-        let adapter = Arc::new(
-            SharedScheduleTargetAdapter::new(fx.schedules.clone(), session_host, mob_host)
-                .with_workgraph_waits_judged_by(&judging),
-        );
+        let clock = SetClock::at(Utc::now());
+        let build_host = |rows: Arc<dyn WorkGraphStore>| {
+            let store = Arc::new(StoreThatCannotDecideForAWhile {
+                rows,
+                undecided: Mutex::new(None),
+            });
+            // Only the membership case needs a protected item and a source.
+            let judging = WorkGraphService::with_scope(
+                Arc::clone(&store) as Arc<dyn WorkGraphStore>,
+                &realm,
+                WorkNamespace::new(NAMESPACE).expect("namespace"),
+            );
+            let judging = if way == Undecided::Membership {
+                judging.with_audience_membership(store.clone())
+            } else {
+                judging
+            };
+            let session_host: Arc<dyn SurfaceScheduleSessionHost> = fx.sessions.clone();
+            let mob_host: Arc<dyn SurfaceScheduleMobHost> = fx.mobs.clone();
+            let adapter = Arc::new(
+                SharedScheduleTargetAdapter::new(fx.schedules.clone(), session_host, mob_host)
+                    .with_workgraph_waits_judged_by_observed_by(&judging, clock.source()),
+            );
+            (store, adapter)
+        };
+        let (store, adapter) = build_host(rows);
         let host = fx.start(&adapter);
         let holding_session = SessionId::new();
         if holder == Holder::MembersSession {
@@ -3622,11 +3673,39 @@ mod undecided_holder {
         fx.sessions.defer.store(false, Ordering::SeqCst);
         fx.mobs.unavailable.store(false, Ordering::SeqCst);
 
+        if way == Undecided::Membership {
+            made_confidential(&fx, &item).await;
+        }
+        // The capability and item tests exercise name lookup while it
+        // is still allowed. After a restart, an unavailable membership
+        // must keep a holder's wake owed even past the name cutoff.
+        clock.set(
+            if holder == Holder::PlainName && way != Undecided::Membership {
+                wait.deadline_at
+            } else {
+                may_end_at(&wait)
+            },
+        );
+        // Throw away the original host's cache after a real timer
+        // occurrence. For a protected item reread the durable wait on a
+        // new SQLite connection, including both delivery outcomes.
+        let (store, adapter) = if way == Undecided::Membership {
+            drop(adapter);
+            drop(store);
+            build_host(Arc::new(
+                meerkat_workgraph::SqliteWorkGraphStore::open(&path).expect("reopen"),
+            ))
+        } else {
+            (store, adapter)
+        };
         store.cannot_decide(Some(way));
         let while_undecided = adapter
             .deliver_owed_workgraph_wakes_within(&fired)
             .await
             .expect("the adapter serves waits");
+        assert!(while_undecided.ended_undeliverable.is_empty());
+        assert!(while_undecided.ended_owner_not_found.is_empty());
+        assert!(while_undecided.owes_a_redrive());
         let handed_while_undecided = handed(&fx);
         let key = holders_key(&wait_id);
         let left_owed = while_undecided
@@ -3636,6 +3715,18 @@ mod undecided_holder {
             .map(|owed| (owed.reason, owed.detail.clone()));
         let wake_while_undecided = holders_wake(&fx, &realm, &wait_id).await;
 
+        assert_eq!(
+            fx.phase_of(&timer_of(&receipt)).await,
+            meerkat_schedule::SchedulePhase::Active
+        );
+        let after_failure = stored_in(&fx, &realm, &wait_id).await;
+        assert!(!meerkat_workgraph::WorkWaitMachine::permits_timer_retirement(&after_failure));
+        assert!(
+            after_failure
+                .undelivered_wakes()
+                .iter()
+                .any(|wake| wake.wake_key == key)
+        );
         store.cannot_decide(None);
         adapter
             .deliver_owed_workgraph_wakes_within(&fired)
@@ -3652,17 +3743,8 @@ mod undecided_holder {
         }
     }
 
-    /// A holder, at a pass where it cannot be decided whether it is given
-    /// the item, is told nothing: its host is handed nothing of the wake,
-    /// and the wake stays owed. What cannot be decided is decided against
-    /// the holder, as it is where the holder is known not to be given the
-    /// item. The wake is not lost: the next pass that can decide wakes the
-    /// holder, whole, because the item has no audience.
-    ///
-    /// Both ways a store cannot decide leave the wake's own judgment at
-    /// "details not readable", the reason a holder that is given its item
-    /// and not every audience of a checklist also reads. The party that is
-    /// told is judged alone to tell the two apart.
+    /// An inconclusive read blocks disclosure and leaves the wake owed.
+    /// The next pass can deliver once under the same wake key.
     async fn a_holder_is_told_nothing_until_its_standing_can_be_decided(
         holder: Holder,
         way: Undecided,
@@ -3686,7 +3768,7 @@ mod undecided_holder {
         };
         assert_eq!(
             reason,
-            WorkWaitWakeOwedReason::HolderNotGivenItem,
+            WorkWaitWakeOwedReason::NotWakeableNow,
             "{holder:?}, {way:?} undecided: {detail}"
         );
         assert!(
@@ -3699,8 +3781,7 @@ mod undecided_holder {
             "{holder:?}, {way:?} undecided: the wake stays owed"
         );
 
-        // Once the store can decide, the holder is given the item (it has
-        // no audience) and is woken once, with the whole wake.
+        // Once access is established the holder gets the whole wake once.
         let [(words, facts)] = &handed_once_decided[..] else {
             panic!(
                 "{holder:?}, once {way:?} can be decided: the holder's host is handed one \
@@ -3804,6 +3885,354 @@ mod undecided_holder {
             Undecided::TheReadOfTheItem,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_membership_after_sqlite_restore_keeps_a_members_private_wake_owed_past_the_age()
+     {
+        a_holder_is_told_nothing_until_its_standing_can_be_decided(
+            Holder::MemberKey,
+            Undecided::Membership,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_membership_after_sqlite_restore_precedes_the_plain_name_cutoff() {
+        let passes = two_passes_for_a_holder(Holder::PlainName, Undecided::Membership).await;
+        assert!(passes.handed_while_undecided.is_empty());
+        assert!(matches!(
+            passes.left_owed,
+            Some((WorkWaitWakeOwedReason::NotWakeableNow, _))
+        ));
+        assert_eq!(passes.wake_while_undecided, WorkWaitWakeState::Owed);
+        // Once access is known the cutoff still forbids addressing a
+        // possibly different member by this old name.
+        assert!(passes.handed_once_decided.is_empty());
+        assert_eq!(passes.wake_once_decided, WorkWaitWakeState::Undeliverable);
+    }
+
+    /// A second wait's first carrier lookup lists the first wait's carriers
+    /// for retirement, while the schedule executor is stopped. The wait's
+    /// recorded ID is bookkeeping, even when it still names a live carrier.
+    async fn another_scan_must_keep_the_unpaid_carrier(delete_first: bool) {
+        use meerkat_schedule::{CreateScheduleRequest, ScheduleId, SchedulePhase, TriggerSpec};
+        use meerkat_workgraph::WorkWaitMachine;
+
+        let fx = fixture();
+        let store = Arc::new(StoreThatCannotDecideForAWhile {
+            rows: fx.wg_store.clone(),
+            undecided: Mutex::new(None),
+        });
+        let adapter = Arc::new(
+            SharedScheduleTargetAdapter::new(
+                fx.schedules.clone(),
+                fx.sessions.clone(),
+                fx.mobs.clone(),
+            )
+            .with_workgraph_waits(store.clone()),
+        );
+        let host = fx.start(&adapter);
+        let far = soon(3_600_000);
+        let mut waits = Vec::new();
+        for member in ["first", "second", "last"] {
+            fx.mobs.enroll("crew", member, &SessionId::new());
+            let owner = WorkOwnerKey::mob_agent("crew", member).expect("member");
+            let item = fx.open_item(member).await;
+            let receipt = open_wait(&fx.tools_of_owner(owner), &item, far).await;
+            waits.push((wait_id_of(&receipt), item));
+        }
+        host.shutdown().await;
+        // All three have the same realm and namespace. Match the arming
+        // order even when the wait ids were generated in one millisecond.
+        waits.sort_by(|a, b| a.0.cmp(&b.0));
+        let [(id, item), (other_id, other), (_, last)] = &waits[..] else {
+            panic!("three waits")
+        };
+        fx.close(item).await;
+        let armed = adapter.deliver_owed_workgraph_wakes().await.expect("arm A");
+        let [a] = &armed.carriers_armed[..] else {
+            panic!("{armed:?}")
+        };
+        let a_id = ScheduleId::parse(a).expect("carrier A");
+        let original = fx.schedules.get(&a_id).await.expect("A");
+        assert_eq!(
+            fx.stored(id).await.wake_carrier_schedule_id.as_ref(),
+            Some(a)
+        );
+
+        if delete_first {
+            fx.schedules.delete(&a_id).await.expect("delete A");
+            // B is created by the real arming pass below. Lose only the
+            // write recording B, so the next wait can arm normally.
+            store.cannot_decide(Some(Undecided::NextCarrierRecord));
+        } else {
+            // An actual duplicate with the same complete target as A.
+            fx.schedules
+                .create(CreateScheduleRequest {
+                    name: None,
+                    description: None,
+                    trigger: TriggerSpec::Once { due_at_utc: far },
+                    target: original.target.clone(),
+                    misfire_policy: original.misfire_policy.clone(),
+                    overlap_policy: original.overlap_policy.clone(),
+                    missing_target_policy: original.missing_target_policy.clone(),
+                    labels: original.config.labels.clone(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                })
+                .await
+                .expect("create duplicate B");
+        }
+
+        fx.close(other).await;
+        let pass = adapter
+            .deliver_owed_workgraph_wakes()
+            .await
+            .expect("other lookup");
+        if delete_first {
+            assert!(
+                matches!(&pass.failures[..],
+                    [WorkWaitPassFailure::CarrierNotArmed { wait_id, .. }] if wait_id == id
+                ),
+                "{pass:?}"
+            );
+            assert!(pass.owes_a_redrive());
+            assert_eq!(fx.phase_of(a).await, SchedulePhase::Deleted);
+        } else {
+            assert!(pass.failures.is_empty(), "{pass:?}");
+            assert_eq!(fx.phase_of(a).await, SchedulePhase::Active);
+        }
+        let other_carrier = fx
+            .stored(other_id)
+            .await
+            .wake_carrier_schedule_id
+            .expect("other carrier");
+        assert!(pass.carriers_armed.contains(&other_carrier));
+        let unpaid = fx.stored(id).await;
+        assert_eq!(unpaid.wake_carrier_schedule_id.as_ref(), Some(a));
+        assert_eq!(
+            unpaid.wake_state(WorkWaitWakeRecipientKind::Waiter),
+            WorkWaitWakeState::Owed
+        );
+        assert!(!WorkWaitMachine::permits_timer_retirement(&unpaid));
+        let alternatives: Vec<_> = fx
+            .carriers_ever()
+            .await
+            .into_iter()
+            .filter(|s| s.target == original.target && s.schedule_id != a_id)
+            .collect();
+        let [b] = &alternatives[..] else {
+            panic!("one B: {alternatives:?}")
+        };
+        assert_eq!(
+            b.phase,
+            SchedulePhase::Active,
+            "a different recorded id cannot release B: {pass:?}"
+        );
+        assert_eq!(fx.occurrences_not_ended(b).await.len(), 1);
+        assert!(!pass.carriers_ended.contains(&b.schedule_id.to_string()));
+
+        // Restart the executor. Only after the waiter is paid may a new
+        // lookup collect even a duplicate that the wait never recorded.
+        let host = fx.start(&adapter);
+        for paid_id in [id, other_id] {
+            fx.until_the_wait(paid_id, "member wake recorded", |wait| {
+                wait.wake_state(WorkWaitWakeRecipientKind::Waiter) == WorkWaitWakeState::Delivered
+            })
+            .await;
+        }
+        host.shutdown().await;
+        assert!(WorkWaitMachine::permits_timer_retirement(
+            &fx.stored(id).await
+        ));
+        fx.close(last).await;
+        let cleanup = adapter
+            .deliver_owed_workgraph_wakes()
+            .await
+            .expect("cleanup scan");
+        assert_eq!(fx.phase_of(a).await, SchedulePhase::Deleted, "{cleanup:?}");
+        assert_eq!(
+            fx.phase_of(&b.schedule_id.to_string()).await,
+            SchedulePhase::Deleted,
+            "{cleanup:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpaid_carrier_survives_stale_record_after_replacement_write_fails() {
+        another_scan_must_keep_the_unpaid_carrier(true).await;
+    }
+
+    #[tokio::test]
+    async fn unpaid_carrier_survives_a_real_duplicate_until_the_wait_is_paid() {
+        another_scan_must_keep_the_unpaid_carrier(false).await;
+    }
+
+    /// The recipient runtimes survive loss of the wait host. Both commit
+    /// orders use SQLite and a real timer. Keep the recording fault through
+    /// startup and timer replay so neither can rely on an earlier record.
+    #[tokio::test]
+    async fn sqlite_wait_replays_lost_admissions_under_the_same_keys_in_both_commit_orders() {
+        for close_first in [false, true] {
+            let dir = tempfile::tempdir().expect("private workgraph");
+            let path = dir.path().join("lost-record.sqlite3");
+            let open_rows = || -> Arc<dyn WorkGraphStore> {
+                Arc::new(meerkat_workgraph::SqliteWorkGraphStore::open(&path).expect("open"))
+            };
+            let sessions = Arc::new(RecordingSessionHost {
+                runtimes: Some(Default::default()),
+                ..Default::default()
+            });
+            let waiter = SessionId::new();
+            let owner = SessionId::new();
+            let make_host = |fx: &Fixture| {
+                let store = Arc::new(StoreThatCannotDecideForAWhile {
+                    rows: fx.wg_store.clone(),
+                    undecided: Mutex::new(Some(Undecided::DeliveryRecord)),
+                });
+                let adapter = SharedScheduleTargetAdapter::new(
+                    fx.schedules.clone(),
+                    sessions.clone(),
+                    fx.mobs.clone(),
+                )
+                .with_workgraph_waits(store.clone());
+                (store, Arc::new(adapter))
+            };
+            let (schedules, wait_id, timer, prior) = {
+                let fx = fixture_over_in(open_rows(), REALM);
+                let (_store, adapter) = make_host(&fx);
+                let host = fx.start(&adapter);
+                let item = fx
+                    .item_claimed_by("held while waiting", session_owner(&owner))
+                    .await;
+                let deadline = soon(2000);
+                let receipt = open_wait(&fx.tools_of_session(&waiter), &item, deadline).await;
+                let wait_id = wait_id_of(&receipt);
+                host.shutdown().await;
+
+                // The two durable commits race independently of the
+                // schedule driver. Its original timer is still pending.
+                if close_first {
+                    fx.close(&item).await;
+                }
+                let pass = adapter
+                    .observe_and_deliver_workgraph_wakes(
+                        deadline + chrono::Duration::milliseconds(1),
+                    )
+                    .await
+                    .expect("wait host");
+                if !close_first {
+                    fx.close(&item).await;
+                }
+                let prior = fx.stored(&wait_id).await;
+                assert!(if close_first {
+                    matches!(prior.status, WorkWaitStatus::Satisfied { .. })
+                } else {
+                    matches!(
+                        prior.status,
+                        WorkWaitStatus::TimedOut { owner: Some(_), .. }
+                    )
+                });
+                let count = if close_first { 1 } else { 2 };
+                assert_eq!(prior.undelivered_wakes().len(), count);
+                assert_eq!(sessions.delivered().len(), count);
+                assert_eq!(pass.still_owed.len(), count);
+                assert!(
+                    pass.still_owed
+                        .iter()
+                        .all(|wake| wake.reason == WorkWaitWakeOwedReason::DeliveryNotRecorded)
+                );
+                (fx.schedules.clone(), wait_id, timer_of(&receipt), prior)
+            };
+
+            let mut fx = fixture_over_in(open_rows(), REALM);
+            fx.schedules = schedules;
+            assert_eq!(fx.stored(&wait_id).await, prior);
+            let (store, adapter) = make_host(&fx);
+            if !close_first {
+                // The restored host has no admission reply and now cannot
+                // read the audience. Only the reduced waiter wake may be
+                // retried. No fresh admission is made for either key.
+                let before = sessions.attempts().len();
+                store.cannot_decide(Some(Undecided::DeliveryRecordAndAudience));
+                let outage = adapter
+                    .deliver_owed_workgraph_wakes()
+                    .await
+                    .expect("restore pass");
+                assert!(outage.still_owed.iter().any(|wake| {
+                    wake.wake_key == holders_key(&wait_id)
+                        && wake.reason == WorkWaitWakeOwedReason::NotWakeableNow
+                }));
+                assert_eq!(
+                    &sessions.attempts()[before..],
+                    &[format!("workgraph-wait:{wait_id}:waiter")]
+                );
+                assert_eq!(sessions.delivered().len(), 2);
+                assert_eq!(fx.stored(&wait_id).await, prior);
+                store.cannot_decide(Some(Undecided::DeliveryRecord));
+            }
+            let before = sessions.attempts().len();
+            let host = fx.start(&adapter);
+            until("startup redrives each unrecorded wake", || {
+                sessions.attempts().len() >= before + prior.undelivered_wakes().len()
+            })
+            .await;
+            fx.until_the_timer_completed(&timer).await;
+            assert_eq!(fx.stored(&wait_id).await, prior);
+            assert_eq!(
+                fx.phase_of(&timer).await,
+                meerkat_schedule::SchedulePhase::Active
+            );
+            store.cannot_decide(None);
+            fx.until_the_wait(&wait_id, "the original admissions are recorded", |wait| {
+                wait.undelivered_wakes().is_empty()
+            })
+            .await;
+            host.shutdown().await;
+            let settled = fx.stored(&wait_id).await;
+            assert_eq!(settled.status, prior.status);
+            assert!(meerkat_workgraph::WorkWaitMachine::permits_timer_retirement(&settled));
+
+            let attempts = sessions.attempts();
+            let admissions = sessions.delivered();
+            let runtimes = sessions
+                .runtimes
+                .as_ref()
+                .expect("recipient runtimes")
+                .lock()
+                .await;
+            assert_eq!(admissions.len(), prior.undelivered_wakes().len());
+            assert_eq!(runtimes.len(), admissions.len());
+            for wake in prior.undelivered_wakes() {
+                let session = if wake.recipient.kind() == WorkWaitWakeRecipientKind::Owner {
+                    &owner
+                } else {
+                    &waiter
+                };
+                assert!(attempts.iter().filter(|key| **key == wake.wake_key).count() >= 3);
+                assert!(admissions.iter().any(
+                    |admitted| &admitted.session_id == session && admitted.key == wake.wake_key
+                ));
+                let runtime = runtimes.get(session).expect("session admitted a wake");
+                assert!(
+                    runtime
+                        .input_id_for_idempotency_key(&wake.wake_key)
+                        .is_some()
+                );
+                assert_eq!(
+                    runtime
+                        .stored_input_states_snapshot()
+                        .expect("inputs")
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    settled.wake_state(wake.recipient.kind()),
+                    WorkWaitWakeState::Delivered
+                );
+            }
+        }
     }
 
     /// The control of the rows above: the decided case behind the same

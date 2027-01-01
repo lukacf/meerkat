@@ -20,6 +20,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `recipient_group_outcomes`: `Map<String, DeliveryRecipientGroupOutcome>`
 
 ## Inputs
+- `CheckDeliveryAddress`(delivery_id: String, delivery_sequence: u64, address_session: Option<String>, current_session: String)
+- `CheckDeliveryRecipientRoute`(delivery_id: String, delivery_sequence: u64, recipient_id: String, target_binding: String, legacy_binding: Option<String>, routed_binding: String, current_binding: String)
 - `BindDeliveryRecipients`(delivery_id: String, delivery_sequence: u64, recipients: Map<String, String>)
 - `SettleDeliveryRecipient`(delivery_id: String, delivery_sequence: u64, recipient_id: String, target_binding: String, outcome: DeliveryRecipientOutcome)
 - `FinishDeliveryRecipients`(delivery_id: String, delivery_sequence: u64)
@@ -33,6 +35,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ## Signals
 
 ## Effects
+- `DeliveryAddressReady`(delivery_id: String, delivery_sequence: u64)
+- `DeliveryAddressHeld`(delivery_id: String, delivery_sequence: u64)
+- `DeliveryRecipientRouteAdmitted`(delivery_id: String, delivery_sequence: u64, recipient_id: String, target_binding: String)
+- `DeliveryRecipientSessionUnknown`(delivery_id: String, delivery_sequence: u64, recipient_id: String, target_binding: String)
+- `DeliveryRecipientRepointed`(delivery_id: String, delivery_sequence: u64, recipient_id: String, target_binding: String)
 - `DeliveryRecipientsBound`(delivery_id: String, delivery_sequence: u64)
 - `DeliveryRecipientSettled`(delivery_id: String, delivery_sequence: u64, recipient_id: String, outcome: DeliveryRecipientOutcome)
 - `DeliveryRecipientsSettled`(delivery_id: String, delivery_sequence: u64, outcome: DeliveryRecipientGroupOutcome)
@@ -212,6 +219,46 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - ``
 - Emits: `DeliveryStatusMixed`
+- To: `Active`
+
+### `PrepareDeliveryAddress`
+- From: `Active`
+- On: `CheckDeliveryAddress`(delivery_id, delivery_sequence, address_session, current_session)
+- Guards:
+  - ``
+- Emits: `DeliveryAddressReady`
+- To: `Active`
+
+### `HoldDeliveryAddress`
+- From: `Active`
+- On: `CheckDeliveryAddress`(delivery_id, delivery_sequence, address_session, current_session)
+- Guards:
+  - ``
+- Emits: `DeliveryAddressHeld`
+- To: `Active`
+
+### `AdmitDeliveryRecipientRoute`
+- From: `Active`
+- On: `CheckDeliveryRecipientRoute`(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding)
+- Guards:
+  - ``
+- Emits: `DeliveryRecipientRouteAdmitted`
+- To: `Active`
+
+### `HoldLegacyDeliveryRecipient`
+- From: `Active`
+- On: `CheckDeliveryRecipientRoute`(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding)
+- Guards:
+  - ``
+- Emits: `DeliveryRecipientSessionUnknown`
+- To: `Active`
+
+### `HoldRepointedDeliveryRecipient`
+- From: `Active`
+- On: `CheckDeliveryRecipientRoute`(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding)
+- Guards:
+  - ``
+- Emits: `DeliveryRecipientRepointed`
 - To: `Active`
 
 ### `BindNewDeliveryRecipients`

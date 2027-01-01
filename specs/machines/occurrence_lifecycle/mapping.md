@@ -14,7 +14,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `occurrence_start_complete_fail` — occurrence transitions through pending, running, and terminal lifecycle states
 - `occurrence_claim_dispatch_completion` — plan occurrence from pending, sync target snapshot from pending or claimed materialized bindings, record receipt from pending, claimed, dispatching, awaiting completion, completed, skipped, misfired, superseded, or delivery failed result projection, claim pending occurrence, persist dispatch intent from claimed, record target admission without rewriting its correlation, await completion, complete from dispatching or awaiting, resolve runtime completion outcome, and record claimed/dispatch/accept/await/completed effects
 - `occurrence_terminal_classification` — skip/skipped, misfire/misfired, supersede/superseded, delivery failed, occurrences superseded, records revision and explicit failure class for terminal occurrence outcomes
+- `occurrence_superseded_target_reply` — A sweep commits before a target answers. A late acceptance or deduplication preserves the sweep receipt. A negative reply on a started but unproven reclaim past its deadline also preserves the supersession.
 - `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
+- `occurrence_resident_session` — bind the first resident dispatch to one session and permit only observation there when its resident has moved
+- `occurrence_deferred_redrive` — a deferred delivery may repeat under its live dispatch claim through the deadline millisecond, checked again at renewal time, while an unproven late lookup never repeats under that claim
 - `occurrence_lease_recovery` — classify due no action, due claim eligible, due misfire required, due lease expired, lease renewal by the live claim-token holder from dispatching or awaiting completion, and lease expired from claimed, dispatching, or awaiting completion returns live claimed work to owner-aware recovery
 - `occurrence_latest_wins_supersession` — on a schedule that fires only the newest of several overdue occurrences, a never-claimed pending occurrence ends superseded by a later occurrence of the same schedule and revision that is due too, and names it; it records its own revision as the one it ended under, and only an occurrence planned with the choice ends this way
 - `occurrence_latest_only_plan_facts` — a planned occurrence takes the newest-only choice only beside a misfire policy that catches up, and a count of the due times it stands for only under that choice, never a count of zero; on its first claim, before the dispatch starts, the count is raised to what its wake replaces and never falls, and a count with no claim is refused
@@ -522,6 +525,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DispatchStartedFromClaimed`
   - anchors: (unclaimed)
   - scenarios: `occurrence_claim_dispatch_completion`
+- `DispatchAcceptedAfterSupersession`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_superseded_target_reply`
 - `DispatchAcceptedFromDispatching`
   - anchors: (unclaimed)
   - scenarios: `occurrence_claim_dispatch_completion`
@@ -591,6 +597,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `TargetProbeBusySkipByPolicy`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `TargetProbeMissingBoundResident`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_resident_session`
 - `TargetProbeMissingSkipByPolicy`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -612,6 +621,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `UnprovenLateNotAdmittedFromDispatching`
   - anchors: (unclaimed)
   - scenarios: `occurrence_recorded_dispatch_reclaim`
+- `UnprovenLateNotAdmittedAfterSupersession`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_superseded_target_reply`
 - `SupersedePendingOrLive`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -645,6 +657,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RenewLeaseFromAwaitingCompletion`
   - anchors: `occurrence_lifecycle`
   - scenarios: `occurrence_lease_recovery`
+- `BindResidentSession`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_resident_session`
+- `ResolveBoundResidentSession`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_resident_session`
+- `DeferredRedriveAllowed`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_deferred_redrive`
+- `DeferredRedriveStopped`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_deferred_redrive`
 - `LeaseExpiredFromClaimed`
   - anchors: `occurrence_lifecycle`
   - scenarios: `occurrence_lease_recovery`
@@ -764,6 +788,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ReclaimedAfterUnprovenDispatch`
   - anchors: (unclaimed)
   - scenarios: `occurrence_recorded_dispatch_reclaim`
+- `DeferredRedriveClassified`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_deferred_redrive`
+- `ResidentSessionResolved`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_resident_session`
 
 ### Invariants
 - `live_claim_requires_owner`

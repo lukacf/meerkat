@@ -92,6 +92,27 @@ machine! {
         }
 
         input RuntimeDeliveryInput {
+            // Read-only. Compare the address woken for this drain with the
+            // live roster observation before preparing any member binding.
+            CheckDeliveryAddress {
+                delivery_id: String,
+                delivery_sequence: u64,
+                address_session: Option<String>,
+                current_session: String,
+            },
+            // The producer codec encodes the same immutable subscription
+            // with the routed and live session respectively. A member also
+            // has a released encoding with no session witness. Direct
+            // subscribers have no such encoding.
+            CheckDeliveryRecipientRoute {
+                delivery_id: String,
+                delivery_sequence: u64,
+                recipient_id: String,
+                target_binding: String,
+                legacy_binding: Option<String>,
+                routed_binding: String,
+                current_binding: String,
+            },
             BindDeliveryRecipients {
                 delivery_id: String,
                 delivery_sequence: u64,
@@ -145,6 +166,32 @@ machine! {
         }
 
         effect RuntimeDeliveryEffect {
+            DeliveryAddressReady {
+                delivery_id: String,
+                delivery_sequence: u64,
+            },
+            DeliveryAddressHeld {
+                delivery_id: String,
+                delivery_sequence: u64,
+            },
+            DeliveryRecipientRouteAdmitted {
+                delivery_id: String,
+                delivery_sequence: u64,
+                recipient_id: String,
+                target_binding: String,
+            },
+            DeliveryRecipientSessionUnknown {
+                delivery_id: String,
+                delivery_sequence: u64,
+                recipient_id: String,
+                target_binding: String,
+            },
+            DeliveryRecipientRepointed {
+                delivery_id: String,
+                delivery_sequence: u64,
+                recipient_id: String,
+                target_binding: String,
+            },
             DeliveryRecipientsBound {
                 delivery_id: String,
                 delivery_sequence: u64,
@@ -336,6 +383,11 @@ machine! {
                     })
         }
 
+        disposition DeliveryAddressReady => local seam OwnerRealizationOnly,
+        disposition DeliveryAddressHeld => local seam OwnerRealizationOnly,
+        disposition DeliveryRecipientRouteAdmitted => local seam OwnerRealizationOnly,
+        disposition DeliveryRecipientSessionUnknown => local seam OwnerRealizationOnly,
+        disposition DeliveryRecipientRepointed => local seam OwnerRealizationOnly,
         disposition DeliveryRecipientsBound => local seam OwnerRealizationOnly,
         disposition DeliveryRecipientSettled => local seam OwnerRealizationOnly,
         disposition DeliveryRecipientsSettled => local seam OwnerRealizationOnly,
@@ -705,6 +757,108 @@ machine! {
                 delivery_sequence: self.delivery_sequences.get_cloned(delivery_id).get("value"),
                 bindings: self.delivery_recipient_bindings.get_cloned(delivery_id).get("value"),
                 outcomes: self.recipient_outcomes.get_cloned(delivery_id).get("value")
+            }
+        }
+
+        // Only a valid immutable row may be prepared. Route queries also
+        // require the exact, pending target at the cursor. A hold is a
+        // read-only verdict, never a settlement or permission to rebind.
+        transition PrepareDeliveryAddress {
+            on input CheckDeliveryAddress { delivery_id, delivery_sequence, address_session, current_session }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.delivery_sequences.get_cloned(delivery_id) == Some(delivery_sequence)
+                    && address_session == Some(current_session)
+            }
+            update {}
+            to Active
+            emit DeliveryAddressReady {
+                delivery_id: delivery_id,
+                delivery_sequence: delivery_sequence
+            }
+        }
+
+        transition HoldDeliveryAddress {
+            on input CheckDeliveryAddress { delivery_id, delivery_sequence, address_session, current_session }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.delivery_sequences.get_cloned(delivery_id) == Some(delivery_sequence)
+                    && address_session != Some(current_session)
+            }
+            update {}
+            to Active
+            emit DeliveryAddressHeld {
+                delivery_id: delivery_id,
+                delivery_sequence: delivery_sequence
+            }
+        }
+
+        transition AdmitDeliveryRecipientRoute {
+            on input CheckDeliveryRecipientRoute { delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.delivery_sequences.get_cloned(delivery_id) == Some(delivery_sequence)
+                    && delivery_sequence > self.applied_cursor
+                    && delivery_sequence - 1 == self.applied_cursor
+                    && self.delivery_recipient_bindings.contains_key(delivery_id)
+                    && self.delivery_recipient_bindings.get_cloned(delivery_id).get("value").get_cloned(recipient_id) == Some(target_binding)
+                    && self.recipient_outcomes.get_cloned(delivery_id).get("value").contains_key(recipient_id) == false
+                    && legacy_binding != Some(target_binding)
+                    && target_binding == routed_binding
+                    && routed_binding == current_binding
+            }
+            update {}
+            to Active
+            emit DeliveryRecipientRouteAdmitted {
+                delivery_id: delivery_id,
+                delivery_sequence: delivery_sequence,
+                recipient_id: recipient_id,
+                target_binding: target_binding
+            }
+        }
+
+        transition HoldLegacyDeliveryRecipient {
+            on input CheckDeliveryRecipientRoute { delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.delivery_sequences.get_cloned(delivery_id) == Some(delivery_sequence)
+                    && delivery_sequence > self.applied_cursor
+                    && delivery_sequence - 1 == self.applied_cursor
+                    && self.delivery_recipient_bindings.contains_key(delivery_id)
+                    && self.delivery_recipient_bindings.get_cloned(delivery_id).get("value").get_cloned(recipient_id) == Some(target_binding)
+                    && self.recipient_outcomes.get_cloned(delivery_id).get("value").contains_key(recipient_id) == false
+                    && legacy_binding == Some(target_binding)
+            }
+            update {}
+            to Active
+            emit DeliveryRecipientSessionUnknown {
+                delivery_id: delivery_id,
+                delivery_sequence: delivery_sequence,
+                recipient_id: recipient_id,
+                target_binding: target_binding
+            }
+        }
+
+        transition HoldRepointedDeliveryRecipient {
+            on input CheckDeliveryRecipientRoute { delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding }
+            guard {
+                self.lifecycle_phase == Phase::Active
+                    && self.delivery_sequences.get_cloned(delivery_id) == Some(delivery_sequence)
+                    && delivery_sequence > self.applied_cursor
+                    && delivery_sequence - 1 == self.applied_cursor
+                    && self.delivery_recipient_bindings.contains_key(delivery_id)
+                    && self.delivery_recipient_bindings.get_cloned(delivery_id).get("value").get_cloned(recipient_id) == Some(target_binding)
+                    && self.recipient_outcomes.get_cloned(delivery_id).get("value").contains_key(recipient_id) == false
+                    && legacy_binding != Some(target_binding)
+                    && (target_binding != routed_binding || routed_binding != current_binding)
+            }
+            update {}
+            to Active
+            emit DeliveryRecipientRepointed {
+                delivery_id: delivery_id,
+                delivery_sequence: delivery_sequence,
+                recipient_id: recipient_id,
+                target_binding: target_binding
             }
         }
 

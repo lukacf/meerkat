@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- **Behavior:** a gateway can leave an identity approval pending past its
+  deadline if the original mob cannot confirm the outcome. A replacement
+  mob or a matching decision ID alone cannot settle it. Register feedback
+  and instruction responses must match the original assignment and attempt.
+- **Behavior:** a resident schedule can defer after a restart if the
+  original admission cannot be established. A new resident cannot take
+  over an uncertain submission. Job deliveries to a reassigned member can
+  remain held even if that member is available again.
+
+### Upgrade notes
+
+- Reconcile approvals, member deliveries, resident schedules and council
+  cleanup on the original hosts. Stop gateways and workers. Save gateway
+  state, configuration, Core stores and external ledgers together. Keep
+  independent witnesses current.
+- Upgrade every reader before resuming writes with matching Core and Meta
+  versions. Keep explicit-empty recipient writes disabled. Verify pending
+  work against original receipts. For rollback, restore the complete
+  compatible backup with its matching software and reconcile external
+  effects before restarting. See the [recovery guide](https://docs.rkat.ai/guides/upgrading#unreleased-changes-to-recovery).
+
 ## [0.9.42] - 2026-12-31
 
 ### Breaking

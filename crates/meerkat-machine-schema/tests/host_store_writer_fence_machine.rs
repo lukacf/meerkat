@@ -1528,3 +1528,47 @@ fn every_input_in_every_phase_is_total_and_only_mutates_where_intended() {
         }
     }
 }
+
+#[test]
+fn each_batch_attempt_needs_a_live_matching_token_and_clock() {
+    for phase in ALL_PHASES {
+        let mut owner = authority_in(phase);
+        for in_window in [false, true] {
+            for pinned in [OPENED, STRANGER] {
+                let answer = only_effect(&apply(
+                    &mut owner,
+                    Input::DispatchBatch { pinned, in_window },
+                ));
+                let expected = if phase == Phase::Live && pinned == OPENED && in_window {
+                    Effect::BatchDispatchGranted { pinned }
+                } else {
+                    Effect::BatchDispatchRefused { pinned }
+                };
+                assert_eq!(
+                    answer, expected,
+                    "{phase:?} pinned={pinned} in_window={in_window}"
+                );
+                assert_eq!(owner.state().lifecycle_phase, phase);
+            }
+        }
+    }
+    let mut owner = authority_in(Phase::Live);
+    reacquire(&mut owner, GRANT);
+    for pinned in [OPENED, GRANT] {
+        let answer = only_effect(&apply(
+            &mut owner,
+            Input::DispatchBatch {
+                pinned,
+                in_window: true,
+            },
+        ));
+        assert_eq!(
+            answer,
+            if pinned == GRANT {
+                Effect::BatchDispatchGranted { pinned }
+            } else {
+                Effect::BatchDispatchRefused { pinned }
+            }
+        );
+    }
+}

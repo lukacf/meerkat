@@ -666,12 +666,12 @@ async fn outcome_unknown_gate(
     {
         return Ok(RowReading::Unproven);
     }
-    let boundary = store
-        .load_boundary_receipt(runtime_id, run_id, sequence)
-        .await
-        .map_err(|error| {
-            store_unavailable("a recovered boundary's receipt could not be read", error)
-        })?;
+    let boundary =
+        super::driver::load_boundary_receipt_for_runtime(store, runtime_id, run_id, sequence)
+            .await
+            .map_err(|error| {
+                store_unavailable("a recovered boundary's receipt could not be read", error)
+            })?;
     if boundary.is_none() {
         return Ok(RowReading::Unproven);
     }

@@ -93,6 +93,13 @@ async fn member_continuations_follow_the_incarnation_across_respawn_and_retireme
     );
     assert_eq!(
         resolver
+            .observe_member_session(&first_address)
+            .await
+            .expect("roster"),
+        AddressResolution::Session(first_session.clone())
+    );
+    assert_eq!(
+        resolver
             .resolve_address(&first_address)
             .await
             .expect("resolve"),
@@ -104,6 +111,13 @@ async fn member_continuations_follow_the_incarnation_across_respawn_and_retireme
         .respawn(identity.clone(), None)
         .await
         .expect("respawn");
+    assert_eq!(
+        resolver
+            .observe_member_session(&first_address)
+            .await
+            .expect("roster after respawn"),
+        AddressResolution::Retired
+    );
     assert_eq!(
         resolver
             .resolve_address(&first_address)
@@ -179,6 +193,13 @@ async fn a_member_address_of_an_unregistered_mob_is_not_served() {
     let address = meerkat::member_delivery_address("no-such-mob", MobIncarnationId::mint(), "w", 1)
         .expect("member address");
     assert_eq!(
+        resolver
+            .observe_member_session(&address)
+            .await
+            .expect("roster"),
+        AddressResolution::NotServed
+    );
+    assert_eq!(
         resolver.resolve_address(&address).await.expect("resolve"),
         AddressResolution::NotServed
     );
@@ -247,6 +268,13 @@ async fn member_continuations_never_reach_a_mob_created_again_under_its_id() {
     );
     mobs.replace(second.clone());
 
+    assert_eq!(
+        resolver
+            .observe_member_session(&owed_address)
+            .await
+            .expect("roster"),
+        AddressResolution::Retired
+    );
     assert_eq!(
         resolver
             .resolve_address(&owed_address)
@@ -428,6 +456,13 @@ async fn an_address_without_a_mob_incarnation_is_retired_in_a_mob_created_since(
             .map(|member| member.incarnation),
         Some(None),
         "it names no mob incarnation"
+    );
+    assert_eq!(
+        resolver
+            .observe_member_session(&legacy)
+            .await
+            .expect("roster"),
+        AddressResolution::Retired
     );
     assert_eq!(
         resolver.resolve_address(&legacy).await.expect("resolve"),

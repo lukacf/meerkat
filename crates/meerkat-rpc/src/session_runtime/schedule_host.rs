@@ -441,7 +441,7 @@ impl SessionRuntime {
             let keep_alive = self
                 .staged_or_persisted_keep_alive(session_id)
                 .await
-                .map_err(rpc_to_schedule)?;
+                .map_err(ScheduledSessionUnready::from_executor)?;
             self.preserve_existing_peer_ingress(session_id, keep_alive)
                 .await
                 .map_err(rpc_to_schedule)?
@@ -673,6 +673,9 @@ impl ScheduledSessionUnready {
     /// session error where it is one, never by an error's text.
     fn from_executor(unready: super::RuntimeExecutorUnready) -> Self {
         match unready {
+            super::RuntimeExecutorUnready::SessionRead(error) => {
+                Self::Failed(meerkat::surface::schedule_session_read_error(*error))
+            }
             super::RuntimeExecutorUnready::ColdAttach(error)
                 if matches!(
                     error.primary_error(),
@@ -919,6 +922,29 @@ mod tests {
             Err(err) => unreachable!("static skill fixture is invalid: {err}"),
         };
         SkillKey::new(SourceUuid::builtin(), skill_name)
+    }
+
+    #[test]
+    fn scheduled_executor_defers_unavailable_session_read_before_rpc_conversion() {
+        use crate::session_runtime::RuntimeExecutorUnready;
+        use meerkat_core::service::SessionError;
+        let offline = || {
+            SessionError::Store(Box::new(meerkat_runtime::RuntimeStoreError::Unavailable(
+                "offline".into(),
+            )))
+        };
+        let read = RuntimeExecutorUnready::session_read(offline());
+        assert!(matches!(
+            ScheduledSessionUnready::from_executor(read).into_error(),
+            ScheduleDomainError::DeliveryRepairDeferred { .. }
+        ));
+        // Ordinary RPC calls retain their transport error.
+        let before = crate::session_runtime::session_error_to_rpc(offline());
+        let after = RuntimeExecutorUnready::session_read(offline()).into_rpc();
+        assert_eq!(
+            (before.code, before.message, before.data),
+            (after.code, after.message, after.data)
+        );
     }
 
     fn materialization_spec() -> SessionMaterializationSpec {
@@ -1760,14 +1786,15 @@ mod tests {
             )
         };
         assert_eq!(
-            host.identity_holding(&member_of("ops")).await,
+            host.identity_holding(&member_of("ops-rpc-held")).await,
             MobIdentityHolding::CannotSay,
             "a runtime with no mob state cannot say"
         );
 
         let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
+        // Supervisor names are shared across concurrently running tests.
         let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
-            "id": "ops",
+            "id": "ops-rpc-held",
             "profiles": {
                 "worker": {
                     "model": "gpt-5.4",
@@ -1783,7 +1810,7 @@ mod tests {
             .expect("the mob the runtime's mob state holds");
         runtime.set_mob_state(Arc::clone(&mob_state));
         assert_eq!(
-            host.identity_holding(&member_of("ops")).await,
+            host.identity_holding(&member_of("ops-rpc-held")).await,
             MobIdentityHolding::HeldHere,
             "the mob state's answer for a mob it holds is passed on"
         );
@@ -2482,7 +2509,7 @@ mod tests {
         );
         let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
         let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
-            "id": "ops",
+            "id": "ops-rpc-write",
             "profiles": {
                 "worker": {
                     "model": "gpt-5.4",
@@ -2532,7 +2559,7 @@ mod tests {
                     "target": {
                         "target_kind": "mob",
                         "type": "member",
-                        "mob_id": "ops",
+                        "mob_id": "ops-rpc-write",
                         "member_id": member,
                         "action": { "type": "send", "content": "A scheduled note." },
                     },
@@ -2696,7 +2723,7 @@ mod tests {
         );
         let mob_state = meerkat_mob_mcp::MobMcpState::new_in_memory();
         let definition: meerkat_mob::MobDefinition = serde_json::from_value(serde_json::json!({
-            "id": "ops",
+            "id": "ops-rpc-create",
             "profiles": {
                 "worker": {
                     "model": "gpt-5.4",
@@ -2788,7 +2815,7 @@ mod tests {
             let mut target = serde_json::json!({
                 "target_kind": "mob",
                 "type": kind,
-                "mob_id": "ops",
+                "mob_id": "ops-rpc-create",
                 "member_id": "helper-1",
                 "prompt": "Do the scheduled work.",
             });
@@ -2875,7 +2902,7 @@ mod tests {
 
         // A member of a mob this host does not hold.
         let mut refusals = Vec::new();
-        for (mob, member) in [("ops", "nobody"), ("no-such-mob", "carl")] {
+        for (mob, member) in [("ops-rpc-create", "nobody"), ("no-such-mob", "carl")] {
             let (name, args) = call(
                 "meerkat_schedule_create",
                 serde_json::json!({

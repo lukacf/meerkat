@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "31e8d04cd74c0acf29db9038f6ca3a9bf8e23e12b15a2e4c9ab39eba706c9b74",
+    "model_sha256": "ed6d067ad9bded393592d95d8281971542529e448cd181bcb29237d364b66e02",
     "config_sha256": "6870dc3bd0d5d5cba478d99391bcb7e217d90a2a3f70e40d8ce11ca0967540bb",
-    "incoming_companion_sha256": "8b4bb75a4d662c0a404718c10a287411955ff3fa0415afc0bbc9dc583b20e45a",
-    "output_companion_sha256": "1c5a090282a7fdd5db851d559b084fb0d92ee3fe6a9e6c16196555732cceb3a8",
+    "incoming_companion_sha256": "933b64c0ce2b1c0e1c375826d0834da4e39d29a37e9738aaa09198de5f03e26f",
+    "output_companion_sha256": "b20bc6a591c36984dd79e358e58d5254324841dd56922e11de9fd25f6837348d",
     "admitted_transitions": {
       "DeleteActive": [
         "0..2"
@@ -46,6 +46,22 @@
       ],
       "PauseForTargetPaused": [
         "0..2"
+      ],
+      "PermitWaitTimerRetirementActive": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "PermitWaitTimerRetirementPaused": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "RecordPlanningWindowActive": [
         "0..2",
@@ -157,6 +173,18 @@
       ],
       "PauseForTargetPaused": [
         "at_utc_ms"
+      ],
+      "PermitWaitTimerRetirementActive": [
+        "settled",
+        "has_pending",
+        "has_claimed",
+        "has_ended"
+      ],
+      "PermitWaitTimerRetirementPaused": [
+        "settled",
+        "has_pending",
+        "has_claimed",
+        "has_ended"
       ],
       "RecordPlanningWindowActive": [
         "next_occurrence_ordinal",
@@ -280,10 +308,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "31e8d04cd74c0acf29db9038f6ca3a9bf8e23e12b15a2e4c9ab39eba706c9b74",
+    "model_sha256": "ed6d067ad9bded393592d95d8281971542529e448cd181bcb29237d364b66e02",
     "config_sha256": "740516fb8d5cd69e4079f49c5bfd7b02e93cad947220b75fb67e0ed563c8be09",
-    "incoming_companion_sha256": "8b4bb75a4d662c0a404718c10a287411955ff3fa0415afc0bbc9dc583b20e45a",
-    "output_companion_sha256": "1c5a090282a7fdd5db851d559b084fb0d92ee3fe6a9e6c16196555732cceb3a8",
+    "incoming_companion_sha256": "933b64c0ce2b1c0e1c375826d0834da4e39d29a37e9738aaa09198de5f03e26f",
+    "output_companion_sha256": "b20bc6a591c36984dd79e358e58d5254324841dd56922e11de9fd25f6837348d",
     "admitted_transitions": {
       "DeleteActive": [
         "0..2"
@@ -320,6 +348,22 @@
       ],
       "PauseForTargetPaused": [
         "0..2"
+      ],
+      "PermitWaitTimerRetirementActive": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "PermitWaitTimerRetirementPaused": [
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "RecordPlanningWindowActive": [
         "0..2",
@@ -431,6 +475,18 @@
       ],
       "PauseForTargetPaused": [
         "at_utc_ms"
+      ],
+      "PermitWaitTimerRetirementActive": [
+        "settled",
+        "has_pending",
+        "has_claimed",
+        "has_ended"
+      ],
+      "PermitWaitTimerRetirementPaused": [
+        "settled",
+        "has_pending",
+        "has_claimed",
+        "has_ended"
       ],
       "RecordPlanningWindowActive": [
         "next_occurrence_ordinal",

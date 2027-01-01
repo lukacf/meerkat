@@ -17,8 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meerkat_contracts::wire::supervisor_bridge::{
-    BridgeForkedParticipantAttachment, BridgeForkedParticipantReuse, BridgeForkedParticipantScope,
-    BridgeMemberIncarnation, BridgeProtocolVersion, MaterializeLaunchMode,
+    BridgeForkedParticipantAttachment, BridgeForkedParticipantReuse,
+    BridgeForkedParticipantRevocationOutcome, BridgeForkedParticipantScope,
+    BridgeMemberIncarnation, BridgeProtocolVersion, BridgeRevokeForkedParticipantPayload,
+    MaterializeLaunchMode,
 };
 use meerkat_mob::forked_participant::{
     ForkedParticipantCapabilityId, ForkedParticipantOwnerRoute, ForkedParticipantService,
@@ -357,6 +359,34 @@ async fn live_daemon_capability_lifecycle_end_to_end() {
     assert!(
         record.machine_state.active_attachment_id.is_none(),
         "the attachment was released by the host, with no coordinator involved"
+    );
+
+    // The same V6 wire can return a conclusive receipt after response
+    // loss. A generic Converged from an older peer would be ambiguous.
+    let replay = BridgeCommand::RevokeForkedParticipant(BridgeRevokeForkedParticipantPayload {
+        supervisor: supervisor_spec_for_endpoint(&sender, MOB_ID),
+        epoch: 1,
+        binding_generation: 1,
+        protocol_version: BridgeProtocolVersion::V6,
+        source_member: BridgeMemberIncarnation {
+            generation: 0,
+            fence_token: 0,
+            ..source_incarnation
+        },
+        capability: bridge_ref(&capability),
+    });
+    let reply = sender
+        .send_bridge_command_raw(&fixture.host_peer_descriptor(), &replay, REPLY_TIMEOUT)
+        .await
+        .expect("replay after exact attachment release and archive");
+    let BridgeReply::ForkedParticipantRevoked(confirmed) = reply else {
+        panic!("the host must confirm the terminal replay");
+    };
+    assert_eq!(
+        confirmed.outcome,
+        BridgeForkedParticipantRevocationOutcome::Revoked {
+            cleanup_pending: false
+        }
     );
 
     // The member residency is gone from durable host truth, released not leaked.

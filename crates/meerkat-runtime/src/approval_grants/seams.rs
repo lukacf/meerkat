@@ -18,6 +18,7 @@ use meerkat_core::connection::RealmId;
 use meerkat_core::{ControllerModelClient, PrincipalRef, SessionId};
 use serde::{Deserialize, Serialize};
 
+use super::ApprovalBranchKey;
 use crate::input::Input;
 use crate::input_admission_custody::NativeInputAdmissionCustody;
 
@@ -59,12 +60,12 @@ impl ApprovalGranteeBasis {
 }
 
 /// What Core asks the host to open: the one-time approval branch of
-/// `grantee` for `decision`, whose executor principal is `branch`, until
+/// `grantee` for `key`, whose executor principal is `branch`, until
 /// `expires_at_ms` (the approval grant's window end) at the latest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ApprovalBranchRequest {
-    pub decision: DecisionId,
+    pub key: ApprovalBranchKey,
     pub grantee: PrincipalRef,
     pub branch: PrincipalRef,
     pub expires_at_ms: u64,
@@ -181,13 +182,15 @@ pub enum ApprovalBranchError {
 /// - [`Self::grantee_basis`] is a synchronous read: `None` when the grantee
 ///   cannot be branched here (it is not an agent this host runs, or it
 ///   composes no branch).
-/// - [`Self::open`] is idempotent per decision: the branch's identity
-///   derives from the decision, so a retry finds the branch an earlier
+/// - The complete key is durable host custody. Every operation addresses
+///   that exact branch, even after restart. Never fall back to an unbound
+///   branch or another binding with the same decision id.
+/// - [`Self::open`] is idempotent per key, so a retry finds the branch an earlier
 ///   attempt opened. Only the decision's execution opens it: the notice
 ///   seats the branch the execution opened and never opens one. The branch
 ///   carries the authority label [`super::APPROVAL_BRANCH_LABEL`] with the
 ///   decision id and a typed creation source only this path records
-///   (`MobHandle::open_approval_branch`: no other spawn, ensure, respawn or
+///   (`MobHandle::open_bound_approval_branch`: no other spawn, ensure, respawn or
 ///   fork path takes its identity or label, and nothing wires, unwires or
 ///   respawns it), and no peer, host or console ingress besides the
 ///   approved work.
@@ -200,13 +203,13 @@ pub enum ApprovalBranchError {
 ///   the same association again is accepted, and another one is refused
 ///   [`ApprovalBranchError::EnrollmentConflict`]. It is synchronous and
 ///   bounded.
-/// - [`Self::admit`] admits the bound input into the branch of `decision` as
+/// - [`Self::admit`] admits the bound input into the branch of `key` as
 ///   internal work, with the custody [`Self::enroll`] returned. The input's
 ///   idempotency key derives from the decision, so admitting it again
 ///   admits nothing new.
-/// - [`Self::retire`] retires the branch of `decision` through the ordinary
+/// - [`Self::retire`] retires the branch of `key` through the ordinary
 ///   member retire path; retiring a retired or never opened branch succeeds.
-/// - [`Self::open_branches`] lists every branch open now, by its decision,
+/// - [`Self::open_branches`] lists every branch open now, by its full key,
 ///   from the hosts' rosters as they stand, dormant members and dormant mobs
 ///   included: it wakes none of them. Core reads a branch missing from the
 ///   list as ended (its notice admits nothing, and the sweep retires the
@@ -221,7 +224,19 @@ pub trait ApprovalBranchHost: Send + Sync {
 
     async fn open(&self, request: &ApprovalBranchRequest) -> Result<(), ApprovalBranchError>;
 
-    async fn seat(&self, decision: &DecisionId) -> Result<ApprovalBranchSeat, ApprovalBranchError>;
+    /// Read the actual input owner's admission for this exact open branch.
+    /// A prior admission includes a new completion observer. Only a known
+    /// absence permits a fresh admission. If the original owner or its
+    /// enrollment cannot be read, return an error and Core will retry.
+    async fn admission(
+        &self,
+        key: &ApprovalBranchKey,
+    ) -> Result<Option<ApprovedWorkAdmission>, ApprovalBranchError>;
+
+    async fn seat(
+        &self,
+        key: &ApprovalBranchKey,
+    ) -> Result<ApprovalBranchSeat, ApprovalBranchError>;
 
     fn enroll(
         &self,
@@ -230,14 +245,14 @@ pub trait ApprovalBranchHost: Send + Sync {
 
     async fn admit(
         &self,
-        decision: &DecisionId,
+        key: &ApprovalBranchKey,
         input: Input,
         custody: Option<Box<dyn NativeInputAdmissionCustody>>,
     ) -> Result<ApprovedWorkAdmission, ApprovalBranchError>;
 
-    async fn retire(&self, decision: &DecisionId) -> Result<(), ApprovalBranchError>;
+    async fn retire(&self, key: &ApprovalBranchKey) -> Result<(), ApprovalBranchError>;
 
-    async fn open_branches(&self) -> Result<Vec<DecisionId>, ApprovalBranchError>;
+    async fn open_branches(&self) -> Result<Vec<ApprovalBranchKey>, ApprovalBranchError>;
 }
 
 /// The host's receipt of one delivered reply.

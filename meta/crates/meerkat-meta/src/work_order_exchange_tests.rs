@@ -5626,6 +5626,60 @@ fn seat_of(mob_incarnation: MobIncarnationId, member_generation: u64) -> MemberS
     }
 }
 
+/// Check both uses of OfferHandoffMachine on the same raw facts. A party
+/// admission and the exchange hold agree on a known eligible seat. Changing
+/// eligibility cannot remove uncertainty or substitute a different pin.
+#[test]
+fn offer_handoff_preserves_reference_answers_at_admission_and_hold() {
+    use OfferAnswer::{AppliedInThisLoad, NotApplied, NotDeclared, NotKnown};
+
+    let mob = incarnation();
+    let references = [
+        NotDeclared,
+        NotApplied,
+        NotKnown,
+        AppliedInThisLoad(seat_of(mob, 1)),
+        AppliedInThisLoad(seat_of(mob, 2)),
+        AppliedInThisLoad(seat_of(incarnation(), 1)),
+    ];
+    for by_id in references {
+        for by_name in references {
+            for apply_owed in [false, true] {
+                let facts = super::OfferFacts {
+                    by_id,
+                    by_name,
+                    apply_owed,
+                };
+                let held = facts.standing();
+                assert_eq!(facts.for_party(Some(true)), held, "{facts:?}");
+                assert_eq!(facts.for_party(None), NotKnown, "{facts:?}");
+                let private = match held {
+                    AppliedInThisLoad(_) => NotApplied,
+                    other => other,
+                };
+                assert_eq!(facts.for_party(Some(false)), private, "{facts:?}");
+                let pair = [by_id, by_name];
+                if pair.contains(&NotKnown) || (apply_owed && pair.contains(&NotApplied)) {
+                    assert_eq!(held, NotKnown, "{facts:?}");
+                } else if pair.contains(&NotApplied) {
+                    assert_eq!(held, NotApplied, "{facts:?}");
+                } else {
+                    let pins: Vec<_> = pair
+                        .into_iter()
+                        .filter(|answer| *answer != NotDeclared)
+                        .collect();
+                    let expected = match pins.as_slice() {
+                        [] => NotDeclared,
+                        [one, other] if one != other => NotApplied,
+                        [one, ..] => *one,
+                    };
+                    assert_eq!(held, expected, "{facts:?}");
+                }
+            }
+        }
+    }
+}
+
 /// How each declared member stands, as (mob, member, standing).
 fn standings(exchange: &WorkOrderExchange) -> Vec<(String, String, MemberStanding)> {
     exchange
@@ -6027,6 +6081,16 @@ async fn a_member_declared_under_both_texts_stands_in_each_row_as_an_offer_to_it
         ],
         "the apply read two seats for the one member"
     );
+    // Both original answers reach the handoff. Neither a successful id
+    // lookup nor a name lookup alone can settle the offer or its hold.
+    let facts = exchange.offer_facts("research", &seated_as);
+    assert_eq!(facts.by_id, OfferAnswer::AppliedInThisLoad(first));
+    assert_eq!(facts.by_name, OfferAnswer::AppliedInThisLoad(second));
+    assert_eq!(facts.for_party(Some(true)), OfferAnswer::NotApplied);
+    assert_eq!(
+        exchange.while_reading(|reading| reading.offer_answer("research", &seated_as)),
+        OfferAnswer::NotApplied,
+    );
     assert_eq!(
         exchange.offer_answer("research", &seated_as),
         OfferAnswer::NotApplied,
@@ -6125,6 +6189,10 @@ async fn an_apply_whose_outcome_is_not_known_pins_nothing() {
         exchange.offer_answer("ops", "clerk"),
         OfferAnswer::NotDeclared,
     );
+    let owed = exchange.offer_facts("research", "intake");
+    assert_eq!(owed.by_id, OfferAnswer::NotApplied);
+    assert!(owed.apply_owed);
+    assert_eq!(owed.for_party(Some(true)), OfferAnswer::NotKnown);
     check(
         &mut failed,
         "the member that was declared before, which no apply pinned: this apply's pin is owed",

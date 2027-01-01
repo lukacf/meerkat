@@ -3077,6 +3077,38 @@ CREATE TABLE runtime_service_call_audit (
             retired_objects: &[],
         };
 
+    // Only runtimes whose callers bind a retry target need this domain.
+    // The input ledger keeps durable keys even on recovery and after an
+    // input ends (see refuse_recovery_delete_of_a_kept_input_row).
+    fn migration_0001_input_histories(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<(), rusqlite::Error> {
+        tx.execute_batch(
+            "CREATE TABLE runtime_input_histories (
+                runtime_id TEXT PRIMARY KEY NOT NULL,
+                history_id BLOB NOT NULL UNIQUE CHECK (length(history_id) = 16)
+            )",
+        )
+    }
+
+    const INPUT_HISTORIES: meerkat_sqlite::SchemaDomain = meerkat_sqlite::SchemaDomain {
+        name: "runtime-input-histories",
+        migrations: &[meerkat_sqlite::Migration {
+            version: 1,
+            name: "input-histories",
+            apply: migration_0001_input_histories,
+        }],
+        initialize_current: migration_0001_input_histories,
+        allowed_existing_versions: &[1],
+        bridge_recoverable_versions: &[],
+        released_predecessors: &[],
+        owned_objects: &[meerkat_sqlite::SchemaObject {
+            kind: meerkat_sqlite::SchemaObjectKind::Table,
+            name: "runtime_input_histories",
+        }],
+        retired_objects: &[],
+    };
+
     /// Scoped tool grants: one row per grant (its descriptor and its
     /// generated `ToolGrantLifecycleMachine` state), filed under its
     /// subject's key, and each subject's append-only audit log.
@@ -5688,6 +5720,24 @@ CREATE TABLE runtime_tool_grant_audit (
             conn,
             _guard: guard,
         })
+    }
+
+    /// Serialize cancellation of a grant insert with its final COMMIT.
+    /// A queued worker or one still waiting for SQLite must roll back if
+    /// the caller has gone. Once COMMIT begins, dropping the future waits
+    /// for that call so settlement can immediately trust a fresh read.
+    #[derive(Default)]
+    struct ToolGrantInsert {
+        cancelled: Arc<std::sync::Mutex<bool>>,
+    }
+
+    impl Drop for ToolGrantInsert {
+        fn drop(&mut self) {
+            *self
+                .cancelled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        }
     }
 
     /// Append `audit_rows` to `subject_key`'s scoped tool grant audit log
@@ -11466,6 +11516,7 @@ ORDER BY runtime_id";
         runtime_id: &LogicalRuntimeId,
         expected_revision: RecoveryInputSetRevision,
         expected_exact_set_token: &str,
+        updates: &[(StoredInputState, Option<String>)],
     ) -> Result<(), RuntimeStoreError> {
         let current = load_recovery_nonterminal_input_snapshot(tx, runtime_id)?;
         if current.input_set_revision() != expected_revision
@@ -11475,7 +11526,14 @@ ORDER BY runtime_id";
                 runtime_id: runtime_id.to_string(),
             });
         }
-        Ok(())
+        current.verify_requeue_receipt_absence(updates, |run| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_boundary_receipts WHERE runtime_id = ?1 AND run_id = ?2)",
+                params![runtime_id_text(runtime_id), run.0.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))
+        })
     }
 
     /// Every runtime whose rows hold recovery work, in runtime id order, read
@@ -13835,6 +13893,7 @@ ORDER BY runtime_id";
                     &runtime_id,
                     evidence.predecessor_nonterminal_input_set_revision(),
                     evidence.predecessor_nonterminal_input_set_token(),
+                    &input_updates,
                 )?;
                 enforce_machine_lifecycle_expected_version(&tx, &runtime_id, &lifecycle_expected)?;
                 let committed = if let Some((repaired_bytes, catalog_entry, compaction_intents)) =
@@ -15031,6 +15090,7 @@ ORDER BY runtime_id";
                         &runtime_id,
                         evidence.predecessor_nonterminal_input_set_revision(),
                         evidence.predecessor_nonterminal_input_set_token(),
+                        &input_updates,
                     )?;
                     verify_materialized_head_authority_in_txn(
                         &tx,
@@ -16711,6 +16771,60 @@ ORDER BY runtime_id";
             self
         }
 
+        async fn durable_input_history(
+            &self,
+            runtime_id: &LogicalRuntimeId,
+        ) -> Result<Option<crate::store::DurableInputHistory>, RuntimeStoreError> {
+            use crate::store::DurableInputHistory::{Established, Retained};
+
+            let path = self.path.clone();
+            let runtime_id = runtime_id.clone();
+            spawn_blocking_holding_claim(move || {
+                let _guard = meerkat_sqlite::OperationGuard::for_database(&path)
+                    .map_err(map_shared_sqlite_error)?;
+                let mut conn = meerkat_sqlite::open_with(
+                    &path,
+                    meerkat_sqlite::ConnectionProfile::Primary { create: false },
+                    meerkat_sqlite::OpenOptions {
+                        schema_preflight: &[&RUNTIME_STORE_DOMAIN, &INPUT_HISTORIES],
+                        ..meerkat_sqlite::OpenOptions::default()
+                    },
+                )
+                .map_err(map_shared_sqlite_error)?;
+                meerkat_sqlite::ledger::try_preflight_current_schema(&conn, &RUNTIME_STORE_DOMAIN)
+                    .map_err(map_shared_sqlite_error)?;
+                meerkat_sqlite::apply_domain_migrations(&mut conn, &INPUT_HISTORIES)
+                    .map_err(map_shared_sqlite_error)?;
+                let read = || {
+                    conn.query_row(
+                        "SELECT history_id FROM runtime_input_histories WHERE runtime_id = ?1",
+                        [runtime_id_text(&runtime_id)],
+                        |row| row.get::<_, [u8; 16]>(0),
+                    )
+                    .optional()
+                    .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))
+                };
+                if let Some(id) = read()? {
+                    return Ok(Some(Retained(uuid::Uuid::from_bytes(id))));
+                }
+                // Concurrent first readers agree on the winner of the insert.
+                let id = uuid::Uuid::new_v4();
+                let written = conn
+                    .execute(
+                        "INSERT INTO runtime_input_histories (runtime_id, history_id)
+                     VALUES (?1, ?2) ON CONFLICT(runtime_id) DO NOTHING",
+                        params![runtime_id_text(&runtime_id), id.as_bytes().as_slice()],
+                    )
+                    .map_err(|error| RuntimeStoreError::WriteFailed(error.to_string()))?;
+                if written == 1 {
+                    return Ok(Some(Established(id)));
+                }
+                Ok(read()?.map(|id| Retained(uuid::Uuid::from_bytes(id))))
+            })
+            .await
+            .map_err(|error| RuntimeStoreError::Internal(format!("Task join failed: {error}")))?
+        }
+
         #[cfg(any(test, feature = "test-support"))]
         fn input_persist_ack_loss_fault_for_test(
             &self,
@@ -16962,6 +17076,8 @@ ORDER BY runtime_id";
             let subject_key = subject_key.to_string();
             let record_json = record_json.to_vec();
             let audit_rows = audit_rows.to_vec();
+            let insert = ToolGrantInsert::default();
+            let cancelled = Arc::clone(&insert.cancelled);
             spawn_blocking_holding_claim(move || {
                 let mut conn = open_runtime_tool_grants_write_connection(&path)?;
                 let tx = begin_runtime_transaction(&mut conn)?;
@@ -16979,6 +17095,15 @@ ORDER BY runtime_id";
                     return Ok(false);
                 }
                 append_tool_grant_audit_rows(&tx, &subject_key, &audit_rows)?;
+                // Keep the guard through COMMIT, never across writer admission.
+                let cancelled = cancelled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *cancelled {
+                    return Err(RuntimeStoreError::WriteFailed(
+                        "tool grant insert cancelled before commit".into(),
+                    ));
+                }
                 tx.commit()
                     .map_err(|error| RuntimeStoreError::WriteFailed(error.to_string()))?;
                 Ok(true)
@@ -22276,6 +22401,100 @@ ORDER BY runtime_id";
         }
 
         #[tokio::test]
+        async fn requeue_rechecks_receipt_absence_in_the_transaction_for_the_original_run() {
+            use crate::input_state::InputLifecycleState;
+            let (_dir, store) = temp_store();
+            let runtime_id = LogicalRuntimeId::new("requeue-with-late-receipt");
+            let run = RunId::new();
+            let mut source = StoredInputState::new_accepted(InputId::new());
+            source.seed.phase = InputLifecycleState::Queued;
+            source.seed.last_run_id = Some(run.clone());
+            source.seed.attempt_count = 1;
+            source.seed.admission_sequence = Some(1);
+            source.seed.recovery_lane = Some(meerkat_core::types::HandlingMode::Queue);
+            let record = InputStatePersistenceRecord::from_machine_snapshot(source).unwrap();
+            store
+                .persist_input_state(&runtime_id, &record)
+                .await
+                .unwrap();
+            let snapshot = store
+                .load_input_states_with_versions(&runtime_id)
+                .await
+                .unwrap();
+            let (mut rows, revision, token) = snapshot.into_parts();
+            let (mut target, digest) = rows.pop().unwrap();
+            target.seed.last_run_id = None;
+            let updates = [(target, Some(digest))];
+            let mut conn = open_runtime_connection(store.path()).unwrap();
+            let tx = begin_runtime_transaction(&mut conn).unwrap();
+            insert_receipt(
+                &tx,
+                &runtime_id,
+                &mid_run_checkpoint_receipt(&RunId::new(), 7),
+            )
+            .unwrap();
+            insert_receipt(
+                &tx,
+                &LogicalRuntimeId::new("other-runtime"),
+                &mid_run_checkpoint_receipt(&run, 7),
+            )
+            .unwrap();
+            enforce_recovery_input_set_authority(&tx, &runtime_id, revision, &token, &updates)
+                .unwrap();
+            // Only a receipt changed, without touching the input-set revision.
+            insert_receipt(&tx, &runtime_id, &mid_run_checkpoint_receipt(&run, 7)).unwrap();
+            tx.commit().unwrap();
+            let tx = begin_runtime_transaction(&mut conn).unwrap();
+            assert!(matches!(
+                enforce_recovery_input_set_authority(&tx, &runtime_id, revision, &token, &updates),
+                Err(RuntimeStoreError::SessionPersistenceAuthorityConflict { .. })
+            ));
+        }
+
+        #[tokio::test]
+        async fn recovered_input_normalization_rejects_a_foreign_receipt_under_the_requested_key() {
+            use crate::input_state::InputLifecycleState;
+            use crate::meerkat_machine::driver::machine_normalize_recovered_input_state;
+
+            let (_dir, store) = temp_store();
+            let runtime_id = LogicalRuntimeId::new("recovery-receipt-key");
+            let run = RunId::new();
+            let mut row = StoredInputState::new_accepted(InputId::new());
+            row.seed.phase = InputLifecycleState::AppliedPendingConsumption;
+            row.seed.last_run_id = Some(run.clone());
+            row.seed.last_boundary_sequence = Some(1);
+            row.seed.attempt_count = 1;
+            row.seed.recovery_lane = Some(meerkat_core::types::HandlingMode::Queue);
+            let mut conn = open_runtime_connection(store.path()).unwrap();
+            for (payload_run, sequence, exact) in [
+                (RunId::new(), 1, false),
+                (run.clone(), 2, false),
+                (run.clone(), 1, true),
+            ] {
+                let mut receipt = mid_run_checkpoint_receipt(&payload_run, sequence);
+                receipt.contributing_input_ids = vec![row.state.input_id.clone()];
+                receipt.owner_contributions.clear();
+                let tx = begin_runtime_transaction(&mut conn).unwrap();
+                tx.execute(
+                    "INSERT OR REPLACE INTO runtime_boundary_receipts (runtime_id, run_id, sequence, receipt_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![runtime_id_text(&runtime_id), run.0.to_string(), encode_receipt_sequence(1), serde_json::to_vec(&receipt).unwrap()],
+                ).unwrap();
+                tx.commit().unwrap();
+                let result =
+                    machine_normalize_recovered_input_state(&store, &runtime_id, row.clone(), None)
+                        .await;
+                if exact {
+                    assert_eq!(result.unwrap().0.seed.phase, InputLifecycleState::Consumed);
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "a foreign receipt must never normalize the row"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn recovery_input_revision_rejects_a_phantom_insert_after_empty_observation() {
             let tempdir = tempfile::TempDir::new().unwrap();
             let store = SqliteRuntimeStore::new(tempdir.path().join("runtime.sqlite3")).unwrap();
@@ -22306,6 +22525,7 @@ ORDER BY runtime_id";
                 &runtime_id,
                 observed_revision,
                 &observed_token,
+                &[],
             )
             .unwrap_err();
             assert!(matches!(
@@ -22333,6 +22553,7 @@ ORDER BY runtime_id";
                 &runtime_id,
                 observed.input_set_revision(),
                 "sha256:wrong-input-set-token",
+                &[],
             )
             .unwrap_err();
             assert!(matches!(

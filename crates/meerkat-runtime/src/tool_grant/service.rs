@@ -25,10 +25,11 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use meerkat_core::RunId;
-use meerkat_core::approval::decision::DecisionId;
+use meerkat_core::approval::decision::{Sha256Digest, StoredDecision};
 use meerkat_core::tool_grant::{
-    GatedToolView, ToolGrantCall, ToolGrantId, ToolGrantIssuer, ToolGrantRecord, ToolGrantRefusal,
-    ToolGrantSubject, ToolGrantSubjectKey, ToolGrantTarget,
+    GatedToolView, ToolGrantCall, ToolGrantDispatch, ToolGrantDispatchRefusal, ToolGrantId,
+    ToolGrantIssuer, ToolGrantRecord, ToolGrantRefusal, ToolGrantSubject, ToolGrantSubjectKey,
+    ToolGrantTarget,
 };
 use meerkat_core::types::ToolNameSet;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,8 @@ use super::dsl::{
 };
 use super::request::{ToolGrantIssueBody, ToolGrantRequestHost};
 use super::{HostToolGrantClock, ToolGrantClock, ToolGrantPolicy};
+use crate::handles::HandleDslAuthority;
+use crate::meerkat_machine::dsl as mm_dsl;
 use crate::store::{QuarantinedToolGrant, RuntimeStore, RuntimeStoreError};
 
 /// A grant's status, as its stored row records it.
@@ -71,6 +74,10 @@ pub enum ToolGrantStatus {
 #[serde(deny_unknown_fields)]
 pub struct StoredToolGrant {
     pub record: ToolGrantRecord,
+    /// The exact held request for an approved issue. Older grants lack
+    /// this evidence and remain readable for their own lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) approval_request_digest: Option<Sha256Digest>,
     pub status: ToolGrantStatus,
     /// The host clock reading the grant was issued at, in UNIX ms.
     pub issued_at_ms: u64,
@@ -98,6 +105,48 @@ fn run_key(run_id: &RunId) -> ToolGrantRunId {
 }
 
 impl StoredToolGrant {
+    /// Whether this grant was issued for the exact request in `decision`.
+    /// The decision ID selects a grant. Its digest also binds the terms
+    /// absent from that ID, including the life of a member identity.
+    /// This proves issuance only, even after the grant ends.
+    ///
+    /// # Errors
+    /// The decision or grant cannot be verified, including a grant written
+    /// before approval request digests were retained. This is not absence.
+    pub fn issued_for(&self, decision: &StoredDecision) -> Result<bool, ToolGrantServiceError> {
+        if self.record.grant_id != ToolGrantId::approved(&decision.decision_id)
+            || !matches!(&self.record.issuer, ToolGrantIssuer::Approval { approval_id }
+                if approval_id == decision.decision_id.as_str())
+        {
+            return Ok(false);
+        }
+        let unverified = |detail| ToolGrantServiceError::ApprovalBinding {
+            grant_id: self.record.grant_id.to_string(),
+            detail,
+        };
+        let body =
+            ToolGrantIssueBody::of(decision).map_err(|error| unverified(error.to_string()))?;
+        let digest = self
+            .approval_request_digest
+            .as_ref()
+            .ok_or_else(|| unverified("no retained request digest".into()))?;
+        if digest != &decision.descriptor.request_digest {
+            return Ok(false);
+        }
+        if self.record.subject != body.subject
+            || self.record.target != body.target
+            || self.record.reason != body.reason
+            || self.run_scope != body.run_scope
+            || self.expires_at_ms != self.issued_at_ms.saturating_add(body.duration_ms)
+        {
+            return Err(unverified(
+                "stored terms disagree with the approved request".into(),
+            ));
+        }
+        self.authority()?;
+        Ok(true)
+    }
+
     fn encode(&self) -> Result<Vec<u8>, ToolGrantServiceError> {
         serde_json::to_vec(self).map_err(|error| ToolGrantServiceError::CorruptRow {
             grant_id: self.record.grant_id.to_string(),
@@ -164,6 +213,7 @@ impl StoredToolGrant {
     /// left: the durable projection of the generated state.
     fn projected(
         record: ToolGrantRecord,
+        approval_request_digest: Option<Sha256Digest>,
         state: &ToolGrantLifecycleMachineState,
     ) -> Result<Self, ToolGrantServiceError> {
         let status = match state.lifecycle_phase {
@@ -192,6 +242,7 @@ impl StoredToolGrant {
         };
         Ok(Self {
             record,
+            approval_request_digest,
             status,
             issued_at_ms: state.issued_at_ms,
             expires_at_ms: state.expires_at_ms,
@@ -274,6 +325,9 @@ pub enum ToolGrantServiceError {
     /// A stored row does not decode, or its machine refused it.
     #[error("tool grant {grant_id} is unreadable: {detail}")]
     CorruptRow { grant_id: String, detail: String },
+    /// The row cannot establish whether this exact approval issued it.
+    #[error("cannot confirm the approval of tool grant {grant_id}: {detail}")]
+    ApprovalBinding { grant_id: String, detail: String },
     /// The generated machine refused an input the service must not send.
     #[error("tool grant machine refused an input: {detail}")]
     Machine { detail: String },
@@ -282,8 +336,37 @@ pub enum ToolGrantServiceError {
     Store(#[from] RuntimeStoreError),
 }
 
+/// AdmitOtherRun can *end* the grant. Only the session owner can establish
+/// that a caller's id belongs to a current turn, even for a window grant.
+/// A host call outside any run supplies no evidence of a run change.
+fn check_run(
+    authority: Option<&HandleDslAuthority>,
+    run: Option<&RunId>,
+    dispatch: bool,
+) -> Result<(), ToolGrantServiceError> {
+    let Some(run) = run else {
+        return Ok(());
+    };
+    let owner = authority.ok_or_else(|| ToolGrantServiceError::Machine {
+        detail: "no session authority for a run-bound tool grant use".into(),
+    })?;
+    // Intra-machine guard, no effect to route through CompositionDispatcher.
+    owner
+        .apply_input(
+            mm_dsl::MeerkatMachineInput::CheckToolGrantRun {
+                run_id: mm_dsl::RunId::from_domain(run),
+                dispatch,
+            },
+            "ToolGrantService::check_run",
+        )
+        .map_err(|error| ToolGrantServiceError::Machine {
+            detail: error.to_string(),
+        })
+}
+
 /// One stored row as read: its id, its exact bytes (the CAS expectation)
 /// and the decoded row.
+#[derive(Clone)]
 struct ReadRow {
     grant_id: String,
     bytes: Vec<u8>,
@@ -328,6 +411,7 @@ fn apply(
     let next = if changed {
         Some(StoredToolGrant::projected(
             row.record.clone(),
+            row.approval_request_digest.clone(),
             authority.state(),
         )?)
     } else {
@@ -695,32 +779,27 @@ impl ToolGrantService {
             return Err(ToolGrantServiceError::EmptyTarget);
         }
         let now_ms = self.now_ms()?;
-        self.issue(request, ToolGrantId::mint(), now_ms).await
+        self.issue(request, ToolGrantId::mint(), None, now_ms).await
     }
 
-    /// The grant the approved `tool_grant.issue` decision `decision_id`
-    /// issued: the row under the id the decision derives
-    /// ([`ToolGrantId::approved`]), when that decision issued it.
+    /// The grant issued for this exact request, as it stands. Another
+    /// request with the same decision ID is not a matching issuance.
     ///
     /// # Errors
-    /// Store failures, and a row under that id this binary cannot read.
+    /// Store failures and [unverifiable approvals](StoredToolGrant::issued_for).
     pub async fn issued_for(
         &self,
-        decision_id: &DecisionId,
+        decision: &StoredDecision,
     ) -> Result<Option<StoredToolGrant>, ToolGrantServiceError> {
-        let grant_id = ToolGrantId::approved(decision_id).to_string();
+        let grant_id = ToolGrantId::approved(&decision.decision_id).to_string();
         let Some(bytes) = self.store.load_tool_grant(&grant_id).await? else {
             return Ok(None);
         };
         let row = StoredToolGrant::decode(&grant_id, &bytes)?;
-        let issued_here = matches!(
-            &row.record.issuer,
-            ToolGrantIssuer::Approval { approval_id } if approval_id == decision_id.as_str()
-        );
-        Ok(issued_here.then_some(row))
+        Ok(row.issued_for(decision)?.then_some(row))
     }
 
-    /// Issue the grant the approved `tool_grant.issue` decision `decision_id`
+    /// Issue the grant the approved `tool_grant.issue` decision `decision`
     /// holds (`body`), at the clock reading `now_ms`: under the id the
     /// decision derives, issuer [`ToolGrantIssuer::Approval`] with the
     /// decision's id, for `[now_ms, now_ms + duration)`, scoped as the
@@ -730,9 +809,9 @@ impl ToolGrantService {
     /// # Errors
     /// As [`Self::grant`]; [`ToolGrantServiceError::Conflict`] when another
     /// grant holds the id the decision derives.
-    pub(crate) async fn issue_approved_at(
+    pub(super) async fn issue_approved_at(
         &self,
-        decision_id: &DecisionId,
+        decision: &StoredDecision,
         body: &ToolGrantIssueBody,
         now_ms: u64,
     ) -> Result<StoredToolGrant, ToolGrantServiceError> {
@@ -741,6 +820,7 @@ impl ToolGrantService {
         {
             return Err(ToolGrantServiceError::EmptyTarget);
         }
+        let decision_id = &decision.decision_id;
         let grant_id = ToolGrantId::approved(decision_id);
         let request = ToolGrantRequest {
             subject: body.subject.clone(),
@@ -752,13 +832,22 @@ impl ToolGrantService {
             window: ToolGrantWindow::For(Duration::from_millis(body.duration_ms)),
             run_scope: body.run_scope.clone(),
         };
-        match self.issue(request, grant_id.clone(), now_ms).await {
-            Err(ToolGrantServiceError::Conflict { .. }) => self
-                .issued_for(decision_id)
-                .await?
-                .ok_or(ToolGrantServiceError::Conflict {
-                    grant_id: grant_id.to_string(),
-                }),
+        match self
+            .issue(
+                request,
+                grant_id.clone(),
+                Some(decision.descriptor.request_digest.clone()),
+                now_ms,
+            )
+            .await
+        {
+            Err(ToolGrantServiceError::Conflict { .. }) => {
+                self.issued_for(decision)
+                    .await?
+                    .ok_or(ToolGrantServiceError::Conflict {
+                        grant_id: grant_id.to_string(),
+                    })
+            }
             issued => issued,
         }
     }
@@ -771,6 +860,7 @@ impl ToolGrantService {
         &self,
         request: ToolGrantRequest,
         grant_id: ToolGrantId,
+        approval_request_digest: Option<Sha256Digest>,
         now_ms: u64,
     ) -> Result<StoredToolGrant, ToolGrantServiceError> {
         let expires_at_ms = match request.window {
@@ -821,7 +911,7 @@ impl ToolGrantService {
             issuer: request.issuer,
             reason: request.reason,
         };
-        let row = StoredToolGrant::projected(record, authority.state())?;
+        let row = StoredToolGrant::projected(record, approval_request_digest, authority.state())?;
         let granted = ToolGrantAuditRow {
             at_ms: now_ms,
             event: ToolGrantAuditEvent::Granted {
@@ -1154,11 +1244,12 @@ impl ToolGrantService {
     /// # Errors
     /// `Unavailable` when the grants cannot be read or settled: the gate
     /// stays closed.
-    pub(crate) async fn adjudicate_boundary(
+    pub(super) async fn adjudicate_boundary(
         &self,
         subjects: &[ToolGrantSubjectKey],
         view: &GatedToolView,
         run_id: Option<&RunId>,
+        authority: Option<&HandleDslAuthority>,
     ) -> Result<BoundaryAdjudication, ToolGrantRefusal> {
         let store = self.store.as_ref();
         let rows = subject_rows(store, subjects)
@@ -1166,19 +1257,22 @@ impl ToolGrantService {
             .map_err(|error| unavailable(&error))?;
         rows.warn_unreadable("boundary");
         let now_ms = self.now_ms().map_err(|error| unavailable(&error))?;
-        let run_id = run_id.map(run_key);
+        let check = || check_run(authority, run_id, false);
         let mut adjudication = BoundaryAdjudication::default();
         for read in rows.readable {
             let covered = view.covered_by(&read.row.record.target);
             if covered.is_empty() {
                 continue;
             }
-            let (row, effects) = match apply_and_commit(
+            let (row, effects) = match apply_and_commit_checked(
                 store,
                 read,
-                &|| ToolGrantLifecycleInput::AdmitUse {
-                    now_ms,
-                    run_id: run_id.clone(),
+                &|| {
+                    check()?;
+                    Ok(ToolGrantLifecycleInput::AdmitUse {
+                        now_ms,
+                        run_id: run_id.map(run_key),
+                    })
                 },
                 AuditContext::Observed(ToolGrantExpiryDriver::Boundary),
             )
@@ -1211,106 +1305,112 @@ impl ToolGrantService {
                     .or_insert(row.expires_at_ms);
             }
         }
+        check().map_err(|error| unavailable(&error))?;
         Ok(adjudication)
     }
 
-    /// One gated call's admission. The grants are read first; the clock is
-    /// read after that read, and an admission returns with nothing awaited
-    /// after the clock reading, so the caller hands the call on at the
-    /// moment it was adjudicated. A refusal settles any grant it found past
-    /// its deadline, or scoped to an earlier run than the call's, then
-    /// appends a `refused` audit row; a failed append is logged and never
-    /// turns the refusal into an admission.
-    ///
-    /// # Errors
-    /// The refusal: no live grant covers the name (in the call's run, for a
-    /// run-scoped grant), the covering grant expired or was revoked, the
-    /// grants could not be read, or no known grant admits it while the store
-    /// holds grants it quarantined (their targets are unknown): `Unavailable`,
-    /// naming them.
+    #[cfg(test)]
     pub(crate) async fn admit_call(
         &self,
         subjects: &[ToolGrantSubjectKey],
         call: ToolGrantCall<'_>,
     ) -> Result<(), ToolGrantRefusal> {
+        self.admit_dispatch(subjects, ToolGrantDispatch::single(call), None)
+            .await
+            .map_err(|error| error.refusal)
+    }
+
+    /// The admission point for the whole dispatch. Every target needs a
+    /// covering generated UseAdmitted from the same rows, run and clock.
+    /// Only refusal can await after that clock reading.
+    pub(super) async fn admit_dispatch(
+        &self,
+        subjects: &[ToolGrantSubjectKey],
+        dispatch: ToolGrantDispatch<'_>,
+        authority: Option<&HandleDslAuthority>,
+    ) -> Result<(), ToolGrantDispatchRefusal> {
         let store = self.store.as_ref();
-        let rows = match subject_rows(store, subjects).await {
-            Ok(rows) => rows,
+        let rows = read_subject_rows(store, subjects, GrantRead::Dispatch).await;
+        let now = self.now_ms();
+        let at_ms = now.as_ref().copied().unwrap_or_default();
+        let check = || check_run(authority, dispatch.first().run_id, true);
+        // The run may have been cancelled or replaced during the store
+        // reads. No success path awaits after this witness.
+        let (rows, now_ms) = match rows.and_then(|rows| {
+            let now = now?;
+            check()?;
+            Ok((rows, now))
+        }) {
+            Ok(observation) => observation,
             Err(error) => {
                 let refusal = unavailable(&error);
-                self.record_refusal(subjects.first(), call, &refusal).await;
-                return Err(refusal);
+                let call = dispatch.first();
+                self.record_refusal(subjects.first(), call, &refusal, at_ms)
+                    .await;
+                return Err(call.refused(refusal));
             }
         };
         rows.warn_unreadable("dispatch");
-        let now_ms = match self.now_ms() {
-            Ok(now_ms) => now_ms,
-            Err(error) => {
-                let refusal = unavailable(&error);
-                self.record_refusal(subjects.first(), call, &refusal).await;
-                return Err(refusal);
-            }
-        };
-        let run_id = call.run_id.map(run_key);
+        let run_id = dispatch.first().run_id.map(run_key);
         let call_use = || ToolGrantLifecycleInput::AdmitUse {
             now_ms,
             run_id: run_id.clone(),
         };
-        // Adjudicate every covering grant at this one reading before
-        // anything else awaits: one admitted grant admits the call. With no
-        // covering grant the call needs one, unless the store quarantined
-        // grants whose targets are unknown: one of them may have admitted it.
-        let mut observed_ends = Vec::new();
-        let mut refusal = if rows.quarantined.is_empty() {
-            ToolGrantRefusal::Required
-        } else {
-            quarantined_refusal(&rows.quarantined)
-        };
-        // The subject whose log records the refusal: the explaining grant's,
-        // else the session's.
-        let mut refusal_subject = subjects.first().cloned();
-        for read in rows.readable {
-            if !read.row.record.target.covers(call.name, call.server) {
-                continue;
-            }
-            let verdict = apply(&read.row, call_use()).and_then(|applied| {
-                use_verdict(&read.row, &applied.effects)
-                    .map(|verdict| (verdict, applied.next.is_some()))
-            });
-            let (found, observed_end) = match verdict {
-                Ok((Ok(()), _)) => return Ok(()),
-                Ok((Err(found), observed_end)) => (found, observed_end),
-                Err(error) => (unavailable(&error), false),
+        'targets: for call in dispatch.targets() {
+            let mut observed_ends = Vec::new();
+            let mut refusal = if rows.quarantined.is_empty() {
+                ToolGrantRefusal::Required
+            } else {
+                quarantined_refusal(&rows.quarantined)
             };
-            if refusal_rank(&found) > refusal_rank(&refusal) {
-                refusal = found;
-                refusal_subject = Some(read.row.record.subject.key());
+            let mut refusal_subject = subjects.first().cloned();
+            for read in &rows.readable {
+                if !read.row.record.target.covers(call.name, call.server) {
+                    continue;
+                }
+                let verdict = apply(&read.row, call_use()).and_then(|applied| {
+                    use_verdict(&read.row, &applied.effects)
+                        .map(|verdict| (verdict, applied.next.is_some()))
+                });
+                let (found, observed_end) = match verdict {
+                    Ok((Ok(()), _)) => continue 'targets,
+                    Ok((Err(found), observed_end)) => (found, observed_end),
+                    Err(error) => (unavailable(&error), false),
+                };
+                if refusal_rank(&found) > refusal_rank(&refusal) {
+                    refusal = found;
+                    refusal_subject = Some(read.row.record.subject.key());
+                }
+                if observed_end {
+                    observed_ends.push(read);
+                }
             }
-            if observed_end {
-                observed_ends.push(read);
+            // The first uncovered requirement explains the entire refusal.
+            // Settle its observed lifecycle effects and audit this call once.
+            for read in observed_ends {
+                if let Err(error) = apply_and_commit_checked(
+                    store,
+                    read.clone(),
+                    &|| {
+                        check()?;
+                        Ok(call_use())
+                    },
+                    AuditContext::Observed(ToolGrantExpiryDriver::Dispatch),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        grant_id = %read.grant_id,
+                        %error,
+                        "a gated dispatch could not record the end of a tool grant"
+                    );
+                }
             }
+            self.record_refusal(refusal_subject.as_ref(), call, &refusal, now_ms)
+                .await;
+            return Err(call.refused(refusal));
         }
-        // Refused: settle the ends this adjudication observed.
-        for read in observed_ends {
-            let grant_id = read.grant_id.clone();
-            if let Err(error) = apply_and_commit(
-                store,
-                read,
-                &call_use,
-                AuditContext::Observed(ToolGrantExpiryDriver::Dispatch),
-            )
-            .await
-            {
-                tracing::warn!(
-                    %grant_id,
-                    %error,
-                    "a gated dispatch could not record the end of a tool grant"
-                );
-            }
-        }
-        self.record_refusal(refusal_subject.as_ref(), call, &refusal)
-            .await;
-        Err(refusal)
+        Ok(())
     }
 
     /// The run `run_id` of the subjects' session ended, as `driver` observed
@@ -1421,11 +1521,11 @@ impl ToolGrantService {
         subject: Option<&ToolGrantSubjectKey>,
         call: ToolGrantCall<'_>,
         refusal: &ToolGrantRefusal,
+        at_ms: u64,
     ) {
         let Some(subject) = subject else {
             return;
         };
-        let at_ms = self.now_ms().unwrap_or_default();
         let grant_id = match refusal {
             ToolGrantRefusal::Expired { grant_id, .. } | ToolGrantRefusal::Revoked { grant_id } => {
                 Some(grant_id.clone())
@@ -1567,13 +1667,46 @@ async fn subject_rows(
     store: &dyn RuntimeStore,
     subjects: &[ToolGrantSubjectKey],
 ) -> Result<SubjectRows, ToolGrantServiceError> {
+    read_subject_rows(store, subjects, GrantRead::PerSubject).await
+}
+
+enum GrantRead {
+    PerSubject,
+    Dispatch,
+}
+
+async fn read_subject_rows(
+    store: &dyn RuntimeStore,
+    subjects: &[ToolGrantSubjectKey],
+    mode: GrantRead,
+) -> Result<SubjectRows, ToolGrantServiceError> {
     let mut rows = SubjectRows {
         readable: Vec::new(),
         unreadable: Vec::new(),
         quarantined: Vec::new(),
     };
+    // A subject listing is atomic. For a member plus its session, bracket
+    // the last listing with equal full-row versions of every earlier one.
+    // Grant IDs are never reused or removed, and lifecycle changes are
+    // irreversible, so equality proves they coexisted at the last read.
+    let mut observations = Vec::with_capacity(subjects.len());
     for subject in subjects {
-        for (grant_id, bytes) in store.list_tool_grants(subject.as_str()).await? {
+        observations.push((subject, store.list_tool_grants(subject.as_str()).await?));
+    }
+    if matches!(mode, GrantRead::Dispatch)
+        && let Some((_, earlier)) = observations.split_last()
+    {
+        for (subject, before) in earlier {
+            if store.list_tool_grants(subject.as_str()).await? != *before {
+                return Err(RuntimeStoreError::ReadFailed(
+                    "tool grants changed during joint dispatch observation".into(),
+                )
+                .into());
+            }
+        }
+    }
+    for (_subject, observation) in observations {
+        for (grant_id, bytes) in observation {
             match StoredToolGrant::decode(&grant_id, &bytes) {
                 Ok(row) => rows.readable.push(ReadRow {
                     grant_id,
@@ -1601,12 +1734,23 @@ async fn subject_rows(
 /// applied.
 async fn apply_and_commit(
     store: &dyn RuntimeStore,
-    mut read: ReadRow,
+    read: ReadRow,
     input: &(dyn Fn() -> ToolGrantLifecycleInput + Send + Sync),
     context: AuditContext<'_>,
 ) -> Result<(StoredToolGrant, Vec<ToolGrantLifecycleEffect>), ToolGrantServiceError> {
+    apply_and_commit_checked(store, read, &|| Ok(input()), context).await
+}
+
+/// Re-establish the session witness for each attempt, including after a
+/// conflicting writer forced us to await a new grant row.
+async fn apply_and_commit_checked(
+    store: &dyn RuntimeStore,
+    mut read: ReadRow,
+    input: &(dyn Fn() -> Result<ToolGrantLifecycleInput, ToolGrantServiceError> + Send + Sync),
+    context: AuditContext<'_>,
+) -> Result<(StoredToolGrant, Vec<ToolGrantLifecycleEffect>), ToolGrantServiceError> {
     for attempt in 0..2 {
-        let applied = apply(&read.row, input())?;
+        let applied = apply(&read.row, input()?)?;
         let Some(next) = applied.next else {
             return Ok((read.row, applied.effects));
         };

@@ -38,7 +38,7 @@ const UNCLAIMED_TRANSITIONS: &[(&str, usize)] = &[
     ("ScheduleLifecycleMachine", 11),
     ("SessionDocumentMachine", 64),
     ("SessionTurnAdmissionMachine", 6),
-    ("TemporaryCouncilLifecycleMachine", 65),
+    ("TemporaryCouncilLifecycleMachine", 50),
     ("WorkAttentionLifecycleMachine", 9),
     ("WorkExecutionLifecycleMachine", 21),
     ("WorkGraphLifecycleMachine", 106),

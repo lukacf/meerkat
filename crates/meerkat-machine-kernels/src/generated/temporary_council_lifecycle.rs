@@ -405,17 +405,30 @@ pub mod inputs {
         pub claim_epoch: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct RecordCleanupSettled {
+    pub struct RecordCleanup {
         pub claim_id: String,
         pub claim_epoch: u64,
-    }
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct RecordCleanupDebt {
-        pub claim_id: String,
-        pub claim_epoch: u64,
+        pub acquired: std::collections::BTreeSet<String>,
+        pub seated: std::collections::BTreeSet<String>,
+        pub references: std::collections::BTreeSet<String>,
+        pub hosted: std::collections::BTreeSet<String>,
+        pub host_releases: std::collections::BTreeSet<String>,
+        pub released: std::collections::BTreeSet<String>,
+        pub revoked: std::collections::BTreeSet<String>,
+        pub entry_count: u64,
+        pub duplicate_slots: bool,
+        pub destroyed: bool,
+        pub has_debt: bool,
+        pub budget_exhausted: bool,
+        pub creation_pending: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyRecovery {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyCleanupTarget {
+        pub created_incarnation: String,
+        pub observed_incarnation: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -426,9 +439,9 @@ pub enum Input {
     StartMerge(inputs::StartMerge),
     SealResult(inputs::SealResult),
     SealInterruptedResult(inputs::SealInterruptedResult),
-    RecordCleanupSettled(inputs::RecordCleanupSettled),
-    RecordCleanupDebt(inputs::RecordCleanupDebt),
+    RecordCleanup(inputs::RecordCleanup),
     ClassifyRecovery(inputs::ClassifyRecovery),
+    ClassifyCleanupTarget(inputs::ClassifyCleanupTarget),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -439,9 +452,9 @@ impl Input {
             Self::StartMerge(_) => InputKind::StartMerge,
             Self::SealResult(_) => InputKind::SealResult,
             Self::SealInterruptedResult(_) => InputKind::SealInterruptedResult,
-            Self::RecordCleanupSettled(_) => InputKind::RecordCleanupSettled,
-            Self::RecordCleanupDebt(_) => InputKind::RecordCleanupDebt,
+            Self::RecordCleanup(_) => InputKind::RecordCleanup,
             Self::ClassifyRecovery(_) => InputKind::ClassifyRecovery,
+            Self::ClassifyCleanupTarget(_) => InputKind::ClassifyCleanupTarget,
         }
     }
 }
@@ -453,9 +466,9 @@ pub enum InputKind {
     StartMerge,
     SealResult,
     SealInterruptedResult,
-    RecordCleanupSettled,
-    RecordCleanupDebt,
+    RecordCleanup,
     ClassifyRecovery,
+    ClassifyCleanupTarget,
 }
 
 pub mod effects {
@@ -525,6 +538,10 @@ pub mod effects {
         pub reason: TemporaryCouncilCleanupRejection,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CleanupTargetClassified {
+        pub owned: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecoveryClassified {
         pub unfinished: bool,
         pub result_sealed: bool,
@@ -569,6 +586,7 @@ pub enum Effect {
     CleanupDebtRecorded(effects::CleanupDebtRecorded),
     CleanupSettlementReplayed(effects::CleanupSettlementReplayed),
     CleanupRejected(effects::CleanupRejected),
+    CleanupTargetClassified(effects::CleanupTargetClassified),
     RecoveryClassified(effects::RecoveryClassified),
     ClaimGranted(effects::ClaimGranted),
     ClaimRenewed(effects::ClaimRenewed),
@@ -592,6 +610,7 @@ pub enum EffectKind {
     CleanupDebtRecorded,
     CleanupSettlementReplayed,
     CleanupRejected,
+    CleanupTargetClassified,
     RecoveryClassified,
     ClaimGranted,
     ClaimRenewed,
@@ -680,17 +699,13 @@ pub enum TransitionId {
     RecordCleanupSettledConcluded,
     RecordCleanupSettledAfterDebt,
     RecordCleanupSettledReplay,
-    RecordCleanupSettledNotSealedEmpty,
-    RecordCleanupSettledNotSealedPreparing,
-    RecordCleanupSettledNotSealedRunning,
-    RecordCleanupSettledNotSealedMerging,
+    RecordCleanupNotSealedEmpty,
+    RecordCleanupNotSealedPreparing,
+    RecordCleanupNotSealedRunning,
+    RecordCleanupNotSealedMerging,
     RecordCleanupDebtConcluded,
     RecordCleanupDebtRetry,
     RecordCleanupDebtAlreadySettled,
-    RecordCleanupDebtNotSealedEmpty,
-    RecordCleanupDebtNotSealedPreparing,
-    RecordCleanupDebtNotSealedRunning,
-    RecordCleanupDebtNotSealedMerging,
     StartDiscussionFencedPreparing,
     StartDiscussionFencedRunning,
     StartDiscussionFencedMerging,
@@ -715,18 +730,21 @@ pub enum TransitionId {
     SealInterruptedResultFencedConcluded,
     SealInterruptedResultFencedCleanupDebt,
     SealInterruptedResultFencedSettled,
-    RecordCleanupSettledFencedPreparing,
-    RecordCleanupSettledFencedRunning,
-    RecordCleanupSettledFencedMerging,
-    RecordCleanupSettledFencedConcluded,
-    RecordCleanupSettledFencedCleanupDebt,
-    RecordCleanupSettledFencedSettled,
-    RecordCleanupDebtFencedPreparing,
-    RecordCleanupDebtFencedRunning,
-    RecordCleanupDebtFencedMerging,
-    RecordCleanupDebtFencedConcluded,
-    RecordCleanupDebtFencedCleanupDebt,
-    RecordCleanupDebtFencedSettled,
+    RecordCleanupFencedPreparing,
+    RecordCleanupFencedRunning,
+    RecordCleanupFencedMerging,
+    RecordCleanupFencedConcluded,
+    RecordCleanupFencedCleanupDebt,
+    RecordCleanupFencedSettled,
+    CleanupTargetUnprovedEmpty,
+    CleanupTargetUnprovedPreparing,
+    CleanupTargetUnprovedRunning,
+    CleanupTargetUnprovedMerging,
+    CleanupTargetMatchConcluded,
+    CleanupTargetUnprovedConcluded,
+    CleanupTargetMatchCleanupDebt,
+    CleanupTargetUnprovedCleanupDebt,
+    CleanupTargetUnprovedSettled,
     ClassifyRecoveryEmpty,
     ClassifyRecoveryPreparing,
     ClassifyRecoveryRunning,

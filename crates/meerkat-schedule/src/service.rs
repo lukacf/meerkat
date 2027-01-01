@@ -565,6 +565,12 @@ struct ReadForAnAttempt {
 /// answer.
 const AS_IT_IS_FURTHER_ATTEMPTS: usize = 3;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionBindingSource {
+    BeforeAdmission,
+    DeliveryReply,
+}
+
 impl ScheduleService {
     fn observe_effectless_occurrence_commit(
         commit: crate::OccurrenceTransitionCommit,
@@ -2159,6 +2165,35 @@ impl ScheduleService {
         .await
     }
 
+    /// Retire only the wait timer or wake carrier inspected by the host. Never rebase
+    /// the wait owner's evidence onto a newer schedule. The store checks
+    /// occurrence standing in the same commit as the supersession sweep.
+    pub async fn retire_wait_timer(
+        &self,
+        inspected: Schedule,
+        evidence: crate::WaitTimerEvidence,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        if !evidence.matches_target(&inspected) {
+            return Err(ScheduleDomainError::InvalidSchedule(
+                "retirement requires a readable binding on the expected wait runnable".into(),
+            ));
+        }
+        let _planning_guard = self.planning_lock.lock().await;
+        let store_now = self.store.get_store_time_utc().await?;
+        let mutator = Schedule::apply(
+            Some(inspected),
+            ScheduleLifecycleInput::Delete { at_utc: store_now },
+        )
+        .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
+        let expected = ExpectedScheduleTransition::from_mutator(&mutator);
+        let committed = self
+            .store
+            .commit_wait_timer_retirement(mutator.into_authorized_write(), evidence)
+            .await?;
+        self.notify_mutation();
+        Self::observe_schedule_commit(committed, expected)
+    }
+
     async fn delete_once(&self, current: Schedule) -> Result<Schedule, ScheduleDomainError> {
         let store_now = self.store.get_store_time_utc().await?;
         let mutator = Schedule::apply(
@@ -2613,7 +2648,11 @@ impl ScheduleService {
         if current.revision != occurrence.schedule_revision {
             return Ok(occurrence);
         }
-        if occurrence.target_snapshot == current.target {
+        // A reclaimed delivery follows its own recorded session. The
+        // schedule supplies a default only for an unbound occurrence.
+        if occurrence.target_snapshot == current.target
+            || crate::types::target_materialized_session_id(&occurrence.target_snapshot).is_some()
+        {
             return Ok(occurrence);
         }
         let mutator = occurrence
@@ -2630,65 +2669,143 @@ impl ScheduleService {
         Ok(occurrence)
     }
 
+    /// Publish a materialization before submitting work to the new session.
+    /// A lost claim must not submit. An already admitted reply uses
+    /// `bind_returned_session` and the claim-checked receipt path instead.
     pub async fn bind_materialized_session_for_occurrence(
         &self,
         occurrence: &Occurrence,
         session_id: &SessionId,
     ) -> Result<(), ScheduleDomainError> {
-        let Some(schedule) = self.store.get_schedule(&occurrence.schedule_id).await? else {
-            return Ok(());
-        };
-        if schedule.revision != occurrence.schedule_revision {
-            return Ok(());
+        if !self
+            .publish_materialization(
+                occurrence,
+                session_id,
+                SessionBindingSource::BeforeAdmission,
+            )
+            .await?
+        {
+            return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "materialization no longer holds the original dispatch".into(),
+            });
         }
+        Ok(())
+    }
 
-        let mut updated_schedule_target = schedule.target.clone();
-        let schedule_changed = updated_schedule_target.bind_materialized_session(session_id);
-        if schedule_changed {
-            let mutator = Schedule::apply(
+    /// A reply can already have an admitted input. A lost claim prevents
+    /// publication, but the driver must still present the original claim
+    /// to the receipt authority for a possible late result.
+    pub(crate) async fn bind_returned_session(
+        &self,
+        occurrence: &Occurrence,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduleDomainError> {
+        self.publish_materialization(occurrence, session_id, SessionBindingSource::DeliveryReply)
+            .await
+            .map(|_| ())
+    }
+
+    /// The schedule and every occurrence write share one transaction. A
+    /// renewal can change the fingerprint. Rebuild from the current rows
+    /// only under the same revision, attempt and token.
+    async fn publish_materialization(
+        &self,
+        occurrence: &Occurrence,
+        session_id: &SessionId,
+        source: SessionBindingSource,
+    ) -> Result<bool, ScheduleDomainError> {
+        if occurrence.claim_token().is_none() || occurrence.phase != OccurrencePhase::Dispatching {
+            return Ok(false);
+        }
+        let mut retries = AS_IT_IS_FURTHER_ATTEMPTS;
+        loop {
+            let Some(schedule) = self.store.get_schedule(&occurrence.schedule_id).await? else {
+                return Ok(false);
+            };
+            let Some(current) = self.store.get_occurrence(&occurrence.occurrence_id).await? else {
+                return Ok(false);
+            };
+            if schedule.revision != occurrence.schedule_revision
+                || current.schedule_id != schedule.schedule_id
+                || current.schedule_revision != schedule.revision
+                || current.attempt_count != occurrence.attempt_count
+                || current.claim_token() != occurrence.claim_token()
+                || current.phase != occurrence.phase
+            {
+                return Ok(false);
+            }
+
+            let mut target = schedule.target.clone();
+            let changed = target.bind_materialized_session(session_id);
+            let Some(winner) = crate::types::target_materialized_session_id(&target) else {
+                return Err(ScheduleDomainError::Internal(
+                    "schedule cannot materialize a session".into(),
+                ));
+            };
+            // An earlier fire can own the schedule default. Never submit
+            // to a losing session. If an adapter already admitted there,
+            // record that exact session only on its own dispatch.
+            if source == SessionBindingSource::BeforeAdmission && winner != *session_id {
+                return Ok(false);
+            }
+
+            let mut writes = Vec::new();
+            let mut snapshot = current.target_snapshot.clone();
+            let newly_bound = snapshot.bind_materialized_session(session_id);
+            if !newly_bound
+                && crate::types::target_materialized_session_id(&snapshot).as_ref()
+                    != Some(session_id)
+            {
+                return Err(ScheduleDomainError::Internal(
+                    "materialized session conflicts with the occurrence binding".into(),
+                ));
+            }
+            let sync = current
+                .apply(crate::OccurrenceLifecycleInput::SyncTargetSnapshot {
+                    target_snapshot: snapshot,
+                })
+                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+            // Include even an exact replay as a precondition when updating
+            // other rows. Reclaim must fence publication to future fires too.
+            writes.push(sync.into_authorized_write());
+            for pending in self.pending_occurrences(&occurrence.schedule_id).await? {
+                if pending.schedule_revision != schedule.revision
+                    || pending.occurrence_id == occurrence.occurrence_id
+                {
+                    continue;
+                }
+                let mut snapshot = pending.target_snapshot.clone();
+                if snapshot.bind_materialized_session(&winner) {
+                    let sync = pending
+                        .apply(crate::OccurrenceLifecycleInput::SyncTargetSnapshot {
+                            target_snapshot: snapshot,
+                        })
+                        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+                    writes.push(sync.into_authorized_write());
+                }
+            }
+            if !changed && !newly_bound && writes.len() == 1 {
+                return Ok(true);
+            }
+            let sync = Schedule::apply(
                 Some(schedule),
-                ScheduleLifecycleInput::SyncTargetSnapshot {
-                    target: updated_schedule_target,
-                },
+                ScheduleLifecycleInput::SyncTargetSnapshot { target },
             )
             .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-            let expected = ExpectedScheduleTransition::from_mutator(&mutator);
-            let committed = self
+            let expected = ExpectedScheduleTransition::from_mutator(&sync);
+            match self
                 .store
-                .commit_schedule_write(mutator.into_authorized_write())
-                .await?;
-            Self::observe_schedule_transition(committed, expected)?;
-            self.notify_mutation();
-        }
-
-        let pending = self.pending_occurrences(&occurrence.schedule_id).await?;
-
-        let mut updated_pending = Vec::new();
-        for pending_occurrence in pending {
-            if pending_occurrence.schedule_revision != occurrence.schedule_revision {
-                continue;
-            }
-            let mut updated_target = pending_occurrence.target_snapshot.clone();
-            if updated_target.bind_materialized_session(session_id) {
-                let mutator = pending_occurrence
-                    .apply(crate::OccurrenceLifecycleInput::SyncTargetSnapshot {
-                        target_snapshot: updated_target,
-                    })
-                    .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-                updated_pending.push(mutator.into_authorized_write());
+                .commit_schedule_mutation(sync.into_authorized_write(), writes)
+                .await
+            {
+                Err(ScheduleStoreError::Concurrency(_)) if retries > 0 => retries -= 1,
+                result => {
+                    Self::observe_schedule_commit(result?, expected)?;
+                    self.notify_mutation();
+                    return Ok(true);
+                }
             }
         }
-
-        let pending_changed = !updated_pending.is_empty();
-        if pending_changed {
-            let commits = self.store.commit_occurrence_writes(updated_pending).await?;
-            for commit in commits {
-                Self::observe_effectless_occurrence_commit(commit)?;
-            }
-            self.notify_mutation();
-        }
-
-        Ok(())
     }
 
     /// Record the session a dispatching occurrence materialized: its own
@@ -2702,6 +2819,14 @@ impl ScheduleService {
         occurrence: Occurrence,
         materialized_session_id: &SessionId,
     ) -> Result<Occurrence, ScheduleDomainError> {
+        occurrence
+            .validate_machine_projection()
+            .map_err(ScheduleDomainError::Internal)?;
+        if occurrence.phase != OccurrencePhase::Dispatching || occurrence.claim_token().is_none() {
+            return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "recording a materialization requires a claimed dispatch".into(),
+            });
+        }
         if crate::types::target_materialized_session_id(&occurrence.target_snapshot).as_ref()
             == Some(materialized_session_id)
         {

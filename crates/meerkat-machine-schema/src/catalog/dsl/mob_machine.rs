@@ -918,6 +918,11 @@ macro_rules! mob_catalog_machine_dsl {
             // changes (a write that selects the member, or a new seat). A
             // member is never owed and blocked at once.
             member_instruction_owed: Map<AgentIdentity, u64>,
+            // Live transport custody, keyed by member. Each freshly sealed
+            // snapshot replaces its predecessor, even at the same generation.
+            // No in-flight operation is reconstructed from a journal row.
+            member_instruction_attempts: Map<AgentIdentity, String>,
+            member_instruction_prepared_generations: Map<AgentIdentity, u64>,
             member_instruction_recorded: Map<AgentIdentity, u64>,
             member_instruction_blocked: Map<AgentIdentity, Enum<MemberInstructionBlock>>,
             // The incarnation of each member whose lineage runs under a
@@ -1381,6 +1386,8 @@ macro_rules! mob_catalog_machine_dsl {
             operator_instruction_target_member = EmptyMap,
             operator_instruction_generation = 0,
             member_instruction_owed = EmptyMap,
+            member_instruction_attempts = EmptyMap,
+            member_instruction_prepared_generations = EmptyMap,
             member_instruction_recorded = EmptyMap,
             member_instruction_blocked = EmptyMap,
             member_dispatch_admission_lineage = EmptyMap,
@@ -1521,6 +1528,10 @@ macro_rules! mob_catalog_machine_dsl {
             ClassifyFlowRunTerminality { run_id: RunId, status: Enum<FlowRunStatus> },
             ClassifyFlowStepTerminality { run_id: RunId, step_id: StepId, status: Enum<StepRunStatus> },
             ClassifyFlowFrameTerminalStatus { frame_id: FrameId },
+            // A scheduled Flow already holds durable Begin. The target supplies
+            // the replay contract and the observation of its exact run. None
+            // means no trustworthy read, Absent is a successful negative read.
+            ClassifyScheduledFlowRecovery { run_id: RunId, status: Option<Enum<FlowRunStatus>>, replay_safe: bool },
             ClassifyFlowRunPublicResult { run_id: RunId, status: Enum<FlowRunStatus> },
             // Spawn-execution phase ladder (machine owns the phase ORDER).
             // A lightweight 3-step ladder, NOT a per-obligation drain: the
@@ -2858,6 +2869,15 @@ macro_rules! mob_catalog_machine_dsl {
             // retry changes). The replay of a journaled record reports it
             // again.
             PrepareMemberInstructionDelivery { agent_identity: AgentIdentity },
+            // A live answer must pass this gate before the record/refusal
+            // transition. Ordered journal replay has no outstanding request.
+            BindMemberInstructionAttempt { agent_identity: AgentIdentity, attempt: String },
+            AuthorizeMemberInstructionFeedback {
+                agent_identity: AgentIdentity, attempt: String, session_id: SessionId,
+                generation: u64, mob_id: MobId, authority_mob_id: MobId,
+                agent_runtime_id: AgentRuntimeId, member_generation: Generation,
+                fence_token: FenceToken, host_id: Option<HostId>, binding_generation: Option<u64>
+            },
             RecordMemberInstructionTarget { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             RefuseMemberInstructionTarget { agent_identity: AgentIdentity, session_id: SessionId, generation: u64, block: Enum<MemberInstructionBlock> },
             // A retiring member's session disposal, before its seat clears:
@@ -2949,6 +2969,9 @@ macro_rules! mob_catalog_machine_dsl {
             FlowStepNonTerminal { run_id: RunId, step_id: StepId },
             FlowFrameTerminalStatusClassified { frame_id: FrameId, terminal_status: Enum<FrameStatus> },
             FlowFrameTerminalStatusUnavailable { frame_id: FrameId },
+            ObserveScheduledFlow { run_id: RunId },
+            RedriveScheduledFlow { run_id: RunId },
+            DeferScheduledFlow { run_id: RunId },
             FlowRunPublicResultClassified { run_id: RunId, result: Enum<FlowRunPublicResultClassKind> },
             EscalateSupervisor,
             NotifyCoordinator,
@@ -3350,6 +3373,7 @@ macro_rules! mob_catalog_machine_dsl {
             OperatorInstructionRefused { slot: String, refusal: Enum<OperatorInstructionRefusal>, current_revision: Option<u64> },
             MemberInstructionDeliveryPrepared { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             MemberInstructionDeliveryDeferred { agent_identity: AgentIdentity, reason: Enum<MemberInstructionDeferReason> },
+            MemberInstructionFeedbackAuthorized { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             MemberInstructionTargetRecorded { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
             MemberInstructionTargetBlocked { agent_identity: AgentIdentity, generation: u64, block: Enum<MemberInstructionBlock> },
             MemberInstructionReleaseAuthorized { agent_identity: AgentIdentity, session_id: SessionId },
@@ -3492,6 +3516,32 @@ macro_rules! mob_catalog_machine_dsl {
             // Declared after the effect above.
             SpawnMemberWorkOrdersNotDeclared { agent_identity: AgentIdentity, host_id: HostId },
             MemberBuildDeliveryClassified { agent_identity: AgentIdentity, release_pending: bool },
+        }
+
+        // A read of the published state, shared by work orders and the
+        // register. A failed restore keeps its place. A lost session or
+        // retirement can withhold standing without ending a generation.
+        helper work_member_stands(
+            destroying: bool, destroyed: bool,
+            placements: Map<AgentIdentity, HostId>,
+            remote_orders: Set<AgentIdentity>,
+            sessions: Map<AgentIdentity, SessionId>,
+            bindings: Map<AgentIdentity, AgentRuntimeId>,
+            generations: Map<AgentIdentity, Generation>,
+            failures: Map<AgentIdentity, String>,
+            markers: Map<AgentRuntimeId, MobMemberState>,
+            detaching: Set<AgentRuntimeId>,
+            live: Set<AgentRuntimeId>,
+            member: AgentIdentity, runtime: AgentRuntimeId, generation: Generation
+        ) -> bool {
+            destroying == false && destroyed == false
+            && bindings.get_cloned(member) == Some(runtime)
+            && generations.get_cloned(member) == Some(generation)
+            && ((placements.contains_key(member) && remote_orders.contains(member))
+                || (placements.contains_key(member) == false && sessions.contains_key(member)))
+            && (failures.contains_key(member)
+                || (markers.get_cloned(runtime) != Some(MobMemberState::Retiring)
+                    && detaching.contains(runtime) == false && live.contains(runtime)))
         }
 
         // The same symbolic definitions drive Rust, TLA and the guard
@@ -5265,6 +5315,9 @@ macro_rules! mob_catalog_machine_dsl {
         disposition FlowStepNonTerminal => local seam SurfaceResultAlignment,
         disposition FlowFrameTerminalStatusClassified => local seam SurfaceResultAlignment,
         disposition FlowFrameTerminalStatusUnavailable => local seam SurfaceResultAlignment,
+        disposition ObserveScheduledFlow => local seam SurfaceResultAlignment,
+        disposition RedriveScheduledFlow => local seam SurfaceResultAlignment,
+        disposition DeferScheduledFlow => local seam SurfaceResultAlignment,
         disposition FlowRunPublicResultClassified => local seam SurfaceResultAlignment,
         disposition EscalateSupervisor => external seam OwnerRealizationOnly,
         disposition NotifyCoordinator => external seam OwnerRealizationOnly,
@@ -5453,6 +5506,7 @@ macro_rules! mob_catalog_machine_dsl {
         disposition OperatorInstructionRefused => local seam SurfaceResultAlignment,
         disposition MemberInstructionDeliveryPrepared => local seam OwnerRealizationOnly,
         disposition MemberInstructionDeliveryDeferred => local seam SurfaceResultAlignment,
+        disposition MemberInstructionFeedbackAuthorized => local seam OwnerRealizationOnly,
         disposition MemberInstructionTargetRecorded => local seam OwnerRealizationOnly,
         disposition MemberInstructionTargetBlocked => local seam SurfaceResultAlignment,
         disposition MemberInstructionReleaseAuthorized => local seam OwnerRealizationOnly,
@@ -7105,6 +7159,39 @@ macro_rules! mob_catalog_machine_dsl {
             update {}
             to Running
             emit FlowFrameTerminalStatusUnavailable { frame_id: frame_id }
+        }
+
+        transition ObserveExistingScheduledFlow {
+            per_phase [Running]
+            on input ClassifyScheduledFlowRecovery { run_id, status, replay_safe }
+            guard "exact_run" {
+                status != None && status != Some(FlowRunStatus::Absent)
+            }
+            update {}
+            to Running
+            emit ObserveScheduledFlow { run_id: run_id }
+        }
+
+        transition RedriveReplayableScheduledFlow {
+            per_phase [Running]
+            on input ClassifyScheduledFlowRecovery { run_id, status, replay_safe }
+            guard "target_permits_reentry" {
+                status == Some(FlowRunStatus::Absent) && replay_safe == true
+            }
+            update {}
+            to Running
+            emit RedriveScheduledFlow { run_id: run_id }
+        }
+
+        transition DeferUncertainScheduledFlow {
+            per_phase [Running]
+            on input ClassifyScheduledFlowRecovery { run_id, status, replay_safe }
+            guard "unresolved_begin" {
+                status == None || (status == Some(FlowRunStatus::Absent) && replay_safe == false)
+            }
+            update {}
+            to Running
+            emit DeferScheduledFlow { run_id: run_id }
         }
 
         transition ClassifyFlowRunPublicResultSuccess {
@@ -9625,6 +9712,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -9792,6 +9881,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -10018,6 +10109,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -11450,6 +11543,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -11489,6 +11584,10 @@ macro_rules! mob_catalog_machine_dsl {
             }
             update {
                 self.current_placed_spawn_host_binding_generations.insert(agent_identity, host_binding_generation);
+                // No feedback prepared for the previous carrier can be
+                // relabelled with this binding. The member still owes delivery.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
             }
             to Running
             emit PromoteCommittedPlacedSpawnCarrierBinding {
@@ -11616,6 +11715,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -11704,6 +11805,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -12030,6 +12133,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -12673,6 +12778,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -12861,6 +12968,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16111,6 +16220,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16271,6 +16382,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16392,6 +16505,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16541,6 +16656,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16685,6 +16802,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16798,6 +16917,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -16940,6 +17061,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17079,6 +17202,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17231,6 +17356,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17458,6 +17585,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17569,6 +17698,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17674,6 +17805,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17778,6 +17911,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -17896,6 +18031,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -18020,6 +18157,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -18594,6 +18733,8 @@ macro_rules! mob_catalog_machine_dsl {
                 self.operator_instruction_target_profile = EmptyMap;
                 self.operator_instruction_target_member = EmptyMap;
                 self.member_instruction_owed = EmptyMap;
+                self.member_instruction_attempts = EmptyMap;
+                self.member_instruction_prepared_generations = EmptyMap;
                 self.member_instruction_recorded = EmptyMap;
                 self.member_instruction_blocked = EmptyMap;
             }
@@ -19038,6 +19179,8 @@ macro_rules! mob_catalog_machine_dsl {
                 self.operator_instruction_target_profile = EmptyMap;
                 self.operator_instruction_target_member = EmptyMap;
                 self.member_instruction_owed = EmptyMap;
+                self.member_instruction_attempts = EmptyMap;
+                self.member_instruction_prepared_generations = EmptyMap;
                 self.member_instruction_recorded = EmptyMap;
                 self.member_instruction_blocked = EmptyMap;
                 // No member is seated after the reset, and a record names an
@@ -26391,6 +26534,8 @@ macro_rules! mob_catalog_machine_dsl {
                 self.operator_instruction_target_profile = EmptyMap;
                 self.operator_instruction_target_member = EmptyMap;
                 self.member_instruction_owed = EmptyMap;
+                self.member_instruction_attempts = EmptyMap;
+                self.member_instruction_prepared_generations = EmptyMap;
                 self.member_instruction_recorded = EmptyMap;
                 self.member_instruction_blocked = EmptyMap;
             }
@@ -30294,6 +30439,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -30697,6 +30844,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -30916,6 +31065,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -31757,6 +31908,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -31987,6 +32140,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -32233,6 +32388,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -32469,6 +32626,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // generation once the mob has one (a new session records it
                 // at birth, an existing one by delivery), and drops what an
                 // earlier seat recorded or blocked.
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -37794,6 +37953,79 @@ macro_rules! mob_catalog_machine_dsl {
             emit MemberInstructionDeliveryDeferred { agent_identity: agent_identity, reason: MemberInstructionDeferReason::MobNotRunning }
         }
 
+        // Bound only after PrepareMemberInstructionDelivery produced the
+        // sealed snapshot, under the same actor turn. Store the actual minted
+        // generation here. A later write can select a different member.
+        transition BindMemberInstructionAttempt {
+            per_phase [Running, Stopped]
+            on signal BindMemberInstructionAttempt { agent_identity, attempt }
+            guard "owed" { self.member_instruction_owed.contains_key(agent_identity) }
+            guard "bound" { self.member_session_bindings.contains_key(agent_identity) }
+            guard "identified" { attempt != "" }
+            update {
+                self.member_instruction_attempts.insert(agent_identity, attempt);
+                self.member_instruction_prepared_generations.insert(agent_identity, self.operator_instruction_generation);
+            }
+            to Running
+        }
+
+        // A live success or refusal can settle only the actor's exact
+        // attempt. Use the recorded receipt generation for success. Both
+        // the committed carrier and the host binding must still agree.
+        transition AuthorizeMemberInstructionFeedbackCurrent {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on signal AuthorizeMemberInstructionFeedback {
+                agent_identity, attempt, session_id, generation, mob_id, authority_mob_id,
+                agent_runtime_id, member_generation, fence_token, host_id, binding_generation
+            }
+            guard "current" {
+                self.member_instruction_attempts.get_cloned(agent_identity) == Some(attempt)
+                && self.member_instruction_prepared_generations.get_copied(agent_identity) == Some(generation)
+                && mob_id == authority_mob_id
+                && self.member_session_bindings.get_cloned(agent_identity) == Some(session_id)
+                && self.identity_to_runtime.get_cloned(agent_identity) == Some(agent_runtime_id)
+                && self.live_runtime_ids.contains(agent_runtime_id) == true
+                && self.member_state_markers.get_cloned(agent_runtime_id) != Some(MobMemberState::Retiring)
+                && self.identity_runtime_generations.get_copied(agent_identity) == Some(member_generation)
+                && self.identity_runtime_fence_tokens.get_copied(agent_identity) == Some(fence_token)
+                && self.member_placement.get_cloned(agent_identity) == host_id
+                && self.current_placed_spawn_host_binding_generations.get_copied(agent_identity) == binding_generation
+                && ((host_id == None && binding_generation == None)
+                    || mob_machine_placed_carrier_binding_active(self.member_placement, self.current_placed_spawn_host_binding_generations, self.host_bind_phase, self.host_binding_generations, agent_identity))
+            }
+            update {
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
+            }
+            to Running
+            emit MemberInstructionFeedbackAuthorized { agent_identity: agent_identity, session_id: session_id, generation: generation }
+        }
+
+        transition AuthorizeMemberInstructionFeedbackStale {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on signal AuthorizeMemberInstructionFeedback {
+                agent_identity, attempt, session_id, generation, mob_id, authority_mob_id,
+                agent_runtime_id, member_generation, fence_token, host_id, binding_generation
+            }
+            guard "stale" {
+                self.member_instruction_attempts.get_cloned(agent_identity) != Some(attempt)
+                || self.member_instruction_prepared_generations.get_copied(agent_identity) != Some(generation)
+                || mob_id != authority_mob_id
+                || self.member_session_bindings.get_cloned(agent_identity) != Some(session_id)
+                || self.identity_to_runtime.get_cloned(agent_identity) != Some(agent_runtime_id)
+                || self.live_runtime_ids.contains(agent_runtime_id) == false
+                || self.member_state_markers.get_cloned(agent_runtime_id) == Some(MobMemberState::Retiring)
+                || self.identity_runtime_generations.get_copied(agent_identity) != Some(member_generation)
+                || self.identity_runtime_fence_tokens.get_copied(agent_identity) != Some(fence_token)
+                || self.member_placement.get_cloned(agent_identity) != host_id
+                || self.current_placed_spawn_host_binding_generations.get_copied(agent_identity) != binding_generation
+                || ((host_id != None || binding_generation != None)
+                    && mob_machine_placed_carrier_binding_active(self.member_placement, self.current_placed_spawn_host_binding_generations, self.host_bind_phase, self.host_binding_generations, agent_identity) == false)
+            }
+            update {}
+            to Running
+        }
+
         // A member session recorded a snapshot. It closes the obligation
         // only for the session the member is bound to, at or above the
         // generation the member is owed and at most the mob's generation;
@@ -38135,6 +38367,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -38263,6 +38497,8 @@ macro_rules! mob_catalog_machine_dsl {
                 // Operator instructions: an unseat drops the member's delivery
                 // facts.
                 self.member_instruction_owed.remove(agent_identity);
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
             }
@@ -40559,6 +40795,8 @@ macro_rules! mob_catalog_machine_dsl {
             update {
                 self.member_session_bindings.insert(agent_identity, bridge_session_id);
                 self.topology_epoch += 1;
+                self.member_instruction_attempts.remove(agent_identity);
+                self.member_instruction_prepared_generations.remove(agent_identity);
                 self.member_instruction_recorded.remove(agent_identity);
                 self.member_instruction_blocked.remove(agent_identity);
                 if self.operator_instruction_generation > 0 {
@@ -42621,6 +42859,34 @@ macro_rules! mob_catalog_machine_dsl {
             }
         }
 
+        }
+
+        impl MobMachineState {
+            /// Read the generated standing classifier under the publication
+            /// guard, without cloning a mob or starting a second authority.
+            pub fn work_order_seat_stands(
+                &self,
+                member: &AgentIdentity,
+                runtime: &AgentRuntimeId,
+                generation: &Generation,
+            ) -> bool {
+                MobMachineAuthority::work_member_stands(
+                    &self.destroy_admitted,
+                    &(self.lifecycle_phase == MobPhase::Destroyed),
+                    &self.member_placement,
+                    &self.placed_members_with_work_orders,
+                    &self.member_session_bindings,
+                    &self.identity_to_runtime,
+                    &self.identity_runtime_generations,
+                    &self.member_restore_failures,
+                    &self.member_state_markers,
+                    &self.pending_session_ingress_detach_runtime_ids,
+                    &self.live_runtime_ids,
+                    member,
+                    runtime,
+                    generation,
+                )
+            }
         }
     };
 }

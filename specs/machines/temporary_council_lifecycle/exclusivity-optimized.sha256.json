@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "39454fd1bfab3fbbadd4253cc48cb9370647bbc7e602597dd92dcef69133b169",
-    "config_sha256": "48534603531297d64309fc43ea3040a68e10c44beb80c2e702ad574b3c09b907",
-    "incoming_companion_sha256": "90d5d6b86ef2c8c92cbfeb42f09043f7da200eb95439c3c4118e49968a635860",
-    "output_companion_sha256": "3c13ce96eafc68786222861f86f2587b928aad030670c6c9bd97d5a968249cd0",
+    "model_sha256": "6451e8efddbe0a6971c9dab07ec038718462aa584dbbe7803b0266231cd0c989",
+    "config_sha256": "f241234ef125a995b1cc5196edaf2fbde78d37522d90af33bb1917a3b52f8361",
+    "incoming_companion_sha256": "31b83de5c3847e6bde2f26106d7b14edca1c9c0aa61869b9c5de635eb91547cc",
+    "output_companion_sha256": "340959340fc84ec0e66c67679c017148ee097491acba328d7ff3077ab06afbd8",
     "admitted_transitions": {
       "ClaimGrantCleanupDebt": [
         "StringValues",
@@ -79,13 +79,25 @@
         "StringValues",
         "BOOLEAN"
       ],
-      "RecordCleanupDebtNotSealedEmpty": [
+      "CleanupTargetUnprovedEmpty": [
         "StringValues",
-        "0..2"
+        "StringValues"
       ],
-      "RecordCleanupSettledNotSealedEmpty": [
+      "CleanupTargetUnprovedMerging": [
         "StringValues",
-        "0..2"
+        "StringValues"
+      ],
+      "CleanupTargetUnprovedPreparing": [
+        "StringValues",
+        "StringValues"
+      ],
+      "CleanupTargetUnprovedRunning": [
+        "StringValues",
+        "StringValues"
+      ],
+      "CleanupTargetUnprovedSettled": [
+        "StringValues",
+        "StringValues"
       ],
       "SealInterruptedConflictCleanupDebt": [
         "StringValues",
@@ -224,13 +236,25 @@
         "claim_id",
         "lease_expired"
       ],
-      "RecordCleanupDebtNotSealedEmpty": [
-        "claim_id",
-        "claim_epoch"
+      "CleanupTargetUnprovedEmpty": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
-      "RecordCleanupSettledNotSealedEmpty": [
-        "claim_id",
-        "claim_epoch"
+      "CleanupTargetUnprovedMerging": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedPreparing": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedRunning": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedSettled": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
       "SealInterruptedConflictCleanupDebt": [
         "claim_id",
@@ -306,13 +330,25 @@
         "claim_id",
         "lease_expired"
       ],
-      "RecordCleanupDebtNotSealedEmpty": [
-        "claim_epoch",
-        "claim_id"
+      "CleanupTargetUnprovedEmpty": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
-      "RecordCleanupSettledNotSealedEmpty": [
-        "claim_epoch",
-        "claim_id"
+      "CleanupTargetUnprovedMerging": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedPreparing": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedRunning": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedSettled": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
       "SealInterruptedNotOpened": [
         "claim_epoch",
@@ -336,10 +372,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "39454fd1bfab3fbbadd4253cc48cb9370647bbc7e602597dd92dcef69133b169",
-    "config_sha256": "bd030d16c5424c75834b5a0c39dbfadf9c32f7e078a290acb42d93a9c2e81551",
-    "incoming_companion_sha256": "90d5d6b86ef2c8c92cbfeb42f09043f7da200eb95439c3c4118e49968a635860",
-    "output_companion_sha256": "3c13ce96eafc68786222861f86f2587b928aad030670c6c9bd97d5a968249cd0",
+    "model_sha256": "6451e8efddbe0a6971c9dab07ec038718462aa584dbbe7803b0266231cd0c989",
+    "config_sha256": "aac8731fa58690c1841aee33f94d8028015f06f85a9cdf4711c58089776723be",
+    "incoming_companion_sha256": "31b83de5c3847e6bde2f26106d7b14edca1c9c0aa61869b9c5de635eb91547cc",
+    "output_companion_sha256": "340959340fc84ec0e66c67679c017148ee097491acba328d7ff3077ab06afbd8",
     "admitted_transitions": {
       "ClaimGrantCleanupDebt": [
         "StringValues",
@@ -409,13 +445,25 @@
         "StringValues",
         "BOOLEAN"
       ],
-      "RecordCleanupDebtNotSealedEmpty": [
+      "CleanupTargetUnprovedEmpty": [
         "StringValues",
-        "0..2"
+        "StringValues"
       ],
-      "RecordCleanupSettledNotSealedEmpty": [
+      "CleanupTargetUnprovedMerging": [
         "StringValues",
-        "0..2"
+        "StringValues"
+      ],
+      "CleanupTargetUnprovedPreparing": [
+        "StringValues",
+        "StringValues"
+      ],
+      "CleanupTargetUnprovedRunning": [
+        "StringValues",
+        "StringValues"
+      ],
+      "CleanupTargetUnprovedSettled": [
+        "StringValues",
+        "StringValues"
       ],
       "SealInterruptedConflictCleanupDebt": [
         "StringValues",
@@ -554,13 +602,25 @@
         "claim_id",
         "lease_expired"
       ],
-      "RecordCleanupDebtNotSealedEmpty": [
-        "claim_id",
-        "claim_epoch"
+      "CleanupTargetUnprovedEmpty": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
-      "RecordCleanupSettledNotSealedEmpty": [
-        "claim_id",
-        "claim_epoch"
+      "CleanupTargetUnprovedMerging": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedPreparing": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedRunning": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedSettled": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
       "SealInterruptedConflictCleanupDebt": [
         "claim_id",
@@ -636,13 +696,25 @@
         "claim_id",
         "lease_expired"
       ],
-      "RecordCleanupDebtNotSealedEmpty": [
-        "claim_epoch",
-        "claim_id"
+      "CleanupTargetUnprovedEmpty": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
-      "RecordCleanupSettledNotSealedEmpty": [
-        "claim_epoch",
-        "claim_id"
+      "CleanupTargetUnprovedMerging": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedPreparing": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedRunning": [
+        "created_incarnation",
+        "observed_incarnation"
+      ],
+      "CleanupTargetUnprovedSettled": [
+        "created_incarnation",
+        "observed_incarnation"
       ],
       "SealInterruptedNotOpened": [
         "claim_epoch",

@@ -14,6 +14,7 @@ MapStringDeliveryRecipientOutcomeValues == {[x \in {} |-> None]} \cup { [x \in {
 MapStringDeliveryRefusalReasonValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in DeliveryRefusalReasonValues }
 MapStringStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in StringValues }
 MapStringU64Values == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in NatValues }
+OptionStringValues == {None} \cup {Some(x) : x \in StringValues}
 MapStringMapStringDeliveryRecipientOutcomeValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in MapStringDeliveryRecipientOutcomeValues }
 MapStringMapStringStringValues == {[x \in {} |-> None]} \cup { [x \in {k} |-> v] : k \in StringValues, v \in MapStringStringValues }
 
@@ -220,6 +221,46 @@ ClassifyMixed(delivery_id) ==
     /\ UnchangedFrame_94f5b96f673d8e50
 
 
+PrepareDeliveryAddress(delivery_id, delivery_sequence, address_session, current_session) ==
+    /\ phase = "Active"
+    /\ (((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence)) /\ (address_session = Some(current_session)))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_94f5b96f673d8e50
+
+
+HoldDeliveryAddress(delivery_id, delivery_sequence, address_session, current_session) ==
+    /\ phase = "Active"
+    /\ (((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence)) /\ (address_session # Some(current_session)))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_94f5b96f673d8e50
+
+
+AdmitDeliveryRecipientRoute(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding) ==
+    /\ phase = "Active"
+    /\ ((IF ~(((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence))) THEN TRUE ELSE (IF ~((delivery_sequence > applied_cursor)) THEN TRUE ELSE (IF ~(((delivery_sequence - 1) = applied_cursor)) THEN TRUE ELSE (IF ~((delivery_id \in DOMAIN delivery_recipient_bindings)) THEN TRUE ELSE ((delivery_id \in DOMAIN delivery_recipient_bindings) /\ (IF ~(((IF (recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id]) THEN Some((IF recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id] THEN (delivery_recipient_bindings)[delivery_id][recipient_id] ELSE None)) ELSE None) = Some(target_binding))) THEN TRUE ELSE (delivery_id \in DOMAIN recipient_outcomes))))))) /\ (((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence)) /\ (delivery_sequence > applied_cursor) /\ ((delivery_sequence - 1) = applied_cursor) /\ (delivery_id \in DOMAIN delivery_recipient_bindings) /\ ((IF (recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id]) THEN Some((IF recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id] THEN (delivery_recipient_bindings)[delivery_id][recipient_id] ELSE None)) ELSE None) = Some(target_binding)) /\ ((recipient_id \in DOMAIN (recipient_outcomes)[delivery_id]) = FALSE) /\ (legacy_binding # Some(target_binding)) /\ (target_binding = routed_binding) /\ (routed_binding = current_binding)))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_94f5b96f673d8e50
+
+
+HoldLegacyDeliveryRecipient(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding) ==
+    /\ phase = "Active"
+    /\ ((IF ~(((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence))) THEN TRUE ELSE (IF ~((delivery_sequence > applied_cursor)) THEN TRUE ELSE (IF ~(((delivery_sequence - 1) = applied_cursor)) THEN TRUE ELSE (IF ~((delivery_id \in DOMAIN delivery_recipient_bindings)) THEN TRUE ELSE ((delivery_id \in DOMAIN delivery_recipient_bindings) /\ (IF ~(((IF (recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id]) THEN Some((IF recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id] THEN (delivery_recipient_bindings)[delivery_id][recipient_id] ELSE None)) ELSE None) = Some(target_binding))) THEN TRUE ELSE (delivery_id \in DOMAIN recipient_outcomes))))))) /\ (((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence)) /\ (delivery_sequence > applied_cursor) /\ ((delivery_sequence - 1) = applied_cursor) /\ (delivery_id \in DOMAIN delivery_recipient_bindings) /\ ((IF (recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id]) THEN Some((IF recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id] THEN (delivery_recipient_bindings)[delivery_id][recipient_id] ELSE None)) ELSE None) = Some(target_binding)) /\ ((recipient_id \in DOMAIN (recipient_outcomes)[delivery_id]) = FALSE) /\ (legacy_binding = Some(target_binding))))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_94f5b96f673d8e50
+
+
+HoldRepointedDeliveryRecipient(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding) ==
+    /\ phase = "Active"
+    /\ ((IF ~(((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence))) THEN TRUE ELSE (IF ~((delivery_sequence > applied_cursor)) THEN TRUE ELSE (IF ~(((delivery_sequence - 1) = applied_cursor)) THEN TRUE ELSE (IF ~((delivery_id \in DOMAIN delivery_recipient_bindings)) THEN TRUE ELSE ((delivery_id \in DOMAIN delivery_recipient_bindings) /\ (IF ~(((IF (recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id]) THEN Some((IF recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id] THEN (delivery_recipient_bindings)[delivery_id][recipient_id] ELSE None)) ELSE None) = Some(target_binding))) THEN TRUE ELSE (delivery_id \in DOMAIN recipient_outcomes))))))) /\ (((IF (delivery_id \in DOMAIN delivery_sequences) THEN Some((IF delivery_id \in DOMAIN delivery_sequences THEN delivery_sequences[delivery_id] ELSE 0)) ELSE None) = Some(delivery_sequence)) /\ (delivery_sequence > applied_cursor) /\ ((delivery_sequence - 1) = applied_cursor) /\ (delivery_id \in DOMAIN delivery_recipient_bindings) /\ ((IF (recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id]) THEN Some((IF recipient_id \in DOMAIN (delivery_recipient_bindings)[delivery_id] THEN (delivery_recipient_bindings)[delivery_id][recipient_id] ELSE None)) ELSE None) = Some(target_binding)) /\ ((recipient_id \in DOMAIN (recipient_outcomes)[delivery_id]) = FALSE) /\ (legacy_binding # Some(target_binding)) /\ (IF (target_binding # routed_binding) THEN TRUE ELSE (routed_binding # current_binding))))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_94f5b96f673d8e50
+
+
 BindNewDeliveryRecipients(delivery_id, delivery_sequence, recipients) ==
     /\ phase = "Active"
     /\ ((IF ~((delivery_id \in delivery_ids)) THEN TRUE ELSE (delivery_id \in DOMAIN delivery_sequences)) /\ ((delivery_id \in delivery_ids) /\ ((delivery_sequences)[delivery_id] = delivery_sequence) /\ (delivery_sequence > applied_cursor) /\ ((delivery_sequence - 1) = applied_cursor) /\ ((delivery_sequence \in acknowledged_sequences) = FALSE) /\ ((delivery_id \in DOMAIN delivery_recipient_bindings) = FALSE)))
@@ -293,6 +334,11 @@ Next ==
     \/ (phase = "Active") /\ \E delivery_id \in StringValues : ClassifyAcknowledgedAhead(delivery_id)
     \/ (phase = "Active") /\ \E delivery_id \in StringValues : ClassifyPending(delivery_id)
     \/ (phase = "Active") /\ \E delivery_id \in StringValues : ClassifyMixed(delivery_id)
+    \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E address_session \in OptionStringValues : \E current_session \in StringValues : PrepareDeliveryAddress(delivery_id, delivery_sequence, address_session, current_session)
+    \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E address_session \in OptionStringValues : \E current_session \in StringValues : HoldDeliveryAddress(delivery_id, delivery_sequence, address_session, current_session)
+    \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E recipient_id \in StringValues : \E target_binding \in StringValues : \E legacy_binding \in OptionStringValues : \E routed_binding \in StringValues : \E current_binding \in StringValues : AdmitDeliveryRecipientRoute(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding)
+    \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E recipient_id \in StringValues : \E target_binding \in StringValues : \E legacy_binding \in OptionStringValues : \E routed_binding \in StringValues : \E current_binding \in StringValues : HoldLegacyDeliveryRecipient(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding)
+    \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E recipient_id \in StringValues : \E target_binding \in StringValues : \E legacy_binding \in OptionStringValues : \E routed_binding \in StringValues : \E current_binding \in StringValues : HoldRepointedDeliveryRecipient(delivery_id, delivery_sequence, recipient_id, target_binding, legacy_binding, routed_binding, current_binding)
     \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E recipients \in MapStringStringValues : BindNewDeliveryRecipients(delivery_id, delivery_sequence, recipients)
     \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E recipients \in MapStringStringValues : ObserveBoundDeliveryRecipients(delivery_id, delivery_sequence, recipients)
     \/ (phase = "Active") /\ \E delivery_id \in StringValues : \E delivery_sequence \in 0..2 : \E recipient_id \in StringValues : \E target_binding \in StringValues : \E outcome \in DeliveryRecipientOutcomeValues : SettlePendingDeliveryRecipient(delivery_id, delivery_sequence, recipient_id, target_binding, outcome)

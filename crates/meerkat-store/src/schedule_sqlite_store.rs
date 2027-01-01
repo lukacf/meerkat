@@ -1201,6 +1201,7 @@ impl SqliteScheduleStore {
     async fn commit_schedule_mutation_impl(
         &self,
         schedule: AuthorizedScheduleWrite,
+        retirement: Option<meerkat_schedule::WaitTimerEvidence>,
         occurrences: Vec<AuthorizedOccurrenceWrite>,
         refill_deadline: ScheduleRefillDeadlineProjection,
     ) -> Result<Result<ScheduleMutationCommit, RefusedWrite>, StoreError> {
@@ -1208,6 +1209,20 @@ impl SqliteScheduleStore {
             let tx = begin_immediate_transaction(conn)?;
             if let Some(refusal) = verify_authorized_schedule_write_in_txn(&tx, &schedule)? {
                 return Ok(Err(refusal));
+            }
+            if let Some(evidence) = retirement {
+                let Some(prior) = read_schedule_in_txn(&tx, schedule.schedule_id())? else {
+                    return Ok(Err(RefusedWrite("wait timer missing".into())));
+                };
+                let mut stmt = tx.prepare(select_occurrences!(
+                    "FROM schedule_occurrences o WHERE schedule_id = ?1"
+                ))?;
+                let rows = stmt.query_and_then(
+                    params![schedule.schedule_id().to_string()], indexed_occurrence,
+                )?.collect::<Result<Vec<_>, _>>()?;
+                if let Err(reason) = evidence.check_retirement(&prior, &rows) {
+                    return Ok(Err(RefusedWrite(reason)));
+                }
             }
             let mut new_in_batch = std::collections::BTreeSet::new();
             for occurrence in &occurrences {
@@ -2264,7 +2279,24 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
         self.commit_schedule_mutation_impl(
             schedule,
+            None,
             occurrences,
+            ScheduleRefillDeadlineProjection::Derive,
+        )
+        .await
+        .map_err(into_schedule_store_error)?
+        .map_err(RefusedWrite::into_schedule_store_error)
+    }
+
+    async fn commit_wait_timer_retirement(
+        &self,
+        schedule: AuthorizedScheduleWrite,
+        evidence: meerkat_schedule::WaitTimerEvidence,
+    ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
+        self.commit_schedule_mutation_impl(
+            schedule,
+            Some(evidence),
+            Vec::new(),
             ScheduleRefillDeadlineProjection::Derive,
         )
         .await
@@ -2280,6 +2312,7 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<ScheduleMutationCommit, ScheduleStoreError> {
         self.commit_schedule_mutation_impl(
             schedule,
+            None,
             occurrences,
             ScheduleRefillDeadlineProjection::Exact(next_refill_at_utc),
         )
@@ -2465,38 +2498,13 @@ impl ScheduleStore for SqliteScheduleStore {
                 return Ok(None);
             }
 
-            let mut mutator =
-                current
-                    .apply(transition)
-                    .map_err(|error: OccurrenceLifecycleError| {
-                        StoreError::Internal(error.to_string())
-                    })?;
-            let terminalized = mutator.occurrence().clone();
-            let receipt = terminalized
-                .delivery_receipt_from_authority(runtime_outcome)
-                .map_err(|error: OccurrenceLifecycleError| {
-                    StoreError::Internal(error.to_string())
-                })?;
-            let receipt_mutator = terminalized
-                .apply(OccurrenceLifecycleInput::RecordReceipt {
-                    runtime_outcome: receipt.runtime_outcome.clone(),
-                    receipt,
-                })
-                .map_err(|error: OccurrenceLifecycleError| {
-                    StoreError::Internal(error.to_string())
-                })?;
-            mutator
-                .absorb_followup(receipt_mutator)
+            let (write, receipt) = current
+                .apply_for_receipt_write(transition, runtime_outcome)
                 .map_err(|error| StoreError::Internal(error.to_string()))?;
-            let write = mutator.into_authorized_write();
-            let updated = write.occurrence();
-            let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
-                StoreError::Internal(
-                    "generated occurrence authority did not produce a receipt".to_string(),
-                )
-            })?;
-            write_occurrence_in_txn(&tx, updated)?;
-            write_receipt_in_txn(&tx, &canonical_receipt)?;
+            write_occurrence_in_txn(&tx, write.occurrence())?;
+            if let Some(receipt) = receipt {
+                write_receipt_in_txn(&tx, &receipt)?;
+            }
             tx.commit()?;
             Ok(Some(write.into_transition_commit_after_store_commit()))
         })
@@ -4992,6 +5000,160 @@ mod one_occurrence_per_due_time_tests {
             before,
             "nothing of the overtaken refill is written"
         );
+    }
+
+    /// The cleanup pass inspected a Claimed timer. Dispatch won the
+    /// race before the delete transaction. Even settled wake debt cannot
+    /// supersede this run. Also exercise the positive orphan evidence and
+    /// replacement checks on both production backends.
+    #[tokio::test]
+    async fn wait_timer_retirement_checks_the_exact_revision_and_dispatch_in_the_commit() {
+        use meerkat_schedule::{
+            HostRunnableName, HostRunnableTargetBinding, ScheduleDomainError,
+            WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE,
+            WaitTimerEvidence::{NoStoredWait, ReleasedCarrier, Settled},
+        };
+        for (runnable, release, wrong_release) in [
+            (WORKGRAPH_WAIT_RUNNABLE, Settled, ReleasedCarrier),
+            (WORKGRAPH_WAIT_CARRIER_RUNNABLE, ReleasedCarrier, Settled),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let memory: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+            for store in [memory, open(&dir.path().join("wait-timer.sqlite3"))] {
+                let service = ScheduleService::new(Arc::clone(&store));
+                let due_at_utc = whole_milliseconds(Utc::now() - chrono::Duration::seconds(1));
+                let mut request = hourly(due_at_utc);
+                request.trigger = TriggerSpec::Once { due_at_utc };
+                request.target = TargetBinding::host_runnable(HostRunnableTargetBinding {
+                    runnable: HostRunnableName::parse(runnable).expect("runnable"),
+                    params: Some(
+                        meerkat_schedule::HostRunnableParams::try_from(serde_json::json!({
+                            "realm_id": "realm",
+                            "namespace": "work",
+                            "wait_id": "wait_retirement",
+                        }))
+                        .expect("wait target"),
+                    ),
+                });
+                let created = service.create(request.clone()).await.expect("timer");
+                let id = &created.schedule_id;
+                let (before, pending) = held(&store, id).await;
+                assert!(matches!(
+                    service
+                        .retire_wait_timer(before.clone(), wrong_release)
+                        .await,
+                    Err(ScheduleDomainError::InvalidSchedule(_))
+                ));
+                if release == Settled {
+                    assert!(NoStoredWait.check_retirement(&before, &[]).is_err());
+                    assert!(NoStoredWait.check_retirement(&before, &pending).is_err());
+                    assert!(matches!(
+                        service.retire_wait_timer(before, NoStoredWait).await,
+                        Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                            _
+                        )))
+                    ));
+                }
+                let AcquireScheduleExecutorLeaseOutcome::Acquired(lease) = store
+                    .acquire_executor_lease(AcquireScheduleExecutorLeaseRequest {
+                        owner_id: "wait-executor".into(),
+                        lease_duration: chrono::Duration::minutes(5),
+                    })
+                    .await
+                    .expect("lease")
+                else {
+                    unreachable!("no other executor")
+                };
+                let claimed = store
+                    .claim_due_occurrences(
+                        &lease,
+                        ClaimDueRequest {
+                            owner_id: "wait-dispatch".into(),
+                            limit: 1,
+                            lease_duration: chrono::Duration::seconds(60),
+                        },
+                    )
+                    .await
+                    .expect("claim");
+                let now = claimed.store_now_utc;
+                let (inspected, rows) = held(&store, id).await;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].phase, OccurrencePhase::Claimed);
+                release
+                    .check_retirement(&inspected, &rows)
+                    .expect("a claim alone may be superseded");
+                let start = rows[0]
+                    .clone()
+                    .apply(OccurrenceLifecycleInput::DispatchStarted {
+                        correlation_id: Some("wait-race".into()),
+                        at_utc: now,
+                    })
+                    .expect("dispatch");
+                let started = store
+                    .commit_occurrence_write(start.into_authorized_write())
+                    .await
+                    .expect("commit dispatch");
+                let running = held(&store, id).await;
+                assert_eq!(running.0, inspected);
+                for evidence in [release, NoStoredWait] {
+                    if release == ReleasedCarrier && evidence == NoStoredWait {
+                        continue;
+                    }
+                    assert!(matches!(
+                        service.retire_wait_timer(inspected.clone(), evidence).await,
+                        Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                            _
+                        )))
+                    ));
+                    assert_eq!(held(&store, id).await, running);
+                }
+                let complete = started
+                    .successor()
+                    .clone()
+                    .apply(OccurrenceLifecycleInput::Complete { at_utc: now })
+                    .expect("complete");
+                let _completed = store
+                    .commit_occurrence_write(complete.into_authorized_write())
+                    .await
+                    .expect("commit completion");
+                let deleted = service
+                    .retire_wait_timer(
+                        inspected,
+                        if release == Settled {
+                            NoStoredWait
+                        } else {
+                            release
+                        },
+                    )
+                    .await
+                    .expect("this revision has terminal evidence");
+                assert_eq!(deleted.phase, SchedulePhase::Deleted);
+                assert_eq!(
+                    held(&store, id).await.1[0].phase,
+                    OccurrencePhase::Completed
+                );
+
+                let original = service.create(request).await.expect("another timer");
+                let replacement = service
+                    .update(
+                        &original.schedule_id,
+                        UpdateScheduleRequest {
+                            target: Some(prompt_target("replacement")),
+                            ..UpdateScheduleRequest::default()
+                        },
+                    )
+                    .await
+                    .expect("replace timer");
+                assert!(matches!(
+                    service.retire_wait_timer(original, release).await,
+                    Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                        _
+                    )))
+                ));
+                assert_eq!(held(&store, &replacement.schedule_id).await.0, replacement);
+                store.release_executor_lease(lease).await.expect("release");
+            }
+        }
     }
 
     /// What a revise leaves of a due time that fired, in `store`: the

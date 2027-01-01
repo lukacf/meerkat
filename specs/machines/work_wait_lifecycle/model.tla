@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for WorkWaitLifecycleMachine.
 
-CONSTANTS BooleanValues, NatValues, WorkWaitConditionVerdictValues, WorkWaitDeadlineVerdictValues, WorkWaitEvidenceVerdictValues, WorkWaitWakeCauseValues, WorkWaitWakeDeliveryVerdictValues, WorkWaitWakeRecipientValues
+CONSTANTS BooleanValues, NatValues, WorkWaitConditionVerdictValues, WorkWaitDeadlineVerdictValues, WorkWaitEvidenceVerdictValues, WorkWaitWakeAccessValues, WorkWaitWakeActionValues, WorkWaitWakeCauseValues, WorkWaitWakeDeliveryVerdictValues, WorkWaitWakeEvidenceValues, WorkWaitWakeFormValues, WorkWaitWakeRecipientValues, WorkWaitWakeReportValues, WorkWaitWakeStandingValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -61,6 +61,193 @@ UnchangedFrame_ca3dfe915d0848a1 == UNCHANGED << deadline_utc_ms, ended_at_utc_ms
 UnchangedFrame_dadae8a97cfedf86 == UNCHANGED << deadline_utc_ms, ended_at_utc_ms, waiter_wake, waiter_wake_delivered, owner_wake, owner_wake_delivered, waiter_wake_undeliverable, owner_wake_undeliverable, owner_wake_owner_not_found, evidence_baseline, judged_over_entries >>
 UnchangedFrame_f16965066d116e5b == UNCHANGED << deadline_utc_ms, ended_at_utc_ms, waiter_wake, waiter_wake_delivered, owner_wake, waiter_wake_undeliverable, owner_wake_undeliverable, waiter_wake_owner_not_found, owner_wake_owner_not_found, evidence_baseline, judged_over_entries >>
 UnchangedFrame_f4e6a936e3e24a9b == UNCHANGED << deadline_utc_ms, waiter_wake_delivered, owner_wake, owner_wake_delivered, waiter_wake_undeliverable, owner_wake_undeliverable, waiter_wake_owner_not_found, owner_wake_owner_not_found, evidence_baseline, judged_over_entries >>
+
+PermitWaitTimerRetirementSatisfied ==
+    /\ phase = "Satisfied"
+    /\ (IF waiter_wake_delivered THEN TRUE ELSE (IF waiter_wake_undeliverable THEN TRUE ELSE waiter_wake_owner_not_found))
+    /\ (IF (owner_wake = None) THEN TRUE ELSE (IF owner_wake_delivered THEN TRUE ELSE (IF owner_wake_undeliverable THEN TRUE ELSE owner_wake_owner_not_found)))
+    /\ phase' = "Satisfied"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+PermitWaitTimerRetirementTimedOut ==
+    /\ phase = "TimedOut"
+    /\ (IF waiter_wake_delivered THEN TRUE ELSE (IF waiter_wake_undeliverable THEN TRUE ELSE waiter_wake_owner_not_found))
+    /\ (IF (owner_wake = None) THEN TRUE ELSE (IF owner_wake_delivered THEN TRUE ELSE (IF owner_wake_undeliverable THEN TRUE ELSE owner_wake_owner_not_found)))
+    /\ phase' = "TimedOut"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+PermitWaitTimerRetirementItemClosed ==
+    /\ phase = "ItemClosed"
+    /\ (IF waiter_wake_delivered THEN TRUE ELSE (IF waiter_wake_undeliverable THEN TRUE ELSE waiter_wake_owner_not_found))
+    /\ (IF (owner_wake = None) THEN TRUE ELSE (IF owner_wake_delivered THEN TRUE ELSE (IF owner_wake_undeliverable THEN TRUE ELSE owner_wake_owner_not_found)))
+    /\ phase' = "ItemClosed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeObservationOwnerMissing(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (fresh /\ (IF (evidence = "RecipientNotFound") THEN TRUE ELSE (evidence = "RecipientMobUnknown")))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeObservationHolderRefused(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (fresh /\ (IF (evidence = "NoMemberWokenHere") THEN TRUE ELSE (evidence = "HolderNotGivenItem")))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeObservationCachedForAge(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (~(fresh) /\ (IF (evidence = "RecipientNotFound") THEN TRUE ELSE (IF (evidence = "RecipientMobUnknown") THEN TRUE ELSE (IF (evidence = "NoMemberWokenHere") THEN TRUE ELSE (evidence = "HolderNotGivenItem")))))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeObservationSessionRefused(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (fresh /\ (evidence = "NeverDeliveredHere"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeObservationRetry(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (IF (evidence = "NotWakeableNow") THEN TRUE ELSE (evidence = "DeliveryNotRecorded"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeObservationKeep(evidence, fresh) ==
+    /\ phase = "Waiting"
+    /\ (IF (~(fresh) /\ (evidence = "NeverDeliveredHere")) THEN TRUE ELSE (IF (evidence = "NotDeliveredByThisHost") THEN TRUE ELSE (IF (evidence = "AwaitsCarrier") THEN TRUE ELSE (IF (evidence = "CarrierPaused") THEN TRUE ELSE (IF (evidence = "ScheduleMandateRefused") THEN TRUE ELSE (IF (evidence = "RecipientMobUnanswered") THEN TRUE ELSE (evidence = "RecipientRefused")))))))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeAgeReached(deadline_ms, observed_at_utc_ms) ==
+    /\ phase = "Waiting"
+    /\ ((deadline_ms + 604800000) <= observed_at_utc_ms)
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+WakeAgeBefore(deadline_ms, observed_at_utc_ms) ==
+    /\ phase = "Waiting"
+    /\ ((deadline_ms + 604800000) > observed_at_utc_ms)
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeBlocked(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ ~(mandate)
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeRetain(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ (IF ~(fresh) THEN TRUE ELSE (form = "Other")))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeRetry(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (recipient = "Owner") /\ (access = "Unavailable"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeUnanswered(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Unanswered"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeLookup(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Lookup") /\ (IF (form # "Name") THEN TRUE ELSE ~(aged)))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeNameCutoff(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Lookup") /\ (form = "Name") /\ aged)
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeDenied(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Ready") /\ (recipient = "Owner") /\ (access = "Withheld"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeDeliver(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Ready") /\ (access = "Given"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeReduced(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Ready") /\ (recipient = "Waiter") /\ (access # "Given"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeReportAbsent(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Absent"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeReportRefused(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Refused"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
+
+DecideWakeReportGone(recipient, form, standing, access, fresh, mandate, aged) ==
+    /\ phase = "Waiting"
+    /\ (mandate /\ fresh /\ (form # "Other") /\ (IF (recipient = "Waiter") THEN TRUE ELSE (access # "Unavailable")) /\ (standing = "Gone"))
+    /\ phase' = "Waiting"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_3adbcde35be6a139
+
 
 Open(arg_deadline_utc_ms, arg_evidence_baseline, over_entries) ==
     /\ phase = "Waiting"
@@ -1181,6 +1368,29 @@ EndWaiterWakeAlreadyOwnerNotFoundItemClosed(recipient) ==
 
 
 Next ==
+    \/ PermitWaitTimerRetirementSatisfied
+    \/ PermitWaitTimerRetirementTimedOut
+    \/ PermitWaitTimerRetirementItemClosed
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : WakeObservationOwnerMissing(evidence, TRUE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : WakeObservationHolderRefused(evidence, TRUE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : WakeObservationCachedForAge(evidence, FALSE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : WakeObservationSessionRefused(evidence, TRUE)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : \E fresh \in BOOLEAN : WakeObservationRetry(evidence, fresh)
+    \/ (phase = "Waiting") /\ \E evidence \in WorkWaitWakeEvidenceValues : \E fresh \in BOOLEAN : WakeObservationKeep(evidence, fresh)
+    \/ (phase = "Waiting") /\ \E deadline_ms \in 0..2 : \E observed_at_utc_ms \in (0..2 \cup {604800002}) : WakeAgeReached(deadline_ms, observed_at_utc_ms)
+    \/ (phase = "Waiting") /\ \E deadline_ms \in 0..2 : \E observed_at_utc_ms \in (0..2 \cup {604800002}) : WakeAgeBefore(deadline_ms, observed_at_utc_ms)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E fresh \in BOOLEAN : \E aged \in BOOLEAN : DecideWakeBlocked(recipient, form, standing, access, fresh, FALSE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E fresh \in BOOLEAN : \E aged \in BOOLEAN : DecideWakeRetain(recipient, form, standing, access, fresh, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeRetry(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeUnanswered(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeLookup(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : DecideWakeNameCutoff(recipient, form, standing, access, TRUE, TRUE, TRUE)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeDenied(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeDeliver(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeReduced(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeReportAbsent(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeReportRefused(recipient, form, standing, access, TRUE, TRUE, aged)
+    \/ (phase = "Waiting") /\ \E recipient \in WorkWaitWakeRecipientValues : \E form \in WorkWaitWakeFormValues : \E standing \in WorkWaitWakeStandingValues : \E access \in WorkWaitWakeAccessValues : \E aged \in BOOLEAN : DecideWakeReportGone(recipient, form, standing, access, TRUE, TRUE, aged)
     \/ (phase = "Waiting") /\ \E arg_deadline_utc_ms \in 0..2 : \E arg_evidence_baseline \in OptionU64Values : \E over_entries \in BOOLEAN : Open(arg_deadline_utc_ms, arg_evidence_baseline, over_entries)
     \/ (phase = "Waiting") /\ \E observed_at_utc_ms \in 0..2 : \E owner_holds_item \in BOOLEAN : ObserveDeadlineNotDue(observed_at_utc_ms, owner_holds_item)
     \/ (phase = "Waiting") /\ \E observed_at_utc_ms \in 0..2 : ObserveDeadlineTimedOut(observed_at_utc_ms, TRUE)

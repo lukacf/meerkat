@@ -21,9 +21,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `StartMerge`(claim_id: String, claim_epoch: u64)
 - `SealResult`(claim_id: String, claim_epoch: u64)
 - `SealInterruptedResult`(claim_id: String, claim_epoch: u64)
-- `RecordCleanupSettled`(claim_id: String, claim_epoch: u64)
-- `RecordCleanupDebt`(claim_id: String, claim_epoch: u64)
+- `RecordCleanup`(claim_id: String, claim_epoch: u64, acquired: Set<String>, seated: Set<String>, references: Set<String>, hosted: Set<String>, host_releases: Set<String>, released: Set<String>, revoked: Set<String>, entry_count: u64, duplicate_slots: Bool, destroyed: Bool, has_debt: Bool, budget_exhausted: Bool, creation_pending: Bool)
 - `ClassifyRecovery`
+- `ClassifyCleanupTarget`(created_incarnation: String, observed_incarnation: String)
 
 ## Signals
 
@@ -43,11 +43,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CleanupDebtRecorded`(revision: u64, attempts: u64)
 - `CleanupSettlementReplayed`(attempts: u64)
 - `CleanupRejected`(reason: TemporaryCouncilCleanupRejection)
+- `CleanupTargetClassified`(owned: Bool)
 - `RecoveryClassified`(unfinished: Bool, result_sealed: Bool, needs_cleanup: Bool)
 - `ClaimGranted`(claim_id: String, claim_epoch: u64, took_over: Bool)
 - `ClaimRenewed`(claim_id: String, claim_epoch: u64)
 - `ClaimDenied`(reason: TemporaryCouncilClaimDenial, current_claim_epoch: u64)
 - `CommandFenced`(current_claim_epoch: u64)
+
+## Helpers
+- `cleanup_complete`(acquired: Set<String>, seated: Set<String>, references: Set<String>, hosted: Set<String>, host_releases: Set<String>, released: Set<String>, revoked: Set<String>, entry_count: u64, duplicate_slots: Bool, destroyed: Bool, has_debt: Bool, budget_exhausted: Bool, creation_pending: Bool) -> `Bool`
 
 ## Invariants
 - `empty_record_has_no_council_facts`
@@ -692,53 +696,56 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecordCleanupSettledConcluded`
 - From: `Concluded`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
+  - `cleanup_complete`
 - Emits: `CleanupSettled`
 - To: `Settled`
 
 ### `RecordCleanupSettledAfterDebt`
 - From: `CleanupDebt`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
+  - `cleanup_complete`
 - Emits: `CleanupSettled`
 - To: `Settled`
 
 ### `RecordCleanupSettledReplay`
 - From: `Settled`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
+  - `cleanup_complete`
 - Emits: `CleanupSettlementReplayed`
 - To: `Settled`
 
-### `RecordCleanupSettledNotSealedEmpty`
+### `RecordCleanupNotSealedEmpty`
 - From: `Empty`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Emits: `CleanupRejected`
 - To: `Empty`
 
-### `RecordCleanupSettledNotSealedPreparing`
+### `RecordCleanupNotSealedPreparing`
 - From: `Preparing`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
 - Emits: `CleanupRejected`
 - To: `Preparing`
 
-### `RecordCleanupSettledNotSealedRunning`
+### `RecordCleanupNotSealedRunning`
 - From: `Running`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
 - Emits: `CleanupRejected`
 - To: `Running`
 
-### `RecordCleanupSettledNotSealedMerging`
+### `RecordCleanupNotSealedMerging`
 - From: `Merging`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
 - Emits: `CleanupRejected`
@@ -746,57 +753,30 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `RecordCleanupDebtConcluded`
 - From: `Concluded`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
+  - `cleanup_incomplete`
 - Emits: `CleanupDebtRecorded`
 - To: `CleanupDebt`
 
 ### `RecordCleanupDebtRetry`
 - From: `CleanupDebt`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
+  - `cleanup_incomplete`
 - Emits: `CleanupDebtRecorded`
 - To: `CleanupDebt`
 
 ### `RecordCleanupDebtAlreadySettled`
 - From: `Settled`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `claim_matches`
+  - `cleanup_incomplete`
 - Emits: `CleanupRejected`
 - To: `Settled`
-
-### `RecordCleanupDebtNotSealedEmpty`
-- From: `Empty`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Emits: `CleanupRejected`
-- To: `Empty`
-
-### `RecordCleanupDebtNotSealedPreparing`
-- From: `Preparing`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Guards:
-  - `claim_matches`
-- Emits: `CleanupRejected`
-- To: `Preparing`
-
-### `RecordCleanupDebtNotSealedRunning`
-- From: `Running`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Guards:
-  - `claim_matches`
-- Emits: `CleanupRejected`
-- To: `Running`
-
-### `RecordCleanupDebtNotSealedMerging`
-- From: `Merging`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Guards:
-  - `claim_matches`
-- Emits: `CleanupRejected`
-- To: `Merging`
 
 ### `StartDiscussionFencedPreparing`
 - From: `Preparing`
@@ -990,100 +970,114 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `CommandFenced`
 - To: `Settled`
 
-### `RecordCleanupSettledFencedPreparing`
+### `RecordCleanupFencedPreparing`
 - From: `Preparing`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `stale_claim`
 - Emits: `CommandFenced`
 - To: `Preparing`
 
-### `RecordCleanupSettledFencedRunning`
+### `RecordCleanupFencedRunning`
 - From: `Running`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `stale_claim`
 - Emits: `CommandFenced`
 - To: `Running`
 
-### `RecordCleanupSettledFencedMerging`
+### `RecordCleanupFencedMerging`
 - From: `Merging`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `stale_claim`
 - Emits: `CommandFenced`
 - To: `Merging`
 
-### `RecordCleanupSettledFencedConcluded`
+### `RecordCleanupFencedConcluded`
 - From: `Concluded`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `stale_claim`
 - Emits: `CommandFenced`
 - To: `Concluded`
 
-### `RecordCleanupSettledFencedCleanupDebt`
+### `RecordCleanupFencedCleanupDebt`
 - From: `CleanupDebt`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `stale_claim`
 - Emits: `CommandFenced`
 - To: `CleanupDebt`
 
-### `RecordCleanupSettledFencedSettled`
+### `RecordCleanupFencedSettled`
 - From: `Settled`
-- On: `RecordCleanupSettled`(claim_id, claim_epoch)
+- On: `RecordCleanup`(claim_id, claim_epoch, acquired, seated, references, hosted, host_releases, released, revoked, entry_count, duplicate_slots, destroyed, has_debt, budget_exhausted, creation_pending)
 - Guards:
   - `stale_claim`
 - Emits: `CommandFenced`
 - To: `Settled`
 
-### `RecordCleanupDebtFencedPreparing`
+### `CleanupTargetUnprovedEmpty`
+- From: `Empty`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
+- Emits: `CleanupTargetClassified`
+- To: `Empty`
+
+### `CleanupTargetUnprovedPreparing`
 - From: `Preparing`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Guards:
-  - `stale_claim`
-- Emits: `CommandFenced`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
+- Emits: `CleanupTargetClassified`
 - To: `Preparing`
 
-### `RecordCleanupDebtFencedRunning`
+### `CleanupTargetUnprovedRunning`
 - From: `Running`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Guards:
-  - `stale_claim`
-- Emits: `CommandFenced`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
+- Emits: `CleanupTargetClassified`
 - To: `Running`
 
-### `RecordCleanupDebtFencedMerging`
+### `CleanupTargetUnprovedMerging`
 - From: `Merging`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
-- Guards:
-  - `stale_claim`
-- Emits: `CommandFenced`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
+- Emits: `CleanupTargetClassified`
 - To: `Merging`
 
-### `RecordCleanupDebtFencedConcluded`
+### `CleanupTargetMatchConcluded`
 - From: `Concluded`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
 - Guards:
-  - `stale_claim`
-- Emits: `CommandFenced`
+  - `exact_creation`
+- Emits: `CleanupTargetClassified`
 - To: `Concluded`
 
-### `RecordCleanupDebtFencedCleanupDebt`
-- From: `CleanupDebt`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
+### `CleanupTargetUnprovedConcluded`
+- From: `Concluded`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
 - Guards:
-  - `stale_claim`
-- Emits: `CommandFenced`
+  - `missing_or_other_creation`
+- Emits: `CleanupTargetClassified`
+- To: `Concluded`
+
+### `CleanupTargetMatchCleanupDebt`
+- From: `CleanupDebt`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
+- Guards:
+  - `exact_creation`
+- Emits: `CleanupTargetClassified`
 - To: `CleanupDebt`
 
-### `RecordCleanupDebtFencedSettled`
-- From: `Settled`
-- On: `RecordCleanupDebt`(claim_id, claim_epoch)
+### `CleanupTargetUnprovedCleanupDebt`
+- From: `CleanupDebt`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
 - Guards:
-  - `stale_claim`
-- Emits: `CommandFenced`
+  - `missing_or_other_creation`
+- Emits: `CleanupTargetClassified`
+- To: `CleanupDebt`
+
+### `CleanupTargetUnprovedSettled`
+- From: `Settled`
+- On: `ClassifyCleanupTarget`(created_incarnation, observed_incarnation)
+- Emits: `CleanupTargetClassified`
 - To: `Settled`
 
 ### `ClassifyRecoveryEmpty`
@@ -1136,4 +1130,5 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `temporary_council_request_identity_binding` — One council id binds exactly one canonical request fingerprint: the exact request replays, a materially different request is a typed conflict that never rebinds the identity, and an empty fingerprint is refused outright
 - `temporary_council_advance_and_result_seal` — A council advances Preparing -> Running -> Merging with idempotent replays, seals exactly one immutable result, and refuses a second seal under a different terminal class; a council that never reached a runnable discussion still enters merge so the explicit merge-back policy can produce its typed not-attempted outcome
 - `temporary_council_single_executor_claim_and_fencing` — Exactly one coordinator executes a council at a time: an unheld record grants, the same holder renews, a second coordinator is refused busy while the lease is not observed expired, an observed-expired lease admits a takeover that advances the epoch, and every command carrying the superseded epoch is fenced without mutating anything
+- `temporary_council_cleanup_requires_creation_receipt` — Only a sealed council with cleanup outstanding may retire or destroy a live or retained target, and only at its recorded creation incarnation
 - `temporary_council_interrupted_recovery_and_cleanup_convergence` — A coordinator that dies in any unsealed phase is sealed exactly once as CoordinatorInterrupted and never re-executed, cleanup debt is retained across attempts with a monotonic attempt count, a later attempt converges to Settled, and the recovery sweep verdict comes from the machine rather than a shell phase predicate

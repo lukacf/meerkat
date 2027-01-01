@@ -991,8 +991,11 @@ pub(crate) fn validate_stored_job(job: &StoredJob) -> Result<(), DetachedJobErro
                 job.job_id
             )));
         }
+        let crate::JobDeliveryTargets::Subscriptions(targets) = &entry.targets else {
+            continue;
+        };
         let mut target_ids = BTreeSet::new();
-        for target in &entry.targets {
+        for target in targets {
             if !target_ids.insert(target.subscription_id().as_str()) {
                 return Err(DetachedJobError::Store(format!(
                     "job {} delivery {} contains duplicate subscription target {}",

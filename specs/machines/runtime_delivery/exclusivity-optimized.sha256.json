@@ -6,15 +6,24 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "96b3519786b66268a2d4d776f2bbf04b6d1fd5b6e270688e7dfe5fe0b6eaac53",
+    "model_sha256": "5de3a8f42aba666348863c2e616963aa2200a6c55827d7deb8da8c0deb283e2d",
     "config_sha256": "da78b14e1e2053bad4a801bfff42bb62211c961f2f5dee7d30f14ee0a9f3f761",
-    "incoming_companion_sha256": "a8a707e21b0cfa18d27b031f28c56077f31c20f961d34af0b34593f20cdf93cd",
-    "output_companion_sha256": "ca8b5f89b17c724bf89609af1b003d6a260f47a98fbfd630dafd3c6eba58f4e4",
+    "incoming_companion_sha256": "b9bdf7d311068397f0d63993c59e140a16b3f74c02a558611444651edec92d40",
+    "output_companion_sha256": "aa1887e80747eaeee5257e439fa573766c3bbeeaebc39fa1afe4b63005a2f86f",
     "admitted_transitions": {
       "BindNewDeliveryRecipients": [
         "StringValues",
         "0..2",
         "MapStringStringValues"
+      ],
+      "HoldLegacyDeliveryRecipient": [
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "StringValues",
+        "OptionStringValues",
+        "StringValues",
+        "StringValues"
       ],
       "SettlePendingDeliveryRecipient": [
         "StringValues",
@@ -34,13 +43,24 @@
       "cfg:DeliveryRefusalReasonValues": "{\"NoAdmissibleWorkBinding\", \"AuthorityDenied\", \"OperationAuthorizationUnavailable\"}",
       "cfg:StringValues": "{\"alpha\"}",
       "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
-      "model:None": "[tag |-> \"none\", value |-> \"none\"]"
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
       "BindNewDeliveryRecipients": [
         "delivery_id",
         "delivery_sequence",
         "recipients"
+      ],
+      "HoldLegacyDeliveryRecipient": [
+        "delivery_id",
+        "delivery_sequence",
+        "recipient_id",
+        "target_binding",
+        "legacy_binding",
+        "routed_binding",
+        "current_binding"
       ],
       "SettlePendingDeliveryRecipient": [
         "delivery_id",
@@ -60,15 +80,24 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "96b3519786b66268a2d4d776f2bbf04b6d1fd5b6e270688e7dfe5fe0b6eaac53",
+    "model_sha256": "5de3a8f42aba666348863c2e616963aa2200a6c55827d7deb8da8c0deb283e2d",
     "config_sha256": "bc897bcf5a1a041d2451672646fb8ed184479075352350e7560359beed441b21",
-    "incoming_companion_sha256": "a8a707e21b0cfa18d27b031f28c56077f31c20f961d34af0b34593f20cdf93cd",
-    "output_companion_sha256": "ca8b5f89b17c724bf89609af1b003d6a260f47a98fbfd630dafd3c6eba58f4e4",
+    "incoming_companion_sha256": "b9bdf7d311068397f0d63993c59e140a16b3f74c02a558611444651edec92d40",
+    "output_companion_sha256": "aa1887e80747eaeee5257e439fa573766c3bbeeaebc39fa1afe4b63005a2f86f",
     "admitted_transitions": {
       "BindNewDeliveryRecipients": [
         "StringValues",
         "0..2",
         "MapStringStringValues"
+      ],
+      "HoldLegacyDeliveryRecipient": [
+        "StringValues",
+        "0..2",
+        "StringValues",
+        "StringValues",
+        "OptionStringValues",
+        "StringValues",
+        "StringValues"
       ],
       "SettlePendingDeliveryRecipient": [
         "StringValues",
@@ -88,13 +117,24 @@
       "cfg:DeliveryRefusalReasonValues": "{\"NoAdmissibleWorkBinding\", \"AuthorityDenied\", \"OperationAuthorizationUnavailable\"}",
       "cfg:StringValues": "{\"alpha\", \"beta\"}",
       "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
-      "model:None": "[tag |-> \"none\", value |-> \"none\"]"
+      "model:None": "[tag |-> \"none\", value |-> \"none\"]",
+      "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
+      "model:Some(v)": "[tag |-> \"some\", value |-> v]"
     },
     "binding_orders": {
       "BindNewDeliveryRecipients": [
         "delivery_id",
         "delivery_sequence",
         "recipients"
+      ],
+      "HoldLegacyDeliveryRecipient": [
+        "delivery_id",
+        "delivery_sequence",
+        "recipient_id",
+        "target_binding",
+        "legacy_binding",
+        "routed_binding",
+        "current_binding"
       ],
       "SettlePendingDeliveryRecipient": [
         "delivery_id",

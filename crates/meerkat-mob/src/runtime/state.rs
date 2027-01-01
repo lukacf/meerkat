@@ -2246,7 +2246,7 @@ pub(super) enum MobCommand {
     /// snapshots it delivered (internal); the recorded ones are journaled
     /// store-first in one row.
     SettleMemberInstructionDeliveries {
-        outcomes: Vec<super::operator_instruction_delivery::MemberInstructionDeliveryOutcome>,
+        outcomes: Vec<super::operator_instruction_delivery::MemberInstructionFeedback>,
         reply_tx: oneshot::Sender<Result<(), MobError>>,
     },
     /// A durable fork asks MobMachine, before it seats its child, for the

@@ -166,7 +166,6 @@ rust_test(
         "//crates/meerkat-mcp:package_runfiles",
         "//crates/meerkat-mob-mcp:package_runfiles",
         "//crates/meerkat-mob:package_runfiles",
-        "//crates/meerkat-rpc:package_runfiles",
         "//crates/meerkat-runtime:package_runfiles",
         "//crates/meerkat-schedule:package_runfiles",
         "//crates/meerkat-session:package_runfiles",

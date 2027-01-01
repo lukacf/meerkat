@@ -646,6 +646,10 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::FlowProjectionAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ClassifyScheduledFlowRecovery,
+        reason: MobMachineRuntimeInternalReason::SurfaceResultClassificationAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyFlowRunPublicResult,
         reason: MobMachineRuntimeInternalReason::SurfaceResultClassificationAuthority,
     },

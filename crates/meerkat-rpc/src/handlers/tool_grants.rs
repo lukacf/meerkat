@@ -23,7 +23,7 @@
 //! the subject's open and approved requests beside its grants, as
 //! `requested`, and with `include_ended` its recently declined ones too.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -782,16 +782,20 @@ pub async fn handle_list(
                 return RpcResponse::error(id, error::INTERNAL_ERROR, error_value.to_string());
             }
         };
-        let issued: HashSet<&ToolGrantId> = listing
+        let issued: HashMap<_, _> = listing
             .grants
             .iter()
-            .map(|grant| &grant.record.grant_id)
+            .map(|grant| (&grant.record.grant_id, grant))
             .collect();
         grants.extend(
             requests
                 .iter()
                 .filter(|(decision, _)| {
-                    !issued.contains(&ToolGrantId::approved(&decision.decision_id))
+                    // Only an exact receipt supersedes a request. A legacy
+                    // or unreadable binding leaves the request visible.
+                    !issued
+                        .get(&ToolGrantId::approved(&decision.decision_id))
+                        .is_some_and(|grant| matches!(grant.issued_for(decision), Ok(true)))
                 })
                 .map(|(decision, body)| wire_tool_grant_request(decision, body)),
         );

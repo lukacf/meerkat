@@ -2285,6 +2285,13 @@ enum InstructionReleaseFault {
     Unreadable,
 }
 
+/// Pause one actual missing-session response after releasing the read lock.
+#[derive(Default)]
+struct InstructionMissGate {
+    observed: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct MockSessionService {
     sessions: RwLock<HashMap<SessionId, Arc<MockCommsRuntime>>>,
     /// Every mob operator-instruction delivery this mock answered, in order:
@@ -2297,6 +2304,7 @@ struct MockSessionService {
     /// When set, every delivery takes a permit here before it writes: a row
     /// holds deliveries in flight and lets them through.
     instruction_record_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    instruction_miss_gate: std::sync::Mutex<Option<Arc<InstructionMissGate>>>,
     /// Faults the next mob releases of member session targets answer, one
     /// each in order; a faulted release writes nothing.
     instruction_release_faults: std::sync::Mutex<VecDeque<InstructionReleaseFault>>,
@@ -2848,6 +2856,7 @@ impl MockSessionService {
             instruction_records_in_flight: AtomicU64::new(0),
             instruction_records_max_in_flight: AtomicU64::new(0),
             instruction_record_gate: std::sync::Mutex::new(None),
+            instruction_miss_gate: std::sync::Mutex::new(None),
             instruction_release_faults: std::sync::Mutex::new(VecDeque::new()),
             member_instruction_reads: std::sync::Mutex::new(Vec::new()),
             background_work_not_ended: std::sync::Mutex::new(HashMap::new()),
@@ -6594,6 +6603,22 @@ impl MobSessionService for MockSessionService {
             Ok::<_, meerkat_core::service::SessionInstructionError>(receipt)
         }
         .await;
+        if matches!(
+            &result,
+            Err(meerkat_core::service::SessionInstructionError::Session(
+                SessionError::NotFound { .. }
+            ))
+        ) {
+            let miss = self
+                .instruction_miss_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(miss) = miss {
+                miss.observed.notify_one();
+                miss.release.notified().await;
+            }
+        }
         self.instruction_records_in_flight
             .fetch_sub(1, Ordering::SeqCst);
         result
@@ -8126,6 +8151,14 @@ struct TerminalAppendGate {
     release: tokio::sync::Notify,
 }
 
+/// Hold exactly the selected member body read without blocking new appends.
+struct InstructionReadGate {
+    after_cursor: u64,
+    fail: bool,
+    reading: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct FaultInjectedMobEventStore {
     events: RwLock<Vec<MobEvent>>,
     creation: RwLock<Option<crate::store::MobCreationRecord>>,
@@ -8140,6 +8173,7 @@ struct FaultInjectedMobEventStore {
     fail_next_external_delivery_load: AtomicBool,
     fail_clear: AtomicBool,
     poll_calls: AtomicU64,
+    instruction_read_gate: std::sync::Mutex<Option<Arc<InstructionReadGate>>>,
     replay_calls: AtomicU64,
     terminal_append_gate: RwLock<Option<Arc<TerminalAppendGate>>>,
     terminal_repair_attempts: RwLock<Vec<MobEventKind>>,
@@ -8294,6 +8328,7 @@ impl FaultInjectedMobEventStore {
             fail_next_external_delivery_load: AtomicBool::new(false),
             fail_clear: AtomicBool::new(false),
             poll_calls: AtomicU64::new(0),
+            instruction_read_gate: std::sync::Mutex::new(None),
             replay_calls: AtomicU64::new(0),
             terminal_append_gate: RwLock::new(None),
             terminal_repair_attempts: RwLock::new(Vec::new()),
@@ -8755,6 +8790,20 @@ impl MobEventStore for FaultInjectedMobEventStore {
 
     async fn poll(&self, after_cursor: u64, limit: usize) -> Result<Vec<MobEvent>, MobStoreError> {
         self.poll_calls.fetch_add(1, Ordering::Relaxed);
+        let held = self
+            .instruction_read_gate
+            .lock()
+            .expect("instruction read gate")
+            .take_if(|gate| limit == 1 && gate.after_cursor == after_cursor);
+        if let Some(gate) = held {
+            gate.reading.notify_one();
+            gate.release.notified().await;
+            if gate.fail {
+                return Err(MobStoreError::Internal(
+                    "held member body read failed".into(),
+                ));
+            }
+        }
         let events = self.events.read().await;
         Ok(events
             .iter()
@@ -67564,6 +67613,27 @@ async fn test_start_flow_bounded_wait_resolves_on_flow_terminalization() {
     assert!(
         !bounded.result().text().is_empty(),
         "bounded flow result should carry the root step output"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn workgraph_flow_uncertain_launch_recovers_lost_actor_compensation_reply() {
+    let definition = with_unique_mob_id(
+        sample_definition_with_single_step_flow(2_000, 8),
+        "workgraph-flow-claim-compensation",
+    );
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let (handle, _service, runs, _specs, _metadata, _identity, _status) =
+        create_test_mob_with_recoverable_fault_events(definition, events.clone()).await;
+    events.fail_next_external_delivery_claim();
+    crate::workgraph_flow::recovery_rows::recover_actor_compensation(&handle, events.clone(), runs)
+        .await;
+    let replay = events.replay_all().await.expect("read actor events");
+    assert!(
+        !replay
+            .iter()
+            .any(|event| matches!(&event.kind, MobEventKind::StepDispatched { .. }))
     );
 }
 

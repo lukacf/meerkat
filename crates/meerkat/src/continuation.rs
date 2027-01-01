@@ -450,6 +450,16 @@ pub trait ContinuationAddressResolver: Send + Sync {
         address: &LogicalRuntimeId,
     ) -> Result<AddressResolution, String>;
 
+    /// Read the exact member incarnation's current roster session without
+    /// waking it, attaching an executor or claiming hosting. A resolver
+    /// without this evidence leaves member-origin job effects pending.
+    async fn observe_member_session(
+        &self,
+        _address: &LogicalRuntimeId,
+    ) -> Result<AddressResolution, String> {
+        Ok(AddressResolution::NotServed)
+    }
+
     /// Observe the incarnation behind an address without serving it: whether
     /// its owners' records prove it retired. A status read uses this. It
     /// revives no owner, attaches no executor, claims no hosting and starts
@@ -2041,6 +2051,18 @@ impl ContinuationHostBindings {
         }
     }
 
+    /// Recheck a member job's serving session without a second wake.
+    /// A missing resolver or failed read leaves the effect pending.
+    pub async fn observe_member_session(&self, address: &LogicalRuntimeId) -> AddressResolution {
+        match self.resolver() {
+            Some(resolver) => resolver
+                .observe_member_session(address)
+                .await
+                .unwrap_or(AddressResolution::NotServed),
+            None => AddressResolution::NotServed,
+        }
+    }
+
     /// Observe `address` through the bound resolver without serving it, as
     /// a continuation status read does
     /// ([`ContinuationAddressResolver::observe_address`]). With none bound,
@@ -2910,38 +2932,6 @@ fn is_consent_notice(delivery: &ContinuationDelivery) -> bool {
     )
 }
 
-/// The input a consent notice was admitted as before it kept the handling
-/// its delivery declares: a detached job's completion record, which steers.
-/// An earlier version's admission in that form is still this delivery's
-/// (its admission index entry may still be reserved at an upgrade). `None`
-/// for any other delivery.
-fn steering_consent_notice_input(
-    delivery: &ContinuationDelivery,
-    admission_key: &str,
-) -> Option<meerkat_runtime::Input> {
-    let ContinuationBody::Notice {
-        notice_kind,
-        body,
-        blocks,
-    } = &delivery.body
-    else {
-        return None;
-    };
-    if !is_consent_notice(delivery) {
-        return None;
-    }
-    Some(meerkat_runtime::Input::Prompt(
-        meerkat_runtime::PromptInput::detached_job_completed(
-            admission_key.to_string(),
-            meerkat_core::types::SystemNoticeMessage::with_blocks(
-                *notice_kind,
-                body.clone(),
-                blocks.clone(),
-            ),
-        ),
-    ))
-}
-
 /// Where a governed host original's refusal came from, for operators: the
 /// delivery row keeps only the three typed reasons. Reported only as the
 /// `refusal_origin` field of a warn trace, with the variant's Debug name:
@@ -3689,31 +3679,25 @@ async fn exact_admission(
     let Some(row) = sink.admitted_input(session_id, admission_key).await? else {
         return Ok(None);
     };
-    let verify = |expected: &meerkat_runtime::Input| match (retained_work, operator_notice) {
+    // A steering admission and a queued notice can have identical text
+    // and keys. The persisted format does not attest a legacy producer.
+    // Keep any mismatch visible under its existing reservation.
+    match (retained_work, operator_notice) {
         (Some(identity), _) => {
-            meerkat_runtime::verify_exact_resume_replay(&row.state, expected, identity)
+            meerkat_runtime::verify_exact_resume_replay(&row.state, &expected, identity)
         }
         (None, Some(mark)) => {
-            meerkat_runtime::verify_exact_operator_notice_replay(&row.state, expected, mark)
+            meerkat_runtime::verify_exact_operator_notice_replay(&row.state, &expected, mark)
         }
-        (None, None) => meerkat_runtime::verify_exact_replay(&row.state, expected),
-    };
-    verify(&expected)
-        .or_else(|error| {
-            // A consent notice an earlier version admitted as a steering
-            // completion record is still this delivery's admission.
-            match steering_consent_notice_input(delivery, admission_key) {
-                Some(steering) => verify(&steering).map_err(|_| error),
-                None => Err(error),
-            }
-        })
-        .map_err(|error| {
-            format!(
-                "session {session_id} holds input {} under continuation admission key \
+        (None, None) => meerkat_runtime::verify_exact_replay(&row.state, &expected),
+    }
+    .map_err(|error| {
+        format!(
+            "session {session_id} holds input {} under continuation admission key \
              {admission_key} that is not this delivery: {error}",
-                row.state.input_id
-            )
-        })?;
+            row.state.input_id
+        )
+    })?;
     Ok(Some(row.state.input_id))
 }
 

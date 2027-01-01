@@ -826,8 +826,8 @@ pub(crate) fn format_unix_ms(unix_ms: u64) -> String {
         )
 }
 
-/// One call a grant gate adjudicates.
-#[derive(Debug, Clone, Copy)]
+/// One required target of a gated dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolGrantCall<'a> {
     /// The called tool's name.
     pub name: &'a str,
@@ -838,6 +838,57 @@ pub struct ToolGrantCall<'a> {
     pub call_id: &'a str,
     /// The run the call belongs to, when it belongs to one.
     pub run_id: Option<&'a crate::RunId>,
+}
+
+/// All gated targets of one call at one build gate revision. The bound
+/// comes first when both it and the called tool require a grant. Only
+/// the build gate assembles the pair, sharing the call ID and run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolGrantDispatch<'a> {
+    first: ToolGrantCall<'a>,
+    second: Option<ToolGrantCall<'a>>,
+    revision: Option<u64>,
+}
+
+impl<'a> ToolGrantDispatch<'a> {
+    /// A direct single-target use outside a build's dispatch gate.
+    #[must_use]
+    pub fn single(call: ToolGrantCall<'a>) -> Self {
+        Self {
+            first: call,
+            second: None,
+            revision: None,
+        }
+    }
+
+    /// The first required target, also used to report observation failures.
+    #[must_use]
+    pub fn first(self) -> ToolGrantCall<'a> {
+        self.first
+    }
+
+    /// Each name and its own server provenance in refusal order.
+    pub fn targets(self) -> impl Iterator<Item = ToolGrantCall<'a>> {
+        std::iter::once(self.first).chain(self.second)
+    }
+}
+
+/// A failed dispatch names the specific requirement the grants did not meet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGrantDispatchRefusal {
+    pub name: String,
+    pub refusal: ToolGrantRefusal,
+}
+
+impl ToolGrantCall<'_> {
+    /// Attribute a refusal to this required target.
+    #[must_use]
+    pub fn refused(self, refusal: ToolGrantRefusal) -> ToolGrantDispatchRefusal {
+        ToolGrantDispatchRefusal {
+            name: self.name.to_owned(),
+            refusal,
+        }
+    }
 }
 
 /// The name of the tool an agent asks for a grant with: every grant-gated
@@ -974,11 +1025,21 @@ pub trait SessionToolGrants: Send + Sync {
         run_id: Option<&crate::RunId>,
     ) -> Result<ToolNameSet, ToolGrantRefusal>;
 
-    /// One gated call's admission: a live grant that covers it admits it.
-    /// The caller has already decided the call is gated. The clock is read
-    /// after every await inside, so the caller hands the call on with no
-    /// await in between.
-    async fn admit_call(&self, call: ToolGrantCall<'_>) -> Result<(), ToolGrantRefusal>;
+    /// Admit a dispatch only if every required target is covered by a
+    /// generated use admission in the same consistent row observation,
+    /// for this call's run at one clock reading. Never combine separate
+    /// admissions. A success has no await after the clock reading.
+    async fn admit_dispatch(
+        &self,
+        dispatch: ToolGrantDispatch<'_>,
+    ) -> Result<(), ToolGrantDispatchRefusal>;
+
+    /// Adjudicate one direct use, such as a host checking an MCP grant.
+    async fn admit_call(&self, call: ToolGrantCall<'_>) -> Result<(), ToolGrantRefusal> {
+        self.admit_dispatch(ToolGrantDispatch::single(call))
+            .await
+            .map_err(|error| error.refusal)
+    }
 
     /// Which of the MCP servers `servers` a live server grant covers at this
     /// moment, with or without a `tools` subset: a build attaches a gated
@@ -1134,6 +1195,63 @@ impl ToolGrantGate {
         run_id: Option<&crate::RunId>,
     ) -> Result<ToolNameSet, ToolGrantRefusal> {
         self.grants.open_names(view, run_id).await
+    }
+
+    /// Resolve the called name and its bound together from the build's
+    /// generated gate. The previous boundary's open set is never consulted.
+    /// Recheck the requirements synchronously after the grant store awaits.
+    ///
+    /// # Errors
+    /// The first unsatisfied target, or an unavailable or changed gate.
+    pub async fn admit_dispatch(
+        &self,
+        name: &str,
+        call_id: &str,
+        run_id: Option<&crate::RunId>,
+        tools: &[Arc<crate::types::ToolDef>],
+    ) -> Result<(), ToolGrantDispatchRefusal> {
+        let unavailable = |detail| ToolGrantDispatchRefusal {
+            name: name.to_owned(),
+            refusal: ToolGrantRefusal::Unavailable { detail },
+        };
+        let required = || {
+            let state = self
+                .owner
+                .visibility_state()
+                .map_err(|error| unavailable(error.to_string()))?;
+            let mut targets = crate::tool_scope::tool_never_wider_than(name)
+                .into_iter()
+                .chain(std::iter::once(name))
+                .filter_map(|target| {
+                    let provenance = tools
+                        .iter()
+                        .find(|tool| tool.name == target)
+                        .and_then(|tool| tool.provenance.as_ref());
+                    state
+                        .tool_is_grant_gated(target, provenance)
+                        .then(|| ToolGrantCall {
+                            name: target,
+                            server: provenance
+                                .filter(|source| source.kind == crate::types::ToolSourceKind::Mcp)
+                                .map(|source| source.source_id.as_str()),
+                            call_id,
+                            run_id,
+                        })
+                });
+            Ok::<_, ToolGrantDispatchRefusal>(targets.next().map(|first| ToolGrantDispatch {
+                first,
+                second: targets.next(),
+                revision: Some(state.active_revision),
+            }))
+        };
+        let Some(dispatch) = required()? else {
+            return Ok(());
+        };
+        self.grants.admit_dispatch(dispatch).await?;
+        if required()? != Some(dispatch) {
+            return Err(unavailable("grant gate changed during admission".into()));
+        }
+        Ok(())
     }
 
     /// One gated call's admission.

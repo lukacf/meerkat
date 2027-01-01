@@ -13,6 +13,9 @@ use meerkat::{
     WorkExecutionMachine, WorkExecutionObservation, WorkExecutionTarget, WorkGraphError,
     WorkGraphMachine, WorkItem, WorkItemId, WorkItemRef, WorkNamespace, WorkStatus,
 };
+use meerkat_machine_schema::catalog::dsl::work_execution_lifecycle::{
+    WorkExecutionDelivery, WorkExecutionDeliveryAction, WorkExecutionRun,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -209,15 +212,17 @@ impl<'a, H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'a, H> {
             .await
     }
 
-    async fn mob_complete_external_delivery(
+    async fn mob_fail_external_delivery(
         &self,
         authority: &WorkGraphFlowExecutionAuthority,
         intent: &MobExternalDeliveryIntent,
-        terminal: &MobExternalDeliveryTerminal,
-    ) -> Result<(), MobError> {
+        error: &MobError,
+    ) -> Result<String, WorkGraphFlowBridgeError> {
+        let terminal = MobExternalDeliveryTerminal::failed(error);
         self.host
-            .workgraph_flow_complete_external_delivery(authority, intent, terminal)
-            .await
+            .workgraph_flow_complete_external_delivery(authority, intent, &terminal)
+            .await?;
+        failed_delivery_detail(terminal)
     }
 
     async fn mob_complete_external_flow_realization(
@@ -825,8 +830,7 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
 
         let intent = delivery_intent(&binding)?;
         let authority = execution_authority(&binding)?;
-        let terminal =
-            MobExternalDeliveryTerminal::failed(&MobError::Internal(request.detail.clone()));
+        let terminal = MobExternalDeliveryTerminal::failed(&MobError::Internal(request.detail));
         let abandonment = self
             .mob_abandon_external_delivery(&authority, &intent, &terminal)
             .await?;
@@ -847,8 +851,10 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                 )));
             }
         }
+        // Both a new commit and an exact replay attest this same receipt.
+        // Recovery after a lost reply reads its bounded, redacted detail too.
         let observation = WorkExecutionObservation::LaunchFailed {
-            detail: request.detail,
+            detail: failed_delivery_detail(terminal)?,
         };
         let binding = observe_binding(&workgraph, &binding, observation).await?;
         let WorkExecutionLifecycleEffect::LaunchFailureEvidenceProjectionRequested {
@@ -954,13 +960,11 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                             .await?;
                             return Err(error);
                         }
-                        Err(error @ WorkGraphFlowBridgeError::LaunchFailed { .. }) => {
+                        Err(WorkGraphFlowBridgeError::LaunchFailed { detail, .. }) => {
                             binding = observe_binding(
                                 &workgraph,
                                 &binding,
-                                WorkExecutionObservation::LaunchFailed {
-                                    detail: error.to_string(),
-                                },
+                                WorkExecutionObservation::LaunchFailed { detail },
                             )
                             .await?;
                             continue;
@@ -1037,14 +1041,33 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                     binding = observe_flow_run(&workgraph, binding, &run).await?;
                 }
                 WorkExecutionLifecycleEffect::FlowLaunchUncertain { .. } => {
-                    let run = self.flow_run_for_binding_optional(&binding).await?;
-                    let Some(run) = run else {
-                        return Err(WorkGraphFlowBridgeError::AmbiguousLaunch {
-                            binding_id: binding.binding_id.clone(),
-                            run_id: binding.target.run_id().to_string(),
-                        });
+                    // An exact run can outlive a failed launch. Its read
+                    // already classified the matching delivery, including
+                    // any compensation receipt. Only probe separately if
+                    // no run was found. Both paths owe the same feedback.
+                    let resolution = match self.flow_run_for_binding_optional(&binding).await {
+                        Ok(Some(run)) => {
+                            binding = observe_flow_run(&workgraph, binding, &run).await?;
+                            continue;
+                        }
+                        Ok(None) => {
+                            let intent = delivery_intent(&binding)?;
+                            let phase = self.delivery_phase_for_binding(&binding, &intent).await?;
+                            delivery_action(&binding, None, phase, false)
+                        }
+                        Err(error) => Err(error),
                     };
-                    binding = observe_flow_run(&workgraph, binding, &run).await?;
+                    let detail = match resolution {
+                        Err(WorkGraphFlowBridgeError::LaunchFailed { detail, .. }) => detail,
+                        Err(error) => return Err(error),
+                        Ok(action) => return Err(unexpected_delivery_action(&binding, action)),
+                    };
+                    binding = observe_binding(
+                        &workgraph,
+                        &binding,
+                        WorkExecutionObservation::LaunchFailed { detail },
+                    )
+                    .await?;
                 }
                 WorkExecutionLifecycleEffect::FlowLaunchQuarantined { detail, .. } => {
                     if let Some(run) = self.flow_run_for_binding_optional(&binding).await? {
@@ -1323,7 +1346,8 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                         detail,
                     });
                 }
-                WorkExecutionLifecycleEffect::RetryEligibilityClassified { .. } => {
+                WorkExecutionLifecycleEffect::RetryEligibilityClassified { .. }
+                | WorkExecutionLifecycleEffect::DeliveryClassified { .. } => {
                     return Err(WorkGraphFlowBridgeError::InvalidBinding(format!(
                         "execution binding {} recovery emitted a classifier effect",
                         binding.binding_id
@@ -1338,11 +1362,33 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
         )))
     }
 
+    /// A lookup by key alone cannot attribute a receipt to this binding.
+    async fn delivery_phase_for_binding(
+        &self,
+        binding: &WorkExecutionBinding,
+        intent: &MobExternalDeliveryIntent,
+    ) -> Result<Option<MobExternalDeliveryPhase>, WorkGraphFlowBridgeError> {
+        let observation = observation_authority(binding)?;
+        let Some(record) = self
+            .mob_load_external_delivery(&observation, &intent.identity.idempotency_key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if record.intent != *intent {
+            return Err(WorkGraphFlowBridgeError::InvalidBinding(format!(
+                "delivery ledger authority differs for execution binding {}",
+                binding.binding_id
+            )));
+        }
+        Ok(Some(record.phase))
+    }
+
     async fn ensure_flow_binding_launched(
         &self,
         binding: &WorkExecutionBinding,
     ) -> Result<MobRun, WorkGraphFlowBridgeError> {
-        let (mob_id, flow_id, run_id, activation_params) = binding_target(binding)?;
+        let (_, flow_id, run_id, activation_params) = binding_target(binding)?;
         let authority = execution_authority(binding)?;
         let intent = delivery_intent(binding)?;
 
@@ -1356,45 +1402,10 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                 .await;
         }
 
-        let observation_authority = observation_authority(binding)?;
-        if let Some(record) = self
-            .mob_load_external_delivery(&observation_authority, &intent.identity.idempotency_key)
-            .await?
-        {
-            if record.intent != intent {
-                return Err(WorkGraphFlowBridgeError::InvalidBinding(format!(
-                    "delivery ledger authority differs for execution binding {}",
-                    binding.binding_id
-                )));
-            }
-            return match record.phase {
-                MobExternalDeliveryPhase::Begun { .. } => {
-                    Err(WorkGraphFlowBridgeError::AmbiguousLaunch {
-                        binding_id: binding.binding_id.clone(),
-                        run_id: run_id.to_string(),
-                    })
-                }
-                MobExternalDeliveryPhase::Realizing { .. } => {
-                    Err(WorkGraphFlowBridgeError::LaunchQuarantined {
-                        binding_id: binding.binding_id.clone(),
-                        detail: format!(
-                            "durable realization fence was crossed before run {run_id} became observable"
-                        ),
-                    })
-                }
-                MobExternalDeliveryPhase::Terminal {
-                    terminal: MobExternalDeliveryTerminal::Completed,
-                } => Err(WorkGraphFlowBridgeError::RunMissing {
-                    binding_id: binding.binding_id.clone(),
-                    run_id: run_id.to_string(),
-                }),
-                MobExternalDeliveryPhase::Terminal {
-                    terminal: MobExternalDeliveryTerminal::Failed { detail, .. },
-                } => Err(WorkGraphFlowBridgeError::LaunchFailed {
-                    binding_id: binding.binding_id.clone(),
-                    detail,
-                }),
-            };
+        let phase = self.delivery_phase_for_binding(binding, &intent).await?;
+        let action = delivery_action(binding, None, phase, false)?;
+        if action != WorkExecutionDeliveryAction::Begin {
+            return Err(unexpected_delivery_action(binding, action));
         }
 
         let begin = self
@@ -1412,41 +1423,23 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                     WorkGraphFlowBridgeError::Mob(error)
                 }
             })?;
-        match begin {
-            MobExternalDeliveryBeginOutcome::Begun => {}
-            MobExternalDeliveryBeginOutcome::ExistingBegun { .. } => {
-                return Err(WorkGraphFlowBridgeError::AmbiguousLaunch {
-                    binding_id: binding.binding_id.clone(),
-                    run_id: run_id.to_string(),
-                });
+        // A concurrent owner may have committed between the read and Begin.
+        // Classify that receipt under the same rules as an ordinary read.
+        let existing = match begin {
+            MobExternalDeliveryBeginOutcome::Begun => None,
+            MobExternalDeliveryBeginOutcome::ExistingBegun { repair } => {
+                Some(MobExternalDeliveryPhase::Begun { repair })
             }
-            MobExternalDeliveryBeginOutcome::ExistingRealizing {
-                run_id: realizing_run_id,
-                ..
-            } => {
-                return Err(WorkGraphFlowBridgeError::LaunchQuarantined {
-                    binding_id: binding.binding_id.clone(),
-                    detail: format!(
-                        "durable realization fence names run {realizing_run_id} but exact run {run_id} is absent"
-                    ),
-                });
+            MobExternalDeliveryBeginOutcome::ExistingRealizing { run_id, repair } => {
+                Some(MobExternalDeliveryPhase::Realizing { run_id, repair })
             }
-            MobExternalDeliveryBeginOutcome::ExistingTerminal(
-                MobExternalDeliveryTerminal::Completed,
-            ) => {
-                return Err(WorkGraphFlowBridgeError::RunMissing {
-                    binding_id: binding.binding_id.clone(),
-                    run_id: run_id.to_string(),
-                });
+            MobExternalDeliveryBeginOutcome::ExistingTerminal(terminal) => {
+                Some(MobExternalDeliveryPhase::Terminal { terminal })
             }
-            MobExternalDeliveryBeginOutcome::ExistingTerminal(
-                MobExternalDeliveryTerminal::Failed { detail, .. },
-            ) => {
-                return Err(WorkGraphFlowBridgeError::LaunchFailed {
-                    binding_id: binding.binding_id.clone(),
-                    detail,
-                });
-            }
+        };
+        if let Some(phase) = existing {
+            let action = delivery_action(binding, None, Some(phase), false)?;
+            return Err(unexpected_delivery_action(binding, action));
         }
 
         let current = self.host.workgraph_flow_config(&authority).await?;
@@ -1459,12 +1452,9 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                 "Flow definition {} changed after execution binding {} was committed",
                 flow_id, binding.binding_id
             );
-            self.mob_complete_external_delivery(
-                &authority,
-                &intent,
-                &MobExternalDeliveryTerminal::failed(&MobError::Internal(detail.clone())),
-            )
-            .await?;
+            let detail = self
+                .mob_fail_external_delivery(&authority, &intent, &MobError::Internal(detail))
+                .await?;
             return Err(WorkGraphFlowBridgeError::LaunchFailed {
                 binding_id: binding.binding_id.clone(),
                 detail,
@@ -1488,36 +1478,21 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                     detail,
                 });
             }
-            Ok(MobExternalFlowLaunchOutcome::ExistingTerminal(
-                MobExternalDeliveryTerminal::Completed,
-            )) => {
-                return Err(WorkGraphFlowBridgeError::RunMissing {
-                    binding_id: binding.binding_id.clone(),
-                    run_id: run_id.to_string(),
-                });
-            }
-            Ok(MobExternalFlowLaunchOutcome::ExistingTerminal(
-                MobExternalDeliveryTerminal::Failed { detail, .. },
-            )) => {
-                return Err(WorkGraphFlowBridgeError::LaunchFailed {
-                    binding_id: binding.binding_id.clone(),
-                    detail,
-                });
+            Ok(MobExternalFlowLaunchOutcome::ExistingTerminal(terminal)) => {
+                let phase = MobExternalDeliveryPhase::Terminal { terminal };
+                let action = delivery_action(binding, None, Some(phase), false)?;
+                return Err(unexpected_delivery_action(binding, action));
             }
             Err(error) => {
-                let detail = error.to_string();
                 if let Some(run) = self.mob_flow_status(binding).await? {
                     let run = verify_run_matches_binding(run, binding)?;
                     return self
                         .admit_observed_external_flow_run(binding, &authority, &intent, run)
                         .await;
                 }
-                self.mob_complete_external_delivery(
-                    &authority,
-                    &intent,
-                    &MobExternalDeliveryTerminal::failed(&error),
-                )
-                .await?;
+                let detail = self
+                    .mob_fail_external_delivery(&authority, &intent, &error)
+                    .await?;
                 return Err(WorkGraphFlowBridgeError::LaunchFailed {
                     binding_id: binding.binding_id.clone(),
                     detail,
@@ -1549,83 +1524,23 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
         intent: &MobExternalDeliveryIntent,
         run: MobRun,
     ) -> Result<MobRun, WorkGraphFlowBridgeError> {
-        let observation = observation_authority(binding)?;
-        let record = self
-            .mob_load_external_delivery(&observation, &intent.identity.idempotency_key)
-            .await?
-            .ok_or_else(|| {
-                WorkGraphFlowBridgeError::InvalidBinding(format!(
-                    "execution binding {} has an exact run but no external-delivery ledger",
-                    binding.binding_id
-                ))
-            })?;
-        if record.intent != *intent {
-            return Err(WorkGraphFlowBridgeError::InvalidBinding(format!(
-                "delivery ledger authority differs for execution binding {}",
-                binding.binding_id
-            )));
+        let phase = self.delivery_phase_for_binding(binding, intent).await?;
+        let mut action = delivery_action(binding, Some(&run), phase, false)?;
+        if action == WorkExecutionDeliveryAction::Repair {
+            let (_, _, _, activation_params) = binding_target(binding)?;
+            self.mob_run_flow_with_external_identity(authority, activation_params, intent)
+                .await?;
+            let repaired = self.delivery_phase_for_binding(binding, intent).await?;
+            action = delivery_action(binding, Some(&run), repaired, true)?;
         }
-        match record.phase {
-            MobExternalDeliveryPhase::Terminal {
-                terminal: MobExternalDeliveryTerminal::Completed,
-            } => Ok(run),
-            MobExternalDeliveryPhase::Terminal {
-                terminal: MobExternalDeliveryTerminal::Failed { detail, .. },
-            } => Err(WorkGraphFlowBridgeError::LaunchFailed {
-                binding_id: binding.binding_id.clone(),
-                detail,
-            }),
-            MobExternalDeliveryPhase::Realizing {
-                run_id: realizing_run_id,
-                ..
-            } if realizing_run_id == run.run_id && run.status != MobRunStatus::Pending => {
+        match action {
+            WorkExecutionDeliveryAction::Admit => Ok(run),
+            WorkExecutionDeliveryAction::CompleteRealization => {
                 self.mob_complete_external_flow_realization(authority, intent, &run)
                     .await?;
                 Ok(run)
             }
-            MobExternalDeliveryPhase::Realizing {
-                run_id: realizing_run_id,
-                ..
-            } => Err(WorkGraphFlowBridgeError::LaunchQuarantined {
-                binding_id: binding.binding_id.clone(),
-                detail: format!(
-                    "external delivery is realizing run {realizing_run_id}, but exact run {} has not durably crossed Pending",
-                    run.run_id
-                ),
-            }),
-            MobExternalDeliveryPhase::Begun { .. } => {
-                let (_, _, _, activation_params) = binding_target(binding)?;
-                let _ = self
-                    .mob_run_flow_with_external_identity(authority, activation_params, intent)
-                    .await?;
-                let repaired = self
-                    .mob_load_external_delivery(&observation, &intent.identity.idempotency_key)
-                    .await?
-                    .ok_or_else(|| {
-                        WorkGraphFlowBridgeError::InvalidBinding(format!(
-                            "execution binding {} lost its delivery ledger during repair",
-                            binding.binding_id
-                        ))
-                    })?;
-                match repaired.phase {
-                    MobExternalDeliveryPhase::Terminal {
-                        terminal: MobExternalDeliveryTerminal::Completed,
-                    } => Ok(run),
-                    MobExternalDeliveryPhase::Terminal {
-                        terminal: MobExternalDeliveryTerminal::Failed { detail, .. },
-                    } => Err(WorkGraphFlowBridgeError::LaunchFailed {
-                        binding_id: binding.binding_id.clone(),
-                        detail,
-                    }),
-                    phase => Err(WorkGraphFlowBridgeError::LaunchQuarantined {
-                        binding_id: binding.binding_id.clone(),
-                        detail: format!(
-                            "exact run {} repair left delivery in phase {phase:?}",
-                            run.run_id
-                        ),
-                    }),
-                }
-            }
+            action => Err(unexpected_delivery_action(binding, action)),
         }
     }
 
@@ -1666,6 +1581,105 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+/// Translate an exact read into machine facts. Keep the receipt payload
+/// out of the classifier and return it unchanged if the machine requests it.
+fn delivery_action(
+    binding: &WorkExecutionBinding,
+    run: Option<&MobRun>,
+    phase: Option<MobExternalDeliveryPhase>,
+    after_repair: bool,
+) -> Result<WorkExecutionDeliveryAction, WorkGraphFlowBridgeError> {
+    let observed_run = match run.map(|run| &run.status) {
+        None => WorkExecutionRun::Absent,
+        Some(MobRunStatus::Pending) => WorkExecutionRun::Pending,
+        Some(
+            MobRunStatus::Running
+            | MobRunStatus::Completed
+            | MobRunStatus::Canceled
+            | MobRunStatus::Failed,
+        ) => WorkExecutionRun::Started,
+    };
+    let mut realizing_run_id = String::new();
+    let delivery = match &phase {
+        None => WorkExecutionDelivery::Absent,
+        Some(MobExternalDeliveryPhase::Begun { .. }) => WorkExecutionDelivery::Begun,
+        Some(MobExternalDeliveryPhase::Realizing { run_id, .. }) => {
+            realizing_run_id = run_id.to_string();
+            WorkExecutionDelivery::Realizing
+        }
+        Some(MobExternalDeliveryPhase::Terminal {
+            terminal: MobExternalDeliveryTerminal::Completed,
+        }) => WorkExecutionDelivery::Completed,
+        Some(MobExternalDeliveryPhase::Terminal {
+            terminal: MobExternalDeliveryTerminal::Failed { .. },
+        }) => WorkExecutionDelivery::Failed,
+    };
+    let action = WorkExecutionMachine::classify_delivery(
+        binding,
+        delivery,
+        observed_run,
+        realizing_run_id,
+        after_repair,
+    )?;
+    let binding_id = binding.binding_id.clone();
+    let run_id = binding.target.run_id().to_string();
+    match action {
+        WorkExecutionDeliveryAction::Await => {
+            Err(WorkGraphFlowBridgeError::AmbiguousLaunch { binding_id, run_id })
+        }
+        WorkExecutionDeliveryAction::ReportFailure => {
+            let Some(MobExternalDeliveryPhase::Terminal { terminal }) = phase else {
+                return Err(unexpected_delivery_action(binding, action));
+            };
+            Err(WorkGraphFlowBridgeError::LaunchFailed {
+                binding_id,
+                detail: failed_delivery_detail(terminal)?,
+            })
+        }
+        WorkExecutionDeliveryAction::ReportMissingRun => {
+            Err(WorkGraphFlowBridgeError::RunMissing { binding_id, run_id })
+        }
+        WorkExecutionDeliveryAction::RejectUntrackedRun => {
+            Err(WorkGraphFlowBridgeError::InvalidBinding(format!(
+                "execution binding {binding_id} has an exact run but no external-delivery ledger"
+            )))
+        }
+        WorkExecutionDeliveryAction::Quarantine => {
+            Err(WorkGraphFlowBridgeError::LaunchQuarantined {
+                binding_id,
+                detail: format!(
+                    "delivery {delivery:?} cannot admit run {run_id} observed as {observed_run:?}"
+                ),
+            })
+        }
+        WorkExecutionDeliveryAction::Begin
+        | WorkExecutionDeliveryAction::Repair
+        | WorkExecutionDeliveryAction::CompleteRealization
+        | WorkExecutionDeliveryAction::Admit => Ok(action),
+    }
+}
+
+fn unexpected_delivery_action(
+    binding: &WorkExecutionBinding,
+    action: WorkExecutionDeliveryAction,
+) -> WorkGraphFlowBridgeError {
+    WorkGraphFlowBridgeError::InvalidBinding(format!(
+        "execution binding {} received unexpected delivery action {action:?}",
+        binding.binding_id
+    ))
+}
+
+fn failed_delivery_detail(
+    terminal: MobExternalDeliveryTerminal,
+) -> Result<String, WorkGraphFlowBridgeError> {
+    match terminal {
+        MobExternalDeliveryTerminal::Failed { detail, .. } => Ok(detail),
+        MobExternalDeliveryTerminal::Completed => Err(WorkGraphFlowBridgeError::InvalidBinding(
+            "cannot report a completed delivery as a launch failure".into(),
+        )),
     }
 }
 
@@ -2070,6 +2084,9 @@ fn request_matches_binding(
                 && activation_params == &request.activation_params
         )
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod recovery_rows;
 
 #[cfg(test)]
 mod tests {

@@ -17,8 +17,8 @@
 # replace, the lineage record's Stopped arm as its Running arm in the other
 # phase, and still reads none of the counters anywhere else,
 # so a renamed arm or field fails the run instead of a vacuous pass. Then:
-# - the write run (AuditWriteSpec), the seat run (AuditSeatSpec) and the fork
-#   run (AuditForkSpec) each over
+# - the attempt run (AuditAttemptSpec), write run (AuditWriteSpec), seat
+#   run (AuditSeatSpec) and fork run (AuditForkSpec) each over
 #   their whole space with TLC coverage: each must finish without an error and
 #   fire every action of its covered list (each generated at least one
 #   successor state);
@@ -105,6 +105,12 @@ if ! [[ "${max_fork_generation}" =~ ^[0-9]+$ ]] || (( max_fork_generation < 2 ))
   echo "error: the fork run's generation bound must be an integer >= 2" >&2
   exit 2
 fi
+
+# One owed local member. Exercise both phases via the real stop ladder.
+attempt_covered_actions=(
+  BindMemberInstructionAttemptRunning
+  BindMemberInstructionAttemptStopped
+)
 
 # Every region arm the write run's domains can enable; each must fire.
 write_covered_actions=(
@@ -220,6 +226,10 @@ arms = {
     "PrepareMemberInstructionDeliveryUnboundRunning": prepare,
     "PrepareMemberInstructionDeliveryRetiringRunning": prepare,
     "PrepareMemberInstructionDeliveryDeliverRunning": prepare,
+    "PrepareMemberInstructionDeliveryDeliverStopped": prepare,
+    "BindMemberInstructionAttemptRunning": "agent_identity, attempt",
+    "BindMemberInstructionAttemptStopped": "agent_identity, attempt",
+    "BeginPlacedCompletionLifecycleQuiesceFreshStop": "intent",
     "RecordMemberInstructionTargetNotOwedRunning": record,
     "RecordMemberInstructionTargetStaleSessionRunning": record,
     "RecordMemberInstructionTargetSupersededRunning": record,
@@ -232,6 +242,7 @@ arms = {
     "ResolveMemberInstructionReleaseAuthorizedRunning": release,
     "ResolveMemberInstructionReleaseNotNeededRunning": release,
 }
+assert text.count("\nStopRunning ==\n") == 1, "expected generated StopRunning"
 for arm, params in arms.items():
     heads = re.findall(r"(?m)^" + arm + r"\(([^)]*)\) ==$", text)
     assert heads == [params], f"expected {arm}({params}) in model.tla, found {heads}"
@@ -362,6 +373,7 @@ write_cfg() {
   local run="$1" cfg="$2" invariants="$3" properties="$4"
   local spec constraint
   case "${run}" in
+    attempt) spec="AuditAttemptSpec"; constraint="AuditAttemptConstraint" ;;
     write) spec="AuditWriteSpec"; constraint="AuditWriteConstraint" ;;
     seat) spec="AuditSeatSpec"; constraint="AuditSeatConstraint" ;;
     fork) spec="AuditForkSpec"; constraint="AuditForkConstraint" ;;
@@ -454,7 +466,11 @@ check_space() {
   local run="$1"
   shift
   local cfg="${work_dir}/${run}.cfg"
-  write_cfg "${run}" "${cfg}" "" ""
+  local properties=""
+  if [[ "${run}" == attempt ]]; then
+    properties=$'\n  AuditAttemptSealed'
+  fi
+  write_cfg "${run}" "${cfg}" "" "${properties}"
   run_tlc "${run}" "${cfg}" "${spec_dir}" -coverage 1
   local log="${work_dir}/${run}.log"
   cat "${log}"
@@ -507,6 +523,7 @@ check_space() {
   done
 }
 
+check_space attempt "${attempt_covered_actions[@]}"
 check_space write "${write_covered_actions[@]}"
 check_space seat "${seat_covered_actions[@]}"
 check_space fork "${fork_covered_actions[@]}"

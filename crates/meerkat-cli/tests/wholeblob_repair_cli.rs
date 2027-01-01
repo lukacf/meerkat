@@ -195,6 +195,7 @@ fn resolve_held_tail_with_a_runtime_store_takes_a_full_session_uuid() {
             "resolve-held-tail",
             "gateway:not-a-session-uuid",
             "--apply",
+            "reviewed-plan-token",
             "--runtime-store",
             database.to_str().unwrap(),
             "--json",
@@ -271,4 +272,26 @@ fn resolve_held_tail_in_a_realm_without_a_manifest_refuses_without_side_effects(
         directory_entries(&realms_root.join("empty")).is_empty(),
         "a refused resolve must not create anything in the realm"
     );
+}
+
+#[test]
+fn resolve_held_tail_refuses_bare_apply_before_opening_the_store() {
+    let temp = TempDir::new().unwrap();
+    let database = temp.path().join("missing.sqlite");
+    let output = run_rkat(
+        &temp,
+        &[
+            "session",
+            "resolve-held-tail",
+            "01a000bb-b69e-7570-933d-ffd5d61d51ee",
+            "--runtime-store",
+            database.to_str().unwrap(),
+            "--apply",
+        ],
+    );
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("PLAN_TOKEN"), "{error}");
+    assert!(!error.contains("cannot open the runtime store"), "{error}");
+    assert!(!database.exists());
 }

@@ -196,6 +196,24 @@ ResumeActiveOrPaused(at_utc_ms) ==
     /\ UnchangedFrame_eb2a28375cba4852
 
 
+PermitWaitTimerRetirementActive(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended) ==
+    /\ phase = "Active"
+    /\ (~(has_dispatching) /\ ~(has_awaiting_completion))
+    /\ (IF settled THEN TRUE ELSE (has_ended /\ ~(has_pending) /\ ~(has_claimed)))
+    /\ phase' = "Active"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_24cd56b359b2c1b6
+
+
+PermitWaitTimerRetirementPaused(settled, has_pending, has_claimed, has_dispatching, has_awaiting_completion, has_ended) ==
+    /\ phase = "Paused"
+    /\ (~(has_dispatching) /\ ~(has_awaiting_completion))
+    /\ (IF settled THEN TRUE ELSE (has_ended /\ ~(has_pending) /\ ~(has_claimed)))
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_24cd56b359b2c1b6
+
+
 DeleteActive(at_utc_ms) ==
     /\ phase = "Active"
     /\ phase' = "Deleted"
@@ -490,6 +508,8 @@ Next ==
     \/ (phase = "Paused") /\ \E arg_target_binding_key \in TargetBindingIdValues : SyncTargetSnapshotPaused(arg_target_binding_key)
     \/ (phase = "Active" \/ phase = "Paused") /\ \E at_utc_ms \in 0..2 : PauseActiveOrPaused(at_utc_ms)
     \/ (phase = "Active" \/ phase = "Paused") /\ \E at_utc_ms \in 0..2 : ResumeActiveOrPaused(at_utc_ms)
+    \/ (phase = "Active") /\ \E settled \in BOOLEAN : \E has_pending \in BOOLEAN : \E has_claimed \in BOOLEAN : \E has_ended \in BOOLEAN : PermitWaitTimerRetirementActive(settled, has_pending, has_claimed, FALSE, FALSE, has_ended)
+    \/ (phase = "Paused") /\ \E settled \in BOOLEAN : \E has_pending \in BOOLEAN : \E has_claimed \in BOOLEAN : \E has_ended \in BOOLEAN : PermitWaitTimerRetirementPaused(settled, has_pending, has_claimed, FALSE, FALSE, has_ended)
     \/ (phase = "Active") /\ \E at_utc_ms \in 0..2 : DeleteActive(at_utc_ms)
     \/ (phase = "Paused") /\ \E at_utc_ms \in 0..2 : DeletePaused(at_utc_ms)
     \/ (phase = "Deleted") /\ \E at_utc_ms \in 0..2 : DeleteDeleted(at_utc_ms)

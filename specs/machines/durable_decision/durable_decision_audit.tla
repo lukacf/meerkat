@@ -33,13 +33,14 @@
 \* records it; the first presentation is the earliest reading. A review
 \* verdict is the
 \* reviewer's or another party's, with or without evidence, for the held or
-\* a stale digest. Every input carries a clock reading in 0..2 and may
-\* arrive in any phase: the machine reads no clock, so readings may repeat
+\* a stale digest. A timed input carries a clock reading in 0..2. Any input
+\* may arrive in any phase. The machine reads no clock, so readings may repeat
 \* or go back. The owner commits the held request under an outstanding
 \* permit at most once (AuditCommit: its commit refuses a permit at or after
 \* the permit's deadline, so the commit is made before it); after its commit
-\* it never asks for, releases or refuses a permit again, and only records
-\* the execution. An authorization carries the host's answer for the
+\* it never asks for, releases or refuses a permit again. Its receipt may
+\* still be unreadable before it records the execution. An authorization
+\* carries the host's answer for the
 \* approver who decided: still current, or no longer current. Any other
 \* party's input, a deadline observation and a replayed settlement may still
 \* arrive. The owner may open a cleanup, settle it, and settle a reply (with
@@ -99,7 +100,17 @@
 \*     (executed, refused or expired).
 \*   AuditReplySettledOnce: an executed decision's reply settles once, by
 \*     its settlement, to the digest it names, and never changes after.
-\* and two state invariants:
+\*   AuditPlanIsReadOnly: planning changes only the model step counter.
+\*   AuditUnknownReceiptPreservesDecision: an unavailable receipt or one
+\*     for another operation or request changes no decision field.
+\* and four state invariants:
+\*   AuditOutstandingPermitBlocksRetry: with a permit the owner can report
+\*     an unavailable receipt at any reading. Even a current approver cannot
+\*     authorize another attempt until the owner settles the permit.
+\*   AuditPlanMatchesDecision: every held decision enables exactly the
+\*     planner arm for its outstanding work. A permit requires inspection,
+\*     an approval without one requires authorization, and an ended decision
+\*     with an owed notice requires delivery. The rest are idle.
 \*   AuditCommittedIsSettleable: once the owner committed, the decision is
 \*     Executed, or Approved with the permit still outstanding, so the commit
 \*     is always settled as executed: no expiry, refusal or lost permit
@@ -113,7 +124,7 @@
 \*     that fired.
 \*
 \* Reachability (the runner): every wrapper fires in the bounded space,
-\* checked from TLC's coverage, and twenty-two scenarios are checked as
+\* checked from TLC's coverage, and twenty-eight scenarios are checked as
 \* expected violations of their negations: a human approval executed and its
 \* notice delivered; an execution retried after a release; an approval
 \* closed by the owner's permanent refusal; a review escalated and then
@@ -133,7 +144,10 @@
 \* then another refused; a summary whose link served the held subject's
 \* rendering recorded as the approver's presentation, then an approval; and
 \* a decision carrying a presentation that does not count, with none
-\* recorded, refused as incomplete, then an approval. With --mutants the
+\* recorded, refused as incomplete, then an approval. The planner can seek
+\* authorization after release, inspect a commit across the deadline, plan
+\* delivery after execution and go idle after delivery. A receipt can be
+\* unavailable before a commit or at the deadline after it. With --mutants the
 \* runner seeds one defect per property into a copy of the generated model
 \* and requires TLC to refuse each with that property.
 \*
@@ -141,8 +155,8 @@
 \* outstanding, not who holds it or whether a commit landed under it. The
 \* owner wrappers below encode what the operation's owner must keep, and the
 \* audit assumes it: one executor per decision (one owner drives the permit
-\* and AuditCommit); never a release or a refusal after the commit (only the
-\* execution is recorded); and settlement first after a restart (the owner
+\* and AuditCommit); after the commit its observation of this binding is
+\* Committed or Unavailable; and settlement first after a restart (the owner
 \* reads its own commit record before it releases). AuditCommittedIsSettleable
 \* holds only under them: a release after the commit orphans it (hold,
 \* approve, authorize, commit, release). DecisionExecutionPermit and the
@@ -299,9 +313,14 @@ AuditWithdrawInputs ==
 
 AuditClockInputs == { [now_ms |-> n] : n \in AuditTimes }
 
+\* Every observation may name the held binding, another operation or another
+\* request. Once the owner committed it can still fail to read its receipt,
+\* but never attests absence or refusal for that operation.
 AuditExecutionInputs ==
-    { [operation_id |-> AuditHeld, request_digest |-> g, now_ms |-> n] :
-      g \in {AuditHeld, AuditOther}, n \in AuditTimes }
+    { [observation |-> o, operation_id |-> op, request_digest |-> g, now_ms |-> n] :
+      o \in DurableDecisionObservationValues, n \in AuditTimes,
+      <<op, g>> \in {<<AuditHeld, AuditHeld>>, <<AuditOther, AuditHeld>>,
+                     <<AuditHeld, AuditOther>>} }
 
 \* An authorization also carries the host's answer for the approver who
 \* decided: still current, or no longer current.
@@ -337,9 +356,10 @@ WithdrawArm(Arm(_, _, _), in) == Arm(in.withdrawer, in.by_host, in.now_ms)
 ExpireArm(Arm(_), in) == Arm(in.now_ms)
 AuthorizeExecutionArm(Arm(_, _, _, _), in) ==
     Arm(in.operation_id, in.request_digest, in.approver_current, in.now_ms)
-ReleaseExecutionArm(Arm(_), in) == Arm(in.now_ms)
-RecordExecutedArm(Arm(_, _, _), in) == Arm(in.operation_id, in.request_digest, in.now_ms)
-CloseRefusedArm(Arm(_), in) == Arm(in.now_ms)
+ObserveExecutionArm(Arm(_, _, _, _), in) ==
+    /\ Arm(in.observation, in.operation_id, in.request_digest, in.now_ms)
+    /\ (audit_committed /\ in.operation_id = operation_id /\ in.request_digest = request_digest)
+        => in.observation \in {"Committed", "Unavailable"}
 SettleNoticeArm(Arm(_), in) == Arm(in.delivered)
 SettleReplyArm(Arm(_), in) == Arm(in.digest)
 
@@ -410,7 +430,8 @@ AuditRejectionAttested(kind, in) ==
 
 AuditExecutionBound(kind, in) ==
     (phase # "Executed" /\ phase' = "Executed") =>
-        /\ kind = "RecordExecuted"
+        /\ kind = "ObserveExecution"
+        /\ in.observation = "Committed"
         /\ phase = "Approved"
         /\ permit_issued
         /\ in.operation_id = operation_id
@@ -425,9 +446,12 @@ AuditExpiryAtDeadline(kind, in) ==
         /\ deadline_at_ms <= in.now_ms
         /\ ended_at_ms' = Some(in.now_ms)
 
-AuditApprovedExpiryWithoutPermit(kind) ==
-    (phase = "Approved" /\ phase' = "Expired")
-        => (~permit_issued \/ kind = "ReleaseExecution")
+AuditHeldObservation(in) ==
+    in.operation_id = operation_id /\ in.request_digest = request_digest
+
+AuditApprovedExpiryWithoutPermit(kind, in) ==
+    (phase = "Approved" /\ phase' = "Expired" /\ permit_issued)
+        => (kind = "ObserveExecution" /\ in.observation = "Absent" /\ AuditHeldObservation(in))
 
 AuditWithdrawal(kind, in) ==
     (phase # "Withdrawn" /\ phase' = "Withdrawn") =>
@@ -463,8 +487,9 @@ AuditPermitBeforeDeadline(arm, in) ==
            /\ in.request_digest = request_digest
            /\ permit_issued'
 
-AuditReleaseClears(kind) ==
-    (kind = "ReleaseExecution" /\ phase = "Approved" /\ permit_issued) => ~permit_issued'
+AuditReleaseClears(kind, in) ==
+    (kind = "ObserveExecution" /\ in.observation = "Absent" /\ AuditHeldObservation(in)
+        /\ phase = "Approved" /\ permit_issued) => ~permit_issued'
 
 \* A permit is issued, or issued again, only for an approver who is still
 \* current. For one who is no longer current, an authorization of the held
@@ -511,6 +536,14 @@ AuditReplyKeptOnce(kind, in) ==
            /\ kind = "SettleReply"
            /\ phase = "Executed"
            /\ reply_digest' = Some(in.digest)
+
+\* The generated vars tuple places model_step_count second. Compare the
+\* complete tuple so a new decision field is covered automatically.
+AuditDecisionUnchanged == vars' = [vars EXCEPT ![2] = model_step_count + 1]
+
+AuditUnknownReceiptKept(kind, in) ==
+    (kind = "ObserveExecution" /\ (in.observation = "Unavailable" \/ ~AuditHeldObservation(in)))
+        => AuditDecisionUnchanged
 
 \* The time of a present optional time. It never names the option's value
 \* field: TLC compares record fields in the order their names were first
@@ -576,13 +609,13 @@ AuditBreaks(kind, arm, in) ==
     \cup (IF AuditExecutionBound(kind, in) THEN {}
           ELSE {"ExecutedOnlyFromApprovedWithHeldBinding"})
     \cup (IF AuditExpiryAtDeadline(kind, in) THEN {} ELSE {"ExpiryOnlyAtTheDeadline"})
-    \cup (IF AuditApprovedExpiryWithoutPermit(kind) THEN {}
+    \cup (IF AuditApprovedExpiryWithoutPermit(kind, in) THEN {}
           ELSE {"ApprovedExpiresOnlyWithoutPermit"})
     \cup (IF AuditWithdrawal(kind, in) THEN {} ELSE {"WithdrawOnlyOpenByRequesterOrHost"})
     \cup (IF AuditSealedKept THEN {} ELSE {"SealedFieldsNeverChange"})
     \cup (IF AuditNoticeKept(kind) THEN {} ELSE {"NoticeOwedOnceAtTheEnd"})
     \cup (IF AuditPermitBeforeDeadline(arm, in) THEN {} ELSE {"NoPermitAtOrAfterDeadline"})
-    \cup (IF AuditReleaseClears(kind) THEN {} ELSE {"ReleaseClearsPermit"})
+    \cup (IF AuditReleaseClears(kind, in) THEN {} ELSE {"ReleaseClearsPermit"})
     \cup (IF AuditPresentationOrderKept(kind, arm, in) THEN {}
           ELSE {"DecisionFollowsPresentation"})
     \cup (IF AuditApproverCurrentKept(kind, arm, in) THEN {}
@@ -590,6 +623,8 @@ AuditBreaks(kind, arm, in) ==
     \cup (IF AuditCleanupOpenedUnderPermit(kind) THEN {} ELSE {"CleanupOwedUnderPermit"})
     \cup (IF AuditCleanupKeptUntilTheEnd(kind) THEN {} ELSE {"CleanupSettledAfterTheEnd"})
     \cup (IF AuditReplyKeptOnce(kind, in) THEN {} ELSE {"ReplySettledOnce"})
+    \cup (IF kind # "PlanExecutor" \/ AuditDecisionUnchanged THEN {} ELSE {"PlanIsReadOnly"})
+    \cup (IF AuditUnknownReceiptKept(kind, in) THEN {} ELSE {"UnknownReceiptPreservesDecision"})
 
 \* The scenario marks a step leaves for the witnesses.
 AuditMarks(arm, in) ==
@@ -606,7 +641,7 @@ AuditMarks(arm, in) ==
     \cup (IF arm = "ExpireApprovedSettlementOwed" THEN {"ExpiryHeldOff"} ELSE {})
     \cup (IF arm = "ReleaseExecutionAtDeadline" THEN {"LateRelease"} ELSE {})
     \cup (IF arm \in {"AuthorizeExecutionAtDeadline", "AuthorizeExecutionRefusedSettlementOwed"}
-          THEN {"LateAuthorizeRefused"} ELSE {})
+          /\ deadline_at_ms <= in.now_ms THEN {"LateAuthorizeRefused"} ELSE {})
     \cup (IF arm = "DecideRefusedDecidedBeforePresentation"
           THEN {"DecidedBeforePresentationRefused"} ELSE {})
     \cup (IF arm = "DecideApproved" /\ AuditFirstShown(in) # None
@@ -868,6 +903,33 @@ AuditExpireSettled(in) ==
        \/ ExpireArm(ExpireSettledExecutionRefused, in)
     /\ AuditStep("Expire", "ExpireSettled", in)
 
+\* These are the generated planner actions. The model exposes the selected
+\* arm. The Rust tests check its emitted effect and decision id.
+AuditPlanInspectReceipt ==
+    /\ PlanInspectReceipt
+    /\ AuditStep("PlanExecutor", "PlanInspectReceipt", AuditNoInput)
+
+AuditPlanSeekAuthorization ==
+    /\ PlanSeekAuthorization
+    /\ AuditStep("PlanExecutor", "PlanSeekAuthorization", AuditNoInput)
+
+AuditPlanDeliverNotice ==
+    /\ \/ PlanDeliverNoticeRejected
+       \/ PlanDeliverNoticeExpired
+       \/ PlanDeliverNoticeWithdrawn
+       \/ PlanDeliverNoticeExecuted
+       \/ PlanDeliverNoticeExecutionRefused
+    /\ AuditStep("PlanExecutor", "PlanDeliverNotice", AuditNoInput)
+
+AuditPlanIdle ==
+    /\ \/ PlanIdleOpen
+       \/ PlanIdleRejected
+       \/ PlanIdleExpired
+       \/ PlanIdleWithdrawn
+       \/ PlanIdleExecuted
+       \/ PlanIdleExecutionRefused
+    /\ AuditStep("PlanExecutor", "PlanIdle", AuditNoInput)
+
 AuditAuthorizeExecution(in) ==
     /\ ~audit_committed
     /\ AuthorizeExecutionArm(AuthorizeExecution, in)
@@ -908,83 +970,96 @@ AuditAuthorizeExecutionRefusedRevokedSettlementOwed(in) ==
     /\ AuthorizeExecutionArm(AuthorizeExecutionRefusedRevokedSettlementOwed, in)
     /\ AuditStep("AuthorizeExecution", "AuthorizeExecutionRefusedRevokedSettlementOwed", in)
 
+AuditAwaitExecutionReceipt(in) ==
+    /\ ObserveExecutionArm(AwaitExecutionReceipt, in)
+    /\ AuditStep("ObserveExecution", "AwaitExecutionReceipt", in)
+
+AuditObservationRefusedNotAuthorized(in) ==
+    /\ ObserveExecutionArm(ObservationRefusedNotAuthorized, in)
+    /\ AuditStep("ObserveExecution", "ObservationRefusedNotAuthorized", in)
+
+AuditObservationRefusedNotApproved(in) ==
+    /\ \/ ObserveExecutionArm(ObservationRefusedNotApprovedOpen, in)
+       \/ ObserveExecutionArm(ObservationRefusedNotApprovedRejected, in)
+       \/ ObserveExecutionArm(ObservationRefusedNotApprovedExpired, in)
+       \/ ObserveExecutionArm(ObservationRefusedNotApprovedWithdrawn, in)
+       \/ ObserveExecutionArm(ObservationRefusedNotApprovedExecuted, in)
+       \/ ObserveExecutionArm(ObservationRefusedNotApprovedExecutionRefused, in)
+    /\ AuditStep("ObserveExecution", "ObservationRefusedNotApproved", in)
+
+AuditExecutionObservationMismatch(in) ==
+    /\ ObserveExecutionArm(ExecutionObservationMismatch, in)
+    /\ AuditStep("ObserveExecution", "ExecutionObservationMismatch", in)
+
 AuditReleaseExecution(in) ==
-    /\ ~audit_committed
-    /\ ReleaseExecutionArm(ReleaseExecution, in)
-    /\ AuditStep("ReleaseExecution", "ReleaseExecution", in)
+    /\ ObserveExecutionArm(ReleaseExecution, in)
+    /\ AuditStep("ObserveExecution", "ReleaseExecution", in)
 
 AuditReleaseExecutionAtDeadline(in) ==
-    /\ ~audit_committed
-    /\ ReleaseExecutionArm(ReleaseExecutionAtDeadline, in)
-    /\ AuditStep("ReleaseExecution", "ReleaseExecutionAtDeadline", in)
+    /\ ObserveExecutionArm(ReleaseExecutionAtDeadline, in)
+    /\ AuditStep("ObserveExecution", "ReleaseExecutionAtDeadline", in)
 
 AuditReleaseExecutionRefusedNotAuthorized(in) ==
-    /\ ~audit_committed
-    /\ ReleaseExecutionArm(ReleaseExecutionRefusedNotAuthorized, in)
-    /\ AuditStep("ReleaseExecution", "ReleaseExecutionRefusedNotAuthorized", in)
+    /\ ObserveExecutionArm(ReleaseExecutionRefusedNotAuthorized, in)
+    /\ AuditStep("ObserveExecution", "ReleaseExecutionRefusedNotAuthorized", in)
 
 AuditReleaseExecutionRefusedNotApproved(in) ==
-    /\ ~audit_committed
-    /\ \/ ReleaseExecutionArm(ReleaseExecutionRefusedNotApprovedOpen, in)
-       \/ ReleaseExecutionArm(ReleaseExecutionRefusedNotApprovedRejected, in)
-       \/ ReleaseExecutionArm(ReleaseExecutionRefusedNotApprovedExpired, in)
-       \/ ReleaseExecutionArm(ReleaseExecutionRefusedNotApprovedWithdrawn, in)
-       \/ ReleaseExecutionArm(ReleaseExecutionRefusedNotApprovedExecuted, in)
-       \/ ReleaseExecutionArm(ReleaseExecutionRefusedNotApprovedExecutionRefused, in)
-    /\ AuditStep("ReleaseExecution", "ReleaseExecutionRefusedNotApproved", in)
+    /\ \/ ObserveExecutionArm(ReleaseExecutionRefusedNotApprovedOpen, in)
+       \/ ObserveExecutionArm(ReleaseExecutionRefusedNotApprovedRejected, in)
+       \/ ObserveExecutionArm(ReleaseExecutionRefusedNotApprovedExpired, in)
+       \/ ObserveExecutionArm(ReleaseExecutionRefusedNotApprovedWithdrawn, in)
+       \/ ObserveExecutionArm(ReleaseExecutionRefusedNotApprovedExecuted, in)
+       \/ ObserveExecutionArm(ReleaseExecutionRefusedNotApprovedExecutionRefused, in)
+    /\ AuditStep("ObserveExecution", "ReleaseExecutionRefusedNotApproved", in)
 
 AuditRecordExecuted(in) ==
-    /\ RecordExecutedArm(RecordExecuted, in)
-    /\ AuditStep("RecordExecuted", "RecordExecuted", in)
+    /\ ObserveExecutionArm(RecordExecuted, in)
+    /\ AuditStep("ObserveExecution", "RecordExecuted", in)
 
 AuditRecordExecutedRefusedNotAuthorized(in) ==
-    /\ RecordExecutedArm(RecordExecutedRefusedNotAuthorized, in)
-    /\ AuditStep("RecordExecuted", "RecordExecutedRefusedNotAuthorized", in)
+    /\ ObserveExecutionArm(RecordExecutedRefusedNotAuthorized, in)
+    /\ AuditStep("ObserveExecution", "RecordExecutedRefusedNotAuthorized", in)
 
 AuditRecordExecutedRefusedBinding(in) ==
-    /\ RecordExecutedArm(RecordExecutedRefusedBinding, in)
-    /\ AuditStep("RecordExecuted", "RecordExecutedRefusedBinding", in)
+    /\ ObserveExecutionArm(RecordExecutedRefusedBinding, in)
+    /\ AuditStep("ObserveExecution", "RecordExecutedRefusedBinding", in)
 
 AuditRecordExecutedReplayed(in) ==
-    /\ RecordExecutedArm(RecordExecutedReplayed, in)
-    /\ AuditStep("RecordExecuted", "RecordExecutedReplayed", in)
+    /\ ObserveExecutionArm(RecordExecutedReplayed, in)
+    /\ AuditStep("ObserveExecution", "RecordExecutedReplayed", in)
 
 AuditRecordExecutedReplayRefusedBinding(in) ==
-    /\ RecordExecutedArm(RecordExecutedReplayRefusedBinding, in)
-    /\ AuditStep("RecordExecuted", "RecordExecutedReplayRefusedBinding", in)
+    /\ ObserveExecutionArm(RecordExecutedReplayRefusedBinding, in)
+    /\ AuditStep("ObserveExecution", "RecordExecutedReplayRefusedBinding", in)
 
 AuditRecordExecutedRefusedNotApproved(in) ==
-    /\ \/ RecordExecutedArm(RecordExecutedRefusedNotApprovedOpen, in)
-       \/ RecordExecutedArm(RecordExecutedRefusedNotApprovedRejected, in)
-       \/ RecordExecutedArm(RecordExecutedRefusedNotApprovedExpired, in)
-       \/ RecordExecutedArm(RecordExecutedRefusedNotApprovedWithdrawn, in)
-       \/ RecordExecutedArm(RecordExecutedRefusedNotApprovedExecutionRefused, in)
-    /\ AuditStep("RecordExecuted", "RecordExecutedRefusedNotApproved", in)
+    /\ \/ ObserveExecutionArm(RecordExecutedRefusedNotApprovedOpen, in)
+       \/ ObserveExecutionArm(RecordExecutedRefusedNotApprovedRejected, in)
+       \/ ObserveExecutionArm(RecordExecutedRefusedNotApprovedExpired, in)
+       \/ ObserveExecutionArm(RecordExecutedRefusedNotApprovedWithdrawn, in)
+       \/ ObserveExecutionArm(RecordExecutedRefusedNotApprovedExecutionRefused, in)
+    /\ AuditStep("ObserveExecution", "RecordExecutedRefusedNotApproved", in)
 
 AuditCloseRefused(in) ==
-    /\ ~audit_committed
-    /\ CloseRefusedArm(CloseRefused, in)
-    /\ AuditStep("CloseRefused", "CloseRefused", in)
+    /\ ObserveExecutionArm(CloseRefused, in)
+    /\ AuditStep("ObserveExecution", "CloseRefused", in)
 
 AuditCloseRefusedWithPermit(in) ==
-    /\ ~audit_committed
-    /\ CloseRefusedArm(CloseRefusedWithPermit, in)
-    /\ AuditStep("CloseRefused", "CloseRefusedWithPermit", in)
+    /\ ObserveExecutionArm(CloseRefusedWithPermit, in)
+    /\ AuditStep("ObserveExecution", "CloseRefusedWithPermit", in)
 
 AuditCloseRefusedAtDeadline(in) ==
-    /\ ~audit_committed
-    /\ CloseRefusedArm(CloseRefusedAtDeadline, in)
-    /\ AuditStep("CloseRefused", "CloseRefusedAtDeadline", in)
+    /\ ObserveExecutionArm(CloseRefusedAtDeadline, in)
+    /\ AuditStep("ObserveExecution", "CloseRefusedAtDeadline", in)
 
 AuditCloseRefusedNotApproved(in) ==
-    /\ ~audit_committed
-    /\ \/ CloseRefusedArm(CloseRefusedNotApprovedOpen, in)
-       \/ CloseRefusedArm(CloseRefusedNotApprovedRejected, in)
-       \/ CloseRefusedArm(CloseRefusedNotApprovedExpired, in)
-       \/ CloseRefusedArm(CloseRefusedNotApprovedWithdrawn, in)
-       \/ CloseRefusedArm(CloseRefusedNotApprovedExecuted, in)
-       \/ CloseRefusedArm(CloseRefusedNotApprovedExecutionRefused, in)
-    /\ AuditStep("CloseRefused", "CloseRefusedNotApproved", in)
+    /\ \/ ObserveExecutionArm(CloseRefusedNotApprovedOpen, in)
+       \/ ObserveExecutionArm(CloseRefusedNotApprovedRejected, in)
+       \/ ObserveExecutionArm(CloseRefusedNotApprovedExpired, in)
+       \/ ObserveExecutionArm(CloseRefusedNotApprovedWithdrawn, in)
+       \/ ObserveExecutionArm(CloseRefusedNotApprovedExecuted, in)
+       \/ ObserveExecutionArm(CloseRefusedNotApprovedExecutionRefused, in)
+    /\ AuditStep("ObserveExecution", "CloseRefusedNotApproved", in)
 
 AuditSettleNoticeDelivered(in) ==
     /\ \/ SettleNoticeArm(SettleNoticeDeliveredRejected, in)
@@ -1132,6 +1207,10 @@ AuditNext ==
     \/ \E in \in AuditClockInputs : AuditExpireApprovedSettlementOwed(in)
     \/ \E in \in AuditClockInputs : AuditExpireApprovedNotDue(in)
     \/ \E in \in AuditClockInputs : AuditExpireSettled(in)
+    \/ AuditPlanInspectReceipt
+    \/ AuditPlanSeekAuthorization
+    \/ AuditPlanDeliverNotice
+    \/ AuditPlanIdle
     \/ \E in \in AuditAuthorizeInputs : AuditAuthorizeExecution(in)
     \/ \E in \in AuditAuthorizeInputs : AuditAuthorizeExecutionAtDeadline(in)
     \/ \E in \in AuditAuthorizeInputs : AuditAuthorizeExecutionRefusedSettlementOwed(in)
@@ -1139,20 +1218,24 @@ AuditNext ==
     \/ \E in \in AuditAuthorizeInputs : AuditAuthorizeExecutionRefusedNotApproved(in)
     \/ \E in \in AuditAuthorizeInputs : AuditAuthorizeExecutionRefusedApproverRevoked(in)
     \/ \E in \in AuditAuthorizeInputs : AuditAuthorizeExecutionRefusedRevokedSettlementOwed(in)
-    \/ \E in \in AuditClockInputs : AuditReleaseExecution(in)
-    \/ \E in \in AuditClockInputs : AuditReleaseExecutionAtDeadline(in)
-    \/ \E in \in AuditClockInputs : AuditReleaseExecutionRefusedNotAuthorized(in)
-    \/ \E in \in AuditClockInputs : AuditReleaseExecutionRefusedNotApproved(in)
+    \/ \E in \in AuditExecutionInputs : AuditAwaitExecutionReceipt(in)
+    \/ \E in \in AuditExecutionInputs : AuditObservationRefusedNotAuthorized(in)
+    \/ \E in \in AuditExecutionInputs : AuditObservationRefusedNotApproved(in)
+    \/ \E in \in AuditExecutionInputs : AuditExecutionObservationMismatch(in)
+    \/ \E in \in AuditExecutionInputs : AuditReleaseExecution(in)
+    \/ \E in \in AuditExecutionInputs : AuditReleaseExecutionAtDeadline(in)
+    \/ \E in \in AuditExecutionInputs : AuditReleaseExecutionRefusedNotAuthorized(in)
+    \/ \E in \in AuditExecutionInputs : AuditReleaseExecutionRefusedNotApproved(in)
     \/ \E in \in AuditExecutionInputs : AuditRecordExecuted(in)
     \/ \E in \in AuditExecutionInputs : AuditRecordExecutedRefusedNotAuthorized(in)
     \/ \E in \in AuditExecutionInputs : AuditRecordExecutedRefusedBinding(in)
     \/ \E in \in AuditExecutionInputs : AuditRecordExecutedReplayed(in)
     \/ \E in \in AuditExecutionInputs : AuditRecordExecutedReplayRefusedBinding(in)
     \/ \E in \in AuditExecutionInputs : AuditRecordExecutedRefusedNotApproved(in)
-    \/ \E in \in AuditClockInputs : AuditCloseRefused(in)
-    \/ \E in \in AuditClockInputs : AuditCloseRefusedWithPermit(in)
-    \/ \E in \in AuditClockInputs : AuditCloseRefusedAtDeadline(in)
-    \/ \E in \in AuditClockInputs : AuditCloseRefusedNotApproved(in)
+    \/ \E in \in AuditExecutionInputs : AuditCloseRefused(in)
+    \/ \E in \in AuditExecutionInputs : AuditCloseRefusedWithPermit(in)
+    \/ \E in \in AuditExecutionInputs : AuditCloseRefusedAtDeadline(in)
+    \/ \E in \in AuditExecutionInputs : AuditCloseRefusedNotApproved(in)
     \/ \E in \in AuditNoticeInputs : AuditSettleNoticeDelivered(in)
     \/ \E in \in AuditNoticeInputs : AuditSettleNoticeFailed(in)
     \/ \E in \in AuditNoticeInputs : AuditSettleNoticeReplayed(in)
@@ -1194,6 +1277,24 @@ AuditPermitOnlyForCurrentApprover == "PermitOnlyForCurrentApprover" \notin audit
 AuditCleanupOwedUnderPermit == "CleanupOwedUnderPermit" \notin audit_broken
 AuditCleanupSettledAfterTheEnd == "CleanupSettledAfterTheEnd" \notin audit_broken
 AuditReplySettledOnce == "ReplySettledOnce" \notin audit_broken
+AuditPlanIsReadOnly == "PlanIsReadOnly" \notin audit_broken
+AuditUnknownReceiptPreservesDecision == "UnknownReceiptPreservesDecision" \notin audit_broken
+
+\* Check the generated alternatives directly, including after a commit
+\* when the owner no longer requests a permit in the exploration.
+AuditOutstandingPermitBlocksRetry ==
+    permit_issued => \A n \in AuditTimes :
+        /\ ENABLED AwaitExecutionReceipt("Unavailable", operation_id, request_digest, n)
+        /\ ENABLED AuthorizeExecutionRefusedSettlementOwed(operation_id, request_digest, TRUE, n)
+        /\ ~ENABLED AuthorizeExecution(operation_id, request_digest, TRUE, n)
+
+\* Test enablement even when no planner step fired. This catches missing
+\* choices as well as extra ones, including after the owner's commit.
+AuditPlanMatchesDecision ==
+    /\ (ENABLED AuditPlanInspectReceipt) = (phase = "Approved" /\ permit_issued)
+    /\ (ENABLED AuditPlanSeekAuthorization) = (phase = "Approved" /\ ~permit_issued)
+    /\ (ENABLED AuditPlanDeliverNotice) = (AuditEnded(phase) /\ notice = "Owed")
+    /\ (ENABLED AuditPlanIdle) = (phase = "Open" \/ (AuditEnded(phase) /\ notice # "Owed"))
 
 AuditCommittedIsSettleable ==
     audit_committed => (phase = "Executed" \/ (phase = "Approved" /\ permit_issued))
@@ -1273,27 +1374,66 @@ AuditWitnessLinkedPresentationThenApproved ==
 AuditWitnessUncountedCarriedThenApproved ==
     phase = "Approved" /\ "UncountedCarriedRefused" \in audit_seen
 
-NotAuditWitnessHumanApprovalExecutedAndNoticed == ~AuditWitnessHumanApprovalExecutedAndNoticed
-NotAuditWitnessRetriedAfterRelease == ~AuditWitnessRetriedAfterRelease
-NotAuditWitnessExecutionRefused == ~AuditWitnessExecutionRefused
-NotAuditWitnessEscalatedThenHumanApproved == ~AuditWitnessEscalatedThenHumanApproved
-NotAuditWitnessStaleDigestThenApproved == ~AuditWitnessStaleDigestThenApproved
-NotAuditWitnessDecideAtDeadlineExpires == ~AuditWitnessDecideAtDeadlineExpires
-NotAuditWitnessWithdrawnThenDecideRefused == ~AuditWitnessWithdrawnThenDecideRefused
-NotAuditWitnessSelfApprovalThenAnotherApproves == ~AuditWitnessSelfApprovalThenAnotherApproves
-NotAuditWitnessCommitThenRecordReplayed == ~AuditWitnessCommitThenRecordReplayed
-NotAuditWitnessHoldReplayedAndConflicting == ~AuditWitnessHoldReplayedAndConflicting
-NotAuditWitnessPermitAcrossDeadlineExecuted == ~AuditWitnessPermitAcrossDeadlineExecuted
-NotAuditWitnessReleaseAfterDeadlineExpires == ~AuditWitnessReleaseAfterDeadlineExpires
-NotAuditWitnessAuthorizeAtDeadlineRefused == ~AuditWitnessAuthorizeAtDeadlineRefused
+\* Check the next available action without adding planner history to the
+\* state space. The coverage run also requires each action to fire.
+AuditWitnessReleasedPlansAuthorization ==
+    "Released" \in audit_seen /\ ENABLED AuditPlanSeekAuthorization
+AuditWitnessCommittedPlansInspectionAcrossDeadline ==
+    audit_committed /\ "ExpiryHeldOff" \in audit_seen /\ ENABLED AuditPlanInspectReceipt
+AuditWitnessExecutedPlansNotice ==
+    audit_committed /\ phase = "Executed" /\ ENABLED AuditPlanDeliverNotice
+AuditWitnessDeliveredPlansIdle ==
+    notice = "Delivered" /\ ENABLED AuditPlanIdle
+AuditWitnessUnreadableBeforeCommit ==
+    /\ ~audit_committed
+    /\ ENABLED AwaitExecutionReceipt("Unavailable", operation_id, request_digest, 0)
+    /\ ENABLED AuthorizeExecutionRefusedSettlementOwed(operation_id, request_digest, TRUE, 0)
+AuditWitnessUnreadableAfterCommitAtDeadline ==
+    /\ audit_committed
+    /\ ENABLED AwaitExecutionReceipt("Unavailable", operation_id, request_digest, deadline_at_ms)
+    /\ ENABLED PlanInspectReceipt
+
+\* TLC tests invariants on a successor even when its state constraint
+\* will keep it off the queue. Only count a witness inside the step bound.
+AuditMissed(scenario) == AuditStateConstraint => ~scenario
+
+NotAuditWitnessHumanApprovalExecutedAndNoticed ==
+    AuditMissed(AuditWitnessHumanApprovalExecutedAndNoticed)
+NotAuditWitnessRetriedAfterRelease == AuditMissed(AuditWitnessRetriedAfterRelease)
+NotAuditWitnessExecutionRefused == AuditMissed(AuditWitnessExecutionRefused)
+NotAuditWitnessEscalatedThenHumanApproved == AuditMissed(AuditWitnessEscalatedThenHumanApproved)
+NotAuditWitnessStaleDigestThenApproved == AuditMissed(AuditWitnessStaleDigestThenApproved)
+NotAuditWitnessDecideAtDeadlineExpires == AuditMissed(AuditWitnessDecideAtDeadlineExpires)
+NotAuditWitnessWithdrawnThenDecideRefused == AuditMissed(AuditWitnessWithdrawnThenDecideRefused)
+NotAuditWitnessSelfApprovalThenAnotherApproves ==
+    AuditMissed(AuditWitnessSelfApprovalThenAnotherApproves)
+NotAuditWitnessCommitThenRecordReplayed == AuditMissed(AuditWitnessCommitThenRecordReplayed)
+NotAuditWitnessHoldReplayedAndConflicting == AuditMissed(AuditWitnessHoldReplayedAndConflicting)
+NotAuditWitnessPermitAcrossDeadlineExecuted ==
+    AuditMissed(AuditWitnessPermitAcrossDeadlineExecuted)
+NotAuditWitnessReleaseAfterDeadlineExpires == AuditMissed(AuditWitnessReleaseAfterDeadlineExpires)
+NotAuditWitnessAuthorizeAtDeadlineRefused == AuditMissed(AuditWitnessAuthorizeAtDeadlineRefused)
 NotAuditWitnessDecidedBeforePresentationRefused ==
-    ~AuditWitnessDecidedBeforePresentationRefused
-NotAuditWitnessApprovedAtThePresentation == ~AuditWitnessApprovedAtThePresentation
-NotAuditWitnessApproverRevokedEndsRefused == ~AuditWitnessApproverRevokedEndsRefused
-NotAuditWitnessRevokedPermitSettledExecuted == ~AuditWitnessRevokedPermitSettledExecuted
-NotAuditWitnessCleanupSettledAfterExecution == ~AuditWitnessCleanupSettledAfterExecution
-NotAuditWitnessCleanupSettledAfterExpiry == ~AuditWitnessCleanupSettledAfterExpiry
-NotAuditWitnessReplySettledThenAnotherRefused == ~AuditWitnessReplySettledThenAnotherRefused
-NotAuditWitnessLinkedPresentationThenApproved == ~AuditWitnessLinkedPresentationThenApproved
-NotAuditWitnessUncountedCarriedThenApproved == ~AuditWitnessUncountedCarriedThenApproved
+    AuditMissed(AuditWitnessDecidedBeforePresentationRefused)
+NotAuditWitnessApprovedAtThePresentation == AuditMissed(AuditWitnessApprovedAtThePresentation)
+NotAuditWitnessApproverRevokedEndsRefused == AuditMissed(AuditWitnessApproverRevokedEndsRefused)
+NotAuditWitnessRevokedPermitSettledExecuted ==
+    AuditMissed(AuditWitnessRevokedPermitSettledExecuted)
+NotAuditWitnessCleanupSettledAfterExecution ==
+    AuditMissed(AuditWitnessCleanupSettledAfterExecution)
+NotAuditWitnessCleanupSettledAfterExpiry == AuditMissed(AuditWitnessCleanupSettledAfterExpiry)
+NotAuditWitnessReplySettledThenAnotherRefused ==
+    AuditMissed(AuditWitnessReplySettledThenAnotherRefused)
+NotAuditWitnessLinkedPresentationThenApproved ==
+    AuditMissed(AuditWitnessLinkedPresentationThenApproved)
+NotAuditWitnessUncountedCarriedThenApproved ==
+    AuditMissed(AuditWitnessUncountedCarriedThenApproved)
+NotAuditWitnessReleasedPlansAuthorization == AuditMissed(AuditWitnessReleasedPlansAuthorization)
+NotAuditWitnessCommittedPlansInspectionAcrossDeadline ==
+    AuditMissed(AuditWitnessCommittedPlansInspectionAcrossDeadline)
+NotAuditWitnessExecutedPlansNotice == AuditMissed(AuditWitnessExecutedPlansNotice)
+NotAuditWitnessDeliveredPlansIdle == AuditMissed(AuditWitnessDeliveredPlansIdle)
+NotAuditWitnessUnreadableBeforeCommit == AuditMissed(AuditWitnessUnreadableBeforeCommit)
+NotAuditWitnessUnreadableAfterCommitAtDeadline ==
+    AuditMissed(AuditWitnessUnreadableAfterCommitAtDeadline)
 ====

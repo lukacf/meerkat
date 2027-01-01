@@ -255,8 +255,9 @@ mod tests {
     use crate::error::ToolError;
     use crate::tool_grant::{
         GatedToolTable, GatedToolView, REQUEST_TOOL_GRANT_TOOL, SessionToolGrants,
-        ToolGrantAgentRequest, ToolGrantAgentRequestRefusal, ToolGrantCall, ToolGrantId,
-        ToolGrantRefusal, ToolGrantRequestReceipt, ToolGrantTarget,
+        ToolGrantAgentRequest, ToolGrantAgentRequestRefusal, ToolGrantDispatch,
+        ToolGrantDispatchRefusal, ToolGrantId, ToolGrantRefusal, ToolGrantRequestReceipt,
+        ToolGrantTarget,
     };
     use crate::types::{ToolCallView, ToolName, ToolNameSet};
 
@@ -292,8 +293,11 @@ mod tests {
             Ok(ToolNameSet::new())
         }
 
-        async fn admit_call(&self, _call: ToolGrantCall<'_>) -> Result<(), ToolGrantRefusal> {
-            Err(ToolGrantRefusal::Required)
+        async fn admit_dispatch(
+            &self,
+            dispatch: ToolGrantDispatch<'_>,
+        ) -> Result<(), ToolGrantDispatchRefusal> {
+            Err(dispatch.first().refused(ToolGrantRefusal::Required))
         }
 
         async fn end_run(&self, _run_id: &RunId) -> Result<(), ToolGrantRefusal> {
@@ -514,8 +518,11 @@ mod tests {
                 Ok(ToolNameSet::new())
             }
 
-            async fn admit_call(&self, _call: ToolGrantCall<'_>) -> Result<(), ToolGrantRefusal> {
-                Err(ToolGrantRefusal::Required)
+            async fn admit_dispatch(
+                &self,
+                dispatch: ToolGrantDispatch<'_>,
+            ) -> Result<(), ToolGrantDispatchRefusal> {
+                Err(dispatch.first().refused(ToolGrantRefusal::Required))
             }
 
             async fn end_run(&self, _run_id: &RunId) -> Result<(), ToolGrantRefusal> {
@@ -590,8 +597,11 @@ mod tests {
                 Ok(ToolNameSet::new())
             }
 
-            async fn admit_call(&self, _call: ToolGrantCall<'_>) -> Result<(), ToolGrantRefusal> {
-                Err(ToolGrantRefusal::Required)
+            async fn admit_dispatch(
+                &self,
+                dispatch: ToolGrantDispatch<'_>,
+            ) -> Result<(), ToolGrantDispatchRefusal> {
+                Err(dispatch.first().refused(ToolGrantRefusal::Required))
             }
 
             async fn end_run(&self, _run_id: &RunId) -> Result<(), ToolGrantRefusal> {

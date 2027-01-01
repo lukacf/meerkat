@@ -25,10 +25,32 @@ Status:
   - `auth_lease_bundle` remains because it publishes auth lease lifecycle
     facts across the auth authority perimeter
   - `schedule_bundle` remains the pure schedule/occurrence perimeter bundle
-  - `schedule_runtime_bundle` remains because it references only
-    schedule/occurrence delivery protocol edges into the runtime perimeter
-  - `schedule_mob_bundle` remains because it references only
-    schedule/occurrence delivery protocol edges into the mob perimeter
+  - `schedule_runtime_bundle` and `schedule_mob_bundle` cover revision
+    supersession and its acknowledgement between ScheduleLifecycle and
+    OccurrenceLifecycle. Their transaction plans describe the claim. Neither
+    bundle instantiates the destination actor.
+  - Run [runtime_admission_joint.sh](../machines/occurrence_lifecycle/runtime_admission_joint.sh)
+    to check one scheduled prompt against the generated MeerkatMachine
+    runtime. The product checks admission, recovery of a lost reply, a
+    failed lookup, a renewed lease crossing the deadline, and completion
+    of the original input. Pinned resident cases include rejection during
+    durability validation and replay after a projection change. A revision
+    can supersede the occurrence before the acceptance receipt, before
+    waiting, or during completion. The generated no-op preserves the
+    supersession receipt while the waiter records late evidence. When an
+    existing-only retry finds no admission after the deadline, a sweep
+    before the reply commits keeps its receipt without recording a late
+    completion.
+    The on-demand path pairs the generated schedule and dispatch target
+    updates under the original claim and revision. It checks deletion
+    before the host binds, after admission, and before the acceptance
+    receipt, including an adapter that reports the session only on reply.
+    A reclaimed dispatch fences the earlier materializer. When another
+    fire sets a different schedule default, the retry recovers the input
+    in the session named by its own admission receipt. The product probes
+    both generated target guards during reclaim. Only the on-demand cases
+    use ScheduleLifecycle. The competing fire contributes its publication
+    only. Storage internals and Mob Flow provisioning are outside this check.
   - `workgraph_attention_bundle` remains because WorkGraph item lifecycle and
     attention binding lifecycle are separate WorkGraph-owned authority surfaces
 

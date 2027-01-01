@@ -47,7 +47,7 @@ pub use lifecycle::{
     OccurrenceSupersessionAck, OccurrenceTransitionCommit, OccurrenceWritePrecondition,
     ScheduleLifecycleEffect, ScheduleLifecycleError, ScheduleLifecycleInput,
     ScheduleLifecycleMutator, ScheduleTransitionCommit, ScheduleWritePrecondition,
-    StaleCompletionArrivalTrigger,
+    StaleCompletionArrivalTrigger, WaitTimerEvidence, WorkWaitScheduleParams,
 };
 pub use runnable::{
     HostRunnable, HostRunnableError, HostRunnableInvocation, HostRunnableOutcome,

@@ -149,7 +149,8 @@ pub use attention_turn_start::{
     AttentionTurnRunTerminal, AttentionTurnStart, StartedAttentionTurn,
     WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY,
     workgraph_attention_attempt_continuation_key, workgraph_attention_overlay_with_started_turn,
-    workgraph_attention_session_handover_target, workgraph_attention_started_turn_from_overlay,
+    workgraph_attention_session_handover_target, workgraph_attention_session_target,
+    workgraph_attention_started_turn_from_overlay,
 };
 pub use exchange_lifecycle::{
     WorkExchangeApplyAnswer, WorkExchangeApplyOutcome, WorkExchangeAuthority,
@@ -348,13 +349,15 @@ pub use wait::{
     WorkWaitWakeRecipientKind, WorkWaitWakeState,
 };
 pub use wait_host::{
-    WorkWaitHost, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitReceipt, WorkWaitSweep,
-    WorkWaitSweepFailure, WorkWaitSweepFailureCause, WorkWaitTimer, WorkWaitTimerArmed,
-    WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot, WorkWaitWakeDelivery,
-    WorkWaitWakePage, WorkWaitWakeTargetKind,
+    WorkWaitHost, WorkWaitItemAccess, WorkWaitOpenError, WorkWaitOwedWake, WorkWaitReceipt,
+    WorkWaitSweep, WorkWaitSweepFailure, WorkWaitSweepFailureCause, WorkWaitTimer,
+    WorkWaitTimerArmed, WorkWaitTimerError, WorkWaitTimerRequest, WorkWaitTimerSlot,
+    WorkWaitWakeDelivery, WorkWaitWakePage, WorkWaitWakeTargetKind,
 };
 pub use wait_machine::{
     WorkWaitConditionOutcome, WorkWaitDescriptor, WorkWaitEvidenceOutcome, WorkWaitMachine,
+    WorkWaitWakeAction, WorkWaitWakeEvidence, WorkWaitWakePlan, WorkWaitWakeReport,
+    WorkWaitWakeStanding,
 };
 pub use wait_status::{
     WORK_WAIT_STATUS_DEFAULT_LIMIT, WORK_WAIT_STATUS_MAX_LIMIT, WorkWaitEndedBy, WorkWaitState,

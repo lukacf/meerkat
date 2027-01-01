@@ -343,6 +343,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `operator_instruction_target_member`: `Map<String, AgentIdentity>`
 - `operator_instruction_generation`: `u64`
 - `member_instruction_owed`: `Map<AgentIdentity, u64>`
+- `member_instruction_attempts`: `Map<AgentIdentity, String>`
+- `member_instruction_prepared_generations`: `Map<AgentIdentity, u64>`
 - `member_instruction_recorded`: `Map<AgentIdentity, u64>`
 - `member_instruction_blocked`: `Map<AgentIdentity, MemberInstructionBlock>`
 - `member_dispatch_admission_lineage`: `Map<AgentIdentity, AgentRuntimeId>`
@@ -420,6 +422,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyFlowRunTerminality`(run_id: RunId, status: FlowRunStatus)
 - `ClassifyFlowStepTerminality`(run_id: RunId, step_id: StepId, status: StepRunStatus)
 - `ClassifyFlowFrameTerminalStatus`(frame_id: FrameId)
+- `ClassifyScheduledFlowRecovery`(run_id: RunId, status: Option<FlowRunStatus>, replay_safe: Bool)
 - `ClassifyFlowRunPublicResult`(run_id: RunId, status: FlowRunStatus)
 - `BeginSpawnExec`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, generation: Generation, profile_material_digest: String, external_addressable: Bool, runtime_mode: SpawnPolicyRuntimeMode, bridge_session_id: Option<SessionId>, replacing: Option<SessionId>, placement: Option<HostId>, workgraph_required: Bool, rust_bundles_present: Bool, per_spawn_external_tools_present: Bool, mob_default_external_tools_present: Bool, default_llm_client_override_present: Bool, host_surface_mcp_allowlist_present: Bool, inherited_tool_filter_present: Bool, shell_env_present: Bool, mcp_stdio_env_present: Bool, mcp_http_headers_present: Bool, memory_required: Bool, mcp_required: Bool, resume_session_id: Option<SessionId>, placed_spawn_id: Option<PlacedSpawnId>, placed_provision_operation_id: Option<String>, placed_operation_owner_session_id: Option<SessionId>, effective_profile_override_present: Bool, effective_model_override_present: Bool, entry_custody: Bool, created_custody: Bool, member_work_orders_required: Bool)
 - `CommitSpawnActivation`(agent_identity: AgentIdentity)
@@ -739,6 +742,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecoverOperatorInstruction`(slot: String, revision: u64, effect: InstructionEffect, digest: String, body_bytes: u64, target_kind: InstructionTargetKind, target_profile: String, target_member: Option<AgentIdentity>, generation: u64)
 - `RecoverOperatorInstructionGenerationHighwater`(generation: u64)
 - `PrepareMemberInstructionDelivery`(agent_identity: AgentIdentity)
+- `BindMemberInstructionAttempt`(agent_identity: AgentIdentity, attempt: String)
+- `AuthorizeMemberInstructionFeedback`(agent_identity: AgentIdentity, attempt: String, session_id: SessionId, generation: u64, mob_id: MobId, authority_mob_id: MobId, agent_runtime_id: AgentRuntimeId, member_generation: Generation, fence_token: FenceToken, host_id: Option<HostId>, binding_generation: Option<u64>)
 - `RecordMemberInstructionTarget`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `RefuseMemberInstructionTarget`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64, block: MemberInstructionBlock)
 - `ResolveMemberInstructionRelease`(agent_identity: AgentIdentity, session_id: SessionId, disposal: MemberSessionDisposal)
@@ -786,6 +791,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `FlowStepNonTerminal`(run_id: RunId, step_id: StepId)
 - `FlowFrameTerminalStatusClassified`(frame_id: FrameId, terminal_status: FrameStatus)
 - `FlowFrameTerminalStatusUnavailable`(frame_id: FrameId)
+- `ObserveScheduledFlow`(run_id: RunId)
+- `RedriveScheduledFlow`(run_id: RunId)
+- `DeferScheduledFlow`(run_id: RunId)
 - `FlowRunPublicResultClassified`(run_id: RunId, result: FlowRunPublicResultClassKind)
 - `EscalateSupervisor`
 - `NotifyCoordinator`
@@ -937,6 +945,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OperatorInstructionRefused`(slot: String, refusal: OperatorInstructionRefusal, current_revision: Option<u64>)
 - `MemberInstructionDeliveryPrepared`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `MemberInstructionDeliveryDeferred`(agent_identity: AgentIdentity, reason: MemberInstructionDeferReason)
+- `MemberInstructionFeedbackAuthorized`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `MemberInstructionTargetRecorded`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
 - `MemberInstructionTargetBlocked`(agent_identity: AgentIdentity, generation: u64, block: MemberInstructionBlock)
 - `MemberInstructionReleaseAuthorized`(agent_identity: AgentIdentity, session_id: SessionId)
@@ -975,6 +984,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `MemberBuildDeliveryClassified`(agent_identity: AgentIdentity, release_pending: Bool)
 
 ## Helpers
+- `work_member_stands`(destroying: Bool, destroyed: Bool, placements: Map<AgentIdentity, HostId>, remote_orders: Set<AgentIdentity>, sessions: Map<AgentIdentity, SessionId>, bindings: Map<AgentIdentity, AgentRuntimeId>, generations: Map<AgentIdentity, Generation>, failures: Map<AgentIdentity, String>, markers: Map<AgentRuntimeId, MobMemberState>, detaching: Set<AgentRuntimeId>, live: Set<AgentRuntimeId>, member: AgentIdentity, runtime: AgentRuntimeId, generation: Generation) -> `Bool`
 - `mob_machine_placed_carrier_binding_active`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, host_binding_generations: Map<HostId, u64>, agent_identity: AgentIdentity) -> `Bool`
 - `mob_machine_placed_carrier_binding_confirmed_revoked`(member_placement: Map<AgentIdentity, HostId>, current_binding_generations: Map<AgentIdentity, u64>, host_bind_phase: Map<HostId, HostBindPhase>, confirmed_revocations: Set<HostBindingGenerationTombstone>, agent_identity: AgentIdentity) -> `Bool`
 - `identity_reconcile_decision`(intent: IdentityAuthorityCondition, lease: IdentityLeaseCondition, replacement: IdentityReplacementCondition, external_binding_required: Bool, initial_delivery_required: Bool, session_creation_receipt: IdentityReceiptCondition, retirement_receipt: IdentityReceiptCondition, session: IdentitySessionCondition, runtime: IdentityResourceCondition, member: IdentityResourceCondition, external_binding_receipt: IdentityReceiptCondition, external_trust: IdentityExternalTrustCondition, external_ceremony: IdentityExternalCeremonyCondition, initial_delivery_receipt: IdentityReceiptCondition, initial_delivery: IdentityInitialDeliveryCondition, wiring: IdentityResourceCondition) -> `IdentityReconcileDecision`
@@ -1399,6 +1409,30 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_status_unavailable`
 - Emits: `FlowFrameTerminalStatusUnavailable`
 - To: `Completed`
+
+### `ObserveExistingScheduledFlowRunning`
+- From: `Running`
+- On: `ClassifyScheduledFlowRecovery`(run_id, status, replay_safe)
+- Guards:
+  - `exact_run`
+- Emits: `ObserveScheduledFlow`
+- To: `Running`
+
+### `RedriveReplayableScheduledFlowRunning`
+- From: `Running`
+- On: `ClassifyScheduledFlowRecovery`(run_id, status, replay_safe)
+- Guards:
+  - `target_permits_reentry`
+- Emits: `RedriveScheduledFlow`
+- To: `Running`
+
+### `DeferUncertainScheduledFlowRunning`
+- From: `Running`
+- On: `ClassifyScheduledFlowRecovery`(run_id, status, replay_safe)
+- Guards:
+  - `unresolved_begin`
+- Emits: `DeferScheduledFlow`
+- To: `Running`
 
 ### `ClassifyFlowRunPublicResultSuccessRunning`
 - From: `Running`
@@ -19968,6 +20002,84 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `MemberInstructionDeliveryDeferred`
 - To: `Destroyed`
 
+### `BindMemberInstructionAttemptRunning`
+- From: `Running`
+- On: `BindMemberInstructionAttempt`(agent_identity, attempt)
+- Guards:
+  - `owed`
+  - `bound`
+  - `identified`
+- To: `Running`
+
+### `BindMemberInstructionAttemptStopped`
+- From: `Stopped`
+- On: `BindMemberInstructionAttempt`(agent_identity, attempt)
+- Guards:
+  - `owed`
+  - `bound`
+  - `identified`
+- To: `Stopped`
+
+### `AuthorizeMemberInstructionFeedbackCurrentRunning`
+- From: `Running`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `current`
+- Emits: `MemberInstructionFeedbackAuthorized`
+- To: `Running`
+
+### `AuthorizeMemberInstructionFeedbackCurrentStopped`
+- From: `Stopped`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `current`
+- Emits: `MemberInstructionFeedbackAuthorized`
+- To: `Stopped`
+
+### `AuthorizeMemberInstructionFeedbackCurrentCompleted`
+- From: `Completed`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `current`
+- Emits: `MemberInstructionFeedbackAuthorized`
+- To: `Completed`
+
+### `AuthorizeMemberInstructionFeedbackCurrentDestroyed`
+- From: `Destroyed`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `current`
+- Emits: `MemberInstructionFeedbackAuthorized`
+- To: `Destroyed`
+
+### `AuthorizeMemberInstructionFeedbackStaleRunning`
+- From: `Running`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `stale`
+- To: `Running`
+
+### `AuthorizeMemberInstructionFeedbackStaleStopped`
+- From: `Stopped`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `stale`
+- To: `Stopped`
+
+### `AuthorizeMemberInstructionFeedbackStaleCompleted`
+- From: `Completed`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `stale`
+- To: `Completed`
+
+### `AuthorizeMemberInstructionFeedbackStaleDestroyed`
+- From: `Destroyed`
+- On: `AuthorizeMemberInstructionFeedback`(agent_identity, attempt, session_id, generation, mob_id, authority_mob_id, agent_runtime_id, member_generation, fence_token, host_id, binding_generation)
+- Guards:
+  - `stale`
+- To: `Destroyed`
+
 ### `RecordMemberInstructionTargetNotOwedRunning`
 - From: `Running`
 - On: `RecordMemberInstructionTarget`(agent_identity, session_id, generation)
@@ -22021,6 +22133,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ## Coverage
 ### Code Anchors
+- `mob_scheduled_flow_recovery` (machine `MobMachine`): `crates/meerkat-mob/src/run.rs` — Resolve a scheduled Flow against its exact run and the replay policy, deferring when the observation is uncertain
+- `mob_instruction_attempt_feedback` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/operator_instructions.rs` — Bind the delivery attempt to the current member and consume the generated verdict on its feedback before applying a receipt or block
 - `mob_handle_surface` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/handle.rs` — identity-first public MobMachine handle surface for ensure member, reconcile, and member command routing
 - `mob_actor_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding
 - `mob_owner_bridge_cleanup_authority` (machine `MobMachine`): `crates/meerkat-mob-mcp/src/lib.rs` — MobMachine owner bridge session cleanup authority for owner bridge cleanup requires owner, implicit delegation requires owner and owner archive cleanup cleared requires owed cleanup invariants, and for the host's clear owner archive cleanup

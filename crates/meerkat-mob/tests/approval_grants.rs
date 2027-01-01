@@ -84,11 +84,11 @@ use meerkat_mob::{
 };
 use meerkat_runtime::approval_grants::{
     APPROVAL_BRANCH_LABEL, AccessOutcome, ApprovalBranchError, ApprovalBranchHost,
-    ApprovalBranchRequest, ApprovalBranchSeat, ApprovalControllerCustody, ApprovalGranteeBasis,
-    ApprovalGrants, ApprovalGrantsConfiguration, ApprovalOrigin, ApprovedWorkAdmission,
-    DecisionApprovalUseCurrentness, GrantChildRequest, ReplyReceipt, ReplyRouteError,
-    RequesterReplyRoute, approval_branch_principal, approval_grant_id, approved_work_id,
-    branch_controller_grant_id,
+    ApprovalBranchKey, ApprovalBranchRequest, ApprovalBranchSeat, ApprovalControllerCustody,
+    ApprovalGranteeBasis, ApprovalGrants, ApprovalGrantsConfiguration, ApprovalOrigin,
+    ApprovedWorkAdmission, DecisionApprovalUseCurrentness, GrantChildRequest, ReplyReceipt,
+    ReplyRouteError, RequesterReplyRoute, approval_branch_principal, approval_grant_id,
+    approved_work_id, branch_controller_grant_id,
 };
 use meerkat_runtime::decision::{
     DecisionApproverCurrentness, DecisionExecutorLoop, DecisionPassOutcome, DurableDecisionService,
@@ -558,10 +558,12 @@ struct BranchSnapshot {
 /// found.
 struct Branches {
     handle: MobHandle,
+    machine: Arc<MeerkatMachine>,
     service: Arc<meerkat_session::PersistentSessionService<meerkat::FactoryAgentBuilder>>,
     originals: Arc<Originals>,
     grantee: AgentIdentity,
     basis: ApprovalGranteeBasis,
+    basis_lost: AtomicBool,
     snapshots: Mutex<Vec<BranchSnapshot>>,
     opened_sessions: Mutex<Vec<SessionId>>,
 }
@@ -623,21 +625,78 @@ async fn pin(
 #[async_trait]
 impl ApprovalBranchHost for Branches {
     fn grantee_basis(&self, grantee: &PrincipalRef) -> Option<ApprovalGranteeBasis> {
-        (grantee == &owner_agent()).then(|| self.basis.clone())
+        (grantee == &owner_agent() && !self.basis_lost.load(Ordering::SeqCst))
+            .then(|| self.basis.clone())
     }
 
     async fn open(&self, request: &ApprovalBranchRequest) -> Result<(), ApprovalBranchError> {
         let (_, session) = self
             .handle
-            .open_approval_branch(&self.grantee, &request.decision)
+            .open_bound_approval_branch(&self.grantee, &request.key.decision, &request.key.binding)
             .await
             .map_err(unavailable)?;
         self.opened_sessions.lock().expect("sessions").push(session);
         Ok(())
     }
 
-    async fn seat(&self, decision: &DecisionId) -> Result<ApprovalBranchSeat, ApprovalBranchError> {
-        let branch = MobHandle::approval_branch_identity(decision);
+    async fn admission(
+        &self,
+        key: &ApprovalBranchKey,
+    ) -> Result<Option<ApprovedWorkAdmission>, ApprovalBranchError> {
+        let work = approved_work_id(&key.decision).ok_or_else(|| unavailable("invalid work id"))?;
+        let Some(original) = self.originals.enrolled_work(&work) else {
+            return Ok(None);
+        };
+        let branch = MobHandle::bound_approval_branch_identity(&key.decision, &key.binding);
+        let session = self
+            .handle
+            .resolve_bridge_session_id(&branch)
+            .await
+            .ok_or_else(|| unavailable("the original branch session cannot be read"))?;
+        let expected =
+            branch_controller_grant_id(key).ok_or_else(|| unavailable("no controller"))?;
+        if original
+            .candidate()
+            .controller_grant_lineage
+            .last()
+            .map(|leaf| &leaf.grant_id)
+            != Some(&expected)
+            || original.candidate().target != work_target(&session)
+        {
+            return Err(unavailable("another original is enrolled"));
+        }
+        let Some(read) = self
+            .machine
+            .governed_input_by_key(&session, work.as_str(), &original)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        let input = read.report.input_id().clone();
+        let machine = self.machine.clone();
+        Ok(Some(ApprovedWorkAdmission::new(
+            session.clone(),
+            input.to_string(),
+            Box::pin(async move {
+                // Unknown or detached is not a terminal receipt.
+                while !matches!(
+                    machine.wait_input_terminal_receipt(&session, &input).await,
+                    Ok(Some(
+                        meerkat_runtime::terminal_status::InputTerminalReceiptWait::Resolved(_)
+                    ))
+                ) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }),
+        )))
+    }
+
+    async fn seat(
+        &self,
+        key: &ApprovalBranchKey,
+    ) -> Result<ApprovalBranchSeat, ApprovalBranchError> {
+        let branch = MobHandle::bound_approval_branch_identity(&key.decision, &key.binding);
         let session = self
             .handle
             .resolve_bridge_session_id(&branch)
@@ -664,11 +723,11 @@ impl ApprovalBranchHost for Branches {
 
     async fn admit(
         &self,
-        decision: &DecisionId,
+        key: &ApprovalBranchKey,
         input: Input,
         custody: Option<Box<dyn NativeInputAdmissionCustody>>,
     ) -> Result<ApprovedWorkAdmission, ApprovalBranchError> {
-        let branch = MobHandle::approval_branch_identity(decision);
+        let branch = MobHandle::bound_approval_branch_identity(&key.decision, &key.binding);
         let entry = self
             .handle
             .get_member(&branch)
@@ -704,20 +763,23 @@ impl ApprovalBranchHost for Branches {
         ))
     }
 
-    async fn retire(&self, decision: &DecisionId) -> Result<(), ApprovalBranchError> {
+    async fn retire(&self, key: &ApprovalBranchKey) -> Result<(), ApprovalBranchError> {
         self.handle
-            .retire_approval_branch(decision)
+            .retire_bound_approval_branch(&key.decision, &key.binding)
             .await
             .map_err(unavailable)
     }
 
-    async fn open_branches(&self) -> Result<Vec<DecisionId>, ApprovalBranchError> {
+    async fn open_branches(&self) -> Result<Vec<ApprovalBranchKey>, ApprovalBranchError> {
         Ok(self
             .handle
             .approval_branches()
             .await
             .into_iter()
-            .map(|(decision, _)| decision)
+            .filter_map(|(decision, identity)| {
+                let binding = MobHandle::approval_branch_binding(&decision, &identity)?;
+                Some(ApprovalBranchKey { decision, binding })
+            })
             .collect())
     }
 }
@@ -730,6 +792,9 @@ struct Route {
     delivered: Mutex<Vec<String>>,
     notices: Mutex<Vec<(DecisionId, AccessOutcome)>>,
     no_dedupe: AtomicBool,
+    notices_down: AtomicBool,
+    hold_reply: AtomicBool,
+    resume: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -744,6 +809,9 @@ impl RequesterReplyRoute for Route {
         reply: &EvidenceId,
         text: &str,
     ) -> Result<ReplyReceipt, ReplyRouteError> {
+        if self.hold_reply.swap(false, Ordering::SeqCst) {
+            self.resume.notified().await;
+        }
         let mut deliveries = self.deliveries.lock().expect("deliveries");
         if !self.no_dedupe.load(Ordering::SeqCst)
             && let Some((delivered, receipt)) = deliveries.get(reply.as_str())
@@ -774,6 +842,9 @@ impl RequesterReplyRoute for Route {
         decision: &DecisionId,
         outcome: AccessOutcome,
     ) -> Option<ApprovalConsentDeliveryState> {
+        if self.notices_down.load(Ordering::SeqCst) {
+            return None;
+        }
         self.notices
             .lock()
             .expect("notices")
@@ -1233,11 +1304,13 @@ impl Flow {
             .expect("a persistent mob over the governed machine");
         let owner_member = AgentIdentity::from("owner-agent");
         let branches = Arc::new(Branches {
+            machine: machine.clone(),
             handle: handle.clone(),
             service: service.clone(),
             originals: originals.clone(),
             grantee: owner_member.clone(),
             basis: ApprovalGranteeBasis::new(vec![grants.controller.clone()], Some(data_owner())),
+            basis_lost: AtomicBool::new(false),
             snapshots: Mutex::new(Vec::new()),
             opened_sessions: Mutex::new(Vec::new()),
         });
@@ -1440,9 +1513,17 @@ impl Flow {
     }
 
     /// The branch of `decision`, while it is a member.
-    async fn branch_seated(&self, decision: &DecisionId) -> bool {
+    async fn branch_seated(&self, decision: &StoredDecision) -> bool {
+        let row = self
+            .decisions
+            .get(&decision.decision_id)
+            .expect("current decision");
+        let key = ApprovalBranchKey::of(&row).expect("bound request");
         self.handle
-            .get_member(&MobHandle::approval_branch_identity(decision))
+            .get_member(&MobHandle::bound_approval_branch_identity(
+                &key.decision,
+                &key.binding,
+            ))
             .await
             .expect("roster read")
             .is_some()
@@ -1528,7 +1609,7 @@ async fn run_on(mut flow: Flow) -> Outcome {
     // The approved work runs in its branch, replies, ends; the branch is
     // then retired.
     tokio::time::timeout(BOUND, async {
-        while flow.branch_seated(&decision.decision_id).await {
+        while flow.branch_seated(&decision).await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1579,7 +1660,12 @@ async fn the_approved_work_runs_in_a_one_time_branch_with_an_empty_transcript() 
     };
     assert_eq!(
         branch.identity,
-        MobHandle::approval_branch_identity(&decision.decision_id)
+        MobHandle::bound_approval_branch_identity(
+            &decision.decision_id,
+            &ApprovalBranchKey::of(&decision)
+                .expect("bound request")
+                .binding
+        )
     );
     assert_ne!(branch.identity, flow.owner_member);
     let requests = flow.approved_requests();
@@ -1652,7 +1738,7 @@ async fn another_console_viewer_and_the_distiller_see_nothing_of_the_approved_wo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_branch_is_retired_when_the_reply_settles() {
     let Outcome { flow, decision } = run().await;
-    assert!(!flow.branch_seated(&decision.decision_id).await);
+    assert!(!flow.branch_seated(&decision).await);
     assert_eq!(
         *flow.route.delivered.lock().expect("delivered"),
         vec![REPLY_TEXT.to_owned()]
@@ -1662,7 +1748,10 @@ async fn the_branch_is_retired_when_the_reply_settles() {
     let controller = flow
         .grants
         .owner
-        .issued_reference(&branch_controller_grant_id(&decision.decision_id).expect("id"))
+        .issued_reference(
+            &branch_controller_grant_id(&ApprovalBranchKey::of(&decision).expect("bound request"))
+                .expect("id"),
+        )
         .expect("owner")
         .expect("the branch's controller grant was issued");
     let lineage = vec![flow.grants.controller.clone(), controller];
@@ -1690,7 +1779,9 @@ async fn the_branch_is_retired_when_the_reply_settles() {
 async fn a_refused_revocation_of_a_retired_branchs_controller_grant_is_attempted_again() {
     let Outcome { flow, decision } = run_on(Flow::holding_the_first_revocation().await).await;
     let revocations = flow.revocations.clone().expect("the held custody");
-    let controller = branch_controller_grant_id(&decision.decision_id).expect("id");
+    let controller =
+        branch_controller_grant_id(&ApprovalBranchKey::of(&decision).expect("bound request"))
+            .expect("id");
     assert!(
         flow.grants
             .owner
@@ -1974,6 +2065,55 @@ impl DecisionStore for SettleFails {
     }
 }
 
+/// Admission has landed in the runtime, but the origin was unavailable.
+/// A later host change cannot reverse that admission on a notice retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notice_retry_finds_the_native_input_even_after_the_grantee_changed() {
+    let mut flow = Flow::new().await;
+    completed(flow.ask_owner(OWNER_PROMPT, 1).await, "question").await;
+    let held = flow.held();
+    flow.approve(&held);
+    let decision = &held.decision_id;
+    let pass = flow.executor.pass().await;
+    assert!(
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::Executed)),
+        "{pass:?}"
+    );
+    flow.route.hold_reply.store(true, Ordering::SeqCst);
+    flow.route.notices_down.store(true, Ordering::SeqCst);
+    flow.executor.pass().await;
+    assert!(flow.route.notices.lock().expect("notices").is_empty());
+    assert_eq!(flow.branches.snapshots.lock().expect("snapshots").len(), 1);
+    flow.branches.basis_lost.store(true, Ordering::SeqCst);
+    flow.route.notices_down.store(false, Ordering::SeqCst);
+    let pass = flow.executor.pass().await;
+    assert!(
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::NoticeSettled)),
+        "{pass:?}"
+    );
+    let row = flow.decisions.get(decision).expect("decision");
+    assert!(matches!(
+        row.notice_receipt,
+        Some(ApprovalConsentDeliveryState::Admitted { .. })
+    ));
+    assert_eq!(flow.branches.snapshots.lock().expect("snapshots").len(), 1);
+    assert_eq!(
+        *flow.route.notices.lock().expect("notices"),
+        vec![(decision.clone(), AccessOutcome::Approved)]
+    );
+    assert!(flow.branch_seated(&held).await);
+    flow.route.resume.notify_one();
+    tokio::time::timeout(BOUND, async {
+        while flow.branch_seated(&held).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the original watcher retires the finished work");
+}
+
 /// The Executed notice delivered again after its work ran and its branch
 /// retired forks nothing: the branch the execution opened was the only one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2007,7 +2147,7 @@ async fn a_redelivered_executed_notice_forks_nothing_and_settles() {
     );
     // The approved work runs, replies and ends: its branch retires.
     tokio::time::timeout(BOUND, async {
-        while flow.branch_seated(&decision.decision_id).await {
+        while flow.branch_seated(&decision).await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2032,7 +2172,7 @@ async fn a_redelivered_executed_notice_forks_nothing_and_settles() {
         1,
         "the approved work was admitted once"
     );
-    assert!(!flow.branch_seated(&decision.decision_id).await);
+    assert!(!flow.branch_seated(&decision).await);
     // The redelivery never settles silently: it tells the origin how its
     // request ended, from the decision's reply fact (the work settled its
     // reply, so approved), and settles with the origin's receipt.

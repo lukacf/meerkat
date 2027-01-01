@@ -266,13 +266,31 @@ machine! {
             SealResult { claim_id: String, claim_epoch: u64 },
             // Seal a terminal for a council whose coordinator did not survive.
             SealInterruptedResult { claim_id: String, claim_epoch: u64 },
-            // A cleanup attempt discharged every obligation.
-            RecordCleanupSettled { claim_id: String, claim_epoch: u64 },
-            // A cleanup attempt retained typed debt.
-            RecordCleanupDebt { claim_id: String, claim_epoch: u64 },
+            // Project the original slots independently of this attempt's
+            // receipts. The caller supplies observations, never a verdict.
+            RecordCleanup {
+                claim_id: String,
+                claim_epoch: u64,
+                acquired: Set<String>,
+                seated: Set<String>,
+                references: Set<String>,
+                hosted: Set<String>,
+                host_releases: Set<String>,
+                released: Set<String>,
+                revoked: Set<String>,
+                entry_count: u64,
+                duplicate_slots: bool,
+                destroyed: bool,
+                has_debt: bool,
+                budget_exhausted: bool,
+                creation_pending: bool,
+            },
             // Ask the machine what a recovery sweep still owes this record.
             // A read: it needs no claim and mutates nothing.
             ClassifyRecovery {},
+            // Read one live mob or retained destroy against this record's
+            // creation receipt. No incarnation is represented by "".
+            ClassifyCleanupTarget { created_incarnation: String, observed_incarnation: String },
         }
 
         effect TemporaryCouncilLifecycleEffect {
@@ -291,6 +309,7 @@ machine! {
             CleanupDebtRecorded { revision: u64, attempts: u64 },
             CleanupSettlementReplayed { attempts: u64 },
             CleanupRejected { reason: Enum<TemporaryCouncilCleanupRejection> },
+            CleanupTargetClassified { owned: bool },
             RecoveryClassified { unfinished: bool, result_sealed: bool, needs_cleanup: bool },
             ClaimGranted { claim_id: String, claim_epoch: u64, took_over: bool },
             ClaimRenewed { claim_id: String, claim_epoch: u64 },
@@ -299,6 +318,39 @@ machine! {
             // The stale executor is fenced: it may not advance, seal, or
             // settle anything.
             CommandFenced { current_claim_epoch: u64 },
+        }
+
+        // All sets use the same participant slot keys. Acquired includes
+        // Pending (a lost create may have committed). Each such slot needs
+        // its exact reference and either a confirmed release for a seated
+        // participant or a terminal revoke for an unattached capability.
+        // Neither an empty debt list nor a duplicate receipt pays a slot.
+        helper cleanup_complete(
+            acquired: Set<String>,
+            seated: Set<String>,
+            references: Set<String>,
+            hosted: Set<String>,
+            host_releases: Set<String>,
+            released: Set<String>,
+            revoked: Set<String>,
+            entry_count: u64,
+            duplicate_slots: bool,
+            destroyed: bool,
+            has_debt: bool,
+            budget_exhausted: bool,
+            creation_pending: bool
+        ) -> bool {
+            destroyed && creation_pending == false
+                && has_debt == false && budget_exhausted == false
+                && duplicate_slots == false
+                && acquired == references
+                && seated == released
+                && hosted == host_releases
+                && for_all(slot in hosted, seated.contains(slot))
+                && for_all(slot in seated, acquired.contains(slot))
+                && for_all(slot in revoked, acquired.contains(slot) && seated.contains(slot) == false)
+                && for_all(slot in acquired, seated.contains(slot) || revoked.contains(slot))
+                && entry_count == released.len() + revoked.len()
         }
 
         // An unbound record carries no council facts at all.
@@ -382,6 +434,7 @@ machine! {
         disposition CleanupDebtRecorded => local seam SurfaceResultAlignment,
         disposition CleanupSettlementReplayed => local seam SurfaceResultAlignment,
         disposition CleanupRejected => local seam SurfaceResultAlignment,
+        disposition CleanupTargetClassified => local seam SurfaceResultAlignment,
         disposition RecoveryClassified => local seam SurfaceResultAlignment,
         disposition ClaimGranted => local seam SurfaceResultAlignment,
         disposition ClaimRenewed => local seam SurfaceResultAlignment,
@@ -1262,9 +1315,18 @@ machine! {
         // ------------------------------------------------------------------
 
         transition RecordCleanupSettledConcluded {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "concluded" { self.lifecycle_phase == Phase::Concluded }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
+            guard "cleanup_complete" {
+                cleanup_complete(acquired, seated, references, hosted, host_releases,
+                    released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                    budget_exhausted, creation_pending)
+            }
             update {
                 self.cleanup_attempts += 1;
                 self.revision += 1;
@@ -1274,9 +1336,18 @@ machine! {
         }
 
         transition RecordCleanupSettledAfterDebt {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "cleanup_debt" { self.lifecycle_phase == Phase::CleanupDebt }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
+            guard "cleanup_complete" {
+                cleanup_complete(acquired, seated, references, hosted, host_releases,
+                    released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                    budget_exhausted, creation_pending)
+            }
             update {
                 self.cleanup_attempts += 1;
                 self.revision += 1;
@@ -1286,24 +1357,41 @@ machine! {
         }
 
         transition RecordCleanupSettledReplay {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "settled" { self.lifecycle_phase == Phase::Settled }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
+            guard "cleanup_complete" {
+                cleanup_complete(acquired, seated, references, hosted, host_releases,
+                    released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                    budget_exhausted, creation_pending)
+            }
             update {}
             to Settled
             emit CleanupSettlementReplayed { attempts: self.cleanup_attempts }
         }
 
-        transition RecordCleanupSettledNotSealedEmpty {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupNotSealedEmpty {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "empty" { self.lifecycle_phase == Phase::Empty }
             update {}
             to Empty
             emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
         }
 
-        transition RecordCleanupSettledNotSealedPreparing {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupNotSealedPreparing {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "preparing" { self.lifecycle_phase == Phase::Preparing }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
             update {}
@@ -1311,8 +1399,12 @@ machine! {
             emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
         }
 
-        transition RecordCleanupSettledNotSealedRunning {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupNotSealedRunning {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "running" { self.lifecycle_phase == Phase::Running }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
             update {}
@@ -1320,8 +1412,12 @@ machine! {
             emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
         }
 
-        transition RecordCleanupSettledNotSealedMerging {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupNotSealedMerging {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "merging" { self.lifecycle_phase == Phase::Merging }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
             update {}
@@ -1330,9 +1426,18 @@ machine! {
         }
 
         transition RecordCleanupDebtConcluded {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "concluded" { self.lifecycle_phase == Phase::Concluded }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
+            guard "cleanup_incomplete" {
+                cleanup_complete(acquired, seated, references, hosted, host_releases,
+                    released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                    budget_exhausted, creation_pending) == false
+            }
             update {
                 self.cleanup_attempts += 1;
                 self.revision += 1;
@@ -1342,9 +1447,18 @@ machine! {
         }
 
         transition RecordCleanupDebtRetry {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "cleanup_debt" { self.lifecycle_phase == Phase::CleanupDebt }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
+            guard "cleanup_incomplete" {
+                cleanup_complete(acquired, seated, references, hosted, host_releases,
+                    released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                    budget_exhausted, creation_pending) == false
+            }
             update {
                 self.cleanup_attempts += 1;
                 self.revision += 1;
@@ -1354,47 +1468,21 @@ machine! {
         }
 
         transition RecordCleanupDebtAlreadySettled {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "settled" { self.lifecycle_phase == Phase::Settled }
             guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
+            guard "cleanup_incomplete" {
+                cleanup_complete(acquired, seated, references, hosted, host_releases,
+                    released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                    budget_exhausted, creation_pending) == false
+            }
             update {}
             to Settled
             emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::AlreadySettled }
-        }
-
-        transition RecordCleanupDebtNotSealedEmpty {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "empty" { self.lifecycle_phase == Phase::Empty }
-            update {}
-            to Empty
-            emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
-        }
-
-        transition RecordCleanupDebtNotSealedPreparing {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "preparing" { self.lifecycle_phase == Phase::Preparing }
-            guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
-            update {}
-            to Preparing
-            emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
-        }
-
-        transition RecordCleanupDebtNotSealedRunning {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "running" { self.lifecycle_phase == Phase::Running }
-            guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
-            update {}
-            to Running
-            emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
-        }
-
-        transition RecordCleanupDebtNotSealedMerging {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "merging" { self.lifecycle_phase == Phase::Merging }
-            guard "claim_matches" { claim_id == self.claim_id && claim_epoch == self.claim_epoch }
-            update {}
-            to Merging
-            emit CleanupRejected { reason: TemporaryCouncilCleanupRejection::ResultNotSealed }
         }
 
         transition StartDiscussionFencedPreparing {
@@ -1613,8 +1701,12 @@ machine! {
             emit CommandFenced { current_claim_epoch: self.claim_epoch }
         }
 
-        transition RecordCleanupSettledFencedPreparing {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupFencedPreparing {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "preparing" { self.lifecycle_phase == Phase::Preparing }
             guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
             update {}
@@ -1622,8 +1714,12 @@ machine! {
             emit CommandFenced { current_claim_epoch: self.claim_epoch }
         }
 
-        transition RecordCleanupSettledFencedRunning {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupFencedRunning {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "running" { self.lifecycle_phase == Phase::Running }
             guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
             update {}
@@ -1631,8 +1727,12 @@ machine! {
             emit CommandFenced { current_claim_epoch: self.claim_epoch }
         }
 
-        transition RecordCleanupSettledFencedMerging {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupFencedMerging {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "merging" { self.lifecycle_phase == Phase::Merging }
             guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
             update {}
@@ -1640,8 +1740,12 @@ machine! {
             emit CommandFenced { current_claim_epoch: self.claim_epoch }
         }
 
-        transition RecordCleanupSettledFencedConcluded {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupFencedConcluded {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "concluded" { self.lifecycle_phase == Phase::Concluded }
             guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
             update {}
@@ -1649,8 +1753,12 @@ machine! {
             emit CommandFenced { current_claim_epoch: self.claim_epoch }
         }
 
-        transition RecordCleanupSettledFencedCleanupDebt {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
+        transition RecordCleanupFencedCleanupDebt {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "cleanup_debt" { self.lifecycle_phase == Phase::CleanupDebt }
             guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
             update {}
@@ -1658,62 +1766,12 @@ machine! {
             emit CommandFenced { current_claim_epoch: self.claim_epoch }
         }
 
-        transition RecordCleanupSettledFencedSettled {
-            on input RecordCleanupSettled { claim_id, claim_epoch }
-            guard "settled" { self.lifecycle_phase == Phase::Settled }
-            guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
-            update {}
-            to Settled
-            emit CommandFenced { current_claim_epoch: self.claim_epoch }
-        }
-
-        transition RecordCleanupDebtFencedPreparing {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "preparing" { self.lifecycle_phase == Phase::Preparing }
-            guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
-            update {}
-            to Preparing
-            emit CommandFenced { current_claim_epoch: self.claim_epoch }
-        }
-
-        transition RecordCleanupDebtFencedRunning {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "running" { self.lifecycle_phase == Phase::Running }
-            guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
-            update {}
-            to Running
-            emit CommandFenced { current_claim_epoch: self.claim_epoch }
-        }
-
-        transition RecordCleanupDebtFencedMerging {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "merging" { self.lifecycle_phase == Phase::Merging }
-            guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
-            update {}
-            to Merging
-            emit CommandFenced { current_claim_epoch: self.claim_epoch }
-        }
-
-        transition RecordCleanupDebtFencedConcluded {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "concluded" { self.lifecycle_phase == Phase::Concluded }
-            guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
-            update {}
-            to Concluded
-            emit CommandFenced { current_claim_epoch: self.claim_epoch }
-        }
-
-        transition RecordCleanupDebtFencedCleanupDebt {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
-            guard "cleanup_debt" { self.lifecycle_phase == Phase::CleanupDebt }
-            guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
-            update {}
-            to CleanupDebt
-            emit CommandFenced { current_claim_epoch: self.claim_epoch }
-        }
-
-        transition RecordCleanupDebtFencedSettled {
-            on input RecordCleanupDebt { claim_id, claim_epoch }
+        transition RecordCleanupFencedSettled {
+            on input RecordCleanup {
+                claim_id, claim_epoch, acquired, seated, references, hosted, host_releases,
+                released, revoked, entry_count, duplicate_slots, destroyed, has_debt,
+                budget_exhausted, creation_pending
+            }
             guard "settled" { self.lifecycle_phase == Phase::Settled }
             guard "stale_claim" { claim_id != self.claim_id || claim_epoch != self.claim_epoch }
             update {}
@@ -1726,6 +1784,86 @@ machine! {
         // One self-loop per phase, each emitting the exact verdict for that
         // phase. The shell mirrors it and owns no phase predicate of its own.
         // ------------------------------------------------------------------
+
+        // An outstanding cleanup may act on the exact creation receipt
+        // only. The id, roster and presence of a retained destroy alone
+        // establish no such right. The destroy also checks this incarnation
+        // at admission, after this observation.
+        transition CleanupTargetUnprovedEmpty {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "empty" { self.lifecycle_phase == Phase::Empty }
+            update {}
+            to Empty
+            emit CleanupTargetClassified { owned: false }
+        }
+
+        transition CleanupTargetUnprovedPreparing {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "preparing" { self.lifecycle_phase == Phase::Preparing }
+            update {}
+            to Preparing
+            emit CleanupTargetClassified { owned: false }
+        }
+
+        transition CleanupTargetUnprovedRunning {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "running" { self.lifecycle_phase == Phase::Running }
+            update {}
+            to Running
+            emit CleanupTargetClassified { owned: false }
+        }
+
+        transition CleanupTargetUnprovedMerging {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "merging" { self.lifecycle_phase == Phase::Merging }
+            update {}
+            to Merging
+            emit CleanupTargetClassified { owned: false }
+        }
+
+        transition CleanupTargetMatchConcluded {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "concluded" { self.lifecycle_phase == Phase::Concluded }
+            guard "exact_creation" { created_incarnation != "" && created_incarnation == observed_incarnation }
+            update {}
+            to Concluded
+            emit CleanupTargetClassified { owned: true }
+        }
+
+        transition CleanupTargetUnprovedConcluded {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "concluded" { self.lifecycle_phase == Phase::Concluded }
+            guard "missing_or_other_creation" { created_incarnation == "" || created_incarnation != observed_incarnation }
+            update {}
+            to Concluded
+            emit CleanupTargetClassified { owned: false }
+        }
+
+        transition CleanupTargetMatchCleanupDebt {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "cleanup_debt" { self.lifecycle_phase == Phase::CleanupDebt }
+            guard "exact_creation" { created_incarnation != "" && created_incarnation == observed_incarnation }
+            update {}
+            to CleanupDebt
+            emit CleanupTargetClassified { owned: true }
+        }
+
+        transition CleanupTargetUnprovedCleanupDebt {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "cleanup_debt" { self.lifecycle_phase == Phase::CleanupDebt }
+            guard "missing_or_other_creation" { created_incarnation == "" || created_incarnation != observed_incarnation }
+            update {}
+            to CleanupDebt
+            emit CleanupTargetClassified { owned: false }
+        }
+
+        transition CleanupTargetUnprovedSettled {
+            on input ClassifyCleanupTarget { created_incarnation, observed_incarnation }
+            guard "settled" { self.lifecycle_phase == Phase::Settled }
+            update {}
+            to Settled
+            emit CleanupTargetClassified { owned: false }
+        }
 
         transition ClassifyRecoveryEmpty {
             on input ClassifyRecovery {}

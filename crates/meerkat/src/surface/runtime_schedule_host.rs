@@ -422,7 +422,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             .service
             .load_committed_session_tolerating_tail(session_id)
             .await
-            .map_err(schedule_internal)?
+            .map_err(super::schedule_session_read_error)?
             .ok_or_else(|| {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
             })?;
@@ -733,7 +733,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             .service
             .load_committed_session_tolerating_tail(session_id)
             .await
-            .map_err(schedule_internal)?
+            .map_err(super::schedule_session_read_error)?
             .ok_or_else(|| {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
             })?;
@@ -768,15 +768,11 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
         &self,
         session_id: &SessionId,
     ) -> Result<(), ScheduleDomainError> {
-        match self.service.read(session_id).await {
-            Ok(_) => Ok(()),
-            Err(meerkat_core::service::SessionError::NotFound { .. }) => Err(
-                ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}")),
-            ),
-            Err(error) => Err(ScheduleDomainError::Internal(format!(
-                "failed to read session target {session_id}: {error}"
-            ))),
-        }
+        self.service
+            .read(session_id)
+            .await
+            .map(|_| ())
+            .map_err(super::schedule_session_read_error)
     }
 
     async fn session_target_owner_identity(
@@ -822,6 +818,21 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
 impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
     for RuntimeBackedScheduleSessionHost<B>
 {
+    async fn recover_resident_admission(
+        &self,
+        session_id: &SessionId,
+        occurrence: &meerkat_schedule::Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+    ) -> Result<meerkat_schedule::DeliveryDispatch, ScheduleDomainError> {
+        super::schedule_host::recover_resident_runtime_admission(
+            &self.runtime_adapter,
+            session_id,
+            occurrence,
+            identity,
+        )
+        .await
+    }
+
     /// Its prompt and event deliveries admit through
     /// `accept_scheduled_runtime_input` on the
     /// calling task, under the fence of their own admission.

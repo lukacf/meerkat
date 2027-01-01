@@ -594,6 +594,28 @@ impl ContinuationAddressResolver for HostContinuationResolver {
         }
     }
 
+    async fn observe_member_session(
+        &self,
+        address: &LogicalRuntimeId,
+    ) -> Result<AddressResolution, String> {
+        let Some(state) = self.state.upgrade() else {
+            return Ok(AddressResolution::NotServed);
+        };
+        let Some(member) = address
+            .member_address()
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(AddressResolution::NotServed);
+        };
+        if state
+            .mob_is_retired(&MobId::from(member.mob_id.as_str()))
+            .await
+        {
+            return Ok(AddressResolution::Retired);
+        }
+        self.mobs.observe_member_session(address).await
+    }
+
     /// Observed, never served: the member's roster and mob, the host's
     /// retired mobs, and a session owner's durable lifecycle, with no owner
     /// hook. Making an owner live is delivery work, so a status read through

@@ -610,3 +610,94 @@ fn recovered_recipient_outcome_cannot_move_to_another_delivery() {
         "a shared subscription id cannot replace the other delivery's retained refusal"
     );
 }
+
+#[test]
+fn recipient_route_queries_are_exact_read_only_and_require_pending_evidence() {
+    use RuntimeDeliveryEffect as Effect;
+    use meerkat_machine_schema::catalog::dsl::runtime_delivery::DeliveryRecipientOutcome;
+
+    let mut authority = three_committed();
+    let address = |session: Option<&str>| RuntimeDeliveryInput::CheckDeliveryAddress {
+        delivery_id: "a".into(),
+        delivery_sequence: 1,
+        address_session: session.map(str::to_owned),
+        current_session: "A".into(),
+    };
+    let before = format!("{:?}", authority.state());
+    for session in [None, Some("B"), Some("A")] {
+        let result = RuntimeDeliveryMachineMutator::apply(&mut authority, address(session))
+            .expect("address verdict");
+        match session {
+            Some("A") => assert!(
+                matches!(result.effects(), [Effect::DeliveryAddressReady { delivery_id, delivery_sequence: 1 }] if delivery_id == "a")
+            ),
+            _ => assert!(
+                matches!(result.effects(), [Effect::DeliveryAddressHeld { delivery_id, delivery_sequence: 1 }] if delivery_id == "a")
+            ),
+        }
+        assert_eq!(format!("{:?}", authority.state()), before);
+    }
+
+    let query = |sequence, who: &str, target: &str, routed: &str, live: &str| {
+        RuntimeDeliveryInput::CheckDeliveryRecipientRoute {
+            delivery_id: "a".into(),
+            delivery_sequence: sequence,
+            recipient_id: who.into(),
+            target_binding: target.into(),
+            legacy_binding: Some("released".into()),
+            routed_binding: routed.into(),
+            current_binding: live.into(),
+        }
+    };
+    let same = || query(1, "origin", "A", "A", "A");
+    refused(&mut authority, same(), "no enrollment");
+    RuntimeDeliveryMachineMutator::apply(
+        &mut authority,
+        bind(
+            [
+                ("origin".into(), "A".into()),
+                ("legacy".into(), "released".into()),
+            ]
+            .into(),
+        ),
+    )
+    .expect("enroll");
+    let before = format!("{:?}", authority.state());
+    for (who, target) in [("origin", "A"), ("legacy", "released")] {
+        for routed in ["A", "B", "released"] {
+            for live in ["A", "B", "released"] {
+                let result = RuntimeDeliveryMachineMutator::apply(
+                    &mut authority,
+                    query(1, who, target, routed, live),
+                )
+                .expect("route verdict");
+                match (who, routed, live) {
+                    ("legacy", _, _) => assert!(matches!(result.effects(),
+                        [Effect::DeliveryRecipientSessionUnknown {delivery_id, delivery_sequence: 1, recipient_id, target_binding}]
+                        if delivery_id == "a" && recipient_id == who && target_binding == target)),
+                    ("origin", "A", "A") => assert!(matches!(result.effects(),
+                        [Effect::DeliveryRecipientRouteAdmitted {delivery_id, delivery_sequence: 1, recipient_id, target_binding}]
+                        if delivery_id == "a" && recipient_id == who && target_binding == target)),
+                    _ => assert!(matches!(result.effects(),
+                        [Effect::DeliveryRecipientRepointed {delivery_id, delivery_sequence: 1, recipient_id, target_binding}]
+                        if delivery_id == "a" && recipient_id == who && target_binding == target)),
+                }
+                assert_eq!(format!("{:?}", authority.state()), before);
+            }
+        }
+    }
+    for input in [
+        query(2, "origin", "A", "A", "A"),
+        query(1, "origin", "B", "B", "B"),
+        query(1, "missing", "A", "A", "A"),
+        query(1, "legacy", "A", "A", "A"),
+    ] {
+        refused(&mut authority, input, "cross-wired route evidence");
+    }
+    RuntimeDeliveryMachineMutator::apply(
+        &mut authority,
+        settle("origin", "A", DeliveryRecipientOutcome::Applied),
+    )
+    .expect("settle");
+    refused(&mut authority, same(), "already settled");
+}

@@ -3458,11 +3458,8 @@ impl AgentMobToolSurface {
             // its outcome into the owner's one durable completion record.
             let identity = fork.agent_identity.to_string();
             let member_ref = meerkat_contracts::WireMemberRef::encode(mob_id.as_str(), &identity);
-            let recorder = DetachedJobRecorder::Fork {
-                mob: owner.clone(),
-                child: fork.agent_identity.clone(),
-                retained_work: retained_work.clone(),
-            };
+            let job_mob = owner.clone();
+            let child = fork.agent_identity.clone();
             spawn_detached_completion_custodian(
                 &state,
                 runtime,
@@ -3470,15 +3467,16 @@ impl AgentMobToolSurface {
                 DetachedCompletionOwner::Member(owner, source),
                 job_id,
                 TOOL_FORK_OFF,
-                recorder,
                 async move {
                     let completion =
                         ForkOffCompletion::from_outcome(identity, member_ref, run.outcome().await)
                             .for_agent(&mob_id, guarded);
-                    (
-                        serde_json::to_value(&completion),
-                        completion.status.terminal_status(),
-                    )
+                    DetachedJobCompletion::Fork {
+                        mob: job_mob,
+                        child,
+                        retained_work,
+                        completion: Box::new(completion),
+                    }
                 },
             );
             Ok((fork, None))
@@ -3711,9 +3709,9 @@ impl AgentMobToolSurface {
         // A council's own deadline may exceed the agent loop's default tool
         // deadline, which would cut the convener's call while the council
         // keeps running and seals a result nobody receives. With a bound
-        // operation registry the council runs detached: the call returns the
-        // council id and a job id, and the sealed outcome arrives as that
-        // job's completion. Without one the call keeps the blocking contract.
+        // operation registry a new council runs detached. An existing
+        // request returns its in-flight status or sealed outcome directly.
+        // Without a registry the call keeps the blocking contract.
         let route = self
             .state
             .detached_delivery_route_for_owner(&self.owner_bridge_session_id)
@@ -3752,30 +3750,24 @@ impl AgentMobToolSurface {
         // The council runs on its own task and hands its outcome over a
         // channel, so the custodian's future is Send even where the council's
         // is not (the single-threaded browser runtime).
+        use crate::temporary_council::{DetachedCouncilAdmission, DetachedCouncilDelivery};
+        let (admission_tx, admission_rx) = oneshot::channel();
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let council_id = request.council_id.clone();
+        let expected_job = job.clone();
         let admitted = self.state.state_tasks.spawn(
             crate::state_tasks::StateTaskKind::Owned,
             "detached council run",
             async move {
-                let outcome = match council
-                    .run_detached_admitted(request, job, admitted_sources, recorded_convener)
-                    .await
-                {
-                    // A council that ran but failed (e.g. participant seating)
-                    // is delivered as failed; the record keeps the full typed
-                    // outcome either way.
-                    Ok(outcome) => (
-                        Ok(council_outcome_json(&outcome)),
-                        council_terminal_status(&outcome),
-                    ),
-                    Err(error) => (
-                        Ok(json!({
-                            "error": Self::council_failure_text(TOOL_COUNCIL, guarded, &error)
-                        })),
-                        meerkat_core::event::BackgroundJobTerminalStatus::Failed,
-                    ),
-                };
+                let outcome = council
+                    .run_detached_admitted(
+                        request,
+                        job,
+                        admitted_sources,
+                        recorded_convener,
+                        admission_tx,
+                    )
+                    .await;
                 let _ = outcome_tx.send(outcome);
             },
         );
@@ -3799,6 +3791,7 @@ impl AgentMobToolSurface {
             ),
             DetachedCompletionOwner::Session => DetachedCompletionOwner::Session,
         };
+        let state = Arc::clone(&self.state);
         spawn_detached_completion_custodian(
             &self.state,
             runtime,
@@ -3806,19 +3799,55 @@ impl AgentMobToolSurface {
             convener,
             job_id.clone(),
             TOOL_COUNCIL,
-            DetachedJobRecorder::Council {
-                state: Arc::clone(&self.state),
-                council_id,
-            },
             async move {
-                outcome_rx.await.unwrap_or_else(|_| {
-                    (
-                        Ok(json!({"error": "the council task ended without an outcome"})),
-                        meerkat_core::event::BackgroundJobTerminalStatus::Failed,
-                    )
-                })
+                match outcome_rx.await {
+                    Ok(DetachedCouncilDelivery::AnsweredInline) => {
+                        DetachedJobCompletion::AnsweredInline
+                    }
+                    // A lost task reply gives no evidence about insertion.
+                    Ok(DetachedCouncilDelivery::FromStore) | Err(_) => {
+                        DetachedJobCompletion::Council {
+                            state,
+                            council_id,
+                            expected_job,
+                        }
+                    }
+                }
             },
         );
+        // Both owned tasks survive a cancelled tool call. Only a confirmed
+        // binding with a registered execution promises a detached completion.
+        match admission_rx.await {
+            Ok(DetachedCouncilAdmission::Recorded) => {}
+            Ok(DetachedCouncilAdmission::InFlight) => {
+                return Self::encode_result(
+                    call,
+                    json!({
+                        "status": "in_flight",
+                        "council_id": council_label,
+                        "note": "A matching request is in progress. This call created no job. Repeat the same request with this council_id to check its outcome.",
+                    }),
+                );
+            }
+            Ok(DetachedCouncilAdmission::Inline(result)) => {
+                return match *result {
+                    Ok(outcome) => Self::encode_result(call, council_outcome_json(&outcome)),
+                    Err(error) => Err(ToolError::execution_failed(format!(
+                        "tool '{}' failed: {}",
+                        call.name,
+                        Self::council_failure_text(TOOL_COUNCIL, guarded, &error)
+                    ))),
+                };
+            }
+            Ok(DetachedCouncilAdmission::Unconfirmed) | Err(_) => {
+                return Err(ToolError::execution_failed_with_data(
+                    format!(
+                        "council admission could not be confirmed. Retry the same request with council_id {council_label}"
+                    ),
+                    json!({ "council_id": council_label }),
+                ));
+            }
+        }
         Self::encode_result(
             call,
             json!({
@@ -6764,28 +6793,30 @@ impl ForkOffCompletion {
     }
 }
 
-/// The committed owner that records a detached job's terminal outcome.
-pub(crate) enum DetachedJobRecorder {
+/// Where the completion custodian obtains this job's terminal.
+enum DetachedJobCompletion {
     /// A fork_off job: a `ForkJobTerminal` event in the child's mob.
     Fork {
         mob: meerkat_mob::MobHandle,
         child: meerkat_mob::AgentIdentity,
         retained_work: Option<meerkat_core::retained_work::RetainedWorkIdentity>,
+        completion: Box<ForkOffCompletion>,
     },
+    /// The council owner answered the call without inserting a new job.
+    AnsweredInline,
     /// A council: the committed terminal on its custody record.
     Council {
         state: Arc<crate::MobMcpState>,
         council_id: meerkat_mob::temporary_council::TemporaryCouncilId,
+        expected_job: meerkat_mob::temporary_council::TemporaryCouncilJobBinding,
     },
 }
 
 /// Own one detached tool run's completion: when `outcome` resolves, record
 /// it once with the job's committed owner, under its result digest, and
 /// submit it as the owner's one durable completion (see
-/// [`crate::detached_completion_sink`]). A submission that fails is
-/// submitted again from the recorded outcome by the restart re-link; the
-/// outcome itself is never dropped.
-#[allow(clippy::too_many_arguments)]
+/// [`crate::detached_completion_sink`]). A recorded outcome can be
+/// submitted again by the restart re-link.
 fn spawn_detached_completion_custodian<F>(
     state: &MobMcpState,
     sink: crate::detached_completion_sink::DetachedCompletionSink,
@@ -6793,16 +6824,9 @@ fn spawn_detached_completion_custodian<F>(
     owner: DetachedCompletionOwner,
     job_id: String,
     tool_name: &'static str,
-    recorder: DetachedJobRecorder,
     outcome: F,
 ) where
-    F: std::future::Future<
-            Output = (
-                Result<serde_json::Value, serde_json::Error>,
-                meerkat_core::event::BackgroundJobTerminalStatus,
-            ),
-        > + Send
-        + 'static,
+    F: std::future::Future<Output = DetachedJobCompletion> + Send + 'static,
 {
     // OWNED: a stand-down joins it. It is refused only once the state is
     // sealed, when no work of the state can still be running; the restart
@@ -6811,19 +6835,20 @@ fn spawn_detached_completion_custodian<F>(
         crate::state_tasks::StateTaskKind::Owned,
         "detached completion custodian",
         async move {
-        let (value, status) = outcome.await;
-        let value = value.unwrap_or_else(|error| {
-            json!({ "error": format!("{tool_name} could not encode its outcome: {error}") })
-        });
-        let result_digest = meerkat_mob::detached_outcome_digest(&value);
-        // The outcome committed with the job's owner is the one delivered:
-        // an outcome already recorded for the job (a lost race) stands.
-        let recorded = match &recorder {
-            DetachedJobRecorder::Fork {
+        let completion = outcome.await;
+        let recorded = match &completion {
+            DetachedJobCompletion::AnsweredInline => return,
+            DetachedJobCompletion::Fork {
                 mob,
                 child,
                 retained_work,
+                completion,
             } => {
+                let status = completion.status.terminal_status();
+                let value = serde_json::to_value(completion).unwrap_or_else(|error| {
+                    json!({ "error": format!("{tool_name} could not encode its outcome: {error}") })
+                });
+                let result_digest = meerkat_mob::detached_outcome_digest(&value);
                 let terminal = meerkat_mob::ForkJobTerminalEvent {
                     job_id: job_id.clone(),
                     child: child.clone(),
@@ -6843,17 +6868,21 @@ fn spawn_detached_completion_custodian<F>(
                     },
                 }
             }
-            DetachedJobRecorder::Council { state, council_id } => {
-                crate::council_relink::record_terminal(
-                    state,
-                    council_id,
-                    &job_id,
-                    status,
-                    value.clone(),
-                )
-                .await
-                .map(|terminal| (terminal.status, terminal.outcome, terminal.result_digest))
-                .map_err(|error| (error, (status, value, result_digest)))
+            DetachedJobCompletion::Council { state, council_id, expected_job } => {
+                match crate::council_relink::record_terminal(state, council_id, expected_job, false).await {
+                    Ok(Some(terminal)) => Ok((terminal.status, terminal.outcome, terminal.result_digest)),
+                    Ok(None) => {
+                        tracing::warn!(%job_id, "no matching council job confirmed after possible insertion");
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %job_id, %error,
+                            "the council owner could not confirm its terminal; delivery remains owed"
+                        );
+                        return;
+                    }
+                }
             }
         };
         let (status, value, result_digest) = recorded.unwrap_or_else(|(error, unrecorded)| {
@@ -6878,15 +6907,15 @@ fn spawn_detached_completion_custodian<F>(
             .await
         {
             Ok(_) => {
-                if let DetachedJobRecorder::Council { state, council_id } = &recorder {
-                    crate::council_relink::mark_settled(state, council_id).await;
+                if let DetachedJobCompletion::Council { state, council_id, expected_job } = &completion {
+                    crate::council_relink::mark_settled(state, council_id, expected_job, &result_digest).await;
                 }
             }
             Err(error) => tracing::warn!(
                 tool = tool_name,
                 job_id = %job_id,
                 error = %error,
-                "detached completion was not submitted now; the restart re-link submits it from the recorded outcome"
+                "detached completion was not submitted now; only recorded jobs can be re-linked"
             ),
         }
     },

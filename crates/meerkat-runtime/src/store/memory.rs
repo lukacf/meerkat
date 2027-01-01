@@ -755,6 +755,8 @@ struct ToolGrantTables {
     /// Each subject's audit rows, oldest first, so a row's sequence is its
     /// index. Append-only.
     audit: BTreeMap<String, Vec<Vec<u8>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    lose_insert_ack: bool,
 }
 
 impl ToolGrantTables {
@@ -1004,6 +1006,16 @@ impl InMemoryRuntimeStore {
         if let Ok(mut failure) = self.tool_grant_failure.lock() {
             *failure = cause.map(str::to_string);
         }
+    }
+
+    /// Report a write failure after the next grant insert and its audit
+    /// rows have landed, as when the caller loses the acknowledgement.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lose_tool_grant_insert_ack_for_test(&self) {
+        self.tool_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lose_insert_ack = true;
     }
 
     /// The scripted failure of a scoped tool grant method, when one is set.
@@ -2053,6 +2065,12 @@ impl InMemoryRuntimeStore {
                 runtime_id: runtime_id.to_string(),
             });
         }
+        input_snapshot.verify_requeue_receipt_absence(&input_updates, |run| {
+            Ok(inner
+                .receipts
+                .keys()
+                .any(|key| key.runtime_id == runtime_id.0 && &key.run_id == run))
+        })?;
         let current = inner
             .session_authorities
             .get(&runtime_id.0)
@@ -3579,6 +3597,12 @@ impl RuntimeStore for InMemoryRuntimeStore {
             grant_id.to_string(),
             (subject_key.to_string(), record_json.to_vec()),
         );
+        #[cfg(any(test, feature = "test-support"))]
+        if std::mem::take(&mut tables.lose_insert_ack) {
+            return Err(RuntimeStoreError::WriteFailed(
+                "lost tool grant insert acknowledgement".into(),
+            ));
+        }
         Ok(true)
     }
 

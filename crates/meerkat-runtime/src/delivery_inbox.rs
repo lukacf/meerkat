@@ -258,32 +258,106 @@ pub struct RuntimeDeliveryRecipientState {
     pub outcome: Option<RuntimeDeliveryRecipientOutcome>,
 }
 
-// A read result from the committed owner, scoped to the requested delivery.
-// Returning it must not clone historical deliveries after every recipient CAS.
-struct RecipientTransitionProjection {
-    outcomes: std::collections::BTreeMap<String, RuntimeDeliveryRecipientOutcome>,
-    group: Option<RuntimeDeliveryRecipientGroupOutcome>,
+/// Read-only route query against the exact generated snapshot returned
+/// by enrollment. The applier supplies fresh observations immediately
+/// before entry. This snapshot is neither a hosting claim nor a lease.
+pub struct RuntimeDeliveryRouteCheck {
+    authority: dsl::RuntimeDeliveryMachineAuthority,
+    delivery_id: RuntimeDeliveryId,
+    sequence: u64,
 }
 
-impl RecipientTransitionProjection {
-    fn from_state(
-        state: &dsl::RuntimeDeliveryMachineState,
-        delivery_id: &str,
-    ) -> Result<Self, RuntimeDeliveryError> {
-        let outcomes = state.recipient_outcomes.get(delivery_id).ok_or_else(|| {
-            RuntimeDeliveryError::Authority("recipient operation emitted no outcome map".into())
-        })?;
-        Ok(Self {
-            outcomes: outcomes
-                .iter()
-                .map(|(recipient, outcome)| (recipient.clone(), (*outcome).into()))
-                .collect(),
-            group: state
-                .recipient_group_outcomes
-                .get(delivery_id)
-                .copied()
-                .map(Into::into),
-        })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeDeliveryRouteVerdict {
+    Admitted,
+    SessionUnknown,
+    Repointed,
+}
+
+impl RuntimeDeliveryRouteCheck {
+    /// The trusted producer codec must use the original subscription for
+    /// each encoding. A direct route has no session-less legacy form.
+    /// The live observation and route are independent of the stored target.
+    pub fn check(
+        &mut self,
+        recipient: &RuntimeDeliveryRecipient,
+        legacy_binding: Option<String>,
+        routed_binding: String,
+        current_binding: String,
+    ) -> Result<RuntimeDeliveryRouteVerdict, RuntimeDeliveryError> {
+        use dsl::RuntimeDeliveryEffect as Effect;
+        let transition = dsl::RuntimeDeliveryMachineMutator::apply(
+            &mut self.authority,
+            dsl::RuntimeDeliveryInput::CheckDeliveryRecipientRoute {
+                delivery_id: self.delivery_id.as_str().to_owned(),
+                delivery_sequence: self.sequence,
+                recipient_id: recipient.id.clone(),
+                target_binding: recipient.target_binding.clone(),
+                legacy_binding,
+                routed_binding,
+                current_binding,
+            },
+        )
+        .map_err(|error| RuntimeDeliveryError::Authority(format!("{error:?}")))?;
+        let exact = |id: &str, sequence: u64, who: &str, target: &str| {
+            id == self.delivery_id.as_str()
+                && sequence == self.sequence
+                && who == recipient.id()
+                && target == recipient.target_binding()
+        };
+        match transition.effects() {
+            [
+                Effect::DeliveryRecipientRouteAdmitted {
+                    delivery_id,
+                    delivery_sequence,
+                    recipient_id,
+                    target_binding,
+                },
+            ] if exact(
+                delivery_id,
+                *delivery_sequence,
+                recipient_id,
+                target_binding,
+            ) =>
+            {
+                Ok(RuntimeDeliveryRouteVerdict::Admitted)
+            }
+            [
+                Effect::DeliveryRecipientSessionUnknown {
+                    delivery_id,
+                    delivery_sequence,
+                    recipient_id,
+                    target_binding,
+                },
+            ] if exact(
+                delivery_id,
+                *delivery_sequence,
+                recipient_id,
+                target_binding,
+            ) =>
+            {
+                Ok(RuntimeDeliveryRouteVerdict::SessionUnknown)
+            }
+            [
+                Effect::DeliveryRecipientRepointed {
+                    delivery_id,
+                    delivery_sequence,
+                    recipient_id,
+                    target_binding,
+                },
+            ] if exact(
+                delivery_id,
+                *delivery_sequence,
+                recipient_id,
+                target_binding,
+            ) =>
+            {
+                Ok(RuntimeDeliveryRouteVerdict::Repointed)
+            }
+            _ => Err(RuntimeDeliveryError::Authority(
+                "generated route query emitted no exact verdict".into(),
+            )),
+        }
     }
 }
 
@@ -1229,6 +1303,94 @@ impl RuntimeDeliveryInbox {
         Ok(records)
     }
 
+    /// Read the exact bindings already retained for this row. A member
+    /// delivery needs its original session witness to reconstruct a retry
+    /// after a repoint. This projection cannot authorize a sink call. The
+    /// caller must still present the entire manifest to [`Self::bind_recipients`],
+    /// which checks the immutable row and the latest generated state by CAS.
+    pub async fn recipient_bindings(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+        record: &RuntimeDeliveryRecord,
+    ) -> Result<std::collections::BTreeMap<String, String>, RuntimeDeliveryError> {
+        let authority = self.recipient_authority(runtime_id, record).await?;
+        let id = record.submission.delivery_id();
+        Ok(authority
+            .state()
+            .delivery_recipient_bindings
+            .get(id.as_str())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Return the retained binding facts for the address woken by this
+    /// pass, or None when the owner holds preparation. This read-only
+    /// query does not enroll recipients or advance the store revision.
+    pub async fn member_recipient_bindings(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+        record: &RuntimeDeliveryRecord,
+        address: Option<&meerkat_core::SessionId>,
+        current: &meerkat_core::SessionId,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, RuntimeDeliveryError> {
+        let mut authority = self.recipient_authority(runtime_id, record).await?;
+        let id = record.submission.delivery_id().as_str();
+        let transition = dsl::RuntimeDeliveryMachineMutator::apply(
+            &mut authority,
+            dsl::RuntimeDeliveryInput::CheckDeliveryAddress {
+                delivery_id: id.to_owned(),
+                delivery_sequence: record.sequence,
+                address_session: address.map(ToString::to_string),
+                current_session: current.to_string(),
+            },
+        )
+        .map_err(|error| RuntimeDeliveryError::Authority(format!("{error:?}")))?;
+        match transition.effects() {
+            [
+                dsl::RuntimeDeliveryEffect::DeliveryAddressReady {
+                    delivery_id,
+                    delivery_sequence,
+                },
+            ] if delivery_id == id && *delivery_sequence == record.sequence => Ok(Some(
+                authority
+                    .state()
+                    .delivery_recipient_bindings
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+            )),
+            [
+                dsl::RuntimeDeliveryEffect::DeliveryAddressHeld {
+                    delivery_id,
+                    delivery_sequence,
+                },
+            ] if delivery_id == id && *delivery_sequence == record.sequence => Ok(None),
+            _ => Err(RuntimeDeliveryError::Authority(
+                "generated address query emitted no exact verdict".into(),
+            )),
+        }
+    }
+
+    async fn recipient_authority(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+        record: &RuntimeDeliveryRecord,
+    ) -> Result<dsl::RuntimeDeliveryMachineAuthority, RuntimeDeliveryError> {
+        let observed = self
+            .store
+            .load_runtime_delivery_authority(runtime_id)
+            .await?
+            .ok_or_else(|| {
+                RuntimeDeliveryError::Corrupt("recipient read has no committed authority".into())
+            })?;
+        let authority = decode_authority(&observed)?;
+        let id = record.submission.delivery_id();
+        if authority.state().delivery_sequences.get(id.as_str()) != Some(&record.sequence) {
+            return Err(RuntimeDeliveryError::IdempotencyConflict(id.clone()));
+        }
+        Ok(authority)
+    }
+
     /// Enroll the complete recipient manifest decoded by the trusted producer
     /// owner from this exact stored row, including any legacy/default target.
     /// This API re-reads and compares the immutable row and binds the complete
@@ -1246,6 +1408,27 @@ impl RuntimeDeliveryInbox {
         record: &RuntimeDeliveryRecord,
         recipients: &[RuntimeDeliveryRecipient],
     ) -> Result<Vec<RuntimeDeliveryRecipientState>, RuntimeDeliveryError> {
+        self.bind_recipients_for_routing(runtime_id, record, recipients)
+            .await
+            .map(|(states, _)| states)
+    }
+
+    /// Like [`Self::bind_recipients`], retaining the committed snapshot
+    /// for synchronous route checks without another store read between
+    /// the final roster observation and entry. Move the snapshot out of
+    /// the CAS loop without cloning historical deliveries.
+    pub async fn bind_recipients_for_routing(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+        record: &RuntimeDeliveryRecord,
+        recipients: &[RuntimeDeliveryRecipient],
+    ) -> Result<
+        (
+            Vec<RuntimeDeliveryRecipientState>,
+            RuntimeDeliveryRouteCheck,
+        ),
+        RuntimeDeliveryError,
+    > {
         if !matches!(
             record.submission.kind(),
             RuntimeDeliveryKind::JobTerminal | RuntimeDeliveryKind::JobNotification
@@ -1267,7 +1450,7 @@ impl RuntimeDeliveryInbox {
                 ));
             }
         }
-        let state = self
+        let authority = self
             .apply_recipient_transition(
                 runtime_id,
                 record,
@@ -1278,15 +1461,29 @@ impl RuntimeDeliveryInbox {
                 },
             )
             .await?;
-        recipients
+        let delivery_id = record.submission.delivery_id();
+        let outcomes = authority
+            .state()
+            .recipient_outcomes
+            .get(delivery_id.as_str())
+            .ok_or_else(|| {
+                RuntimeDeliveryError::Authority("recipient operation emitted no outcome map".into())
+            })?;
+        let states = recipients
             .iter()
-            .map(|recipient| {
-                Ok(RuntimeDeliveryRecipientState {
-                    recipient: recipient.clone(),
-                    outcome: state.outcomes.get(&recipient.id).copied(),
-                })
+            .map(|recipient| RuntimeDeliveryRecipientState {
+                recipient: recipient.clone(),
+                outcome: outcomes.get(&recipient.id).copied().map(Into::into),
             })
-            .collect()
+            .collect();
+        Ok((
+            states,
+            RuntimeDeliveryRouteCheck {
+                authority,
+                delivery_id: delivery_id.clone(),
+                sequence: record.sequence,
+            },
+        ))
     }
 
     /// Persist a truthful completed local outcome for one exact bound target.
@@ -1330,7 +1527,7 @@ impl RuntimeDeliveryInbox {
         runtime_id: &LogicalRuntimeId,
         record: &RuntimeDeliveryRecord,
     ) -> Result<RuntimeDeliveryRecipientGroupOutcome, RuntimeDeliveryError> {
-        let state = self
+        let authority = self
             .apply_recipient_transition(
                 runtime_id,
                 record,
@@ -1340,9 +1537,15 @@ impl RuntimeDeliveryInbox {
                 },
             )
             .await?;
-        state.group.ok_or_else(|| {
-            RuntimeDeliveryError::Authority("recipient finish emitted no group outcome".into())
-        })
+        authority
+            .state()
+            .recipient_group_outcomes
+            .get(record.submission.delivery_id().as_str())
+            .copied()
+            .map(Into::into)
+            .ok_or_else(|| {
+                RuntimeDeliveryError::Authority("recipient finish emitted no group outcome".into())
+            })
     }
 
     async fn apply_recipient_transition(
@@ -1350,7 +1553,7 @@ impl RuntimeDeliveryInbox {
         runtime_id: &LogicalRuntimeId,
         record: &RuntimeDeliveryRecord,
         input: dsl::RuntimeDeliveryInput,
-    ) -> Result<RecipientTransitionProjection, RuntimeDeliveryError> {
+    ) -> Result<dsl::RuntimeDeliveryMachineAuthority, RuntimeDeliveryError> {
         for _ in 0..MAX_CAS_ATTEMPTS {
             let observed = self
                 .store
@@ -1411,10 +1614,7 @@ impl RuntimeDeliveryInbox {
             advance_acknowledged_prefix(&mut authority)?;
             let bytes = encode_authority(&authority)?;
             if bytes == observed.state_json() {
-                return RecipientTransitionProjection::from_state(
-                    authority.state(),
-                    record.submission.delivery_id().as_str(),
-                );
+                return Ok(authority);
             }
             let replacement = RuntimeDeliveryAuthorityRecord::from_parts(
                 next_revision(observed.revision())?,
@@ -1431,10 +1631,7 @@ impl RuntimeDeliveryInbox {
                 .await?
             {
                 RuntimeDeliveryAuthorityCasOutcome::Applied(_) => {
-                    return RecipientTransitionProjection::from_state(
-                        authority.state(),
-                        record.submission.delivery_id().as_str(),
-                    );
+                    return Ok(authority);
                 }
                 RuntimeDeliveryAuthorityCasOutcome::Conflict(_) => continue,
             }

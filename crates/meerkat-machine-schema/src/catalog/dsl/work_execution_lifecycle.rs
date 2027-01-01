@@ -13,6 +13,44 @@ pub enum WorkExecutionEvidenceKind {
     RunLost,
 }
 
+/// Facts from a successful read of the exact delivery intent and run.
+/// Unreadable or conflicting records never constitute absence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkExecutionDelivery {
+    #[default]
+    Absent,
+    Begun,
+    Realizing,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkExecutionRun {
+    #[default]
+    Absent,
+    Pending,
+    Started,
+}
+
+/// The single step authorized by the current execution and delivery facts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkExecutionDeliveryAction {
+    #[default]
+    Await,
+    Begin,
+    Repair,
+    CompleteRealization,
+    Admit,
+    ReportFailure,
+    ReportMissingRun,
+    RejectUntrackedRun,
+    Quarantine,
+}
+
 machine! {
     machine WorkExecutionLifecycleMachine {
         version: 1,
@@ -74,6 +112,12 @@ machine! {
             ConfirmWorkClosed {},
             RefuseWorkClosure { detail: String },
             ClassifyRetryEligibility {},
+            ClassifyDelivery {
+                delivery: Enum<WorkExecutionDelivery>,
+                observed_run: Enum<WorkExecutionRun>,
+                realizing_run_id: String,
+                after_repair: bool,
+            },
         }
 
         effect WorkExecutionLifecycleEffect {
@@ -92,6 +136,7 @@ machine! {
             EvidenceProjected { binding_id: String, run_id: String },
             WorkClosed { binding_id: String },
             RetryEligibilityClassified { eligible: bool },
+            DeliveryClassified { action: Enum<WorkExecutionDeliveryAction> },
         }
 
         invariant identified_after_bind {
@@ -122,6 +167,7 @@ machine! {
         disposition EvidenceProjected => local seam OwnerRealizationOnly,
         disposition WorkClosed => local seam OwnerRealizationOnly,
         disposition RetryEligibilityClassified => local seam OwnerRealizationOnly,
+        disposition DeliveryClassified => local seam OwnerRealizationOnly,
 
         transition BindExecution {
             on input Bind { binding_id, run_id }
@@ -570,6 +616,78 @@ machine! {
             emit EvidenceProjected {
                 binding_id: self.binding_id,
                 run_id: self.run_id
+            }
+        }
+
+        // Reading an exact run alone does not attest its delivery. Reconcile
+        // the ledger before reporting the run, including on terminal reads.
+        // Only a fresh request may begin. A repair gets one readback and
+        // must produce a terminal receipt before the run is admitted.
+        helper delivery_action(
+            launch_requested: bool,
+            delivery: Enum<WorkExecutionDelivery>,
+            observed_run: Enum<WorkExecutionRun>,
+            realizing_run_id: String,
+            selected_run_id: String,
+            after_repair: bool
+        ) -> Enum<WorkExecutionDeliveryAction> {
+            if delivery == WorkExecutionDelivery::Failed {
+                WorkExecutionDeliveryAction::ReportFailure
+            } else {
+                if observed_run == WorkExecutionRun::Absent {
+                    if !launch_requested || after_repair || delivery == WorkExecutionDelivery::Begun {
+                        WorkExecutionDeliveryAction::Await
+                    } else {
+                        if delivery == WorkExecutionDelivery::Absent {
+                            WorkExecutionDeliveryAction::Begin
+                        } else {
+                            if delivery == WorkExecutionDelivery::Completed {
+                                WorkExecutionDeliveryAction::ReportMissingRun
+                            } else {
+                                WorkExecutionDeliveryAction::Quarantine
+                            }
+                        }
+                    }
+                } else {
+                    if delivery == WorkExecutionDelivery::Absent {
+                        WorkExecutionDeliveryAction::RejectUntrackedRun
+                    } else {
+                        if delivery == WorkExecutionDelivery::Completed {
+                            WorkExecutionDeliveryAction::Admit
+                        } else {
+                            if delivery == WorkExecutionDelivery::Begun && !after_repair {
+                                WorkExecutionDeliveryAction::Repair
+                            } else {
+                                if delivery == WorkExecutionDelivery::Realizing && !after_repair
+                                    && realizing_run_id == selected_run_id && observed_run == WorkExecutionRun::Started {
+                                    WorkExecutionDeliveryAction::CompleteRealization
+                                } else {
+                                    WorkExecutionDeliveryAction::Quarantine
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        transition ClassifyRequestedDelivery {
+            per_phase [LaunchRequested]
+            on input ClassifyDelivery { delivery, observed_run, realizing_run_id, after_repair }
+            update {}
+            to LaunchRequested
+            emit DeliveryClassified {
+                action: delivery_action(true, delivery, observed_run, realizing_run_id, self.run_id, after_repair)
+            }
+        }
+
+        transition ClassifyOutstandingDelivery {
+            per_phase [LaunchUncertain, LaunchQuarantined, Running, EvidenceProjectionRequested, FailureEvidenceProjectionRequested, CancellationEvidenceProjectionRequested, LaunchFailureEvidenceProjectionRequested, WorkClosureRequested, FlowFailed, FlowCanceled, EvidenceProjected, WorkClosed, LaunchFailed]
+            on input ClassifyDelivery { delivery, observed_run, realizing_run_id, after_repair }
+            update {}
+            to LaunchUncertain
+            emit DeliveryClassified {
+                action: delivery_action(false, delivery, observed_run, realizing_run_id, self.run_id, after_repair)
             }
         }
 

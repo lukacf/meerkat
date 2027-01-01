@@ -4,7 +4,7 @@
 use super::super::adoption::{AdoptionCommit, AdoptionCommitted, AdoptionSource, adoption_refusal};
 use super::super::identity_change::{
     IdentityChangeRefusal, IdentityGrantRequest, committed_change_events, grant_covers_the_commit,
-    now_ms, refused,
+    refused,
 };
 use super::identity_change::ChangeAdmission;
 use super::*;
@@ -38,11 +38,11 @@ impl MobActor {
             .clone()
             .ok_or_else(|| refused(IdentityChangeRefusal::StorageUnsupported))?;
         let mut authority = self.dsl_authority.prepare_authority();
-        match self
+        let at_ms = match self
             .decide_change_admission(
                 &mut authority,
                 &commit.operation,
-                commit.facts,
+                &commit.facts,
                 commit.grant.as_ref(),
                 commit.decided,
                 None,
@@ -50,8 +50,8 @@ impl MobActor {
             .await?
         {
             ChangeAdmission::Replayed(receipt) => return Ok(AdoptionCommitted::Replayed(receipt)),
-            ChangeAdmission::Admitted => {}
-        }
+            ChangeAdmission::Admitted { at_ms } => at_ms,
+        };
         let agent_identity = mob_dsl::AgentIdentity::from_domain(&commit.identity);
         // The member's facts, which the adoption keeps: its roster entry (a
         // seated member's), with whether it was spawned with a profile or
@@ -226,7 +226,6 @@ impl MobActor {
             }
             effects.extend(declared.into_effects());
         }
-        let at_ms = now_ms();
         let former_spawner = entry.as_ref().and_then(|entry| entry.spawned_by.clone());
         let provenance = CreatedIdentityProvenance::entered(
             IdentityEntered::Adopted {

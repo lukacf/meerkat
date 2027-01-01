@@ -27,6 +27,148 @@ pub fn schema() -> meerkat_machine_schema::MachineSchema {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum WorkExecutionDelivery {
+    #[default]
+    #[serde(rename = "Absent")]
+    Absent,
+    #[serde(rename = "Begun")]
+    Begun,
+    #[serde(rename = "Realizing")]
+    Realizing,
+    #[serde(rename = "Completed")]
+    Completed,
+    #[serde(rename = "Failed")]
+    Failed,
+}
+impl WorkExecutionDelivery {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Absent => "Absent",
+            Self::Begun => "Begun",
+            Self::Realizing => "Realizing",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkExecutionDelivery {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Absent" => Ok(Self::Absent),
+            "Begun" => Ok(Self::Begun),
+            "Realizing" => Ok(Self::Realizing),
+            "Completed" => Ok(Self::Completed),
+            "Failed" => Ok(Self::Failed),
+            other => Err(format!("invalid WorkExecutionDelivery value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkExecutionDelivery {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkExecutionDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkExecutionDeliveryAction {
+    #[default]
+    #[serde(rename = "Await")]
+    Await,
+    #[serde(rename = "Begin")]
+    Begin,
+    #[serde(rename = "Repair")]
+    Repair,
+    #[serde(rename = "CompleteRealization")]
+    CompleteRealization,
+    #[serde(rename = "Admit")]
+    Admit,
+    #[serde(rename = "ReportFailure")]
+    ReportFailure,
+    #[serde(rename = "ReportMissingRun")]
+    ReportMissingRun,
+    #[serde(rename = "RejectUntrackedRun")]
+    RejectUntrackedRun,
+    #[serde(rename = "Quarantine")]
+    Quarantine,
+}
+impl WorkExecutionDeliveryAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Await => "Await",
+            Self::Begin => "Begin",
+            Self::Repair => "Repair",
+            Self::CompleteRealization => "CompleteRealization",
+            Self::Admit => "Admit",
+            Self::ReportFailure => "ReportFailure",
+            Self::ReportMissingRun => "ReportMissingRun",
+            Self::RejectUntrackedRun => "RejectUntrackedRun",
+            Self::Quarantine => "Quarantine",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkExecutionDeliveryAction {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Await" => Ok(Self::Await),
+            "Begin" => Ok(Self::Begin),
+            "Repair" => Ok(Self::Repair),
+            "CompleteRealization" => Ok(Self::CompleteRealization),
+            "Admit" => Ok(Self::Admit),
+            "ReportFailure" => Ok(Self::ReportFailure),
+            "ReportMissingRun" => Ok(Self::ReportMissingRun),
+            "RejectUntrackedRun" => Ok(Self::RejectUntrackedRun),
+            "Quarantine" => Ok(Self::Quarantine),
+            other => Err(format!(
+                "invalid WorkExecutionDeliveryAction value `{other}`"
+            )),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkExecutionDeliveryAction {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkExecutionDeliveryAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum WorkExecutionEvidenceKind {
     #[default]
     #[serde(rename = "Completed")]
@@ -71,6 +213,60 @@ impl std::convert::TryFrom<String> for WorkExecutionEvidenceKind {
     }
 }
 impl std::fmt::Display for WorkExecutionEvidenceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkExecutionRun {
+    #[default]
+    #[serde(rename = "Absent")]
+    Absent,
+    #[serde(rename = "Pending")]
+    Pending,
+    #[serde(rename = "Started")]
+    Started,
+}
+impl WorkExecutionRun {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Absent => "Absent",
+            Self::Pending => "Pending",
+            Self::Started => "Started",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkExecutionRun {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Absent" => Ok(Self::Absent),
+            "Pending" => Ok(Self::Pending),
+            "Started" => Ok(Self::Started),
+            other => Err(format!("invalid WorkExecutionRun value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkExecutionRun {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkExecutionRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -171,6 +367,13 @@ pub mod inputs {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyRetryEligibility {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyDelivery {
+        pub delivery: WorkExecutionDelivery,
+        pub observed_run: WorkExecutionRun,
+        pub realizing_run_id: String,
+        pub after_repair: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -193,6 +396,7 @@ pub enum Input {
     ConfirmWorkClosed(inputs::ConfirmWorkClosed),
     RefuseWorkClosure(inputs::RefuseWorkClosure),
     ClassifyRetryEligibility(inputs::ClassifyRetryEligibility),
+    ClassifyDelivery(inputs::ClassifyDelivery),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -221,6 +425,7 @@ impl Input {
             Self::ConfirmWorkClosed(_) => InputKind::ConfirmWorkClosed,
             Self::RefuseWorkClosure(_) => InputKind::RefuseWorkClosure,
             Self::ClassifyRetryEligibility(_) => InputKind::ClassifyRetryEligibility,
+            Self::ClassifyDelivery(_) => InputKind::ClassifyDelivery,
         }
     }
 }
@@ -244,6 +449,7 @@ pub enum InputKind {
     ConfirmWorkClosed,
     RefuseWorkClosure,
     ClassifyRetryEligibility,
+    ClassifyDelivery,
 }
 
 pub mod effects {
@@ -331,6 +537,10 @@ pub mod effects {
     pub struct RetryEligibilityClassified {
         pub eligible: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeliveryClassified {
+        pub action: WorkExecutionDeliveryAction,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -352,6 +562,7 @@ pub enum Effect {
     EvidenceProjected(effects::EvidenceProjected),
     WorkClosed(effects::WorkClosed),
     RetryEligibilityClassified(effects::RetryEligibilityClassified),
+    DeliveryClassified(effects::DeliveryClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -370,6 +581,7 @@ pub enum EffectKind {
     EvidenceProjected,
     WorkClosed,
     RetryEligibilityClassified,
+    DeliveryClassified,
 }
 
 #[allow(non_camel_case_types)]
@@ -406,6 +618,20 @@ pub enum TransitionId {
     CommitFlowCancellationEvidenceProjection,
     CommitWorkClosure,
     RecordWorkClosureRefusal,
+    ClassifyRequestedDeliveryLaunchRequested,
+    ClassifyOutstandingDeliveryLaunchUncertain,
+    ClassifyOutstandingDeliveryLaunchQuarantined,
+    ClassifyOutstandingDeliveryRunning,
+    ClassifyOutstandingDeliveryEvidenceProjectionRequested,
+    ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested,
+    ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested,
+    ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested,
+    ClassifyOutstandingDeliveryWorkClosureRequested,
+    ClassifyOutstandingDeliveryFlowFailed,
+    ClassifyOutstandingDeliveryFlowCanceled,
+    ClassifyOutstandingDeliveryEvidenceProjected,
+    ClassifyOutstandingDeliveryWorkClosed,
+    ClassifyOutstandingDeliveryLaunchFailed,
     ClassifyRetryEligibilityTerminalFlowFailed,
     ClassifyRetryEligibilityTerminalFlowCanceled,
     ClassifyRetryEligibilityTerminalEvidenceProjected,

@@ -38,6 +38,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `UseConsumed`(leaf: GrantRecord)
 - `CustodyReleased`
 - `CustodyUncertain`
+- `UseRefusedApproverNotCurrent`(leaf: GrantRecord)
 
 ## Helpers
 - `lifetime_current`(restrictions: ExecutionRestrictions, now_ms: u64) -> `Bool`
@@ -157,6 +158,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - ``
   - ``
   - ``
+- Emits: `UseRefusedApproverNotCurrent`
 - To: `Active`
 
 ### `ReleaseCustody`

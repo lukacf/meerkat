@@ -277,9 +277,14 @@ struct PersistedJobOutboxEntry {
     terminal_kind: Option<PersistedTerminalKind>,
     #[serde(default)]
     terminal_result: Option<JobTerminalResult>,
-    #[serde(default)]
-    targets: Vec<JobSubscription>,
+    #[serde(default = "legacy_targets")]
+    targets: crate::JobDeliveryTargets,
     applied: bool,
+}
+
+// Outbox entries predating subscriptions omitted the list entirely.
+fn legacy_targets() -> crate::JobDeliveryTargets {
+    crate::JobDeliveryTargets::Subscriptions(Vec::new())
 }
 
 pub const JOBS_DOMAIN: meerkat_sqlite::SchemaDomain = meerkat_sqlite::SchemaDomain {
@@ -1632,6 +1637,80 @@ impl TryFrom<PersistedJobOutboxEntry> for JobOutboxEntry {
 mod tests {
     use super::{JOBS_DOMAIN, PersistedPhase};
     use crate::machines::detached_job::DetachedJobPhase;
+
+    #[test]
+    fn stored_targets_survive_v4_rewrites_and_explicit_empty_fails_closed() {
+        use super::{PersistedJobOutboxEntry, PersistedTerminalKind};
+        use crate::{
+            JobDeliveryKind, JobDeliveryTargets, JobId, JobOutboxEntry, JobOutboxPayload,
+            JobSubscription, JobSubscriptionId, JobTerminalResult,
+        };
+
+        // Pin the released SQLite v4 reader/writer. A sibling version field
+        // would disappear during a v4 job revision update.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct ReleasedEntry {
+            job_id: JobId,
+            #[serde(default)]
+            delivery_id: Option<String>,
+            delivery_sequence: u64,
+            #[serde(default)]
+            payload: Option<JobOutboxPayload>,
+            #[serde(default)]
+            terminal_kind: Option<PersistedTerminalKind>,
+            #[serde(default)]
+            terminal_result: Option<JobTerminalResult>,
+            #[serde(default)]
+            targets: Vec<JobSubscription>,
+            applied: bool,
+        }
+
+        let mut entry = JobOutboxEntry {
+            job_id: JobId::generated(),
+            delivery_id: "terminal".to_string(),
+            delivery_sequence: 1,
+            payload: JobOutboxPayload::Terminal(JobTerminalResult::Succeeded { result_ref: None }),
+            targets: JobDeliveryTargets::EmptyManifestV1([]),
+            applied: false,
+        };
+        let decode = |bytes: &[u8]| {
+            let stored: PersistedJobOutboxEntry = serde_json::from_slice(bytes).expect("decode");
+            JobOutboxEntry::try_from(stored).expect("restore")
+        };
+        let bytes = serde_json::to_vec(&PersistedJobOutboxEntry::from(&entry)).expect("encode");
+        assert_eq!(decode(&bytes), entry);
+        assert!(serde_json::from_slice::<ReleasedEntry>(&bytes).is_err());
+
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).expect("stored row");
+        let target = JobSubscription::new(
+            JobSubscriptionId::new("origin").expect("origin"),
+            meerkat_core::SessionId::new(),
+            JobDeliveryKind::Notification,
+        );
+        for malformed in [
+            serde_json::Value::Null,
+            serde_json::json!({"manifest_v2":[]}),
+            serde_json::json!({"manifest_v1":[target]}),
+        ] {
+            value["targets"] = malformed;
+            assert!(serde_json::from_value::<PersistedJobOutboxEntry>(value.clone()).is_err());
+        }
+        value.as_object_mut().expect("object").remove("targets");
+        entry.targets = JobDeliveryTargets::Subscriptions(Vec::new());
+        assert_eq!(
+            decode(&serde_json::to_vec(&value).expect("pre-subscription row")),
+            entry
+        );
+
+        for targets in [Vec::new(), vec![target]] {
+            entry.targets = JobDeliveryTargets::Subscriptions(targets);
+            let bytes = serde_json::to_vec(&PersistedJobOutboxEntry::from(&entry)).expect("encode");
+            let old: ReleasedEntry = serde_json::from_slice(&bytes).expect("read with v4");
+            let rewritten = serde_json::to_vec(&old).expect("v4 rewrite");
+            assert_eq!(rewritten, bytes);
+            assert_eq!(decode(&rewritten), entry);
+        }
+    }
 
     /// A job spec persisted before `terminal_application` existed reads as
     /// `Subscribers`, the behaviour every such job had.

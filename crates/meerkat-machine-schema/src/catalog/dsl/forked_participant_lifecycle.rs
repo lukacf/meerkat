@@ -1765,8 +1765,10 @@ machine! {
             guard "revocation_pending_attached" { self.lifecycle_phase == Phase::RevocationPendingAttached }
             guard "authentication_valid" { authentication_valid == true }
             update {}
+            // Replay preserves the same obligation until Release names
+            // the active attachment. Only a revoked record has converged.
             to RevocationPendingAttached
-            emit RevocationConverged
+            emit RevocationPendingRecorded
         }
 
         transition RevokeRevokedReplay {

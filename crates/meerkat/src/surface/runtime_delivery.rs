@@ -225,6 +225,13 @@ where
         self.continuations.resolve_address(address).await
     }
 
+    async fn observe_member_session(
+        &self,
+        address: &meerkat_runtime::LogicalRuntimeId,
+    ) -> crate::AddressResolution {
+        self.continuations.observe_member_session(address).await
+    }
+
     async fn observe_address(
         &self,
         address: &meerkat_runtime::LogicalRuntimeId,

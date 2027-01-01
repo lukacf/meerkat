@@ -213,6 +213,146 @@ impl std::fmt::Display for WorkWaitEvidenceVerdict {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum WorkWaitWakeAccess {
+    #[default]
+    #[serde(rename = "Unavailable")]
+    Unavailable,
+    #[serde(rename = "Given")]
+    Given,
+    #[serde(rename = "Withheld")]
+    Withheld,
+}
+impl WorkWaitWakeAccess {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "Unavailable",
+            Self::Given => "Given",
+            Self::Withheld => "Withheld",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitWakeAccess {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unavailable" => Ok(Self::Unavailable),
+            "Given" => Ok(Self::Given),
+            "Withheld" => Ok(Self::Withheld),
+            other => Err(format!("invalid WorkWaitWakeAccess value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitWakeAccess {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitWakeAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkWaitWakeAction {
+    #[default]
+    #[serde(rename = "Retain")]
+    Retain,
+    #[serde(rename = "Retry")]
+    Retry,
+    #[serde(rename = "Blocked")]
+    Blocked,
+    #[serde(rename = "Lookup")]
+    Lookup,
+    #[serde(rename = "NameCutoff")]
+    NameCutoff,
+    #[serde(rename = "Denied")]
+    Denied,
+    #[serde(rename = "Deliver")]
+    Deliver,
+    #[serde(rename = "Reduced")]
+    Reduced,
+    #[serde(rename = "ReportAbsent")]
+    ReportAbsent,
+    #[serde(rename = "ReportRefused")]
+    ReportRefused,
+    #[serde(rename = "ReportGone")]
+    ReportGone,
+}
+impl WorkWaitWakeAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Retain => "Retain",
+            Self::Retry => "Retry",
+            Self::Blocked => "Blocked",
+            Self::Lookup => "Lookup",
+            Self::NameCutoff => "NameCutoff",
+            Self::Denied => "Denied",
+            Self::Deliver => "Deliver",
+            Self::Reduced => "Reduced",
+            Self::ReportAbsent => "ReportAbsent",
+            Self::ReportRefused => "ReportRefused",
+            Self::ReportGone => "ReportGone",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitWakeAction {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Retain" => Ok(Self::Retain),
+            "Retry" => Ok(Self::Retry),
+            "Blocked" => Ok(Self::Blocked),
+            "Lookup" => Ok(Self::Lookup),
+            "NameCutoff" => Ok(Self::NameCutoff),
+            "Denied" => Ok(Self::Denied),
+            "Deliver" => Ok(Self::Deliver),
+            "Reduced" => Ok(Self::Reduced),
+            "ReportAbsent" => Ok(Self::ReportAbsent),
+            "ReportRefused" => Ok(Self::ReportRefused),
+            "ReportGone" => Ok(Self::ReportGone),
+            other => Err(format!("invalid WorkWaitWakeAction value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitWakeAction {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitWakeAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum WorkWaitWakeCause {
     #[default]
     #[serde(rename = "DeadlinePassed")]
@@ -347,6 +487,158 @@ impl std::fmt::Display for WorkWaitWakeDeliveryVerdict {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum WorkWaitWakeEvidence {
+    #[default]
+    #[serde(rename = "NotDeliveredByThisHost")]
+    NotDeliveredByThisHost,
+    #[serde(rename = "NoMemberWokenHere")]
+    NoMemberWokenHere,
+    #[serde(rename = "HolderNotGivenItem")]
+    HolderNotGivenItem,
+    #[serde(rename = "AwaitsCarrier")]
+    AwaitsCarrier,
+    #[serde(rename = "CarrierPaused")]
+    CarrierPaused,
+    #[serde(rename = "ScheduleMandateRefused")]
+    ScheduleMandateRefused,
+    #[serde(rename = "RecipientNotFound")]
+    RecipientNotFound,
+    #[serde(rename = "RecipientMobUnknown")]
+    RecipientMobUnknown,
+    #[serde(rename = "RecipientMobUnanswered")]
+    RecipientMobUnanswered,
+    #[serde(rename = "RecipientRefused")]
+    RecipientRefused,
+    #[serde(rename = "NeverDeliveredHere")]
+    NeverDeliveredHere,
+    #[serde(rename = "NotWakeableNow")]
+    NotWakeableNow,
+    #[serde(rename = "DeliveryNotRecorded")]
+    DeliveryNotRecorded,
+}
+impl WorkWaitWakeEvidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotDeliveredByThisHost => "NotDeliveredByThisHost",
+            Self::NoMemberWokenHere => "NoMemberWokenHere",
+            Self::HolderNotGivenItem => "HolderNotGivenItem",
+            Self::AwaitsCarrier => "AwaitsCarrier",
+            Self::CarrierPaused => "CarrierPaused",
+            Self::ScheduleMandateRefused => "ScheduleMandateRefused",
+            Self::RecipientNotFound => "RecipientNotFound",
+            Self::RecipientMobUnknown => "RecipientMobUnknown",
+            Self::RecipientMobUnanswered => "RecipientMobUnanswered",
+            Self::RecipientRefused => "RecipientRefused",
+            Self::NeverDeliveredHere => "NeverDeliveredHere",
+            Self::NotWakeableNow => "NotWakeableNow",
+            Self::DeliveryNotRecorded => "DeliveryNotRecorded",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitWakeEvidence {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotDeliveredByThisHost" => Ok(Self::NotDeliveredByThisHost),
+            "NoMemberWokenHere" => Ok(Self::NoMemberWokenHere),
+            "HolderNotGivenItem" => Ok(Self::HolderNotGivenItem),
+            "AwaitsCarrier" => Ok(Self::AwaitsCarrier),
+            "CarrierPaused" => Ok(Self::CarrierPaused),
+            "ScheduleMandateRefused" => Ok(Self::ScheduleMandateRefused),
+            "RecipientNotFound" => Ok(Self::RecipientNotFound),
+            "RecipientMobUnknown" => Ok(Self::RecipientMobUnknown),
+            "RecipientMobUnanswered" => Ok(Self::RecipientMobUnanswered),
+            "RecipientRefused" => Ok(Self::RecipientRefused),
+            "NeverDeliveredHere" => Ok(Self::NeverDeliveredHere),
+            "NotWakeableNow" => Ok(Self::NotWakeableNow),
+            "DeliveryNotRecorded" => Ok(Self::DeliveryNotRecorded),
+            other => Err(format!("invalid WorkWaitWakeEvidence value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitWakeEvidence {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitWakeEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkWaitWakeForm {
+    #[default]
+    #[serde(rename = "Other")]
+    Other,
+    #[serde(rename = "Session")]
+    Session,
+    #[serde(rename = "Member")]
+    Member,
+    #[serde(rename = "Name")]
+    Name,
+}
+impl WorkWaitWakeForm {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Other => "Other",
+            Self::Session => "Session",
+            Self::Member => "Member",
+            Self::Name => "Name",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitWakeForm {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Other" => Ok(Self::Other),
+            "Session" => Ok(Self::Session),
+            "Member" => Ok(Self::Member),
+            "Name" => Ok(Self::Name),
+            other => Err(format!("invalid WorkWaitWakeForm value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitWakeForm {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitWakeForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum WorkWaitWakeRecipient {
     #[default]
     #[serde(rename = "Waiter")]
@@ -379,6 +671,126 @@ impl std::convert::TryFrom<String> for WorkWaitWakeRecipient {
     }
 }
 impl std::fmt::Display for WorkWaitWakeRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkWaitWakeReport {
+    #[default]
+    #[serde(rename = "Leave")]
+    Leave,
+    #[serde(rename = "TellNeverDeliveredHere")]
+    TellNeverDeliveredHere,
+    #[serde(rename = "TellOwnerNotFound")]
+    TellOwnerNotFound,
+}
+impl WorkWaitWakeReport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Leave => "Leave",
+            Self::TellNeverDeliveredHere => "TellNeverDeliveredHere",
+            Self::TellOwnerNotFound => "TellOwnerNotFound",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitWakeReport {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Leave" => Ok(Self::Leave),
+            "TellNeverDeliveredHere" => Ok(Self::TellNeverDeliveredHere),
+            "TellOwnerNotFound" => Ok(Self::TellOwnerNotFound),
+            other => Err(format!("invalid WorkWaitWakeReport value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitWakeReport {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitWakeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkWaitWakeStanding {
+    #[default]
+    #[serde(rename = "Unanswered")]
+    Unanswered,
+    #[serde(rename = "Lookup")]
+    Lookup,
+    #[serde(rename = "Ready")]
+    Ready,
+    #[serde(rename = "Absent")]
+    Absent,
+    #[serde(rename = "Refused")]
+    Refused,
+    #[serde(rename = "Gone")]
+    Gone,
+}
+impl WorkWaitWakeStanding {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unanswered => "Unanswered",
+            Self::Lookup => "Lookup",
+            Self::Ready => "Ready",
+            Self::Absent => "Absent",
+            Self::Refused => "Refused",
+            Self::Gone => "Gone",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkWaitWakeStanding {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unanswered" => Ok(Self::Unanswered),
+            "Lookup" => Ok(Self::Lookup),
+            "Ready" => Ok(Self::Ready),
+            "Absent" => Ok(Self::Absent),
+            "Refused" => Ok(Self::Refused),
+            "Gone" => Ok(Self::Gone),
+            other => Err(format!("invalid WorkWaitWakeStanding value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkWaitWakeStanding {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkWaitWakeStanding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
@@ -465,6 +877,28 @@ pub mod inputs {
     pub struct ObserveItemClosed {
         pub at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyWakeObservation {
+        pub evidence: WorkWaitWakeEvidence,
+        pub fresh: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyWakeAge {
+        pub deadline_ms: u64,
+        pub observed_at_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DecideWake {
+        pub recipient: WorkWaitWakeRecipient,
+        pub form: WorkWaitWakeForm,
+        pub standing: WorkWaitWakeStanding,
+        pub access: WorkWaitWakeAccess,
+        pub fresh: bool,
+        pub mandate: bool,
+        pub aged: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PermitWaitTimerRetirement {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -478,6 +912,10 @@ pub enum Input {
     RecordWakeNeverDeliveredHere(inputs::RecordWakeNeverDeliveredHere),
     ObserveEvidenceCount(inputs::ObserveEvidenceCount),
     ObserveItemClosed(inputs::ObserveItemClosed),
+    ClassifyWakeObservation(inputs::ClassifyWakeObservation),
+    ClassifyWakeAge(inputs::ClassifyWakeAge),
+    DecideWake(inputs::DecideWake),
+    PermitWaitTimerRetirement(inputs::PermitWaitTimerRetirement),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -491,6 +929,10 @@ impl Input {
             Self::RecordWakeNeverDeliveredHere(_) => InputKind::RecordWakeNeverDeliveredHere,
             Self::ObserveEvidenceCount(_) => InputKind::ObserveEvidenceCount,
             Self::ObserveItemClosed(_) => InputKind::ObserveItemClosed,
+            Self::ClassifyWakeObservation(_) => InputKind::ClassifyWakeObservation,
+            Self::ClassifyWakeAge(_) => InputKind::ClassifyWakeAge,
+            Self::DecideWake(_) => InputKind::DecideWake,
+            Self::PermitWaitTimerRetirement(_) => InputKind::PermitWaitTimerRetirement,
         }
     }
 }
@@ -505,6 +947,10 @@ pub enum InputKind {
     RecordWakeNeverDeliveredHere,
     ObserveEvidenceCount,
     ObserveItemClosed,
+    ClassifyWakeObservation,
+    ClassifyWakeAge,
+    DecideWake,
+    PermitWaitTimerRetirement,
 }
 
 pub mod effects {
@@ -538,6 +984,20 @@ pub mod effects {
     pub struct WaitEvidenceObserved {
         pub verdict: WorkWaitEvidenceVerdict,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WakeObservationClassified {
+        pub report: WorkWaitWakeReport,
+        pub retry: bool,
+        pub carrier_at_age: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WakeAgeClassified {
+        pub reached: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct WakeDecided {
+        pub action: WorkWaitWakeAction,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -549,6 +1009,9 @@ pub enum Effect {
     OwnerWakeOwed(effects::OwnerWakeOwed),
     WakeDeliveryObserved(effects::WakeDeliveryObserved),
     WaitEvidenceObserved(effects::WaitEvidenceObserved),
+    WakeObservationClassified(effects::WakeObservationClassified),
+    WakeAgeClassified(effects::WakeAgeClassified),
+    WakeDecided(effects::WakeDecided),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -559,11 +1022,37 @@ pub enum EffectKind {
     OwnerWakeOwed,
     WakeDeliveryObserved,
     WaitEvidenceObserved,
+    WakeObservationClassified,
+    WakeAgeClassified,
+    WakeDecided,
 }
 
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TransitionId {
+    PermitWaitTimerRetirementSatisfied,
+    PermitWaitTimerRetirementTimedOut,
+    PermitWaitTimerRetirementItemClosed,
+    WakeObservationOwnerMissing,
+    WakeObservationHolderRefused,
+    WakeObservationCachedForAge,
+    WakeObservationSessionRefused,
+    WakeObservationRetry,
+    WakeObservationKeep,
+    WakeAgeReached,
+    WakeAgeBefore,
+    DecideWakeBlocked,
+    DecideWakeRetain,
+    DecideWakeRetry,
+    DecideWakeUnanswered,
+    DecideWakeLookup,
+    DecideWakeNameCutoff,
+    DecideWakeDenied,
+    DecideWakeDeliver,
+    DecideWakeReduced,
+    DecideWakeReportAbsent,
+    DecideWakeReportRefused,
+    DecideWakeReportGone,
     Open,
     ObserveDeadlineNotDue,
     ObserveDeadlineTimedOut,

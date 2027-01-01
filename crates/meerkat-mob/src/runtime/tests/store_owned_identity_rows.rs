@@ -8537,6 +8537,15 @@ async fn a_custom_storage_composition_refuses_storage_unsupported_and_nothing_el
         ),
         IdentityChangeRefusal::StorageUnsupported
     );
+    assert_eq!(
+        refusal(
+            mob.handle
+                .ordered_identity_receipt(operation("create-custom"))
+                .await
+        ),
+        IdentityChangeRefusal::StorageUnsupported,
+        "an unavailable store cannot prove that an earlier write did not commit"
+    );
     assert_eq!(mob.journal().await.len(), journal);
     assert!(!mob.is_member("alpha").await);
     assert!(matches!(
@@ -8731,6 +8740,84 @@ async fn a_decided_commit_needs_its_permit_binding_and_deadline() {
         panic!("alpha has no readable row: {rows:?}");
     };
     assert_eq!(row.provenance.consent, sealed);
+}
+
+/// The create's plan passed while the permit was live. Delay the actual
+/// commit command until its deadline. Only a prior commit can then replay.
+#[tokio::test]
+async fn a_queued_create_rechecks_its_permit_at_actor_admission_but_replays_a_landed_write() {
+    let mob = StoreOwnedMob::new("queued-create-deadline").await;
+    let now = now_ms();
+    let deadline = now + 2_000;
+    let prior = decided_permit(&operation("prior"), now, deadline);
+    let late = decided_permit(&operation("late"), now, deadline);
+    let prior_consent = IdentityChangeConsentInput::Decided(&prior);
+    let receipt = committed(
+        mob.create(host_create("prior", &["first"]), prior_consent)
+            .await,
+    );
+    assert!(receipt.committed_at_ms < deadline);
+
+    let hold = super::super::identity_change::hold_next_change_step_for_test(
+        &mob.mob_id(),
+        "commit-create",
+    );
+    let mut attempt = Box::pin(mob.create(
+        host_create("late", &["second"]),
+        IdentityChangeConsentInput::Decided(&late),
+    ));
+    tokio::select! {
+        ready = hold.entered => ready.expect("the commit reached the actor"),
+        result = &mut attempt => panic!("the commit did not wait: {result:?}"),
+    }
+    assert!(late.admits_commit_at(now_ms()));
+    while now_ms() < deadline {
+        tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now_ms()))).await;
+    }
+    hold.release.send(()).unwrap();
+    assert_eq!(
+        refusal(attempt.await),
+        IdentityChangeRefusal::DecisionClosed { state: "expired" }
+    );
+    assert!(
+        mob.handle
+            .identity_operation("late")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!mob.rows().await.contains_key(&id("second")));
+    assert!(matches!(
+        mob.create(host_create("prior", &["first"]), prior_consent).await,
+        Ok(IdentityChangeOutcome::Replayed { receipt: replay }) if replay == receipt
+    ));
+}
+
+/// Two decisions may agree on the operation, digest and decision id but
+/// carry different evidence. Only the original permit can replay as decided.
+#[tokio::test]
+async fn a_decided_replay_requires_the_exact_sealed_consent() {
+    let mob = StoreOwnedMob::new("decision-replay").await;
+    let now = now_ms();
+    let request = operation("create-decided");
+    let permit = decided_permit(&request, now, now + 600_000);
+    let other = decided_permit(&request, now - 1, now + 600_000);
+    assert_eq!(permit.decision_id(), other.decision_id());
+    assert_ne!(permit.consent(), other.consent());
+    let create = || host_create("create-decided", &["alpha"]);
+    let consent = IdentityChangeConsentInput::Decided(&permit);
+    let receipt = committed(mob.create(create(), consent).await);
+    assert!(matches!(
+        mob.create(create(), consent).await,
+        Ok(IdentityChangeOutcome::Replayed { receipt: row }) if row == receipt
+    ));
+    assert!(matches!(
+        refusal(
+            mob.create(create(), IdentityChangeConsentInput::Decided(&other))
+                .await
+        ),
+        IdentityChangeRefusal::OperationReused { .. }
+    ));
 }
 
 /// Row: a candidate composition commits no change: refused
@@ -9781,6 +9868,55 @@ async fn a_roster_owned_removal_naming_a_spec_digest_is_refused_invalid_request(
     );
 }
 
+/// Poll on one thread so the archive reaches the actor's queue and its
+/// caller disappears before the actor takes its next command.
+#[tokio::test(flavor = "current_thread")]
+async fn settlement_observes_a_queued_identity_commit_after_its_caller_is_dropped() {
+    let mob = StoreOwnedMob::new("queued-archive").await;
+    committed(mob.create(host_create("create", &["shelf"]), ALLOW).await);
+    let archive = operation("archive");
+    assert!(
+        mob.handle
+            .ordered_identity_receipt(archive.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let free = mob.handle.command_tx.capacity();
+    let mut writer = Box::pin(mob.archive("archive", "shelf"));
+    assert!(futures::poll!(&mut writer).is_pending());
+    assert_eq!(mob.handle.command_tx.capacity() + 1, free);
+    drop(writer);
+
+    // A direct store read still sees no receipt. Settlement must wait
+    // behind the archive even though its reply receiver has closed.
+    assert!(
+        mob.handle
+            .identity_operation("archive")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut observation = Box::pin(mob.handle.ordered_identity_receipt(archive));
+    assert!(futures::poll!(&mut observation).is_pending());
+    assert!(
+        tokio::time::timeout(STEP, observation)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        mob.handle
+            .ordered_identity_receipt(IdentityOperation::new("archive", digest("other")))
+            .await
+            .unwrap()
+            .is_none(),
+        "the same id with another digest is a different request"
+    );
+}
+
 /// Row (RED): the receipt read needs the List scope, as the record reads
 /// do: on the agent lane it is refused `ScopeDenied`, and the receipt (its
 /// requester, its consent) is not read; the host reads it.
@@ -9793,12 +9929,21 @@ async fn the_operation_read_is_refused_without_the_list_scope() {
         mob.create(host_create("create-alpha", &["alpha"]), ALLOW)
             .await,
     );
-    let denied = mob
+    let agent = mob
         .handle
         .clone()
-        .with_command_authority(crate::control_policy::CommandAuthority::agent_lane())
-        .identity_operation("create-alpha")
+        .with_command_authority(crate::control_policy::CommandAuthority::agent_lane());
+    let ordered = agent
+        .ordered_identity_receipt(operation("create-alpha"))
         .await;
+    assert!(
+        matches!(
+            &ordered,
+            Err(MobError::ScopeDenied(denial)) if denial.required == crate::ControlScope::List
+        ),
+        "{ordered:?}"
+    );
+    let denied = agent.identity_operation("create-alpha").await;
     assert!(
         matches!(
             &denied,

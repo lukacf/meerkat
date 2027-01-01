@@ -15,7 +15,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
 - `meerkat_operation_left_at_owner_reload_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)
 - `meerkat_turn_compaction_grant` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/compaction_check.rs` — Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.
+- `meerkat_archive_tail_recovery` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/recovery.rs` — Archive recovery supplies its lease or revalidated absence and the persisted lifecycle. Only SessionArchiveTailCommitAuthorized specifies a repair and its reasserted phase.
+- `meerkat_stranded_tail_repair` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/recovery.rs` — resolve-held-tail classifies each nonterminal row with ClassifyOperatorTailRow and applies AuthorizeStrandedTailRepair on the same registered authority before the fenced boundary.
 - `meerkat_build_release_ingress` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs` — SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.
+- `meerkat_tool_grant_run` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/tool_grant/service.rs` — The session grant gate asks CheckToolGrantRun after reading grants. Only the current turn can open names at a model boundary or present its run for a gated dispatch.
 - `meerkat_turn_boundary_cancellation` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/state.rs` — observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
@@ -118,11 +121,44 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AuthorizeDurableTailRecoveryRefuseNonQuiescentDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `RouteOperatorTailRepairIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `ClassifyOperatorTailRowIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `AuthorizeArchiveTailRecoveryRefuseIdle`
+  - anchors: `meerkat_archive_tail_recovery`
+  - scenarios: (unclaimed)
+- `AuthorizeArchiveTailRecoveryHoldIdle`
+  - anchors: `meerkat_archive_tail_recovery`
+  - scenarios: (unclaimed)
+- `AuthorizeArchiveTailRecoveryCommitIdle`
+  - anchors: `meerkat_archive_tail_recovery`
+  - scenarios: (unclaimed)
+- `AuthorizeStrandedTailRepairHoldIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `AuthorizeStrandedTailRepairRefuseIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `AuthorizeStrandedTailRepairPreviewIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `AuthorizeStrandedTailRepairIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
 - `AuthorizeOperatorDurableTailRepairIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `AuthorizeOperatorDurableTailRepairRetired`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `AuthorizeOperatorDurableTailRepairPreviewIdle`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `AuthorizeOperatorDurableTailRepairPreviewRetired`
+  - anchors: `meerkat_stranded_tail_repair`
   - scenarios: (unclaimed)
 - `AuthorizeOperatorDurableTailRepairRefuseIdle`
   - anchors: (unclaimed)
@@ -9901,6 +9937,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `EnterExtractionCancelled`
   - anchors: `meerkat_turn_boundary_cancellation`
   - scenarios: (unclaimed)
+- `CheckToolGrantRun`
+  - anchors: `meerkat_tool_grant_run`
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`
@@ -10751,6 +10790,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `BuildReleaseIngressClassified`
   - anchors: `meerkat_build_release_ingress`
+  - scenarios: (unclaimed)
+- `OperatorTailPreview`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `OperatorTailRouted`
+  - anchors: `meerkat_stranded_tail_repair`
+  - scenarios: (unclaimed)
+- `SessionArchiveTailCommitAuthorized`
+  - anchors: `meerkat_archive_tail_recovery`
+  - scenarios: (unclaimed)
+- `OperatorTailRowClassified`
+  - anchors: `meerkat_stranded_tail_repair`
   - scenarios: (unclaimed)
 
 ### Invariants

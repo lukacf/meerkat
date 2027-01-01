@@ -13,10 +13,40 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:OpenListingFailed " \o IF (TRUE)
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ScopeQuarantined " \o IF ((0..2) # {} /\ (SetOfStringValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ScopePoisoned " \o IF ((ScopePoisonCauseValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecoverScope " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:DispatchBatch " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
 ExclusivityInit == Init /\ ambiguous_transition = FALSE
+
+GuardEnabled_DispatchBatchLive(pinned, in_window) ==
+    /\ phase = "Live"
+    /\ ((token = pinned) /\ in_window)
+
+GuardEnabled_DispatchBatchStale(pinned, in_window) ==
+    /\ phase = "Live"
+    /\ (IF (token # pinned) THEN TRUE ELSE ~(in_window))
+
+GuardEnabled_DispatchBatchNotLiveUnopened ==
+    /\ phase = "Unopened"
+
+GuardEnabled_DispatchBatchNotLiveStopped ==
+    /\ phase = "Stopped"
+
+GuardEnabled_DispatchBatchNotLiveAcquiring ==
+    /\ phase = "Acquiring"
+
+GuardEnabled_DispatchBatchNotLiveProving ==
+    /\ phase = "Proving"
+
+GuardEnabled_DispatchBatchNotLiveResuming ==
+    /\ phase = "Resuming"
+
+GuardEnabled_DispatchBatchNotLiveWaitingOut ==
+    /\ phase = "WaitingOut"
+
+GuardEnabled_DispatchBatchNotLiveLost ==
+    /\ phase = "Lost"
 
 GuardEnabled_Open ==
     /\ phase = "Unopened"
@@ -618,6 +648,50 @@ GuardEnabled_RecoverScopeUnopened ==
 
 GuardEnabled_RecoverScopeLost ==
     /\ phase = "Lost"
+
+Checked_DispatchBatchLive(pinned, in_window) ==
+    /\ GuardEnabled_DispatchBatchLive(pinned, in_window)
+    /\ IF ((GuardEnabled_DispatchBatchStale(pinned, in_window)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DispatchBatchLive(pinned, in_window)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchStale(pinned, in_window) ==
+    /\ GuardEnabled_DispatchBatchStale(pinned, in_window)
+    /\ IF ((GuardEnabled_DispatchBatchLive(pinned, in_window)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ DispatchBatchStale(pinned, in_window)
+            /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveUnopened(pinned, in_window) ==
+    /\ DispatchBatchNotLiveUnopened(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveStopped(pinned, in_window) ==
+    /\ DispatchBatchNotLiveStopped(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveAcquiring(pinned, in_window) ==
+    /\ DispatchBatchNotLiveAcquiring(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveProving(pinned, in_window) ==
+    /\ DispatchBatchNotLiveProving(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveResuming(pinned, in_window) ==
+    /\ DispatchBatchNotLiveResuming(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveWaitingOut(pinned, in_window) ==
+    /\ DispatchBatchNotLiveWaitingOut(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
+
+Checked_DispatchBatchNotLiveLost(pinned, in_window) ==
+    /\ DispatchBatchNotLiveLost(pinned, in_window)
+    /\ ambiguous_transition' = FALSE
 
 Checked_Open(arg_token) ==
     /\ Open(arg_token)
@@ -1518,6 +1592,15 @@ Checked_RecoverScopeLost(scope) ==
 ExclusivityTerminalStutter == TerminalStutter /\ UNCHANGED ambiguous_transition
 
 ExclusivityNext ==
+    \/ (phase = "Live") /\ \E pinned \in 0..2 : Checked_DispatchBatchLive(pinned, TRUE)
+    \/ (phase = "Live") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchStale(pinned, in_window)
+    \/ (phase = "Unopened") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveUnopened(pinned, in_window)
+    \/ (phase = "Stopped") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveStopped(pinned, in_window)
+    \/ (phase = "Acquiring") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveAcquiring(pinned, in_window)
+    \/ (phase = "Proving") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveProving(pinned, in_window)
+    \/ (phase = "Resuming") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveResuming(pinned, in_window)
+    \/ (phase = "WaitingOut") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveWaitingOut(pinned, in_window)
+    \/ (phase = "Lost") /\ \E pinned \in 0..2 : \E in_window \in BOOLEAN : Checked_DispatchBatchNotLiveLost(pinned, in_window)
     \/ (phase = "Unopened") /\ \E arg_token \in 0..2 : Checked_Open(arg_token)
     \/ (phase = "Live") /\ \E arg_token \in 0..2 : Checked_OpenAgainLive(arg_token)
     \/ (phase = "Stopped") /\ \E arg_token \in 0..2 : Checked_OpenAgainStopped(arg_token)

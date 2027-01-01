@@ -3794,6 +3794,176 @@ async fn a_half_written_for_a_seat_is_not_the_later_holder_of_its_names() {
     assert_ne!(to_the_new_seat.id, received.id);
 }
 
+/// The receiving half accepted before its seat ended. With feedback
+/// interrupted, a new apply can pin the replacement but cannot give it
+/// this work or turn the original acceptance into a decline.
+#[tokio::test]
+async fn replacing_the_receiver_before_accept_feedback_preserves_both_decisions() {
+    use meerkat::{WorkOrderInputKind, WorkOrderState};
+
+    let mobs = TwoMobs::seated().await;
+    mobs.apply().await;
+    let (sent, received) = mobs
+        .offered_and_carried("count the vault", "liaison-offers")
+        .await;
+    let carrier = mobs.host.work_order_host();
+    carrier.carry().await;
+    carrier.hold_the_carrier(true);
+    let accepted = mobs
+        .at_the_vault(
+            "accept",
+            "workgraph_order_accept",
+            json!({
+                "order_id": received.id,
+                "expected_version": received.version,
+                "input_key": "teller-accepts",
+            }),
+        )
+        .await;
+    assert!(accepted.contains("committed"), "{accepted}");
+    let held = the_order_of(&mobs.host, &mobs.vault, "teller", &received.id).await;
+    assert_eq!(held.state, WorkOrderState::Accepted);
+    assert_eq!(mobs.sent().await[0].state, WorkOrderState::Offered);
+
+    let asked = carrier.seat_end_asks();
+    let (vault, _, _) = graph_of(&mobs.host, &mobs.vault).await;
+    Box::pin(vault.respawn(meerkat_mob::AgentIdentity::from("teller"), None))
+        .await
+        .expect("a new teller seat");
+    the_seat_end_pass_went_by(&mobs.host, asked).await;
+    let applied = mobs.apply().await;
+    assert_eq!(
+        member_row(&applied, "teller")["standing"],
+        "pinned",
+        "{applied}"
+    );
+    assert_eq!(mobs.sent().await[0].state, WorkOrderState::Offered);
+    assert!(mobs.received().await.is_empty());
+
+    carrier.hold_the_carrier(false);
+    // The first pass can carry acceptance, the next the holder's end.
+    // Repeat both to check that neither half acquires another decision.
+    for _ in 0..4 {
+        carrier.carry().await;
+    }
+    let orders = mobs.sent().await;
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    let back = &orders[0];
+    assert_eq!(back.id, sent.id);
+    assert_eq!(back.state, WorkOrderState::Severed, "{back:?}");
+    assert_eq!(
+        back.decisions
+            .iter()
+            .map(|step| step.input)
+            .collect::<Vec<_>>(),
+        [
+            WorkOrderInputKind::Offer,
+            WorkOrderInputKind::Accept,
+            WorkOrderInputKind::Sever
+        ],
+    );
+    assert_eq!(
+        back.decisions.last().and_then(|step| step.sever_cause),
+        Some(meerkat::WorkOrderSeverCause::PartySeatEnded),
+    );
+    let ended = the_order_at_the_door(&mobs.host, &mobs.vault, &received.id).await;
+    assert_eq!(ended["state"], "severed", "{ended}");
+    assert_eq!(ended["version"], held.version + 1, "{ended}");
+    assert_eq!(
+        sever_cause_at_the_door(&ended),
+        Some(json!("party_seat_ended"))
+    );
+    assert!(
+        mobs.received().await.is_empty(),
+        "no counterpart for the new seat"
+    );
+}
+
+/// The original receiver closes before either decision comes back. Reapply
+/// to the new seat and replay the carrier. The earlier closure still decides
+/// the sender's outcome, and the new holder of the name sees no order.
+#[tokio::test]
+async fn replacing_the_receiver_before_closed_feedback_preserves_the_original_closure() {
+    use meerkat::{WorkOrderCloseOutcome, WorkOrderInputKind, WorkOrderState};
+
+    let mobs = TwoMobs::seated().await;
+    mobs.apply().await;
+    let (sent, received) = mobs
+        .offered_and_carried("count the vault", "liaison-offers")
+        .await;
+    let carrier = mobs.host.work_order_host();
+    carrier.carry().await;
+    carrier.hold_the_carrier(true);
+    let accepted = mobs
+        .at_the_vault(
+            "accept",
+            "workgraph_order_accept",
+            json!({
+                "order_id": received.id,
+                "expected_version": received.version,
+                "input_key": "teller-accepts",
+            }),
+        )
+        .await;
+    assert!(accepted.contains("committed"), "{accepted}");
+    let held = the_order_of(&mobs.host, &mobs.vault, "teller", &received.id).await;
+    let meerkat::WorkOrderSubject::Item { item_id, .. } = &held.subject else {
+        panic!("the accepted order must name its item: {held:?}");
+    };
+    closed_with_evidence_in_the_vault(&mobs, "teller", item_id, &held).await;
+    let closed = the_order_of(&mobs.host, &mobs.vault, "teller", &received.id).await;
+    assert_eq!(closed.state, WorkOrderState::Closed);
+    assert_eq!(mobs.sent().await[0].state, WorkOrderState::Offered);
+
+    let asked = carrier.seat_end_asks();
+    let (vault, _, _) = graph_of(&mobs.host, &mobs.vault).await;
+    Box::pin(vault.respawn(meerkat_mob::AgentIdentity::from("teller"), None))
+        .await
+        .expect("a new teller seat");
+    the_seat_end_pass_went_by(&mobs.host, asked).await;
+    let applied = mobs.apply().await;
+    assert_eq!(
+        member_row(&applied, "teller")["standing"],
+        "pinned",
+        "{applied}"
+    );
+    assert_eq!(mobs.sent().await[0].state, WorkOrderState::Offered);
+    carrier.hold_the_carrier(false);
+    for _ in 0..4 {
+        carrier.carry().await;
+    }
+    let orders = mobs.sent().await;
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    let back = &orders[0];
+    assert_eq!(back.id, sent.id);
+    assert_eq!(back.state, WorkOrderState::Closed, "{back:?}");
+    assert_eq!(
+        back.decisions
+            .iter()
+            .map(|step| step.input)
+            .collect::<Vec<_>>(),
+        [
+            WorkOrderInputKind::Offer,
+            WorkOrderInputKind::Accept,
+            WorkOrderInputKind::Close
+        ],
+    );
+    let closure = back.closure.as_ref().expect("the original closure");
+    assert_eq!(closure.outcome, WorkOrderCloseOutcome::Completed);
+    assert!(matches!(
+        closure.evidence.as_slice(),
+        [meerkat::WorkOrderEvidenceRef::CounterpartDigest { evidence_kind, digest, .. }]
+            if evidence_kind == "finding" && digest.starts_with("sha256:")
+    ));
+    let original = the_order_at_the_door(&mobs.host, &mobs.vault, &received.id).await;
+    assert_eq!(original["state"], "closed", "{original}");
+    assert_eq!(original["version"], closed.version, "{original}");
+    assert!(
+        mobs.received().await.is_empty(),
+        "the replacement has no counterpart"
+    );
+}
+
 /// A seat's end the host was not told of is caught by the operator's next
 /// apply. The work the liaison offered is pending for the teller's seat; the
 /// teller is placed again while the carrier is held, so the pass the end
@@ -15238,14 +15408,14 @@ fn a_member_id_is_named_by_itself_and_by_the_name_the_name_rule_seats_under_it()
 }
 
 /// The one answer for a member under two texts
-/// ([`crate::work_order_exchange::OfferAnswer::stricter_of`]), for every
+/// ([`crate::work_order_exchange::OfferFacts::for_party`]), for every
 /// pair of answers, in both orders: not known where either is; else not
 /// applied where either is; else applied with the one seat, and not applied
 /// where the two texts name different seats; not declared only where
 /// neither text is declared.
 #[test]
 fn the_answer_for_a_member_under_two_texts_is_the_stricter_of_the_two() {
-    use crate::work_order_exchange::{MemberSeat, OfferAnswer};
+    use crate::work_order_exchange::{MemberSeat, OfferAnswer, OfferFacts};
     let incarnation = meerkat_core::service::MobIncarnationId::mint();
     let seat = |member_generation| MemberSeat {
         mob_incarnation: incarnation,
@@ -15271,8 +15441,55 @@ fn the_answer_for_a_member_under_two_texts_is_the_stricter_of_the_two() {
         (not_known, not_known, not_known),
     ];
     for (one, other, both) in rows {
-        assert_eq!(one.stricter_of(other), both, "{one:?} with {other:?}");
-        assert_eq!(other.stricter_of(one), both, "{other:?} with {one:?}");
+        for (by_id, by_name) in [(one, other), (other, one)] {
+            let facts = OfferFacts {
+                by_id,
+                by_name,
+                apply_owed: false,
+            };
+            assert_eq!(facts.for_party(Some(true)), both, "{facts:?}");
+            assert_eq!(facts.for_party(None), not_known, "{facts:?}");
+        }
+    }
+
+    // An id alone would admit the first seat. Disagreeing references
+    // must refuse even where both generations have the same number.
+    let another_mob = OfferAnswer::AppliedInThisLoad(MemberSeat {
+        mob_incarnation: meerkat_core::service::MobIncarnationId::mint(),
+        member_generation: 1,
+    });
+    for by_name in [applied_elsewhere, another_mob] {
+        for apply_owed in [false, true] {
+            let facts = OfferFacts {
+                by_id: applied,
+                by_name,
+                apply_owed,
+            };
+            assert_eq!(facts.for_party(Some(true)), not_applied, "{facts:?}");
+        }
+    }
+
+    for (by_id, by_name) in [
+        (applied, not_declared),
+        (not_declared, applied),
+        (applied, applied),
+    ] {
+        let facts = OfferFacts {
+            by_id,
+            by_name,
+            apply_owed: true,
+        };
+        assert_eq!(facts.for_party(Some(true)), applied, "{facts:?}");
+        assert_eq!(facts.for_party(Some(false)), not_applied, "{facts:?}");
+    }
+    for (by_id, by_name) in [(applied, not_applied), (not_applied, applied)] {
+        let facts = OfferFacts {
+            by_id,
+            by_name,
+            apply_owed: true,
+        };
+        assert_eq!(facts.for_party(Some(true)), not_known, "{facts:?}");
+        assert_eq!(facts.for_party(Some(false)), not_known, "{facts:?}");
     }
 }
 

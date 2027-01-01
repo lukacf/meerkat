@@ -1047,7 +1047,7 @@ fn live_unbound_rejection_authority() -> crate::driver::ephemeral::SharedIngress
     ))
 }
 
-fn observed_input_phase(phase: InputLifecycleState) -> dsl::RecoveredInputObservedPhase {
+pub(crate) fn observed_input_phase(phase: InputLifecycleState) -> dsl::RecoveredInputObservedPhase {
     match phase {
         InputLifecycleState::Accepted => dsl::RecoveredInputObservedPhase::Accepted,
         InputLifecycleState::Queued => dsl::RecoveredInputObservedPhase::Queued,
@@ -6994,6 +6994,102 @@ impl MachineServiceTurnCommitLease {
     #[must_use]
     pub fn run_id(&self) -> &RunId {
         &self.run_id
+    }
+}
+
+/// A single archive preparation. Keep an explicit observation of absence
+/// distinct from a lease already transferred to a retirement or cleanup task.
+/// Only the machine which prepared the archive can supply its recovery store.
+pub struct MachineSessionArchiveScope<'a> {
+    machine: Option<&'a MeerkatMachine>,
+    session_id: SessionId,
+    lease: Option<MachineSessionArchiveLease>,
+}
+
+impl MeerkatMachine {
+    /// Prepare the runtime side before the caller takes its recovery gate.
+    pub async fn prepare_session_archive_scope_before(
+        &self,
+        session_id: &SessionId,
+        deadline: Instant,
+    ) -> Result<MachineSessionArchiveScope<'_>, RuntimeControlPlaneError> {
+        let lease = self
+            .prepare_session_archive_lease_before(session_id, deadline)
+            .await?;
+        Ok(MachineSessionArchiveScope {
+            machine: Some(self),
+            session_id: session_id.clone(),
+            lease,
+        })
+    }
+}
+
+impl MachineSessionArchiveScope<'_> {
+    pub fn lease(&self) -> Option<&MachineSessionArchiveLease> {
+        self.lease.as_ref()
+    }
+
+    /// Transfer the lease out of this preparation. Any subsequent attempt to
+    /// settle a tail through the spent preparation fails closed.
+    pub fn take_lease(&mut self) -> Option<MachineSessionArchiveLease> {
+        self.machine = None;
+        self.lease.take()
+    }
+
+    pub(crate) async fn recovery_store(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        (&dyn RuntimeStore, crate::recovery::ArchiveWitness<'_>),
+        crate::recovery::DurableTailRecoveryError,
+    > {
+        use crate::recovery::{ArchiveWitness, DurableTailRecoveryError};
+        let invalid = || {
+            DurableTailRecoveryError::InvalidEvidence(
+                "archive preparation no longer owns this session".into(),
+            )
+        };
+        let machine = self
+            .machine
+            .filter(|_| &self.session_id == session_id)
+            .ok_or_else(invalid)?;
+        let store = machine.store.as_deref().ok_or_else(invalid)?;
+        let runtime_id = LogicalRuntimeId::for_session(session_id);
+        let witness = if let Some(lease) = &self.lease {
+            if &lease.session_id != session_id
+                || lease.runtime_id != runtime_id
+                || !machine
+                    .sessions
+                    .read()
+                    .await
+                    .get(session_id)
+                    .is_some_and(|entry| {
+                        entry.runtime_id == runtime_id && Arc::ptr_eq(&entry.driver, &lease.driver)
+                    })
+            {
+                return Err(invalid());
+            }
+            ArchiveWitness::Lease(&lease.session_id)
+        } else {
+            // The session service has since taken its recovery gate. Recheck
+            // the absence under that gate and bind it to the exact row that
+            // recovery must observe again and fence on commit.
+            let version = store
+                .observe_machine_lifecycle(&runtime_id)
+                .await?
+                .expected_version();
+            if machine
+                .archive_registration_required(session_id)
+                .await
+                .map_err(|error| DurableTailRecoveryError::Authority(error.to_string()))?
+                .is_some()
+                || machine.sessions.read().await.contains_key(session_id)
+            {
+                return Err(invalid());
+            }
+            ArchiveWitness::RevalidatedAbsent(version)
+        };
+        Ok((store, witness))
     }
 }
 
@@ -14818,10 +14914,26 @@ impl MeerkatMachine {
             .is_some_and(|machine_store| runtime_stores_share_authority(machine_store, store))
     }
 
-    /// Whether this adapter has a runtime persistence store.
+    /// Whether this adapter has a runtime persistence store. An in-memory
+    /// store also returns true. This says nothing about whether a session's
+    /// admission history survived restart or replacement of the store.
     #[must_use]
     pub fn has_runtime_persistence(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// The durable keyed admission history for a session, if the store can
+    /// attest one. A new identity is persisted before it is returned.
+    pub async fn durable_input_history(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<crate::store::DurableInputHistory>, crate::store::RuntimeStoreError> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        store
+            .durable_input_history(&Self::logical_runtime_id(session_id))
+            .await
     }
 
     /// What a graceful process shutdown that names no disposition does with

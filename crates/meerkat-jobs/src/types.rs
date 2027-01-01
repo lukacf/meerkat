@@ -624,17 +624,83 @@ pub struct JobReceipt {
     pub restart_class: RestartClass,
 }
 
+/// Frozen targets shared by the job outbox and its runtime submission.
+/// Arrays retain the released encoding for byte-exact retries. An empty
+/// array on a subscriber delivery is the legacy implicit origin. Only a
+/// genuinely empty manifest needs a new shape: a released Vec reader must
+/// reject it, since it would discard a separate version field on rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobDeliveryTargets {
+    #[serde(rename = "manifest_v1")]
+    EmptyManifestV1([JobSubscription; 0]),
+    #[serde(untagged)]
+    Subscriptions(Vec<JobSubscription>),
+}
+
+impl JobDeliveryTargets {
+    /// Decode a committed subscriber delivery without consulting today's subscriptions.
+    pub fn into_manifest(
+        self,
+        origin: &SessionId,
+    ) -> Result<Vec<JobSubscription>, DetachedJobError> {
+        match self {
+            Self::Subscriptions(targets) => subscriber_targets(origin, targets),
+            Self::EmptyManifestV1([]) => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Subscriber delivery falls back to a turn-free notification of the origin
+/// when there are no active subscriptions, including after the last removal.
+fn subscriber_targets(
+    origin: &SessionId,
+    mut subscriptions: Vec<JobSubscription>,
+) -> Result<Vec<JobSubscription>, DetachedJobError> {
+    if subscriptions.is_empty() {
+        subscriptions.push(JobSubscription::new(
+            JobSubscriptionId::new("origin")?,
+            origin.clone(),
+            JobDeliveryKind::Notification,
+        ));
+    }
+    Ok(subscriptions)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobOutboxEntry {
     pub job_id: JobId,
     pub delivery_id: String,
     pub delivery_sequence: u64,
     pub payload: JobOutboxPayload,
-    pub targets: Vec<JobSubscription>,
+    pub targets: JobDeliveryTargets,
     pub applied: bool,
 }
 
 impl JobOutboxEntry {
+    /// Resolve subscriber targets in the same commit as the job effect.
+    /// Producer-applied terminals enter the inbox already acknowledged.
+    /// Preserve their original subscription snapshot for released readers.
+    pub(crate) fn committed(
+        job: &crate::StoredJob,
+        delivery_id: String,
+        delivery_sequence: u64,
+        payload: JobOutboxPayload,
+    ) -> Result<Self, DetachedJobError> {
+        let targets = if payload.producer_applied(&job.spec) {
+            job.subscriptions.clone()
+        } else {
+            subscriber_targets(&job.spec.origin_session_id, job.subscriptions.clone())?
+        };
+        Ok(Self {
+            job_id: job.job_id.clone(),
+            delivery_id,
+            delivery_sequence,
+            payload,
+            targets: JobDeliveryTargets::Subscriptions(targets),
+            applied: false,
+        })
+    }
+
     pub fn runtime_delivery_id(&self) -> String {
         match &self.payload {
             JobOutboxPayload::Terminal(_) => self.job_id.to_string(),
@@ -649,6 +715,14 @@ impl JobOutboxEntry {
 pub enum JobOutboxPayload {
     Terminal(JobTerminalResult),
     Notification(JobNotification),
+}
+
+impl JobOutboxPayload {
+    /// Whether this row enters the inbox already acknowledged.
+    pub fn producer_applied(&self, spec: &JobSpec) -> bool {
+        matches!(self, Self::Terminal(_))
+            && spec.terminal_application == JobTerminalApplication::Producer
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

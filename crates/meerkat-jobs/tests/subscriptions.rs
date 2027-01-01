@@ -8,9 +8,9 @@ use meerkat_core::{HandlingMode, SessionId};
 use meerkat_jobs::{
     AttemptClaim, AttemptWriteAuthority, CanonicalArgumentsHash, DetachedJobService,
     DetachedJobStore, ExecutionIntentId, InsertJobOutcome, InteractionLineageId, JobDeliveryKind,
-    JobId, JobNotification, JobOutboxEntry, JobOutboxPayload, JobPhase, JobSpec, JobSubmissionKey,
-    JobSubscription, JobSubscriptionId, MemoryDetachedJobStore, RestartClass, RunnerHandleRef,
-    RunnerIdentity, StoredJob, ToolIdentity, WorkerId,
+    JobDeliveryTargets, JobId, JobNotification, JobOutboxEntry, JobOutboxPayload, JobPhase,
+    JobSpec, JobSubmissionKey, JobSubscription, JobSubscriptionId, MemoryDetachedJobStore,
+    RestartClass, RunnerHandleRef, RunnerIdentity, StoredJob, ToolIdentity, WorkerId,
 };
 use tokio::sync::Notify;
 
@@ -112,16 +112,41 @@ async fn subscriptions_are_durable_and_unsubscribe_only_changes_future_delivery(
         .await
         .expect("second notification");
 
+    service
+        .unsubscribe(&job_id, notification.subscription_id())
+        .await
+        .expect("remove the last subscription");
+    service
+        .emit_notification(
+            &job_id,
+            (&claim).into(),
+            4,
+            JobNotification::new("n3", "observation:3", "Third", "third observation")
+                .expect("notification"),
+        )
+        .await
+        .expect("notification after last unsubscribe");
     let reopened = DetachedJobService::new(Arc::new(
         MemoryDetachedJobStore::from_snapshot(store.snapshot().await).expect("reopen"),
     ));
     let recovered = reopened.get(&job_id).await.expect("get").expect("job");
-    assert_eq!(recovered.subscriptions, vec![notification.clone()]);
+    assert!(recovered.subscriptions.is_empty());
     assert_eq!(
         recovered.outbox[0].targets,
-        vec![notification.clone(), event]
+        JobDeliveryTargets::Subscriptions(vec![notification.clone(), event])
     );
-    assert_eq!(recovered.outbox[1].targets, recovered.subscriptions);
+    assert_eq!(
+        recovered.outbox[1].targets,
+        JobDeliveryTargets::Subscriptions(vec![notification.clone()])
+    );
+    assert_eq!(
+        recovered.outbox[2].targets,
+        JobDeliveryTargets::Subscriptions(vec![JobSubscription::new(
+            JobSubscriptionId::new("origin").expect("origin id"),
+            notification.session_id().clone(),
+            JobDeliveryKind::Notification,
+        )])
+    );
     assert_eq!(recovered.attempt_count, 1);
     assert_eq!(recovered.current_fence.get(), 1);
 }
@@ -152,7 +177,14 @@ async fn subscribing_after_terminality_returns_the_committed_terminal_snapshot()
         .complete_attempt(&job_id, AttemptWriteAuthority::from(&claim), 2, None)
         .await
         .expect("complete");
-    assert!(terminal.outbox[0].targets.is_empty());
+    assert_eq!(
+        terminal.outbox[0].targets,
+        JobDeliveryTargets::Subscriptions(vec![JobSubscription::new(
+            JobSubscriptionId::new("origin").expect("origin id"),
+            origin.clone(),
+            JobDeliveryKind::Notification,
+        )])
+    );
 
     let subscription = JobSubscription::new(
         JobSubscriptionId::new("late-await").expect("subscription id"),
@@ -174,8 +206,8 @@ async fn subscribing_after_terminality_returns_the_committed_terminal_snapshot()
         subscribed.terminal_result.is_some(),
         "the await coordinator must be able to resolve directly from this durable snapshot"
     );
-    assert!(
-        subscribed.outbox[0].targets.is_empty(),
+    assert_eq!(
+        subscribed.outbox[0], terminal.outbox[0],
         "late subscription must not rewrite a terminal delivery that may already be projected"
     );
 }

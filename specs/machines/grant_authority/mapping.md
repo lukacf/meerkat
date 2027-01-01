@@ -78,6 +78,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `CustodyUncertain`
   - anchors: `grant_authority`
   - scenarios: `grant-uncertain-append-then-close`
+- `UseRefusedApproverNotCurrent`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `configured_identity_is_present`

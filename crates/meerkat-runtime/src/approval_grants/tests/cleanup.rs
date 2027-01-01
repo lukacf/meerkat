@@ -208,9 +208,11 @@ async fn a_controller_grant_whose_custody_refuses_every_try_is_revoked_by_the_ne
 /// Whether the grant owner lists the branch controller grant of `decision`
 /// as issued and not revoked.
 fn controller_unrevoked(owner: &LocalGrantAuthority, decision: &DecisionId) -> bool {
-    let controller = branch_controller_grant_id(decision).expect("the derived id");
     !owner
-        .unrevoked_grants(|id| *id == controller)
+        .unrevoked_grants(|id| {
+            super::super::body::branch_of_controller(id)
+                .is_some_and(|key| key.decision == *decision)
+        })
         .expect("the grant owner lists its unrevoked grants")
         .is_empty()
 }
@@ -222,8 +224,11 @@ fn watching(
     decision: &DecisionId,
 ) -> tokio::task::JoinHandle<executor::WatchedCleanup> {
     let composition = Arc::downgrade(&fixture.grants.0);
-    let decision = decision.clone();
-    tokio::spawn(async move { ApprovalGrants::clean_up_until_done(composition, &decision).await })
+    let target = fixture
+        .grants
+        .executed_target(decision)
+        .expect("bound controller");
+    tokio::spawn(async move { ApprovalGrants::clean_up_until_done(composition, &target).await })
 }
 
 /// How a watcher's attempts ended, within a bound far past its longest pause.
@@ -484,8 +489,8 @@ async fn settle_refused_for_good(refuse: impl FnOnce(&DecisionRows, &DecisionId)
         ..Terms::default()
     });
     let decision = executed(&fixture).await;
-    refuse(&rows, &decision);
     let watcher = watching(&fixture, &decision);
+    refuse(&rows, &decision);
     assert_eq!(watched(watcher).await, executor::WatchedCleanup::Refused);
     tokio::time::sleep(std::time::Duration::from_mins(10)).await;
     assert_eq!(
@@ -544,18 +549,20 @@ async fn an_owner_read_that_answers_unavailable_leaves_the_revoke_to_the_pass_af
             )
             .is_err()
     );
-    let controller_id = branch_controller_grant_id(&decision).expect("the derived id");
+    let controller_id =
+        branch_controller_grant_id(&fixture.branch_key(&decision)).expect("the derived id");
     assert!(
         fixture.owner.issued_reference(&controller_id).is_err(),
         "the owner read answers unavailable"
     );
-    // The approved work ended: the branch retires, and its controller grant
-    // cannot be read now.
+    // No owner evidence is available to a fresh attempt. The next pass
+    // will recover it from the journal once the window ends.
     assert_eq!(
         fixture.grants.clean_up(&decision).await,
         executor::Cleanup::Pending
     );
-    assert_eq!(fixture.branches.retired(), vec![decision.clone()]);
+    assert!(fixture.branches.retired().is_empty());
+    fixture.clock.advance(16 * MINUTE_MS);
     // The host restarts: the grant owner is restored from its journal.
     journal.uncertain.store(false, Ordering::SeqCst);
     let fixture = fixture.restarted();
@@ -587,7 +594,7 @@ async fn a_restart_between_the_retirement_and_the_revoke_is_revoked_by_the_next_
     // revoked the branch's controller grant.
     fixture
         .branches
-        .retire(&decision)
+        .retire(&fixture.branch_key(&decision))
         .await
         .expect("the host retires the branch");
     let fixture = fixture.restarted();
@@ -757,7 +764,12 @@ async fn swept(phase: DecisionPhase) -> bool {
     fixture
         .branches
         .open(&ApprovalBranchRequest {
-            decision: decision.clone(),
+            key: ApprovalBranchKey::of(&fixture.stored(&decision)).unwrap_or_else(|| {
+                ApprovalBranchKey {
+                    decision: decision.clone(),
+                    binding: Sha256Digest::of(b"unowned"),
+                }
+            }),
             grantee: data_agent(),
             branch: approval_branch_principal(&data_agent(), &decision).expect("branch"),
             expires_at_ms: now + 15 * MINUTE_MS,
@@ -779,19 +791,205 @@ async fn the_sweep_keeps_a_branch_whose_decision_may_still_execute() {
 }
 
 #[tokio::test]
-async fn the_sweep_retires_the_branch_of_a_decision_that_ended_without_its_work() {
+async fn the_sweep_leaves_a_branch_whose_decision_never_opened_cleanup() {
     for phase in [
         DecisionPhase::Rejected,
         DecisionPhase::Expired,
         DecisionPhase::Withdrawn,
         DecisionPhase::ExecutionRefused,
     ] {
-        assert!(swept(phase).await, "{phase:?}: nothing runs in its branch");
+        assert!(!swept(phase).await, "{phase:?}: no cleanup was opened");
+    }
+}
+
+/// An execution can be interrupted between the two owner writes that
+/// open its branch and issue its controller. A grant someone else issued
+/// at the controller id must survive, even when the cleanup is owed.
+#[tokio::test]
+async fn cleanup_after_branch_open_checks_any_controller_before_undo() {
+    for other_controller in [false, true] {
+        let fixture = Fixture::new();
+        let held = fixture.offer(true).expect("held");
+        let row = fixture.decide(&held, true);
+        let decision = &row.decision_id;
+        let permit = fixture
+            .decisions
+            .authorize_execution(
+                decision,
+                &row.descriptor.operation_id,
+                &row.descriptor.request_digest,
+                &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+            )
+            .expect("permit");
+        fixture.decisions.owe_cleanup(&permit).expect("cleanup");
+        fixture
+            .branches
+            .open(&ApprovalBranchRequest {
+                key: fixture.branch_key(decision),
+                grantee: data_agent(),
+                branch: approval_branch_principal(&data_agent(), decision).expect("branch"),
+                expires_at_ms: fixture.clock.now() + MINUTE_MS,
+            })
+            .await
+            .expect("open");
+        drop(permit);
+        if other_controller {
+            fixture
+                .owner
+                .issue_root(
+                    &AdmissionGuard::none(),
+                    &agent("grant-root"),
+                    branch_controller_grant_id(&fixture.branch_key(decision))
+                        .expect("controller id"),
+                    owner_agent(),
+                    None,
+                    ExecutionRestrictions::unrestricted(),
+                )
+                .expect("unrelated grant");
+        }
+
+        fixture.clock.advance(61 * MINUTE_MS);
+        let mut driver = fixture.executor_loop();
+        let settlement = driver.pass().await;
+        assert!(
+            settlement
+                .outcomes
+                .contains(&(decision.clone(), DecisionPassOutcome::SettledReleased))
+        );
+        let notice = driver.pass().await;
+        assert!(
+            notice
+                .outcomes
+                .contains(&(decision.clone(), DecisionPassOutcome::NoticeSettled))
+        );
+        let cleanup = fixture.stored(decision).state.cleanup;
+        if other_controller {
+            assert_eq!(cleanup, DecisionCleanup::Owed);
+            assert!(fixture.branches.retired().is_empty());
+            assert!(controller_unrevoked(&fixture.owner, decision));
+        } else {
+            assert_eq!(cleanup, DecisionCleanup::Settled);
+            assert_eq!(fixture.branches.retired(), vec![decision.clone()]);
+        }
     }
 }
 
 #[tokio::test]
-async fn an_open_branch_whose_decision_cannot_be_read_is_retired_once_its_window_passed() {
+async fn the_right_controller_principals_with_other_parent_or_restrictions_are_not_ours() {
+    for wrong_parent in [true, false] {
+        let fixture = Fixture::new();
+        let held = fixture.offer(true).expect("held");
+        let row = fixture.decide(&held, true);
+        let decision = &row.decision_id;
+        let permit = fixture
+            .decisions
+            .authorize_execution(
+                decision,
+                &row.descriptor.operation_id,
+                &row.descriptor.request_digest,
+                &ConsentEligibilityAnswer::Eligible(Arc::new(Eligible)),
+            )
+            .expect("permit");
+        fixture.decisions.owe_cleanup(&permit).expect("cleanup");
+        let branch = approval_branch_principal(&data_agent(), decision).expect("branch");
+        let key = fixture.branch_key(decision);
+        fixture
+            .branches
+            .open(&ApprovalBranchRequest {
+                key: key.clone(),
+                grantee: data_agent(),
+                branch: branch.clone(),
+                expires_at_ms: fixture.clock.now() + MINUTE_MS,
+            })
+            .await
+            .expect("branch");
+        drop(permit);
+        let mut intent = branch_controller_intent(
+            &key,
+            &data_agent(),
+            &ApprovalGranteeBasis::new(fixture.controller.clone(), None),
+            &branch,
+        )
+        .expect("intent");
+        if wrong_parent {
+            let mut bounds = ExecutionRestrictions::unrestricted();
+            bounds.delegation_depth = DelegationDepth::remaining(1);
+            intent.parent_lineage = vec![
+                fixture
+                    .owner
+                    .issue_root(
+                        &AdmissionGuard::none(),
+                        &agent("grant-root"),
+                        id("other-controller-parent"),
+                        data_agent(),
+                        None,
+                        bounds,
+                    )
+                    .expect("other parent"),
+            ];
+        } else {
+            intent.requested.processors = ExecutionRestrictions::unrestricted().processors;
+        }
+        fixture
+            .owner
+            .issue_or_recover_child_under_exclusion(&AdmissionGuard::none(), &intent, || {
+                Ok(ChildGrantValidity {
+                    not_before_ms: 0,
+                    expires_at_ms: u64::MAX,
+                    deadline: Instant::now() + std::time::Duration::from_mins(1),
+                })
+            })
+            .expect("same principals but another controller");
+        fixture.clock.advance(61 * MINUTE_MS);
+        let mut driver = fixture.executor_loop();
+        for _ in 0..2 {
+            driver.pass().await;
+        }
+        assert!(fixture.branches.retired().is_empty());
+        assert!(controller_unrevoked(&fixture.owner, decision));
+        assert_eq!(
+            fixture.stored(decision).state.cleanup,
+            DecisionCleanup::Owed
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_clock_neither_admits_work_nor_ends_the_watchers_window() {
+    let fixture = Fixture::new();
+    let decision = executed(&fixture).await;
+    let row = fixture.stored(&decision);
+    fixture.clock.unavailable.store(true, Ordering::SeqCst);
+    assert!(
+        fixture
+            .grants
+            .executor()
+            .deliver_notice(&row)
+            .await
+            .is_none()
+    );
+    assert!(!fixture.branches.calls().contains(&"seat"));
+    let expires = fixture.clock.now() + MINUTE_MS;
+    let grants = fixture.grants.clone();
+    let watcher = tokio::spawn(async move { grants.wait_for_window_end(expires).await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert!(!watcher.is_finished());
+    fixture.clock.unavailable.store(false, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    assert!(!watcher.is_finished());
+    fixture.clock.advance(2 * MINUTE_MS);
+    tokio::time::timeout(std::time::Duration::from_mins(2), watcher)
+        .await
+        .expect("the watcher observes expiry")
+        .expect("watcher");
+    assert!(fixture.branches.retired().is_empty());
+    assert!(controller_current(&fixture, &decision));
+}
+
+#[tokio::test]
+async fn an_unreadable_decision_defers_cleanup_even_after_its_window_passes() {
     let rows = Arc::new(DecisionRows::default());
     let fixture = Fixture::with(Terms {
         store: Some(rows.clone()),
@@ -804,15 +1002,19 @@ async fn an_open_branch_whose_decision_cannot_be_read_is_retired_once_its_window
     let _ = fixture.grants.sweep_branches().await;
     assert!(fixture.branches.retired().is_empty());
     assert!(controller_current(&fixture, &decision));
-    // Once that window must have passed: retired, and its controller grant
-    // revoked.
     fixture.clock.advance(15 * MINUTE_MS + 1);
-    let _ = fixture.grants.sweep_branches().await;
     assert_eq!(
-        fixture.branches.retired(),
-        vec![decision.clone()],
-        "a branch whose decision cannot be read is retired once its window passed"
+        fixture.grants.sweep().await,
+        vec![(
+            decision.clone(),
+            DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled),
+        )]
     );
+    assert!(fixture.branches.retired().is_empty());
+    assert!(controller_current(&fixture, &decision));
+    rows.readable();
+    assert_eq!(fixture.grants.sweep_branches().await, 1);
+    assert_eq!(fixture.branches.retired(), vec![decision.clone()]);
     assert!(!controller_current(&fixture, &decision));
 }
 
@@ -904,7 +1106,7 @@ async fn a_notice_whose_branch_already_ended_tells_the_origin_how_it_ended() {
         .expect("the approved work's reply is settled");
     fixture
         .branches
-        .retire(&decision)
+        .retire(&fixture.branch_key(&decision))
         .await
         .expect("its branch retired");
     let pass = fixture.executor_loop().pass().await;
@@ -968,11 +1170,10 @@ async fn a_branch_listing_the_host_cannot_give_whole_defers_the_notice() {
     assert!(controller_current(&fixture, &decision), "nor revoked");
 }
 
-/// A host that refuses for good to retire a branch keeps it; the branch's
-/// controller grant is revoked all the same, so no work runs under it, and
-/// the decision's cleanup settles.
+/// A refusal is not a retirement receipt. The controller stays with the
+/// running branch and every pass still sees the outstanding obligation.
 #[tokio::test]
-async fn a_branch_the_host_will_not_retire_has_its_controller_grant_revoked_all_the_same() {
+async fn retirement_refused_keeps_cleanup_owed_until_the_host_retires_the_branch() {
     let fixture = Fixture::new();
     let decision = executed(&fixture).await;
     settle_the_notice(&fixture, &decision);
@@ -981,74 +1182,57 @@ async fn a_branch_the_host_will_not_retire_has_its_controller_grant_revoked_all_
         .retire_refused
         .store(true, Ordering::SeqCst);
     assert_eq!(
-        fixture.grants.clean_up(&decision).await,
-        executor::Cleanup::Done
+        watched(watching(&fixture, &decision)).await,
+        executor::WatchedCleanup::Refused
     );
-    assert!(
-        fixture.branches.retired().is_empty(),
-        "the host kept the branch"
-    );
-    assert!(
-        !controller_current(&fixture, &decision),
-        "its controller grant is revoked all the same"
-    );
-    assert_eq!(
-        fixture.stored(&decision).state.cleanup,
-        DecisionCleanup::Settled
-    );
-}
-
-/// The sweep reports the cleanup of a branch the host will not retire once:
-/// the branch stays listed open, and once its decision's cleanup is settled
-/// and its controller grant revoked, the later passes leave it.
-#[tokio::test]
-async fn a_branch_the_host_will_not_retire_is_reported_settled_once() {
-    let fixture = Fixture::new();
-    let decision = executed(&fixture).await;
-    settle_the_notice(&fixture, &decision);
-    fixture
-        .branches
-        .retire_refused
-        .store(true, Ordering::SeqCst);
     fixture.clock.advance(15 * MINUTE_MS + 1);
-    let mut executor_loop = fixture.executor_loop();
-    let first = executor_loop.pass().await;
-    assert!(
-        first
-            .outcomes
-            .contains(&(decision.clone(), DecisionPassOutcome::CleanupSettled)),
-        "{first:?}"
-    );
-    assert!(!controller_current(&fixture, &decision));
+    let mut driver = fixture.executor_loop();
     for _ in 0..2 {
-        let later = executor_loop.pass().await;
+        let pass = driver.pass().await;
         assert!(
-            later.outcomes.iter().all(|(id, _)| *id != decision),
-            "a settled cleanup is reported once: {later:?}"
+            pass.outcomes.contains(&(
+                decision.clone(),
+                DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled)
+            )),
+            "{pass:?}"
+        );
+        assert!(fixture.branches.retired().is_empty());
+        assert!(controller_current(&fixture, &decision));
+        assert_eq!(
+            fixture.stored(&decision).state.cleanup,
+            DecisionCleanup::Owed
         );
     }
+    fixture
+        .branches
+        .retire_refused
+        .store(false, Ordering::SeqCst);
+    let pass = driver.pass().await;
     assert!(
-        fixture.branches.retired().is_empty(),
-        "the host still keeps the branch"
+        pass.outcomes
+            .contains(&(decision.clone(), DecisionPassOutcome::CleanupSettled))
     );
+    assert!(!controller_current(&fixture, &decision));
     assert_eq!(
         fixture.stored(&decision).state.cleanup,
         DecisionCleanup::Settled
     );
 }
 
-/// A branch the host lists open for a decision that cannot be read, or is
-/// gone, and whose approval-carried grant was never issued, is retired at
-/// once: no work can run in it, so there is no window to wait for.
+/// Without a readable decision the branch id alone establishes no
+/// ownership, even if the grant owner has no approval-carried child.
 #[tokio::test]
-async fn a_branch_of_an_unreadable_or_missing_decision_with_no_grant_is_retired_at_once() {
+async fn missing_cleanup_evidence_cannot_retire_a_listed_branch() {
     let rows = Arc::new(DecisionRows::default());
     let fixture = Fixture::with(Terms {
         store: Some(rows.clone()),
         ..Terms::default()
     });
     let open = |decision: &DecisionId| ApprovalBranchRequest {
-        decision: decision.clone(),
+        key: ApprovalBranchKey {
+            decision: decision.clone(),
+            binding: meerkat_core::approval::decision::Sha256Digest::of(b"missing owner"),
+        },
         grantee: data_agent(),
         branch: approval_branch_principal(&data_agent(), decision).expect("branch"),
         expires_at_ms: fixture.clock.now() + 15 * MINUTE_MS,
@@ -1062,11 +1246,7 @@ async fn a_branch_of_an_unreadable_or_missing_decision_with_no_grant_is_retired_
         .expect("the host holds a branch open");
     rows.unreadable_for(&held.decision_id);
     let _ = fixture.grants.sweep_branches().await;
-    assert_eq!(
-        fixture.branches.retired(),
-        vec![held.decision_id.clone()],
-        "a branch of an unreadable decision with no grant issued is retired at once"
-    );
+    assert!(fixture.branches.retired().is_empty());
     // A decision that is gone.
     let gone = DecisionId::derive(
         &DecisionKind::new(GRANT_CHILD_KIND).expect("kind"),
@@ -1078,9 +1258,5 @@ async fn a_branch_of_an_unreadable_or_missing_decision_with_no_grant_is_retired_
         .await
         .expect("the host holds a branch open");
     let _ = fixture.grants.sweep_branches().await;
-    assert_eq!(
-        fixture.branches.retired(),
-        vec![held.decision_id.clone(), gone],
-        "a branch of a missing decision with no grant issued is retired at once"
-    );
+    assert!(fixture.branches.retired().is_empty());
 }

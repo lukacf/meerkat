@@ -1606,6 +1606,84 @@ impl MeerkatMachine {
         }
     }
 
+    /// A cold archive needs a registration if durable authority remains.
+    /// When present, the value records whether it originated at a terminal.
+    /// The same bounded read revalidates a lease-free archive under the
+    /// session recovery gate before it can settle a durable tail.
+    pub(super) async fn archive_registration_required(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<bool>, RuntimeControlPlaneError> {
+        let runtime_id = LogicalRuntimeId::for_session(session_id);
+        // A process restart can leave unfinished runtime realization
+        // without a live session entry. Runtime lifecycle residue
+        // requires recovery so archive can finish process cleanup. A
+        // store-issued session-boundary authority independently
+        // requires recovery so archive can establish the singular
+        // Retired lifecycle terminal even when the old process left a
+        // clean Idle row. This is a bounded authority-row read, never
+        // a Session body parse.
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let durable_lifecycle = crate::store::load_machine_lifecycle(store.as_ref(), &runtime_id)
+            .await
+            .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?;
+        let lifecycle_requires_archive = durable_lifecycle
+            .as_ref()
+            .is_some_and(super::session_management::machine_lifecycle_has_runtime_archive_residue);
+        let lifecycle_is_quiescent = durable_lifecycle.as_ref().is_some_and(|lifecycle| {
+            matches!(
+                lifecycle.runtime_state(),
+                RuntimeState::Retired | RuntimeState::Destroyed
+            )
+        });
+        // Retired does not prove terminal publication converged. The
+        // durable outbox is committed before arbitrary publisher IO,
+        // and the caller may time out after archive releases its
+        // recovered registration. The store-owned pending-owner index
+        // is the canonical cold retry authority in that state.
+        let pending_terminal_authority = if lifecycle_is_quiescent {
+            !store
+                .load_pending_terminal_owner_ids_page(&runtime_id, None, 1)
+                .await
+                .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?
+                .is_empty()
+        } else {
+            false
+        };
+        let durable_session_authority = if lifecycle_is_quiescent {
+            None
+        } else {
+            match store.session_persistence_profile() {
+                RuntimeSessionPersistenceProfile::WholeBlobV1 => store
+                    .load_whole_blob_store_authority(&runtime_id)
+                    .await
+                    .map(|authority| authority.map(RuntimeSessionAuthority::WholeBlob))
+                    .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?,
+                RuntimeSessionPersistenceProfile::HeadCanonicalV1 => store
+                    .load_session_boundary_authority(&runtime_id)
+                    .await
+                    .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?,
+            }
+        };
+        if let Some(authority) = durable_session_authority.as_ref()
+            && (authority.session_id() != session_id
+                || authority.profile() != store.session_persistence_profile())
+        {
+            return Err(RuntimeControlPlaneError::Internal(format!(
+                "runtime {runtime_id} returned mismatched session-boundary authority while archiving {session_id}"
+            )));
+        }
+        if !lifecycle_requires_archive
+            && durable_session_authority.is_none()
+            && !pending_terminal_authority
+        {
+            return Ok(None);
+        }
+        Ok(Some(lifecycle_is_quiescent))
+    }
+
     async fn prepare_session_archive_lease_owned(
         &self,
         session_id: &SessionId,
@@ -1621,80 +1699,11 @@ impl MeerkatMachine {
             let prepared_registration = match self.lookup_entry(&runtime_id).await {
                 Ok(_) => None,
                 Err(RuntimeControlPlaneError::NotFound(_)) => {
-                    // A process restart can leave unfinished runtime realization
-                    // without a live session entry. Runtime lifecycle residue
-                    // requires recovery so archive can finish process cleanup. A
-                    // store-issued session-boundary authority independently
-                    // requires recovery so archive can establish the singular
-                    // Retired lifecycle terminal even when the old process left a
-                    // clean Idle row. This is a bounded authority-row read, never
-                    // a Session body parse.
-                    let Some(store) = self.store.as_ref() else {
+                    let Some(lifecycle_is_quiescent) =
+                        self.archive_registration_required(session_id).await?
+                    else {
                         return Ok(None);
                     };
-                    let durable_lifecycle =
-                        crate::store::load_machine_lifecycle(store.as_ref(), &runtime_id)
-                            .await
-                            .map_err(|error| {
-                                RuntimeControlPlaneError::Internal(error.to_string())
-                            })?;
-                    let lifecycle_requires_archive = durable_lifecycle.as_ref().is_some_and(
-                        super::session_management::machine_lifecycle_has_runtime_archive_residue,
-                    );
-                    let lifecycle_is_quiescent =
-                        durable_lifecycle.as_ref().is_some_and(|lifecycle| {
-                            matches!(
-                                lifecycle.runtime_state(),
-                                RuntimeState::Retired | RuntimeState::Destroyed
-                            )
-                        });
-                    // Retired does not prove terminal publication converged. The
-                    // durable outbox is committed before arbitrary publisher IO,
-                    // and the caller may time out after archive releases its
-                    // recovered registration. The store-owned pending-owner index
-                    // is the canonical cold retry authority in that state.
-                    let pending_terminal_authority = if lifecycle_is_quiescent {
-                        !store
-                            .load_pending_terminal_owner_ids_page(&runtime_id, None, 1)
-                            .await
-                            .map_err(|error| RuntimeControlPlaneError::Internal(error.to_string()))?
-                            .is_empty()
-                    } else {
-                        false
-                    };
-                    let durable_session_authority = if lifecycle_is_quiescent {
-                        None
-                    } else {
-                        match store.session_persistence_profile() {
-                            RuntimeSessionPersistenceProfile::WholeBlobV1 => store
-                                .load_whole_blob_store_authority(&runtime_id)
-                                .await
-                                .map(|authority| authority.map(RuntimeSessionAuthority::WholeBlob))
-                                .map_err(|error| {
-                                    RuntimeControlPlaneError::Internal(error.to_string())
-                                })?,
-                            RuntimeSessionPersistenceProfile::HeadCanonicalV1 => store
-                                .load_session_boundary_authority(&runtime_id)
-                                .await
-                                .map_err(|error| {
-                                    RuntimeControlPlaneError::Internal(error.to_string())
-                                })?,
-                        }
-                    };
-                    if let Some(authority) = durable_session_authority.as_ref()
-                        && (authority.session_id() != session_id
-                            || authority.profile() != store.session_persistence_profile())
-                    {
-                        return Err(RuntimeControlPlaneError::Internal(format!(
-                            "runtime {runtime_id} returned mismatched session-boundary authority while archiving {session_id}"
-                        )));
-                    }
-                    if !lifecycle_requires_archive
-                        && durable_session_authority.is_none()
-                        && !pending_terminal_authority
-                    {
-                        return Ok(None);
-                    }
                     // Archive recovery must preserve the durable lifecycle
                     // authority exactly long enough to drain terminal outboxes
                     // and/or install the Retired terminal for the committed

@@ -340,6 +340,33 @@ AuditSeatRecordCurrent ==
 \* Runs
 \* ---------------------------------------------------------------------------
 
+\* One bound local member, one obligation. A fresh preparation can bind
+\* before or after the generated stop ladder. The actor never binds when
+\* the matching generated preparation cannot deliver.
+AuditAttemptMember == "agentidentity_1"
+AuditAttemptNext ==
+    \/ AuditSeatOf({AuditAttemptMember})
+    \/ AuditBind
+    \/ AuditSetNew({AuditMob})
+    \/ BeginPlacedCompletionLifecycleQuiesceFreshStop("Stop")
+    \/ StopRunning
+    \/ BindMemberInstructionAttemptRunning(AuditAttemptMember, "before-stop")
+    \/ BindMemberInstructionAttemptStopped(AuditAttemptMember, "after-stop")
+
+AuditAttemptSpec == Init /\ [][AuditAttemptNext]_vars
+AuditAttemptConstraint == operator_instruction_generation <= 1
+AuditAttemptSealed ==
+    LET id == AuditAttemptMember
+    IN [][(member_instruction_attempts' # member_instruction_attempts) =>
+            /\ IF phase = "Running"
+               THEN /\ ENABLED PrepareMemberInstructionDeliveryDeliverRunning(id)
+                    /\ member_instruction_attempts'[id] = "before-stop"
+               ELSE /\ ENABLED PrepareMemberInstructionDeliveryDeliverStopped(id)
+                    /\ member_instruction_attempts'[id] = "after-stop"
+            /\ member_instruction_prepared_generations'[id] = operator_instruction_generation
+            /\ UNCHANGED <<phase, member_instruction_owed, member_session_bindings>>
+         ]_vars
+
 AuditWriteNext ==
     \/ AuditSeat
     \/ AuditBind

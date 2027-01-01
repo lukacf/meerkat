@@ -11311,6 +11311,8 @@ pub struct State {
     pub operator_instruction_target_member: std::collections::BTreeMap<String, AgentIdentity>,
     pub operator_instruction_generation: u64,
     pub member_instruction_owed: std::collections::BTreeMap<AgentIdentity, u64>,
+    pub member_instruction_attempts: std::collections::BTreeMap<AgentIdentity, String>,
+    pub member_instruction_prepared_generations: std::collections::BTreeMap<AgentIdentity, u64>,
     pub member_instruction_recorded: std::collections::BTreeMap<AgentIdentity, u64>,
     pub member_instruction_blocked:
         std::collections::BTreeMap<AgentIdentity, MemberInstructionBlock>,
@@ -11478,6 +11480,12 @@ pub mod inputs {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyFlowFrameTerminalStatus {
         pub frame_id: FrameId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyScheduledFlowRecovery {
+        pub run_id: RunId,
+        pub status: Option<FlowRunStatus>,
+        pub replay_safe: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ClassifyFlowRunPublicResult {
@@ -13068,6 +13076,7 @@ pub enum Input {
     ClassifyFlowRunTerminality(inputs::ClassifyFlowRunTerminality),
     ClassifyFlowStepTerminality(inputs::ClassifyFlowStepTerminality),
     ClassifyFlowFrameTerminalStatus(inputs::ClassifyFlowFrameTerminalStatus),
+    ClassifyScheduledFlowRecovery(inputs::ClassifyScheduledFlowRecovery),
     ClassifyFlowRunPublicResult(inputs::ClassifyFlowRunPublicResult),
     BeginSpawnExec(inputs::BeginSpawnExec),
     CommitSpawnMembership(inputs::CommitSpawnMembership),
@@ -13360,6 +13369,7 @@ impl Input {
             Self::ClassifyFlowRunTerminality(_) => InputKind::ClassifyFlowRunTerminality,
             Self::ClassifyFlowStepTerminality(_) => InputKind::ClassifyFlowStepTerminality,
             Self::ClassifyFlowFrameTerminalStatus(_) => InputKind::ClassifyFlowFrameTerminalStatus,
+            Self::ClassifyScheduledFlowRecovery(_) => InputKind::ClassifyScheduledFlowRecovery,
             Self::ClassifyFlowRunPublicResult(_) => InputKind::ClassifyFlowRunPublicResult,
             Self::BeginSpawnExec(_) => InputKind::BeginSpawnExec,
             Self::CommitSpawnMembership(_) => InputKind::CommitSpawnMembership,
@@ -13727,6 +13737,7 @@ pub enum InputKind {
     ClassifyFlowRunTerminality,
     ClassifyFlowStepTerminality,
     ClassifyFlowFrameTerminalStatus,
+    ClassifyScheduledFlowRecovery,
     ClassifyFlowRunPublicResult,
     BeginSpawnExec,
     CommitSpawnMembership,
@@ -14533,6 +14544,25 @@ pub mod signals {
         pub agent_identity: AgentIdentity,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BindMemberInstructionAttempt {
+        pub agent_identity: AgentIdentity,
+        pub attempt: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct AuthorizeMemberInstructionFeedback {
+        pub agent_identity: AgentIdentity,
+        pub attempt: String,
+        pub session_id: SessionId,
+        pub generation: u64,
+        pub mob_id: MobId,
+        pub authority_mob_id: MobId,
+        pub agent_runtime_id: AgentRuntimeId,
+        pub member_generation: Generation,
+        pub fence_token: FenceToken,
+        pub host_id: Option<HostId>,
+        pub binding_generation: Option<u64>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordMemberInstructionTarget {
         pub agent_identity: AgentIdentity,
         pub session_id: SessionId,
@@ -14705,6 +14735,8 @@ pub enum Signal {
         signals::RecoverOperatorInstructionGenerationHighwater,
     ),
     PrepareMemberInstructionDelivery(signals::PrepareMemberInstructionDelivery),
+    BindMemberInstructionAttempt(signals::BindMemberInstructionAttempt),
+    AuthorizeMemberInstructionFeedback(signals::AuthorizeMemberInstructionFeedback),
     RecordMemberInstructionTarget(signals::RecordMemberInstructionTarget),
     RefuseMemberInstructionTarget(signals::RefuseMemberInstructionTarget),
     ResolveMemberInstructionRelease(signals::ResolveMemberInstructionRelease),
@@ -14860,6 +14892,10 @@ impl Signal {
             Self::PrepareMemberInstructionDelivery(_) => {
                 SignalKind::PrepareMemberInstructionDelivery
             }
+            Self::BindMemberInstructionAttempt(_) => SignalKind::BindMemberInstructionAttempt,
+            Self::AuthorizeMemberInstructionFeedback(_) => {
+                SignalKind::AuthorizeMemberInstructionFeedback
+            }
             Self::RecordMemberInstructionTarget(_) => SignalKind::RecordMemberInstructionTarget,
             Self::RefuseMemberInstructionTarget(_) => SignalKind::RefuseMemberInstructionTarget,
             Self::ResolveMemberInstructionRelease(_) => SignalKind::ResolveMemberInstructionRelease,
@@ -14984,6 +15020,8 @@ pub enum SignalKind {
     RecoverOperatorInstruction,
     RecoverOperatorInstructionGenerationHighwater,
     PrepareMemberInstructionDelivery,
+    BindMemberInstructionAttempt,
+    AuthorizeMemberInstructionFeedback,
     RecordMemberInstructionTarget,
     RefuseMemberInstructionTarget,
     ResolveMemberInstructionRelease,
@@ -15173,6 +15211,18 @@ pub mod effects {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct FlowFrameTerminalStatusUnavailable {
         pub frame_id: FrameId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveScheduledFlow {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RedriveScheduledFlow {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeferScheduledFlow {
+        pub run_id: RunId,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct FlowRunPublicResultClassified {
@@ -16023,6 +16073,12 @@ pub mod effects {
         pub reason: MemberInstructionDeferReason,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct MemberInstructionFeedbackAuthorized {
+        pub agent_identity: AgentIdentity,
+        pub session_id: SessionId,
+        pub generation: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct MemberInstructionTargetRecorded {
         pub agent_identity: AgentIdentity,
         pub session_id: SessionId,
@@ -16236,6 +16292,9 @@ pub enum Effect {
     FlowStepNonTerminal(effects::FlowStepNonTerminal),
     FlowFrameTerminalStatusClassified(effects::FlowFrameTerminalStatusClassified),
     FlowFrameTerminalStatusUnavailable(effects::FlowFrameTerminalStatusUnavailable),
+    ObserveScheduledFlow(effects::ObserveScheduledFlow),
+    RedriveScheduledFlow(effects::RedriveScheduledFlow),
+    DeferScheduledFlow(effects::DeferScheduledFlow),
     FlowRunPublicResultClassified(effects::FlowRunPublicResultClassified),
     EscalateSupervisor(effects::EscalateSupervisor),
     NotifyCoordinator(effects::NotifyCoordinator),
@@ -16391,6 +16450,7 @@ pub enum Effect {
     OperatorInstructionRefused(effects::OperatorInstructionRefused),
     MemberInstructionDeliveryPrepared(effects::MemberInstructionDeliveryPrepared),
     MemberInstructionDeliveryDeferred(effects::MemberInstructionDeliveryDeferred),
+    MemberInstructionFeedbackAuthorized(effects::MemberInstructionFeedbackAuthorized),
     MemberInstructionTargetRecorded(effects::MemberInstructionTargetRecorded),
     MemberInstructionTargetBlocked(effects::MemberInstructionTargetBlocked),
     MemberInstructionReleaseAuthorized(effects::MemberInstructionReleaseAuthorized),
@@ -16464,6 +16524,9 @@ pub enum EffectKind {
     FlowStepNonTerminal,
     FlowFrameTerminalStatusClassified,
     FlowFrameTerminalStatusUnavailable,
+    ObserveScheduledFlow,
+    RedriveScheduledFlow,
+    DeferScheduledFlow,
     FlowRunPublicResultClassified,
     EscalateSupervisor,
     NotifyCoordinator,
@@ -16615,6 +16678,7 @@ pub enum EffectKind {
     OperatorInstructionRefused,
     MemberInstructionDeliveryPrepared,
     MemberInstructionDeliveryDeferred,
+    MemberInstructionFeedbackAuthorized,
     MemberInstructionTargetRecorded,
     MemberInstructionTargetBlocked,
     MemberInstructionReleaseAuthorized,
@@ -16806,6 +16870,9 @@ pub enum TransitionId {
     ClassifyFlowFrameTerminalStatusUnavailableRunning,
     ClassifyFlowFrameTerminalStatusUnavailableStopped,
     ClassifyFlowFrameTerminalStatusUnavailableCompleted,
+    ObserveExistingScheduledFlowRunning,
+    RedriveReplayableScheduledFlowRunning,
+    DeferUncertainScheduledFlowRunning,
     ClassifyFlowRunPublicResultSuccessRunning,
     ClassifyFlowRunPublicResultFailureRunning,
     ClassifyMemberWaitRuntimeMaterialPresentRunning,
@@ -18350,6 +18417,16 @@ pub enum TransitionId {
     ResolveExternalEdgeRealizationStaleStopped,
     ResolveExternalEdgeRealizationStaleCompleted,
     ResolveExternalEdgeRealizationStaleDestroyed,
+    BindMemberInstructionAttemptRunning,
+    BindMemberInstructionAttemptStopped,
+    AuthorizeMemberInstructionFeedbackCurrentRunning,
+    AuthorizeMemberInstructionFeedbackCurrentStopped,
+    AuthorizeMemberInstructionFeedbackCurrentCompleted,
+    AuthorizeMemberInstructionFeedbackCurrentDestroyed,
+    AuthorizeMemberInstructionFeedbackStaleRunning,
+    AuthorizeMemberInstructionFeedbackStaleStopped,
+    AuthorizeMemberInstructionFeedbackStaleCompleted,
+    AuthorizeMemberInstructionFeedbackStaleDestroyed,
     RecordMemberCustodyUnrestoredSeatedRunning,
     RecordMemberCustodyUnrestoredSeatedStopped,
     RecordMemberCustodyUnrestoredSeatedCompleted,
@@ -19315,6 +19392,8 @@ pub fn initial_state() -> State {
         operator_instruction_target_member: Default::default(),
         operator_instruction_generation: 0,
         member_instruction_owed: Default::default(),
+        member_instruction_attempts: Default::default(),
+        member_instruction_prepared_generations: Default::default(),
         member_instruction_recorded: Default::default(),
         member_instruction_blocked: Default::default(),
         member_dispatch_admission_lineage: Default::default(),

@@ -529,6 +529,81 @@ async fn a_record_the_session_holds_past_the_bound_leaves_the_member_live_and_ow
     fixture.finish().await;
 }
 
+/// A lower receipt at wake and a higher one on retry both leave the
+/// snapshot owed. Only the real session's exact receipt closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inexact_instruction_receipt_at_wake_stays_owed_until_the_session_confirms() {
+    let (fixture, session_id) = Fixture::unseated(ServiceDouble::RecordsNeedALiveActor, None).await;
+    fixture
+        .handle
+        .set_operator_instruction(write(
+            "other",
+            1,
+            "Earlier.",
+            OperatorInstructionTarget::Mob,
+        ))
+        .await
+        .expect("commit the first generation");
+    fixture.seat_dormant_under_the_record(&session_id).await;
+    fixture
+        .wait_for_delivery("the dormant record awaits wake", WAIT, waits_for_the_wake)
+        .await;
+
+    fixture
+        .records
+        .report_generation(&fixture.identity, Some(1));
+    let request = fixture.first_request_of_a_turn("wake the member").await;
+    assert_eq!(entries_with(&request, STANDING), 0);
+    for observed in [1, 3] {
+        fixture
+            .records
+            .report_generation(&fixture.identity, Some(observed));
+        let detail = format!("reported operator instruction generation {observed}");
+        fixture
+            .wait_for_delivery("the mismatch leaves generation two owed", WAIT, |state| {
+                matches!(
+                    state,
+                    MemberInstructionDeliveryState::Owed {
+                        generation: 2,
+                        last_failure: Some(failure),
+                    } if failure.contains(&detail)
+                )
+            })
+            .await;
+        let status = fixture
+            .handle
+            .operator_instruction_status(OperatorInstructionStatusQuery::default())
+            .await
+            .expect("status");
+        let member = status
+            .members
+            .iter()
+            .find(|member| member.agent_identity == fixture.identity)
+            .expect("seated member");
+        assert_eq!(member.delivery.recorded_generation, None);
+    }
+
+    fixture.records.report_generation(&fixture.identity, None);
+    fixture
+        .wait_for_delivery("the real retry records generation two", WAIT, |state| {
+            matches!(state, MemberInstructionDeliveryState::Current)
+        })
+        .await;
+    let target = fixture
+        .durable(&session_id)
+        .await
+        .expect("durable session")
+        .instruction_target_state()
+        .expect("read target")
+        .expect("recorded target");
+    assert_eq!(target.target_generation(), 2);
+    let request = fixture
+        .first_request_of_a_turn("after the record lands")
+        .await;
+    assert_eq!(entries_with(&request, STANDING), 1);
+    fixture.finish().await;
+}
+
 /// The member's store cannot take the record at the wake: the session
 /// answers a store error, as a durable service does during an outage of its
 /// store. The member goes Live and stays owed, with the failure in its
@@ -934,7 +1009,6 @@ async fn a_release_between_the_preparation_and_the_write_writes_nothing() {
     };
 
     let record = record_owed_snapshot_at_wake(
-        Arc::clone(&shared),
         Arc::clone(&fixture.mob_service),
         fixture.identity.clone(),
         delivery(),
@@ -953,7 +1027,6 @@ async fn a_release_between_the_preparation_and_the_write_writes_nothing() {
     );
 
     let record = record_owed_snapshot_at_wake(
-        shared,
         Arc::clone(&fixture.mob_service),
         fixture.identity.clone(),
         delivery(),
@@ -967,7 +1040,7 @@ async fn a_release_between_the_preparation_and_the_write_writes_nothing() {
         "with the epoch that stands the record reaches the session"
     );
     assert!(
-        matches!(record, WakeInstructionRecord::Failed),
+        matches!(record, WakeInstructionRecord::Failed(_)),
         "the session has no live actor: the record fails and the member stays owed"
     );
     fixture.finish().await;

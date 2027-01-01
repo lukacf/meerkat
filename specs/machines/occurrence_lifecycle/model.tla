@@ -36,9 +36,9 @@ SeqRemove(seq, value) == IF Len(seq) = 0 THEN <<>> ELSE IF Head(seq) = value THE
 RECURSIVE SeqRemoveAll(_, _)
 SeqRemoveAll(seq, values) == IF Len(values) = 0 THEN seq ELSE SeqRemoveAll(SeqRemove(seq, Head(values)), Tail(values))
 
-VARIABLES phase, model_step_count, occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met
+VARIABLES phase, model_step_count, occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open
 
-vars == << phase, model_step_count, occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
+vars == << phase, model_step_count, occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
 
 is_live_claim_phase(arg_phase) == (IF (arg_phase = "Claimed") THEN TRUE ELSE (IF (arg_phase = "Dispatching") THEN TRUE ELSE (arg_phase = "AwaitingCompletion")))
 
@@ -91,6 +91,8 @@ Init ==
     /\ superseded_by_occurrence = None
     /\ missed_due_times = None
     /\ condition_not_met = FALSE
+    /\ resident_session_id = None
+    /\ resident_binding_open = FALSE
 
 TerminalStutter ==
     /\ phase = "Completed" \/ phase = "Skipped" \/ phase = "Misfired" \/ phase = "Superseded" \/ phase = "DeliveryFailed"
@@ -98,32 +100,34 @@ TerminalStutter ==
 
 \* Named UNCHANGED frames. One definition per distinct frame; every action
 \* that leaves those variables unchanged references the definition by name.
-UnchangedFrame_04076dc5f325ef97 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, target_materialized_session_id, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_0ea876781b0b9759 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_107c2b0088f16660 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_1d5f46fa9043d0ec == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_385101b472dc02f8 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, attempt_count, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_5fbfee77a459b2bb == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_602e930fa45605dc == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_67608c4d1df602b0 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, attempt_count, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, missed_due_times, condition_not_met >>
-UnchangedFrame_6adac0cbfb2c7cbd == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_at_utc_ms, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times >>
-UnchangedFrame_6f9f07a1b68e2aa6 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_712166a1cb5cc634 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
+UnchangedFrame_09baf6537b2d82da == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_0ceca7be959c20e8 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, attempt_count, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_4c867b7ce3139aac == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_5b4646053700124d == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_5c4b94ca91b06a00 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_5f2d466da8170162 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_5fdc47a5bf6d820f == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, superseded_by_occurrence, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_643670aa67effc5e == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_at_utc_ms, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_64b8be0f2c140a16 == UNCHANGED << resident_session_id, resident_binding_open >>
+UnchangedFrame_6e55c6d7c3abc441 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_6f57ce6bf469ba50 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_846c889d1f38bffb == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_9bac97d458c578ca == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, target_materialized_session_id, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id >>
 UnchangedFrame_a6c40af4c5e2935d == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_a8ddddb283633ba7 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_c89393473251fde3 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, superseded_by_occurrence, condition_not_met >>
-UnchangedFrame_d87c6dd75981b40a == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_at_utc_ms, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_e2c9d51cf98f0e9e == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_e926f841ea05c6e7 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
-UnchangedFrame_ee95ab1ffafa2450 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, condition_not_met >>
-UnchangedFrame_f819430220568f78 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met >>
+UnchangedFrame_a73a173d0cd8d147 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_b56abd2750f3c460 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, attempt_count, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_bc62de40948fdb64 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_be5e9f26f28ecf14 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, failure_detail, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_e29b0e549c533a3b == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_eac51fc3fcc58568 == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_by, lease_expires_at_utc_ms, claimed_at_utc_ms, claim_token, delivery_correlation_id, target_materialized_session_id, receipt_recorded_at_utc_ms, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, receipt_stage, receipt_failure_class, receipt_detail, failure_class, failure_detail, dispatched_at_utc_ms, completed_at_utc_ms, attempt_count, superseded_by_revision, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, condition_not_met, resident_session_id, resident_binding_open >>
+UnchangedFrame_f9f9f253ee0d6bad == UNCHANGED << occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, due_at_utc_ms, misfire_deadline_utc_ms, claimed_at_utc_ms, target_materialized_session_id, last_receipt_recorded_at_utc_ms, last_receipt_attempt, last_receipt_stage, last_receipt_failure_class, last_receipt_detail, last_receipt_correlation_id, last_receipt_materialized_session_id, runtime_outcome_key, failure_class, dispatched_at_utc_ms, attempt_count, superseded_by_revision, late_completion_recorded_at_utc_ms, late_completion_resolution, late_completion_detail, stale_completion_arrivals, overdue_latest_only, superseded_by_occurrence, missed_due_times, resident_session_id, resident_binding_open >>
 
 ClassifyTransitionFailurePlanRejectedPending(refusal_kind, trigger) ==
     /\ phase = "Pending"
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedClaimed(refusal_kind, trigger) ==
@@ -131,7 +135,7 @@ ClassifyTransitionFailurePlanRejectedClaimed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedDispatching(refusal_kind, trigger) ==
@@ -139,7 +143,7 @@ ClassifyTransitionFailurePlanRejectedDispatching(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -147,7 +151,7 @@ ClassifyTransitionFailurePlanRejectedAwaitingCompletion(refusal_kind, trigger) =
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedCompleted(refusal_kind, trigger) ==
@@ -155,7 +159,7 @@ ClassifyTransitionFailurePlanRejectedCompleted(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedSkipped(refusal_kind, trigger) ==
@@ -163,7 +167,7 @@ ClassifyTransitionFailurePlanRejectedSkipped(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedMisfired(refusal_kind, trigger) ==
@@ -171,7 +175,7 @@ ClassifyTransitionFailurePlanRejectedMisfired(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedSuperseded(refusal_kind, trigger) ==
@@ -179,7 +183,7 @@ ClassifyTransitionFailurePlanRejectedSuperseded(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailurePlanRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -187,7 +191,7 @@ ClassifyTransitionFailurePlanRejectedDeliveryFailed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "PlanOccurrence") THEN TRUE ELSE (trigger = "PlanStandsFor")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedPending(refusal_kind, trigger) ==
@@ -195,7 +199,7 @@ ClassifyTransitionFailureTargetSyncRejectedPending(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedClaimed(refusal_kind, trigger) ==
@@ -203,7 +207,7 @@ ClassifyTransitionFailureTargetSyncRejectedClaimed(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedDispatching(refusal_kind, trigger) ==
@@ -211,7 +215,7 @@ ClassifyTransitionFailureTargetSyncRejectedDispatching(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -219,7 +223,7 @@ ClassifyTransitionFailureTargetSyncRejectedAwaitingCompletion(refusal_kind, trig
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedCompleted(refusal_kind, trigger) ==
@@ -227,7 +231,7 @@ ClassifyTransitionFailureTargetSyncRejectedCompleted(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedSkipped(refusal_kind, trigger) ==
@@ -235,7 +239,7 @@ ClassifyTransitionFailureTargetSyncRejectedSkipped(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedMisfired(refusal_kind, trigger) ==
@@ -243,7 +247,7 @@ ClassifyTransitionFailureTargetSyncRejectedMisfired(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedSuperseded(refusal_kind, trigger) ==
@@ -251,7 +255,7 @@ ClassifyTransitionFailureTargetSyncRejectedSuperseded(refusal_kind, trigger) ==
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureTargetSyncRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -259,7 +263,7 @@ ClassifyTransitionFailureTargetSyncRejectedDeliveryFailed(refusal_kind, trigger)
     /\ ((trigger = "SyncTargetSnapshot") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedPending(refusal_kind, trigger) ==
@@ -267,7 +271,7 @@ ClassifyTransitionFailureReceiptRecordRejectedPending(refusal_kind, trigger) ==
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedClaimed(refusal_kind, trigger) ==
@@ -275,7 +279,7 @@ ClassifyTransitionFailureReceiptRecordRejectedClaimed(refusal_kind, trigger) ==
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedDispatching(refusal_kind, trigger) ==
@@ -283,7 +287,7 @@ ClassifyTransitionFailureReceiptRecordRejectedDispatching(refusal_kind, trigger)
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -291,7 +295,7 @@ ClassifyTransitionFailureReceiptRecordRejectedAwaitingCompletion(refusal_kind, t
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedCompleted(refusal_kind, trigger) ==
@@ -299,7 +303,7 @@ ClassifyTransitionFailureReceiptRecordRejectedCompleted(refusal_kind, trigger) =
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedSkipped(refusal_kind, trigger) ==
@@ -307,7 +311,7 @@ ClassifyTransitionFailureReceiptRecordRejectedSkipped(refusal_kind, trigger) ==
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedMisfired(refusal_kind, trigger) ==
@@ -315,7 +319,7 @@ ClassifyTransitionFailureReceiptRecordRejectedMisfired(refusal_kind, trigger) ==
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedSuperseded(refusal_kind, trigger) ==
@@ -323,7 +327,7 @@ ClassifyTransitionFailureReceiptRecordRejectedSuperseded(refusal_kind, trigger) 
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureReceiptRecordRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -331,7 +335,7 @@ ClassifyTransitionFailureReceiptRecordRejectedDeliveryFailed(refusal_kind, trigg
     /\ ((trigger = "RecordReceipt") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedPending(refusal_kind, trigger) ==
@@ -339,7 +343,7 @@ ClassifyTransitionFailureDueClassificationRejectedPending(refusal_kind, trigger)
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedClaimed(refusal_kind, trigger) ==
@@ -347,7 +351,7 @@ ClassifyTransitionFailureDueClassificationRejectedClaimed(refusal_kind, trigger)
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedDispatching(refusal_kind, trigger) ==
@@ -355,7 +359,7 @@ ClassifyTransitionFailureDueClassificationRejectedDispatching(refusal_kind, trig
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -363,7 +367,7 @@ ClassifyTransitionFailureDueClassificationRejectedAwaitingCompletion(refusal_kin
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedCompleted(refusal_kind, trigger) ==
@@ -371,7 +375,7 @@ ClassifyTransitionFailureDueClassificationRejectedCompleted(refusal_kind, trigge
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedSkipped(refusal_kind, trigger) ==
@@ -379,7 +383,7 @@ ClassifyTransitionFailureDueClassificationRejectedSkipped(refusal_kind, trigger)
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedMisfired(refusal_kind, trigger) ==
@@ -387,7 +391,7 @@ ClassifyTransitionFailureDueClassificationRejectedMisfired(refusal_kind, trigger
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedSuperseded(refusal_kind, trigger) ==
@@ -395,7 +399,7 @@ ClassifyTransitionFailureDueClassificationRejectedSuperseded(refusal_kind, trigg
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureDueClassificationRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -403,7 +407,7 @@ ClassifyTransitionFailureDueClassificationRejectedDeliveryFailed(refusal_kind, t
     /\ ((trigger = "ClassifyDue") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedPending(refusal_kind, trigger) ==
@@ -411,7 +415,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedPending(refusal_kind,
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedClaimed(refusal_kind, trigger) ==
@@ -419,7 +423,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedClaimed(refusal_kind,
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedDispatching(refusal_kind, trigger) ==
@@ -427,7 +431,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedDispatching(refusal_k
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -435,7 +439,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedAwaitingCompletion(re
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedCompleted(refusal_kind, trigger) ==
@@ -443,7 +447,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedCompleted(refusal_kin
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedSkipped(refusal_kind, trigger) ==
@@ -451,7 +455,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedSkipped(refusal_kind,
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedMisfired(refusal_kind, trigger) ==
@@ -459,7 +463,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedMisfired(refusal_kind
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedSuperseded(refusal_kind, trigger) ==
@@ -467,7 +471,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedSuperseded(refusal_ki
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimedDispatchDispositionRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -475,7 +479,7 @@ ClassifyTransitionFailureClaimedDispatchDispositionRejectedDeliveryFailed(refusa
     /\ ((trigger = "ClassifyClaimedDispatchDisposition") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedPending(refusal_kind, trigger) ==
@@ -483,7 +487,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedPending(refusal_kind, tri
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedClaimed(refusal_kind, trigger) ==
@@ -491,7 +495,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedClaimed(refusal_kind, tri
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedDispatching(refusal_kind, trigger) ==
@@ -499,7 +503,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedDispatching(refusal_kind,
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -507,7 +511,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedAwaitingCompletion(refusa
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedCompleted(refusal_kind, trigger) ==
@@ -515,7 +519,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedCompleted(refusal_kind, t
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedSkipped(refusal_kind, trigger) ==
@@ -523,7 +527,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedSkipped(refusal_kind, tri
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedMisfired(refusal_kind, trigger) ==
@@ -531,7 +535,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedMisfired(refusal_kind, tr
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedSuperseded(refusal_kind, trigger) ==
@@ -539,7 +543,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedSuperseded(refusal_kind, 
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureCompletionSupersessionRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -547,7 +551,7 @@ ClassifyTransitionFailureCompletionSupersessionRejectedDeliveryFailed(refusal_ki
     /\ ((trigger = "ClassifyCompletionSupersession") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureClaimRejectedPendingPending(refusal_kind, trigger) ==
@@ -555,7 +559,7 @@ ClassifyTransitionFailureClaimRejectedPendingPending(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (refusal_kind = "GuardRejected"))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimClaimed(refusal_kind, trigger) ==
@@ -563,7 +567,7 @@ ClassifyTransitionFailureNotPendingForClaimClaimed(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimDispatching(refusal_kind, trigger) ==
@@ -571,7 +575,7 @@ ClassifyTransitionFailureNotPendingForClaimDispatching(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimAwaitingCompletion(refusal_kind, trigger) ==
@@ -579,7 +583,7 @@ ClassifyTransitionFailureNotPendingForClaimAwaitingCompletion(refusal_kind, trig
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimCompleted(refusal_kind, trigger) ==
@@ -587,7 +591,7 @@ ClassifyTransitionFailureNotPendingForClaimCompleted(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimSkipped(refusal_kind, trigger) ==
@@ -595,7 +599,7 @@ ClassifyTransitionFailureNotPendingForClaimSkipped(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimMisfired(refusal_kind, trigger) ==
@@ -603,7 +607,7 @@ ClassifyTransitionFailureNotPendingForClaimMisfired(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimSuperseded(refusal_kind, trigger) ==
@@ -611,7 +615,7 @@ ClassifyTransitionFailureNotPendingForClaimSuperseded(refusal_kind, trigger) ==
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotPendingForClaimDeliveryFailed(refusal_kind, trigger) ==
@@ -619,7 +623,7 @@ ClassifyTransitionFailureNotPendingForClaimDeliveryFailed(refusal_kind, trigger)
     /\ ((trigger = "Claim") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedPending(refusal_kind, trigger) ==
@@ -627,7 +631,7 @@ ClassifyTransitionFailureNotClaimedPending(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedClaimed(refusal_kind, trigger) ==
@@ -635,7 +639,7 @@ ClassifyTransitionFailureNotClaimedClaimed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedDispatching(refusal_kind, trigger) ==
@@ -643,7 +647,7 @@ ClassifyTransitionFailureNotClaimedDispatching(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedAwaitingCompletion(refusal_kind, trigger) ==
@@ -651,7 +655,7 @@ ClassifyTransitionFailureNotClaimedAwaitingCompletion(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedCompleted(refusal_kind, trigger) ==
@@ -659,7 +663,7 @@ ClassifyTransitionFailureNotClaimedCompleted(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedSkipped(refusal_kind, trigger) ==
@@ -667,7 +671,7 @@ ClassifyTransitionFailureNotClaimedSkipped(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedMisfired(refusal_kind, trigger) ==
@@ -675,7 +679,7 @@ ClassifyTransitionFailureNotClaimedMisfired(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedSuperseded(refusal_kind, trigger) ==
@@ -683,7 +687,7 @@ ClassifyTransitionFailureNotClaimedSuperseded(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotClaimedDeliveryFailed(refusal_kind, trigger) ==
@@ -691,79 +695,79 @@ ClassifyTransitionFailureNotClaimedDeliveryFailed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "DispatchStarted") THEN TRUE ELSE (trigger = "ReleaseClaimBeforeDispatch")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingPending(refusal_kind, trigger) ==
     /\ phase = "Pending"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingClaimed(refusal_kind, trigger) ==
     /\ phase = "Claimed"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingDispatching(refusal_kind, trigger) ==
     /\ phase = "Dispatching"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingAwaitingCompletion(refusal_kind, trigger) ==
     /\ phase = "AwaitingCompletion"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingCompleted(refusal_kind, trigger) ==
     /\ phase = "Completed"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingSkipped(refusal_kind, trigger) ==
     /\ phase = "Skipped"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingMisfired(refusal_kind, trigger) ==
     /\ phase = "Misfired"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingSuperseded(refusal_kind, trigger) ==
     /\ phase = "Superseded"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotDispatchingDeliveryFailed(refusal_kind, trigger) ==
     /\ phase = "DeliveryFailed"
-    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (trigger = "AwaitCompletion")) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "DispatchAccepted") THEN TRUE ELSE (IF (trigger = "AwaitCompletion") THEN TRUE ELSE (IF (trigger = "ClassifyDeferredRedrive") THEN TRUE ELSE (trigger = "ResolveResidentSession")))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingPending(refusal_kind, trigger) ==
@@ -771,7 +775,7 @@ ClassifyTransitionFailureNotLeaseHoldingPending(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingClaimed(refusal_kind, trigger) ==
@@ -779,7 +783,7 @@ ClassifyTransitionFailureNotLeaseHoldingClaimed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingDispatching(refusal_kind, trigger) ==
@@ -787,7 +791,7 @@ ClassifyTransitionFailureNotLeaseHoldingDispatching(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingAwaitingCompletion(refusal_kind, trigger) ==
@@ -795,7 +799,7 @@ ClassifyTransitionFailureNotLeaseHoldingAwaitingCompletion(refusal_kind, trigger
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingCompleted(refusal_kind, trigger) ==
@@ -803,7 +807,7 @@ ClassifyTransitionFailureNotLeaseHoldingCompleted(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingSkipped(refusal_kind, trigger) ==
@@ -811,7 +815,7 @@ ClassifyTransitionFailureNotLeaseHoldingSkipped(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingMisfired(refusal_kind, trigger) ==
@@ -819,7 +823,7 @@ ClassifyTransitionFailureNotLeaseHoldingMisfired(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingSuperseded(refusal_kind, trigger) ==
@@ -827,7 +831,7 @@ ClassifyTransitionFailureNotLeaseHoldingSuperseded(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLeaseHoldingDeliveryFailed(refusal_kind, trigger) ==
@@ -835,7 +839,7 @@ ClassifyTransitionFailureNotLeaseHoldingDeliveryFailed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "LeaseExpired") THEN TRUE ELSE (IF (trigger = "ReleaseLeaseForPausedSchedule") THEN TRUE ELSE (trigger = "RenewLease"))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalPending(refusal_kind, trigger) ==
@@ -843,7 +847,7 @@ ClassifyTransitionFailureNotLiveForTerminalPending(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalClaimed(refusal_kind, trigger) ==
@@ -851,7 +855,7 @@ ClassifyTransitionFailureNotLiveForTerminalClaimed(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalDispatching(refusal_kind, trigger) ==
@@ -859,7 +863,7 @@ ClassifyTransitionFailureNotLiveForTerminalDispatching(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalAwaitingCompletion(refusal_kind, trigger) ==
@@ -867,7 +871,7 @@ ClassifyTransitionFailureNotLiveForTerminalAwaitingCompletion(refusal_kind, trig
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalCompleted(refusal_kind, trigger) ==
@@ -875,7 +879,7 @@ ClassifyTransitionFailureNotLiveForTerminalCompleted(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalSkipped(refusal_kind, trigger) ==
@@ -883,7 +887,7 @@ ClassifyTransitionFailureNotLiveForTerminalSkipped(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalMisfired(refusal_kind, trigger) ==
@@ -891,7 +895,7 @@ ClassifyTransitionFailureNotLiveForTerminalMisfired(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalSuperseded(refusal_kind, trigger) ==
@@ -899,7 +903,7 @@ ClassifyTransitionFailureNotLiveForTerminalSuperseded(refusal_kind, trigger) ==
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureNotLiveForTerminalDeliveryFailed(refusal_kind, trigger) ==
@@ -907,7 +911,7 @@ ClassifyTransitionFailureNotLiveForTerminalDeliveryFailed(refusal_kind, trigger)
     /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedPending(refusal_kind, trigger) ==
@@ -915,7 +919,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedPending(refusal_kind, tri
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedClaimed(refusal_kind, trigger) ==
@@ -923,7 +927,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedClaimed(refusal_kind, tri
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedDispatching(refusal_kind, trigger) ==
@@ -931,7 +935,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedDispatching(refusal_kind,
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedAwaitingCompletion(refusal_kind, trigger) ==
@@ -939,7 +943,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedAwaitingCompletion(refusa
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedCompleted(refusal_kind, trigger) ==
@@ -947,7 +951,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedCompleted(refusal_kind, t
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedSkipped(refusal_kind, trigger) ==
@@ -955,7 +959,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedSkipped(refusal_kind, tri
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedMisfired(refusal_kind, trigger) ==
@@ -963,7 +967,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedMisfired(refusal_kind, tr
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedSuperseded(refusal_kind, trigger) ==
@@ -971,7 +975,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedSuperseded(refusal_kind, 
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyTransitionFailureStaleCompletionArrivalRejectedDeliveryFailed(refusal_kind, trigger) ==
@@ -979,7 +983,7 @@ ClassifyTransitionFailureStaleCompletionArrivalRejectedDeliveryFailed(refusal_ki
     /\ ((trigger = "ClassifyStaleCompletionArrival") /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyStaleCompletionArrivalObservedPending(trigger) ==
@@ -988,7 +992,7 @@ ClassifyStaleCompletionArrivalObservedPending(trigger) ==
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedClaimed(trigger) ==
@@ -997,7 +1001,7 @@ ClassifyStaleCompletionArrivalObservedClaimed(trigger) ==
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedDispatching(trigger) ==
@@ -1006,7 +1010,7 @@ ClassifyStaleCompletionArrivalObservedDispatching(trigger) ==
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedAwaitingCompletion(trigger) ==
@@ -1015,7 +1019,7 @@ ClassifyStaleCompletionArrivalObservedAwaitingCompletion(trigger) ==
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedCompleted(trigger) ==
@@ -1024,7 +1028,7 @@ ClassifyStaleCompletionArrivalObservedCompleted(trigger) ==
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedSkipped(trigger) ==
@@ -1033,7 +1037,7 @@ ClassifyStaleCompletionArrivalObservedSkipped(trigger) ==
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedMisfired(trigger) ==
@@ -1042,7 +1046,7 @@ ClassifyStaleCompletionArrivalObservedMisfired(trigger) ==
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedSuperseded(trigger) ==
@@ -1051,7 +1055,7 @@ ClassifyStaleCompletionArrivalObservedSuperseded(trigger) ==
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 ClassifyStaleCompletionArrivalObservedDeliveryFailed(trigger) ==
@@ -1060,7 +1064,7 @@ ClassifyStaleCompletionArrivalObservedDeliveryFailed(trigger) ==
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
     /\ stale_completion_arrivals' = (stale_completion_arrivals) + 1
-    /\ UnchangedFrame_712166a1cb5cc634
+    /\ UnchangedFrame_4c867b7ce3139aac
 
 
 PlanOccurrenceFromPending(arg_occurrence_id, arg_schedule_id, arg_schedule_revision, arg_occurrence_ordinal, arg_trigger_key, arg_target_binding_key, arg_misfire_policy, arg_misfire_policy_key, arg_overlap_policy, arg_overlap_policy_key, arg_missing_target_policy, arg_missing_target_policy_key, arg_target_materialized_session_id, arg_due_at_utc_ms, arg_misfire_deadline_utc_ms) ==
@@ -1114,6 +1118,7 @@ PlanOccurrenceFromPending(arg_occurrence_id, arg_schedule_id, arg_schedule_revis
     /\ superseded_by_occurrence' = None
     /\ missed_due_times' = None
     /\ condition_not_met' = FALSE
+    /\ UnchangedFrame_64b8be0f2c140a16
 
 
 ClassifyDuePendingFuture(now_utc_ms, admission_evidence) ==
@@ -1121,7 +1126,7 @@ ClassifyDuePendingFuture(now_utc_ms, admission_evidence) ==
     /\ (now_utc_ms < due_at_utc_ms)
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDuePendingMisfire(now_utc_ms, admission_evidence) ==
@@ -1129,7 +1134,7 @@ ClassifyDuePendingMisfire(now_utc_ms, admission_evidence) ==
     /\ ((due_at_utc_ms <= now_utc_ms) /\ (misfire_deadline_utc_ms < now_utc_ms) /\ (admission_evidence = "Unrecorded"))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDuePendingClaimEligible(now_utc_ms, admission_evidence) ==
@@ -1137,7 +1142,7 @@ ClassifyDuePendingClaimEligible(now_utc_ms, admission_evidence) ==
     /\ ((due_at_utc_ms <= now_utc_ms) /\ (IF (now_utc_ms <= misfire_deadline_utc_ms) THEN TRUE ELSE ((admission_evidence # "Unrecorded") /\ (attempt_count < 5))))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDuePendingReclaimExhausted(now_utc_ms, admission_evidence) ==
@@ -1145,7 +1150,7 @@ ClassifyDuePendingReclaimExhausted(now_utc_ms, admission_evidence) ==
     /\ ((due_at_utc_ms <= now_utc_ms) /\ (misfire_deadline_utc_ms < now_utc_ms) /\ (admission_evidence # "Unrecorded") /\ (attempt_count >= 5))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueClaimedLeaseExpired(now_utc_ms, admission_evidence) ==
@@ -1153,7 +1158,7 @@ ClassifyDueClaimedLeaseExpired(now_utc_ms, admission_evidence) ==
     /\ ((lease_expires_at_utc_ms # None) /\ ((IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None) <= now_utc_ms))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueDispatchingLeaseExpired(now_utc_ms, admission_evidence) ==
@@ -1161,7 +1166,7 @@ ClassifyDueDispatchingLeaseExpired(now_utc_ms, admission_evidence) ==
     /\ ((lease_expires_at_utc_ms # None) /\ ((IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None) <= now_utc_ms))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueAwaitingCompletionLeaseExpired(now_utc_ms, admission_evidence) ==
@@ -1169,7 +1174,7 @@ ClassifyDueAwaitingCompletionLeaseExpired(now_utc_ms, admission_evidence) ==
     /\ ((lease_expires_at_utc_ms # None) /\ ((IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None) <= now_utc_ms))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueClaimedLeaseCurrent(now_utc_ms, admission_evidence) ==
@@ -1177,7 +1182,7 @@ ClassifyDueClaimedLeaseCurrent(now_utc_ms, admission_evidence) ==
     /\ (IF (lease_expires_at_utc_ms = None) THEN TRUE ELSE (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueDispatchingLeaseCurrent(now_utc_ms, admission_evidence) ==
@@ -1185,7 +1190,7 @@ ClassifyDueDispatchingLeaseCurrent(now_utc_ms, admission_evidence) ==
     /\ (IF (lease_expires_at_utc_ms = None) THEN TRUE ELSE (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)))
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueAwaitingCompletionLeaseCurrent(now_utc_ms, admission_evidence) ==
@@ -1193,105 +1198,105 @@ ClassifyDueAwaitingCompletionLeaseCurrent(now_utc_ms, admission_evidence) ==
     /\ (IF (lease_expires_at_utc_ms = None) THEN TRUE ELSE (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueCompletedNoAction(now_utc_ms, admission_evidence) ==
     /\ phase = "Completed"
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueSkippedNoAction(now_utc_ms, admission_evidence) ==
     /\ phase = "Skipped"
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueMisfiredNoAction(now_utc_ms, admission_evidence) ==
     /\ phase = "Misfired"
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueSupersededNoAction(now_utc_ms, admission_evidence) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyDueDeliveryFailedNoAction(now_utc_ms, admission_evidence) ==
     /\ phase = "DeliveryFailed"
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityTerminalCompleted ==
     /\ phase = "Completed"
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityTerminalSkipped ==
     /\ phase = "Skipped"
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityTerminalMisfired ==
     /\ phase = "Misfired"
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityTerminalSuperseded ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityTerminalDeliveryFailed ==
     /\ phase = "DeliveryFailed"
     /\ phase' = "DeliveryFailed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityLivePending ==
     /\ phase = "Pending"
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityLiveClaimed ==
     /\ phase = "Claimed"
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityLiveDispatching ==
     /\ phase = "Dispatching"
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyOccurrenceTerminalityLiveAwaitingCompletion ==
     /\ phase = "AwaitingCompletion"
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyClaimedDispatchDispositionFutureRevision(schedule_phase, current_schedule_revision) ==
@@ -1299,7 +1304,7 @@ ClassifyClaimedDispatchDispositionFutureRevision(schedule_phase, current_schedul
     /\ (current_schedule_revision < schedule_revision)
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyClaimedDispatchDispositionFrozen(schedule_phase, current_schedule_revision) ==
@@ -1307,7 +1312,7 @@ ClassifyClaimedDispatchDispositionFrozen(schedule_phase, current_schedule_revisi
     /\ ((current_schedule_revision >= schedule_revision) /\ (schedule_phase = "Paused"))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyClaimedDispatchDispositionSupersedeDeleted(schedule_phase, current_schedule_revision) ==
@@ -1315,7 +1320,7 @@ ClassifyClaimedDispatchDispositionSupersedeDeleted(schedule_phase, current_sched
     /\ ((current_schedule_revision >= schedule_revision) /\ (schedule_phase = "Deleted"))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyClaimedDispatchDispositionSupersedeStale(schedule_phase, current_schedule_revision) ==
@@ -1323,7 +1328,7 @@ ClassifyClaimedDispatchDispositionSupersedeStale(schedule_phase, current_schedul
     /\ ((schedule_phase = "Active") /\ (schedule_revision < current_schedule_revision))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyClaimedDispatchDispositionReady(schedule_phase, current_schedule_revision) ==
@@ -1331,7 +1336,7 @@ ClassifyClaimedDispatchDispositionReady(schedule_phase, current_schedule_revisio
     /\ ((schedule_phase = "Active") /\ (schedule_revision = current_schedule_revision))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyCompletionSupersessionDeleted(schedule_phase, current_schedule_revision) ==
@@ -1339,7 +1344,7 @@ ClassifyCompletionSupersessionDeleted(schedule_phase, current_schedule_revision)
     /\ (schedule_phase = "Deleted")
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyCompletionSupersessionStale(schedule_phase, current_schedule_revision) ==
@@ -1347,7 +1352,7 @@ ClassifyCompletionSupersessionStale(schedule_phase, current_schedule_revision) =
     /\ ((schedule_phase # "Deleted") /\ (schedule_revision < current_schedule_revision))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyCompletionSupersessionProceed(schedule_phase, current_schedule_revision) ==
@@ -1355,32 +1360,34 @@ ClassifyCompletionSupersessionProceed(schedule_phase, current_schedule_revision)
     /\ ((schedule_phase # "Deleted") /\ (schedule_revision >= current_schedule_revision))
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ClassifyCompletionSupersessionAlreadySuperseded(schedule_phase, current_schedule_revision) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 SyncTargetSnapshotPending(arg_target_binding_key, arg_target_materialized_session_id) ==
     /\ phase = "Pending"
+    /\ (IF (target_materialized_session_id = None) THEN TRUE ELSE ((target_materialized_session_id = arg_target_materialized_session_id) /\ (target_binding_key = arg_target_binding_key)))
     /\ phase' = "Pending"
     /\ model_step_count' = model_step_count + 1
     /\ target_binding_key' = arg_target_binding_key
     /\ target_materialized_session_id' = arg_target_materialized_session_id
-    /\ UnchangedFrame_e2c9d51cf98f0e9e
+    /\ UnchangedFrame_09baf6537b2d82da
 
 
 SyncTargetSnapshotClaimed(arg_target_binding_key, arg_target_materialized_session_id) ==
     /\ phase = "Claimed"
+    /\ (IF (target_materialized_session_id = None) THEN TRUE ELSE ((target_materialized_session_id = arg_target_materialized_session_id) /\ (target_binding_key = arg_target_binding_key)))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
     /\ target_binding_key' = arg_target_binding_key
     /\ target_materialized_session_id' = arg_target_materialized_session_id
-    /\ UnchangedFrame_e2c9d51cf98f0e9e
+    /\ UnchangedFrame_09baf6537b2d82da
 
 
 SyncTargetSnapshotDispatching(arg_target_binding_key, arg_target_materialized_session_id) ==
@@ -1391,7 +1398,7 @@ SyncTargetSnapshotDispatching(arg_target_binding_key, arg_target_materialized_se
     /\ model_step_count' = model_step_count + 1
     /\ target_binding_key' = arg_target_binding_key
     /\ target_materialized_session_id' = arg_target_materialized_session_id
-    /\ UnchangedFrame_e2c9d51cf98f0e9e
+    /\ UnchangedFrame_09baf6537b2d82da
 
 
 RecordReceiptPending(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1407,7 +1414,7 @@ RecordReceiptPending(correlation_id, detail, materialized_session_id, arg_runtim
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptClaimed(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1423,7 +1430,7 @@ RecordReceiptClaimed(correlation_id, detail, materialized_session_id, arg_runtim
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptDispatching(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1439,7 +1446,7 @@ RecordReceiptDispatching(correlation_id, detail, materialized_session_id, arg_ru
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptAwaitingCompletion(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1455,7 +1462,7 @@ RecordReceiptAwaitingCompletion(correlation_id, detail, materialized_session_id,
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptCompleted(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1471,7 +1478,7 @@ RecordReceiptCompleted(correlation_id, detail, materialized_session_id, arg_runt
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptSkipped(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1487,7 +1494,7 @@ RecordReceiptSkipped(correlation_id, detail, materialized_session_id, arg_runtim
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptMisfired(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1503,7 +1510,7 @@ RecordReceiptMisfired(correlation_id, detail, materialized_session_id, arg_runti
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptSuperseded(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1519,7 +1526,7 @@ RecordReceiptSuperseded(correlation_id, detail, materialized_session_id, arg_run
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 RecordReceiptDeliveryFailed(correlation_id, detail, materialized_session_id, arg_runtime_outcome_key) ==
@@ -1535,7 +1542,7 @@ RecordReceiptDeliveryFailed(correlation_id, detail, materialized_session_id, arg
     /\ last_receipt_correlation_id' = correlation_id
     /\ last_receipt_materialized_session_id' = materialized_session_id
     /\ runtime_outcome_key' = arg_runtime_outcome_key
-    /\ UnchangedFrame_e926f841ea05c6e7
+    /\ UnchangedFrame_e29b0e549c533a3b
 
 
 ClaimPending(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg_claim_token, admission_evidence) ==
@@ -1565,7 +1572,8 @@ ClaimPending(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg_claim_token, 
     /\ dispatched_at_utc_ms' = None
     /\ completed_at_utc_ms' = None
     /\ attempt_count' = (attempt_count) + 1
-    /\ UnchangedFrame_04076dc5f325ef97
+    /\ resident_binding_open' = ((admission_evidence = "Unrecorded") /\ (resident_session_id = None))
+    /\ UnchangedFrame_9bac97d458c578ca
 
 
 ClaimPendingAfterAdmission(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg_claim_token, admission_evidence) ==
@@ -1595,7 +1603,8 @@ ClaimPendingAfterAdmission(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg
     /\ dispatched_at_utc_ms' = None
     /\ completed_at_utc_ms' = None
     /\ attempt_count' = (attempt_count) + 1
-    /\ UnchangedFrame_04076dc5f325ef97
+    /\ resident_binding_open' = FALSE
+    /\ UnchangedFrame_9bac97d458c578ca
 
 
 ClaimPendingAfterUnprovenDispatch(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg_claim_token, admission_evidence) ==
@@ -1625,7 +1634,8 @@ ClaimPendingAfterUnprovenDispatch(owner_id, at_utc_ms, arg_lease_expires_at_utc_
     /\ dispatched_at_utc_ms' = None
     /\ completed_at_utc_ms' = None
     /\ attempt_count' = (attempt_count) + 1
-    /\ UnchangedFrame_04076dc5f325ef97
+    /\ resident_binding_open' = FALSE
+    /\ UnchangedFrame_9bac97d458c578ca
 
 
 DispatchStartedFromClaimed(correlation_id, at_utc_ms) ==
@@ -1638,7 +1648,14 @@ DispatchStartedFromClaimed(correlation_id, at_utc_ms) ==
     /\ receipt_failure_class' = None
     /\ receipt_detail' = None
     /\ dispatched_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_0ea876781b0b9759
+    /\ UnchangedFrame_6e55c6d7c3abc441
+
+
+DispatchAcceptedAfterSupersession(admission_outcome, at_utc_ms) ==
+    /\ phase = "Superseded"
+    /\ phase' = "Superseded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5b4646053700124d
 
 
 DispatchAcceptedFromDispatching(admission_outcome, at_utc_ms) ==
@@ -1651,7 +1668,7 @@ DispatchAcceptedFromDispatching(admission_outcome, at_utc_ms) ==
     /\ receipt_stage' = Some("DispatchAccepted")
     /\ receipt_failure_class' = None
     /\ receipt_detail' = None
-    /\ UnchangedFrame_a8ddddb283633ba7
+    /\ UnchangedFrame_846c889d1f38bffb
 
 
 DispatchDeduplicatedFromDispatching(admission_outcome, at_utc_ms) ==
@@ -1664,7 +1681,7 @@ DispatchDeduplicatedFromDispatching(admission_outcome, at_utc_ms) ==
     /\ receipt_stage' = Some("DispatchAccepted")
     /\ receipt_failure_class' = None
     /\ receipt_detail' = None
-    /\ UnchangedFrame_a8ddddb283633ba7
+    /\ UnchangedFrame_846c889d1f38bffb
 
 
 AwaitCompletionFromDispatching(at_utc_ms) ==
@@ -1672,14 +1689,14 @@ AwaitCompletionFromDispatching(at_utc_ms) ==
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
     /\ dispatched_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_107c2b0088f16660
+    /\ UnchangedFrame_6f57ce6bf469ba50
 
 
 AwaitCompletionAfterSupersession(at_utc_ms) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 CompleteFromDispatchingOrAwaiting(at_utc_ms) ==
@@ -1691,7 +1708,7 @@ CompleteFromDispatchingOrAwaiting(at_utc_ms) ==
     /\ receipt_failure_class' = None
     /\ receipt_detail' = None
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_602e930fa45605dc
+    /\ UnchangedFrame_be5e9f26f28ecf14
 
 
 RuntimeCompletionCompleted(outcome, detail, at_utc_ms) ==
@@ -1704,7 +1721,7 @@ RuntimeCompletionCompleted(outcome, detail, at_utc_ms) ==
     /\ receipt_failure_class' = None
     /\ receipt_detail' = None
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_602e930fa45605dc
+    /\ UnchangedFrame_be5e9f26f28ecf14
 
 
 RuntimeCompletionRuntimeRejected(outcome, detail, at_utc_ms) ==
@@ -1719,7 +1736,7 @@ RuntimeCompletionRuntimeRejected(outcome, detail, at_utc_ms) ==
     /\ failure_class' = Some("RuntimeRejected")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 RuntimeCompletionTransportError(outcome, detail, at_utc_ms) ==
@@ -1734,7 +1751,7 @@ RuntimeCompletionTransportError(outcome, detail, at_utc_ms) ==
     /\ failure_class' = Some("TransportError")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 RuntimeCompletionInternalError(outcome, detail, at_utc_ms) ==
@@ -1749,7 +1766,7 @@ RuntimeCompletionInternalError(outcome, detail, at_utc_ms) ==
     /\ failure_class' = Some("InternalError")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryCompletionFailureTransportError(reason, detail, at_utc_ms) ==
@@ -1764,7 +1781,7 @@ DeliveryCompletionFailureTransportError(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("TransportError")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryCompletionFailureInternalError(reason, detail, at_utc_ms) ==
@@ -1779,7 +1796,7 @@ DeliveryCompletionFailureInternalError(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("InternalError")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureTargetMaterializationFailed(reason, detail, at_utc_ms) ==
@@ -1794,7 +1811,7 @@ DeliveryFailureTargetMaterializationFailed(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("TargetMaterializationFailed")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureTargetMissing(reason, detail, at_utc_ms) ==
@@ -1809,7 +1826,7 @@ DeliveryFailureTargetMissing(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("TargetMissing")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureTargetBusy(reason, detail, at_utc_ms) ==
@@ -1824,7 +1841,7 @@ DeliveryFailureTargetBusy(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("TargetBusy")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureRuntimeRejected(reason, detail, at_utc_ms) ==
@@ -1839,7 +1856,7 @@ DeliveryFailureRuntimeRejected(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("RuntimeRejected")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureMobRejected(reason, detail, at_utc_ms) ==
@@ -1854,7 +1871,7 @@ DeliveryFailureMobRejected(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("MobRejected")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureTransportError(reason, detail, at_utc_ms) ==
@@ -1869,7 +1886,7 @@ DeliveryFailureTransportError(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("TransportError")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureInternalError(reason, detail, at_utc_ms) ==
@@ -1884,7 +1901,7 @@ DeliveryFailureInternalError(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("InternalError")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
 DeliveryFailureScheduleMandateUnavailable(reason, detail, at_utc_ms) ==
@@ -1899,41 +1916,41 @@ DeliveryFailureScheduleMandateUnavailable(reason, detail, at_utc_ms) ==
     /\ failure_class' = Some("ScheduleMandateUnavailable")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_5fbfee77a459b2bb
+    /\ UnchangedFrame_a73a173d0cd8d147
 
 
-TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms) ==
+TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Ready")
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
-TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms) ==
+TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Busy")
     /\ (overlap_policy = "AllowConcurrent")
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
-TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms) ==
+TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Busy")
     /\ (overlap_policy = "SkipIfRunning")
-    /\ (redelivery # "Ordinary")
+    /\ (IF (redelivery # "Ordinary") THEN TRUE ELSE (IF (resident_session_id # None) THEN TRUE ELSE (resident_identity /\ (resident_binding_open = FALSE))))
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
-TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms) ==
+TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Busy")
     /\ (overlap_policy = "SkipIfRunning")
-    /\ (redelivery = "Ordinary")
+    /\ ((redelivery = "Ordinary") /\ (resident_session_id = None) /\ (IF (resident_identity = FALSE) THEN TRUE ELSE resident_binding_open))
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
     /\ claimed_by' = None
@@ -1947,12 +1964,22 @@ TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms) ==
     /\ failure_class' = Some("TargetBusy")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
-TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms) ==
+TargetProbeMissingBoundResident(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Missing")
+    /\ (IF (resident_session_id # None) THEN TRUE ELSE (resident_identity /\ (resident_binding_open = FALSE)))
+    /\ phase' = "Claimed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5b4646053700124d
+
+
+TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
+    /\ phase = "Claimed"
+    /\ (outcome = "Missing")
+    /\ ((resident_session_id = None) /\ (IF (resident_identity = FALSE) THEN TRUE ELSE resident_binding_open))
     /\ (missing_target_policy = "Skip")
     /\ phase' = "Skipped"
     /\ model_step_count' = model_step_count + 1
@@ -1967,12 +1994,13 @@ TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms) ==
     /\ failure_class' = Some("TargetMissing")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
-TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms) ==
+TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Missing")
+    /\ ((resident_session_id = None) /\ (IF (resident_identity = FALSE) THEN TRUE ELSE resident_binding_open))
     /\ (missing_target_policy = "MarkMisfired")
     /\ phase' = "Misfired"
     /\ model_step_count' = model_step_count + 1
@@ -1987,7 +2015,7 @@ TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms) ==
     /\ failure_class' = Some("TargetMissing")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
 DueMisfirePending(detail, at_utc_ms) ==
@@ -2006,7 +2034,7 @@ DueMisfirePending(detail, at_utc_ms) ==
     /\ failure_class' = None
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
 ReclaimExhaustedAfterAdmission(admission_evidence, detail, at_utc_ms) ==
@@ -2025,7 +2053,7 @@ ReclaimExhaustedAfterAdmission(admission_evidence, detail, at_utc_ms) ==
     /\ failure_class' = Some("LeaseLost")
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
 ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, detail, at_utc_ms) ==
@@ -2044,7 +2072,7 @@ ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, detail, at_utc_ms) ==
     /\ failure_class' = None
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
 UnprovenLateNotAdmittedFromClaimed(admission_evidence, detail, at_utc_ms) ==
@@ -2063,7 +2091,7 @@ UnprovenLateNotAdmittedFromClaimed(admission_evidence, detail, at_utc_ms) ==
     /\ failure_class' = None
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
 
 
 UnprovenLateNotAdmittedFromDispatching(admission_evidence, detail, at_utc_ms) ==
@@ -2082,7 +2110,15 @@ UnprovenLateNotAdmittedFromDispatching(admission_evidence, detail, at_utc_ms) ==
     /\ failure_class' = None
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
-    /\ UnchangedFrame_d87c6dd75981b40a
+    /\ UnchangedFrame_643670aa67effc5e
+
+
+UnprovenLateNotAdmittedAfterSupersession(admission_evidence, detail, at_utc_ms) ==
+    /\ phase = "Superseded"
+    /\ ((admission_evidence = "Started") /\ (misfire_deadline_utc_ms < at_utc_ms))
+    /\ phase' = "Superseded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5b4646053700124d
 
 
 SupersedePendingOrLive(arg_superseded_by_revision, at_utc_ms) ==
@@ -2095,14 +2131,14 @@ SupersedePendingOrLive(arg_superseded_by_revision, at_utc_ms) ==
     /\ receipt_detail' = None
     /\ completed_at_utc_ms' = Some(at_utc_ms)
     /\ superseded_by_revision' = Some(arg_superseded_by_revision)
-    /\ UnchangedFrame_385101b472dc02f8
+    /\ UnchangedFrame_0ceca7be959c20e8
 
 
 SupersedeAlreadySuperseded(arg_superseded_by_revision, at_utc_ms) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 LateCompleteAfterSupersession(at_utc_ms) ==
@@ -2112,7 +2148,7 @@ LateCompleteAfterSupersession(at_utc_ms) ==
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("DeliveryCompleted")
     /\ late_completion_detail' = None
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 LateRuntimeCompletionCompletedAfterSupersession(outcome, detail, at_utc_ms) ==
@@ -2123,7 +2159,7 @@ LateRuntimeCompletionCompletedAfterSupersession(outcome, detail, at_utc_ms) ==
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("RuntimeCompleted")
     /\ late_completion_detail' = detail
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 LateRuntimeCompletionRejectedAfterSupersession(outcome, detail, at_utc_ms) ==
@@ -2134,7 +2170,7 @@ LateRuntimeCompletionRejectedAfterSupersession(outcome, detail, at_utc_ms) ==
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("RuntimeRejected")
     /\ late_completion_detail' = detail
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 LateRuntimeCompletionTransportErrorAfterSupersession(outcome, detail, at_utc_ms) ==
@@ -2145,7 +2181,7 @@ LateRuntimeCompletionTransportErrorAfterSupersession(outcome, detail, at_utc_ms)
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("RuntimeTransportError")
     /\ late_completion_detail' = detail
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 LateRuntimeCompletionInternalErrorAfterSupersession(outcome, detail, at_utc_ms) ==
@@ -2156,7 +2192,7 @@ LateRuntimeCompletionInternalErrorAfterSupersession(outcome, detail, at_utc_ms) 
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("RuntimeInternalError")
     /\ late_completion_detail' = detail
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 LateDeliveryCompletionFailureAfterSupersession(reason, detail, at_utc_ms) ==
@@ -2166,7 +2202,7 @@ LateDeliveryCompletionFailureAfterSupersession(reason, detail, at_utc_ms) ==
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("DeliveryCompletionFailed")
     /\ late_completion_detail' = detail
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 LateDeliveryFailureAfterSupersession(reason, detail, at_utc_ms) ==
@@ -2176,7 +2212,7 @@ LateDeliveryFailureAfterSupersession(reason, detail, at_utc_ms) ==
     /\ late_completion_recorded_at_utc_ms' = Some(at_utc_ms)
     /\ late_completion_resolution' = Some("DeliveryFailed")
     /\ late_completion_detail' = detail
-    /\ UnchangedFrame_f819430220568f78
+    /\ UnchangedFrame_eac51fc3fcc58568
 
 
 RenewLeaseFromDispatching(arg_claim_token, arg_lease_expires_at_utc_ms, at_utc_ms) ==
@@ -2186,7 +2222,7 @@ RenewLeaseFromDispatching(arg_claim_token, arg_lease_expires_at_utc_ms, at_utc_m
     /\ phase' = "Dispatching"
     /\ model_step_count' = model_step_count + 1
     /\ lease_expires_at_utc_ms' = Some(arg_lease_expires_at_utc_ms)
-    /\ UnchangedFrame_6f9f07a1b68e2aa6
+    /\ UnchangedFrame_5f2d466da8170162
 
 
 RenewLeaseFromAwaitingCompletion(arg_claim_token, arg_lease_expires_at_utc_ms, at_utc_ms) ==
@@ -2196,7 +2232,41 @@ RenewLeaseFromAwaitingCompletion(arg_claim_token, arg_lease_expires_at_utc_ms, a
     /\ phase' = "AwaitingCompletion"
     /\ model_step_count' = model_step_count + 1
     /\ lease_expires_at_utc_ms' = Some(arg_lease_expires_at_utc_ms)
-    /\ UnchangedFrame_6f9f07a1b68e2aa6
+    /\ UnchangedFrame_5f2d466da8170162
+
+
+BindResidentSession(arg_claim_token, session_id, existing_only, now_utc_ms) ==
+    /\ phase = "Dispatching"
+    /\ ((claim_token = Some(arg_claim_token)) /\ (lease_expires_at_utc_ms # None) /\ (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)) /\ (resident_session_id = None) /\ resident_binding_open /\ (existing_only = FALSE) /\ (session_id # None))
+    /\ phase' = "Dispatching"
+    /\ model_step_count' = model_step_count + 1
+    /\ resident_session_id' = session_id
+    /\ resident_binding_open' = FALSE
+    /\ UnchangedFrame_a6c40af4c5e2935d
+
+
+ResolveBoundResidentSession(arg_claim_token, session_id, existing_only, now_utc_ms) ==
+    /\ phase = "Dispatching"
+    /\ ((claim_token = Some(arg_claim_token)) /\ (lease_expires_at_utc_ms # None) /\ (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)) /\ (resident_session_id # None))
+    /\ phase' = "Dispatching"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5b4646053700124d
+
+
+DeferredRedriveAllowed(arg_claim_token, redelivery, now_utc_ms) ==
+    /\ phase = "Dispatching"
+    /\ ((claim_token = Some(arg_claim_token)) /\ (lease_expires_at_utc_ms # None) /\ (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)) /\ (now_utc_ms <= misfire_deadline_utc_ms) /\ (redelivery # "AfterUnprovenDispatch"))
+    /\ phase' = "Dispatching"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5b4646053700124d
+
+
+DeferredRedriveStopped(arg_claim_token, redelivery, now_utc_ms) ==
+    /\ phase = "Dispatching"
+    /\ (IF (claim_token # Some(arg_claim_token)) THEN TRUE ELSE (IF (lease_expires_at_utc_ms = None) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None) <= now_utc_ms) THEN TRUE ELSE (IF (misfire_deadline_utc_ms < now_utc_ms) THEN TRUE ELSE (redelivery = "AfterUnprovenDispatch")))))
+    /\ phase' = "Dispatching"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_5b4646053700124d
 
 
 LeaseExpiredFromClaimed(at_utc_ms) ==
@@ -2213,7 +2283,7 @@ LeaseExpiredFromClaimed(at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("lease expired before completion")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 LeaseExpiredFromDispatching(at_utc_ms) ==
@@ -2230,7 +2300,7 @@ LeaseExpiredFromDispatching(at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("lease expired before completion")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 LeaseExpiredFromAwaitingCompletion(at_utc_ms) ==
@@ -2247,7 +2317,7 @@ LeaseExpiredFromAwaitingCompletion(at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("lease expired before completion")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 ReleaseLeaseForPausedScheduleFromClaimed(at_utc_ms) ==
@@ -2264,7 +2334,7 @@ ReleaseLeaseForPausedScheduleFromClaimed(at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("lease released because schedule was paused before dispatch")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 ReleaseLeaseForPausedScheduleFromDispatching(at_utc_ms) ==
@@ -2281,7 +2351,7 @@ ReleaseLeaseForPausedScheduleFromDispatching(at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("lease released because schedule was paused before dispatch")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 ReleaseLeaseForPausedScheduleFromAwaitingCompletion(at_utc_ms) ==
@@ -2298,14 +2368,14 @@ ReleaseLeaseForPausedScheduleFromAwaitingCompletion(at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("lease released because schedule was paused before dispatch")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 ReleaseLeaseForPausedScheduleAfterSupersession(at_utc_ms) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ReleaseClaimBeforeDispatchFromClaimed(admission_evidence, at_utc_ms) ==
@@ -2323,14 +2393,14 @@ ReleaseClaimBeforeDispatchFromClaimed(admission_evidence, at_utc_ms) ==
     /\ receipt_failure_class' = Some("LeaseLost")
     /\ receipt_detail' = Some("claim released because dispatch could not start")
     /\ dispatched_at_utc_ms' = None
-    /\ UnchangedFrame_1d5f46fa9043d0ec
+    /\ UnchangedFrame_bc62de40948fdb64
 
 
 ReleaseClaimBeforeDispatchAfterSupersession(admission_evidence, at_utc_ms) ==
     /\ phase = "Superseded"
     /\ phase' = "Superseded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 SupersedeByLaterDueFromPending(later_occurrence_id, later_schedule_id, later_schedule_revision, later_due_at_utc_ms, at_utc_ms) ==
@@ -2345,7 +2415,7 @@ SupersedeByLaterDueFromPending(later_occurrence_id, later_schedule_id, later_sch
     /\ completed_at_utc_ms' = Some(at_utc_ms)
     /\ superseded_by_revision' = Some(schedule_revision)
     /\ superseded_by_occurrence' = Some(later_occurrence_id)
-    /\ UnchangedFrame_67608c4d1df602b0
+    /\ UnchangedFrame_b56abd2750f3c460
 
 
 PlanStandsForFromPending(arg_overdue_latest_only, arg_missed_due_times) ==
@@ -2355,7 +2425,7 @@ PlanStandsForFromPending(arg_overdue_latest_only, arg_missed_due_times) ==
     /\ model_step_count' = model_step_count + 1
     /\ overdue_latest_only' = arg_overdue_latest_only
     /\ missed_due_times' = arg_missed_due_times
-    /\ UnchangedFrame_c89393473251fde3
+    /\ UnchangedFrame_5fdc47a5bf6d820f
 
 
 RecordReplacedDueTimesFromClaimed(replaced_due_times) ==
@@ -2364,7 +2434,7 @@ RecordReplacedDueTimesFromClaimed(replaced_due_times) ==
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
     /\ missed_due_times' = Some(replaced_due_times)
-    /\ UnchangedFrame_ee95ab1ffafa2450
+    /\ UnchangedFrame_5c4b94ca91b06a00
 
 
 ConditionMetFromClaimed(met, detail, at_utc_ms) ==
@@ -2373,7 +2443,7 @@ ConditionMetFromClaimed(met, detail, at_utc_ms) ==
     /\ (met = TRUE)
     /\ phase' = "Claimed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_a6c40af4c5e2935d
+    /\ UnchangedFrame_5b4646053700124d
 
 
 ConditionNotMetSkipsFromClaimed(met, detail, at_utc_ms) ==
@@ -2393,7 +2463,7 @@ ConditionNotMetSkipsFromClaimed(met, detail, at_utc_ms) ==
     /\ failure_detail' = detail
     /\ completed_at_utc_ms' = Some(at_utc_ms)
     /\ condition_not_met' = TRUE
-    /\ UnchangedFrame_6adac0cbfb2c7cbd
+    /\ UnchangedFrame_f9f9f253ee0d6bad
 
 
 Next ==
@@ -2564,6 +2634,7 @@ Next ==
     \/ (phase = "Pending") /\ \E owner_id \in ClaimOwnerValues : \E at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_claim_token \in ClaimTokenValues : \E admission_evidence \in AdmissionEvidenceValues : ClaimPendingAfterAdmission(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg_claim_token, admission_evidence)
     \/ (phase = "Pending") /\ \E owner_id \in ClaimOwnerValues : \E at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_claim_token \in ClaimTokenValues : \E admission_evidence \in AdmissionEvidenceValues : ClaimPendingAfterUnprovenDispatch(owner_id, at_utc_ms, arg_lease_expires_at_utc_ms, arg_claim_token, admission_evidence)
     \/ (phase = "Claimed") /\ \E correlation_id \in OptionCorrelationIdValues : \E at_utc_ms \in 0..2 : DispatchStartedFromClaimed(correlation_id, at_utc_ms)
+    \/ (phase = "Superseded") /\ \E admission_outcome \in DeliveryAdmissionOutcomeValues : \E at_utc_ms \in 0..2 : DispatchAcceptedAfterSupersession(admission_outcome, at_utc_ms)
     \/ (phase = "Dispatching") /\ \E admission_outcome \in DeliveryAdmissionOutcomeValues : \E at_utc_ms \in 0..2 : DispatchAcceptedFromDispatching(admission_outcome, at_utc_ms)
     \/ (phase = "Dispatching") /\ \E admission_outcome \in DeliveryAdmissionOutcomeValues : \E at_utc_ms \in 0..2 : DispatchDeduplicatedFromDispatching(admission_outcome, at_utc_ms)
     \/ (phase = "Dispatching") /\ \E at_utc_ms \in 0..2 : AwaitCompletionFromDispatching(at_utc_ms)
@@ -2583,17 +2654,19 @@ Next ==
     \/ (phase = "Claimed" \/ phase = "Dispatching" \/ phase = "AwaitingCompletion") /\ \E reason \in DeliveryFailureReasonValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : DeliveryFailureTransportError(reason, detail, at_utc_ms)
     \/ (phase = "Claimed" \/ phase = "Dispatching" \/ phase = "AwaitingCompletion") /\ \E reason \in DeliveryFailureReasonValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : DeliveryFailureInternalError(reason, detail, at_utc_ms)
     \/ (phase = "Claimed" \/ phase = "Dispatching" \/ phase = "AwaitingCompletion") /\ \E reason \in DeliveryFailureReasonValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : DeliveryFailureScheduleMandateUnavailable(reason, detail, at_utc_ms)
-    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms)
-    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms)
-    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms)
-    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms)
-    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms)
-    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeMissingBoundResident(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
     \/ (phase = "Pending") /\ \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : DueMisfirePending(detail, at_utc_ms)
     \/ (phase = "Pending") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : ReclaimExhaustedAfterAdmission(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Pending") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Claimed") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : UnprovenLateNotAdmittedFromClaimed(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Dispatching") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : UnprovenLateNotAdmittedFromDispatching(admission_evidence, detail, at_utc_ms)
+    \/ (phase = "Superseded") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : UnprovenLateNotAdmittedAfterSupersession(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Pending" \/ phase = "Claimed" \/ phase = "Dispatching" \/ phase = "AwaitingCompletion") /\ \E arg_superseded_by_revision \in 0..2 : \E at_utc_ms \in 0..2 : SupersedePendingOrLive(arg_superseded_by_revision, at_utc_ms)
     \/ (phase = "Superseded") /\ \E arg_superseded_by_revision \in 0..2 : \E at_utc_ms \in 0..2 : SupersedeAlreadySuperseded(arg_superseded_by_revision, at_utc_ms)
     \/ (phase = "Superseded") /\ \E at_utc_ms \in 0..2 : LateCompleteAfterSupersession(at_utc_ms)
@@ -2605,6 +2678,10 @@ Next ==
     \/ (phase = "Superseded") /\ \E reason \in DeliveryFailureReasonValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : LateDeliveryFailureAfterSupersession(reason, detail, at_utc_ms)
     \/ (phase = "Dispatching") /\ \E arg_claim_token \in ClaimTokenValues : \E arg_lease_expires_at_utc_ms \in 0..2 : \E at_utc_ms \in 0..2 : RenewLeaseFromDispatching(arg_claim_token, arg_lease_expires_at_utc_ms, at_utc_ms)
     \/ (phase = "AwaitingCompletion") /\ \E arg_claim_token \in ClaimTokenValues : \E arg_lease_expires_at_utc_ms \in 0..2 : \E at_utc_ms \in 0..2 : RenewLeaseFromAwaitingCompletion(arg_claim_token, arg_lease_expires_at_utc_ms, at_utc_ms)
+    \/ (phase = "Dispatching") /\ \E arg_claim_token \in ClaimTokenValues : \E session_id \in OptionSessionIdValues : \E now_utc_ms \in 0..2 : BindResidentSession(arg_claim_token, session_id, FALSE, now_utc_ms)
+    \/ (phase = "Dispatching") /\ \E arg_claim_token \in ClaimTokenValues : \E session_id \in OptionSessionIdValues : \E existing_only \in BOOLEAN : \E now_utc_ms \in 0..2 : ResolveBoundResidentSession(arg_claim_token, session_id, existing_only, now_utc_ms)
+    \/ (phase = "Dispatching") /\ \E arg_claim_token \in ClaimTokenValues : \E redelivery \in ClaimRedeliveryValues : \E now_utc_ms \in 0..2 : DeferredRedriveAllowed(arg_claim_token, redelivery, now_utc_ms)
+    \/ (phase = "Dispatching") /\ \E arg_claim_token \in ClaimTokenValues : \E redelivery \in ClaimRedeliveryValues : \E now_utc_ms \in 0..2 : DeferredRedriveStopped(arg_claim_token, redelivery, now_utc_ms)
     \/ (phase = "Claimed") /\ \E at_utc_ms \in 0..2 : LeaseExpiredFromClaimed(at_utc_ms)
     \/ (phase = "Dispatching") /\ \E at_utc_ms \in 0..2 : LeaseExpiredFromDispatching(at_utc_ms)
     \/ (phase = "AwaitingCompletion") /\ \E at_utc_ms \in 0..2 : LeaseExpiredFromAwaitingCompletion(at_utc_ms)

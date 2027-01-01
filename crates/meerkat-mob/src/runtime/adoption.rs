@@ -38,7 +38,7 @@ use crate::machines::mob_machine as mob_dsl;
 use super::identity_change::{
     ChangeAdmissionFacts, ChangeAttribution, IdentityChangeCommand, IdentityChangeConsentInput,
     IdentityChangeGrant, IdentityChangeOutcome, IdentityChangeRefusal,
-    IdentityChangeRequesterInput, IdentityOperation, now_ms, refused,
+    IdentityChangeRequesterInput, IdentityOperation, refused,
 };
 
 /// Where an adoption takes its identity from ([`IdentityAdoption::source`]).
@@ -314,7 +314,7 @@ impl super::MobHandle {
         let commit = AdoptionCommit {
             identity,
             source,
-            facts: consent_facts.at(now_ms()),
+            facts: consent_facts,
             operation,
             grant,
             decided,

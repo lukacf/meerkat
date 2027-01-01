@@ -2046,17 +2046,19 @@ async fn a_remote_capability_acquired_but_never_seated_is_recovered_from_persist
 
     // Mint one REAL capability at the source owner, then re-route it to a host
     // that is not bound in this realm.
-    let source = fixture
+    let council_id = fixture.council_id("remote-crash");
+    let remote_fixture = CouncilFixture::new(role_script);
+    remote_fixture.seed_source_mob(&["researcher"]).await;
+    let source = remote_fixture
         .state
-        .handle_for(&fixture.source_mob_id())
+        .handle_for(&remote_fixture.source_mob_id())
         .await
         .expect("source mob handle");
     let local = source
         .create_forked_participant(
             meerkat_mob::MobControlPrincipal::Owner,
             identity("researcher"),
-            meerkat_mob::forked_participant::ForkedParticipantRequestId::new("remote-crash-p0")
-                .expect("request id"),
+            council_id.capability_request_id(0).expect("request id"),
             None,
             meerkat_mob::forked_participant::ForkedParticipantOperationScope::InvokeAndObserve,
             meerkat_mob::forked_participant::ForkedParticipantReusePolicy::OneShot,
@@ -2068,7 +2070,6 @@ async fn a_remote_capability_acquired_but_never_seated_is_recovered_from_persist
 
     // Write the crash shape: opened, one participant whose capability was
     // created and persisted, never seated, no result.
-    let council_id = fixture.council_id("remote-crash");
     let fingerprint = "tcf1:sha256:remote-crash".to_string();
     let mut authority = TemporaryCouncilLifecycleMachineAuthority::new();
     TemporaryCouncilLifecycleMachineMutator::apply(
@@ -2106,6 +2107,8 @@ async fn a_remote_capability_acquired_but_never_seated_is_recovered_from_persist
             acquisition: meerkat_mob::temporary_council::TemporaryCouncilAcquisition::Acquired,
             seated: false,
             seated_session_id: None,
+            host_retirement_scope: None,
+            host_release: None,
         }],
         exchanges: Vec::new(),
         result: None,
@@ -2125,6 +2128,7 @@ async fn a_remote_capability_acquired_but_never_seated_is_recovered_from_persist
     // The destroy drains the source mob database's observer, which this
     // handle would still own.
     drop(source);
+    remote_fixture.teardown().await;
     fixture
         .state
         .mob_destroy(&fixture.source_mob_id())

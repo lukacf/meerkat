@@ -902,6 +902,20 @@ async fn revoke_while_attached_waits_for_the_exact_release(harness: Harness) {
         ForkedParticipantRevocationOutcome::PendingAttachedRelease
     );
 
+    harness
+        .service
+        .release(&capability, &attachment("wrong"))
+        .await
+        .expect_err("only the active attachment releases this capability");
+    assert_eq!(
+        harness
+            .service
+            .revoke(capability.capability_id(), true)
+            .await
+            .expect("replay"),
+        ForkedParticipantRevocationOutcome::PendingAttachedRelease
+    );
+
     // No new work while revocation is pending, and cleanup is not actionable.
     assert!(
         harness
@@ -920,6 +934,14 @@ async fn revoke_while_attached_waits_for_the_exact_release(harness: Harness) {
         .await
         .expect("release");
     assert_eq!(outcome, ForkedParticipantReleaseOutcome::Revoked);
+    assert_eq!(
+        harness
+            .service
+            .revoke(capability.capability_id(), true)
+            .await
+            .expect("terminal replay"),
+        ForkedParticipantRevocationOutcome::Converged
+    );
 
     let report = harness.service.sweep_cleanup(now()).await.expect("sweep");
     assert_eq!(report.completed.len(), 1);

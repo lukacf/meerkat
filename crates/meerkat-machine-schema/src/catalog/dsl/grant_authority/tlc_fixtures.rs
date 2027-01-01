@@ -195,6 +195,7 @@ fn approval_value() -> V {
         ("tier", text("Human")),
         ("assurance", text("PersonAuthenticated")),
         ("request_digest", text("digest_1")),
+        ("consent_digest", V::Some(Box::new(text("digest_1")))),
         ("requester", text("principal_a")),
         ("work", text("work_1")),
         ("operation", V::None),
@@ -350,6 +351,7 @@ mod tests {
             tier: GrantDecisionTier::Human,
             assurance: GrantDecisionAssurance::PersonAuthenticated,
             request_digest: digest(),
+            consent_digest: Some(digest()),
             requester: principal("principal_a"),
             work: work(),
             operation: None,
@@ -599,21 +601,23 @@ mod tests {
             owner
                 .apply(resolve(&child, chain.clone(), 1))
                 .expect("ResolveUse of an unspent approval child");
+            let before_refusal = owner.state().clone();
             let refused = owner
                 .apply(consume(&child, chain.clone(), false))
                 .expect("ConsumeUseRefusedApproverRevoked");
-            assert!(refused.effects().is_empty());
-            assert_eq!(owner.state().spent.get(&child.id), Some(&0));
+            assert!(matches!(
+                refused.effects(),
+                [GrantAuthorityEffect::UseRefusedApproverNotCurrent { leaf }] if leaf == &child
+            ));
+            assert_eq!(owner.state(), &before_refusal);
             let revision = owner.state().revision;
             let consumed = owner
                 .apply(consume(&child, chain.clone(), true))
                 .expect("ConsumeUse");
-            assert!(
-                consumed
-                    .effects()
-                    .iter()
-                    .any(|effect| matches!(effect, GrantAuthorityEffect::UseConsumed { .. }))
-            );
+            assert!(matches!(
+                consumed.effects(),
+                [GrantAuthorityEffect::UseConsumed { leaf }] if leaf == &child
+            ));
             assert_eq!(owner.state().spent.get(&child.id), Some(&1));
             assert_eq!(owner.state().consumed, 1);
             assert_eq!(owner.state().revision, revision + 1);

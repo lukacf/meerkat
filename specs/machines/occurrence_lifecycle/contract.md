@@ -53,6 +53,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `superseded_by_occurrence`: `Option<OccurrenceId>`
 - `missed_due_times`: `Option<u64>`
 - `condition_not_met`: `Bool`
+- `resident_session_id`: `Option<SessionId>`
+- `resident_binding_open`: `Bool`
 
 ## Inputs
 - `PlanOccurrence`(occurrence_id: OccurrenceId, schedule_id: ScheduleId, schedule_revision: u64, occurrence_ordinal: u64, trigger_key: TriggerKey, target_binding_key: TargetBindingId, misfire_policy: MisfirePolicy, misfire_policy_key: String, overlap_policy: OverlapPolicy, overlap_policy_key: String, missing_target_policy: MissingTargetPolicy, missing_target_policy_key: String, target_materialized_session_id: Option<SessionId>, due_at_utc_ms: u64, misfire_deadline_utc_ms: u64)
@@ -70,7 +72,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolveRuntimeCompletion`(outcome: RuntimeCompletionOutcome, detail: Option<String>, at_utc_ms: u64)
 - `ResolveDeliveryCompletionFailure`(reason: DeliveryCompletionFailureReason, detail: Option<String>, at_utc_ms: u64)
 - `ResolveDeliveryFailure`(reason: DeliveryFailureReason, detail: Option<String>, at_utc_ms: u64)
-- `ResolveTargetProbe`(outcome: OccurrenceTargetProbeOutcome, redelivery: ClaimRedelivery, detail: Option<String>, at_utc_ms: u64)
+- `ResolveTargetProbe`(outcome: OccurrenceTargetProbeOutcome, redelivery: ClaimRedelivery, detail: Option<String>, at_utc_ms: u64, resident_identity: Bool)
 - `ResolveDueMisfire`(detail: Option<String>, at_utc_ms: u64)
 - `Supersede`(superseded_by_revision: u64, at_utc_ms: u64)
 - `RenewLease`(claim_token: ClaimToken, lease_expires_at_utc_ms: u64, at_utc_ms: u64)
@@ -85,6 +87,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PlanStandsFor`(overdue_latest_only: Bool, missed_due_times: Option<u64>)
 - `RecordReplacedDueTimes`(replaced_due_times: u64)
 - `ResolveCondition`(met: Bool, detail: Option<String>, at_utc_ms: u64)
+- `ClassifyDeferredRedrive`(claim_token: ClaimToken, redelivery: ClaimRedelivery, now_utc_ms: u64)
+- `ResolveResidentSession`(claim_token: ClaimToken, session_id: Option<SessionId>, existing_only: Bool, now_utc_ms: u64)
 
 ## CI Profile Samples
 The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurrence-1"}`; the Deep profile and every composition explore each field's whole domain.
@@ -117,6 +121,8 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 - `DueReclaimExhausted`
 - `ReclaimedAfterAdmission`
 - `ReclaimedAfterUnprovenDispatch`
+- `DeferredRedriveClassified`(allowed: Bool)
+- `ResidentSessionResolved`(session_id: Option<SessionId>, observe_only: Bool)
 
 ## Helpers
 - `is_live_claim_phase`(phase: OccurrenceLifecycleState) -> `Bool`
@@ -1319,11 +1325,15 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 ### `SyncTargetSnapshotPending`
 - From: `Pending`
 - On: `SyncTargetSnapshot`(target_binding_key, target_materialized_session_id)
+- Guards:
+  - `preserves_recorded_session`
 - To: `Pending`
 
 ### `SyncTargetSnapshotClaimed`
 - From: `Claimed`
 - On: `SyncTargetSnapshot`(target_binding_key, target_materialized_session_id)
+- Guards:
+  - `preserves_recorded_session`
 - To: `Claimed`
 
 ### `SyncTargetSnapshotDispatching`
@@ -1426,6 +1436,11 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 - On: `DispatchStarted`(correlation_id, at_utc_ms)
 - Emits: `DispatchStarted`
 - To: `Dispatching`
+
+### `DispatchAcceptedAfterSupersession`
+- From: `Superseded`
+- On: `DispatchAccepted`(admission_outcome, at_utc_ms)
+- To: `Superseded`
 
 ### `DispatchAcceptedFromDispatching`
 - From: `Dispatching`
@@ -1576,14 +1591,14 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeReadyClaimed`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
 - Guards:
   - `ready`
 - To: `Claimed`
 
 ### `TargetProbeBusyAllowedByPolicy`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
 - Guards:
   - `busy`
   - `allow_concurrent`
@@ -1591,7 +1606,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeBusyExistingRedelivery`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
 - Guards:
   - `busy`
   - `skip_if_running`
@@ -1600,7 +1615,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeBusySkipByPolicy`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
 - Guards:
   - `busy`
   - `skip_if_running`
@@ -1608,20 +1623,30 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 - Emits: `Skipped`
 - To: `Skipped`
 
-### `TargetProbeMissingSkipByPolicy`
+### `TargetProbeMissingBoundResident`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
 - Guards:
   - `missing`
+  - `resident_recovery`
+- To: `Claimed`
+
+### `TargetProbeMissingSkipByPolicy`
+- From: `Claimed`
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- Guards:
+  - `missing`
+  - `no_resident_recovery`
   - `skip_missing_target`
 - Emits: `Skipped`
 - To: `Skipped`
 
 ### `TargetProbeMissingMisfireByPolicy`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
 - Guards:
   - `missing`
+  - `no_resident_recovery`
   - `mark_misfired_missing_target`
 - Emits: `Misfired`
 - To: `Misfired`
@@ -1665,6 +1690,13 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
   - ``
 - Emits: `Misfired`
 - To: `Misfired`
+
+### `UnprovenLateNotAdmittedAfterSupersession`
+- From: `Superseded`
+- On: `ResolveUnprovenLateNotAdmitted`(admission_evidence, detail, at_utc_ms)
+- Guards:
+  - ``
+- To: `Superseded`
 
 ### `SupersedePendingOrLive`
 - From: `Pending`, `Claimed`, `Dispatching`, `AwaitingCompletion`
@@ -1744,6 +1776,38 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
   - `extension_is_monotonic`
 - Emits: `LeaseRenewed`
 - To: `AwaitingCompletion`
+
+### `BindResidentSession`
+- From: `Dispatching`
+- On: `ResolveResidentSession`(claim_token, session_id, existing_only, now_utc_ms)
+- Guards:
+  - ``
+- Emits: `ResidentSessionResolved`
+- To: `Dispatching`
+
+### `ResolveBoundResidentSession`
+- From: `Dispatching`
+- On: `ResolveResidentSession`(claim_token, session_id, existing_only, now_utc_ms)
+- Guards:
+  - ``
+- Emits: `ResidentSessionResolved`
+- To: `Dispatching`
+
+### `DeferredRedriveAllowed`
+- From: `Dispatching`
+- On: `ClassifyDeferredRedrive`(claim_token, redelivery, now_utc_ms)
+- Guards:
+  - ``
+- Emits: `DeferredRedriveClassified`
+- To: `Dispatching`
+
+### `DeferredRedriveStopped`
+- From: `Dispatching`
+- On: `ClassifyDeferredRedrive`(claim_token, redelivery, now_utc_ms)
+- Guards:
+  - ``
+- Emits: `DeferredRedriveClassified`
+- To: `Dispatching`
 
 ### `LeaseExpiredFromClaimed`
 - From: `Claimed`
@@ -1846,7 +1910,10 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 - `occurrence_start_complete_fail` — occurrence transitions through pending, running, and terminal lifecycle states
 - `occurrence_claim_dispatch_completion` — plan occurrence from pending, sync target snapshot from pending or claimed materialized bindings, record receipt from pending, claimed, dispatching, awaiting completion, completed, skipped, misfired, superseded, or delivery failed result projection, claim pending occurrence, persist dispatch intent from claimed, record target admission without rewriting its correlation, await completion, complete from dispatching or awaiting, resolve runtime completion outcome, and record claimed/dispatch/accept/await/completed effects
 - `occurrence_terminal_classification` — skip/skipped, misfire/misfired, supersede/superseded, delivery failed, occurrences superseded, records revision and explicit failure class for terminal occurrence outcomes
+- `occurrence_superseded_target_reply` — A sweep commits before a target answers. A late acceptance or deduplication preserves the sweep receipt. A negative reply on a started but unproven reclaim past its deadline also preserves the supersession.
 - `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
+- `occurrence_resident_session` — bind the first resident dispatch to one session and permit only observation there when its resident has moved
+- `occurrence_deferred_redrive` — a deferred delivery may repeat under its live dispatch claim through the deadline millisecond, checked again at renewal time, while an unproven late lookup never repeats under that claim
 - `occurrence_lease_recovery` — classify due no action, due claim eligible, due misfire required, due lease expired, lease renewal by the live claim-token holder from dispatching or awaiting completion, and lease expired from claimed, dispatching, or awaiting completion returns live claimed work to owner-aware recovery
 - `occurrence_latest_wins_supersession` — on a schedule that fires only the newest of several overdue occurrences, a never-claimed pending occurrence ends superseded by a later occurrence of the same schedule and revision that is due too, and names it; it records its own revision as the one it ended under, and only an occurrence planned with the choice ends this way
 - `occurrence_latest_only_plan_facts` — a planned occurrence takes the newest-only choice only beside a misfire policy that catches up, and a count of the due times it stands for only under that choice, never a count of zero; on its first claim, before the dispatch starts, the count is raised to what its wake replaces and never falls, and a count with no claim is refused

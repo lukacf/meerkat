@@ -28,7 +28,7 @@ use crate::machines::mob_machine::MobMachineMutator as _;
 
 /// What a change's admission decided on its authority.
 pub(super) enum ChangeAdmission {
-    Admitted,
+    Admitted { at_ms: u64 },
     Replayed(IdentityChangeReceipt),
 }
 
@@ -50,6 +50,17 @@ impl MobActor {
     /// Serve one step of a store-owned identity change.
     pub(super) async fn handle_identity_change_command(&mut self, command: IdentityChangeCommand) {
         match command {
+            IdentityChangeCommand::ObserveReceipt {
+                operation,
+                reply_tx,
+            } => {
+                // The same receipt observation the actor uses for replay.
+                let result = self
+                    .observe_change_receipt(&operation)
+                    .await
+                    .map(|(_, receipt)| receipt);
+                let _ = reply_tx.send(result);
+            }
             IdentityChangeCommand::PlanCreate {
                 operation,
                 facts,
@@ -71,6 +82,12 @@ impl MobActor {
                 let _ = reply_tx.send(result);
             }
             IdentityChangeCommand::CommitCreate { commit, reply_tx } => {
+                #[cfg(test)]
+                super::super::identity_change::pass_change_step_hold_for_test(
+                    &self.definition.id,
+                    "commit-create",
+                )
+                .await;
                 let result = Box::pin(self.commit_store_owned_create(*commit)).await;
                 let _ = reply_tx.send(result);
             }
@@ -199,22 +216,39 @@ impl MobActor {
         &self,
         authority: &mut M,
         operation: &IdentityOperation,
-        facts: ChangeAdmissionFacts,
+        facts: &ChangeAdmissionFacts,
         grant: Option<&IdentityChangeGrant>,
         decided: bool,
         stale: Option<IdentityChangeRefusal>,
     ) -> Result<ChangeAdmission, MobError> {
         let (receipt, replayed) = self.observe_change_receipt(operation).await?;
+        // Only permit-bound requests need the additional consent match.
+        // The machine handles a conflicting receipt as operation reuse.
+        let (receipt, replayed) = match (facts.permit.as_deref(), replayed) {
+            (Some(expected), Some(row))
+                if !facts.permit_binds || !row.matches_decided_consent(&expected.consent) =>
+            {
+                (mob_dsl::IdentityChangeReceiptKind::Other, None)
+            }
+            (_, replayed) => (receipt, replayed),
+        };
         let grant_current = match grant {
             Some(grant) => grant_current_at_the_sink(grant, decided)?,
             None => true,
         };
+        // No await between the clock reading and machine admission. A
+        // queued attempt can lapse while its receipt is being read. The
+        // machine still gives an existing matching receipt precedence.
+        let at_ms = now_ms();
         let transition = authority
             .apply(mob_dsl::MobMachineInput::AdmitIdentityChange {
                 receipt,
                 consent: facts.consent,
                 permit_binds: facts.permit_binds,
-                permit_admits: facts.permit_admits,
+                permit_admits: facts
+                    .permit
+                    .as_deref()
+                    .is_none_or(|permit| at_ms < permit.deadline_at_ms),
                 host_operator: facts.host_operator,
                 grant_current,
                 spec_current: stale.is_none(),
@@ -245,7 +279,7 @@ impl MobActor {
             (mob_dsl::IdentityChangeAdmissionKind::Replayed, None) => Err(MobError::Internal(
                 "MobMachine replayed an identity change with no receipt".into(),
             )),
-            _ => Ok(ChangeAdmission::Admitted),
+            _ => Ok(ChangeAdmission::Admitted { at_ms }),
         }
     }
 
@@ -320,11 +354,11 @@ impl MobActor {
     ) -> Result<CreatePlanAnswer, MobError> {
         let mut probe = self.dsl_authority.fork();
         match self
-            .decide_change_admission(&mut probe, operation, facts, grant, decided, None)
+            .decide_change_admission(&mut probe, operation, &facts, grant, decided, None)
             .await?
         {
             ChangeAdmission::Replayed(receipt) => return Ok(CreatePlanAnswer::Replayed(receipt)),
-            ChangeAdmission::Admitted => {}
+            ChangeAdmission::Admitted { .. } => {}
         }
         grant_covers_the_commit(grant, Some(grant_request))?;
         let causes = Self::record_created_entries(
@@ -440,11 +474,11 @@ impl MobActor {
             .clone()
             .ok_or_else(|| refused(IdentityChangeRefusal::StorageUnsupported))?;
         let mut authority = self.dsl_authority.prepare_authority();
-        match self
+        let at_ms = match self
             .decide_change_admission(
                 &mut authority,
                 &commit.operation,
-                commit.facts,
+                &commit.facts,
                 commit.grant.as_ref(),
                 commit.decided,
                 None,
@@ -452,8 +486,8 @@ impl MobActor {
             .await?
         {
             ChangeAdmission::Replayed(receipt) => return Ok(CreateCommitted::Replayed(receipt)),
-            ChangeAdmission::Admitted => {}
-        }
+            ChangeAdmission::Admitted { at_ms } => at_ms,
+        };
         grant_covers_the_commit(
             commit.grant.as_ref(),
             Some(&IdentityGrantRequest::for_specs(
@@ -478,7 +512,7 @@ impl MobActor {
             owned.insert(request.spec.identity.clone(), declared);
         }
         let (rows, receipt) =
-            create_rows_and_receipt(&self.definition.id, &commit, &causes, &owned, now_ms())?;
+            create_rows_and_receipt(&self.definition.id, &commit, &causes, &owned, at_ms)?;
         let CreateCommit { seats, .. } = commit;
         let staged = self
             .stage_seat_commit(authority, seats, SeatCommitScope::AllOrNothing)
@@ -525,11 +559,11 @@ impl MobActor {
             current.as_ref(),
         );
         let mut authority = self.dsl_authority.prepare_authority();
-        match self
+        let at_ms = match self
             .decide_change_admission(
                 &mut authority,
                 &commit.operation,
-                commit.facts,
+                &commit.facts,
                 commit.grant.as_ref(),
                 commit.decided,
                 stale,
@@ -539,8 +573,8 @@ impl MobActor {
             ChangeAdmission::Replayed(receipt) => {
                 return Ok(EntryChangeCommitted::Replayed(receipt));
             }
-            ChangeAdmission::Admitted => {}
-        }
+            ChangeAdmission::Admitted { at_ms } => at_ms,
+        };
         let agent_identity = mob_dsl::AgentIdentity::from_domain(&commit.identity);
         // The construction held for the identity before the step: a removal
         // that ends the entry ends it in the same step.
@@ -648,7 +682,6 @@ impl MobActor {
                     ))
                 })?
         };
-        let at_ms = now_ms();
         let mut row = entry_change_row(
             &self.definition.id,
             &commit,

@@ -41,7 +41,7 @@ pub use dsl::{
 };
 use dsl::{
     GrantAuthorityEffect, GrantAuthorityInput, GrantAuthorityMachineAuthority,
-    GrantAuthorityMachineMutator, GrantRecord,
+    GrantAuthorityMachineMutator, GrantAuthorityMachineTransition, GrantRecord,
 };
 #[cfg(test)]
 pub(crate) use durable::with_last_issued_restrictions;
@@ -599,7 +599,17 @@ impl LocalGrantAuthority {
         grantee: PrincipalRef,
         requested: ExecutionRestrictions,
     ) -> Result<GrantLineageRef, GrantRefusal> {
-        self.issue_child_carrying(guard, caller, parent, id, grantee, requested, None, None)
+        self.issue_child_carrying(
+            guard,
+            caller,
+            parent,
+            id,
+            grantee,
+            requested,
+            None,
+            None,
+            |_| Ok(()),
+        )
     }
 
     /// [`issue_child`](Self::issue_child) with an optional child rule of its
@@ -610,7 +620,7 @@ impl LocalGrantAuthority {
     /// one use and a decision no other grant carries. Its append takes
     /// `guard` as [`issue_child`](Self::issue_child)'s does.
     #[allow(clippy::too_many_arguments)]
-    fn issue_child_carrying(
+    fn issue_child_carrying<E: From<GrantRefusal>>(
         &self,
         guard: &AdmissionGuard,
         caller: &PrincipalRef,
@@ -620,7 +630,8 @@ impl LocalGrantAuthority {
         requested: ExecutionRestrictions,
         child_approval: Option<ChildApprovalRule>,
         approval: Option<GrantApproval>,
-    ) -> Result<GrantLineageRef, GrantRefusal> {
+        check_commit_time: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<GrantLineageRef, E> {
         let actor = principal(caller.clone())?;
         let grantee = principal(grantee)?;
         let mut publication = self
@@ -641,7 +652,7 @@ impl LocalGrantAuthority {
             .map(|record| &record.restrictions)
             .chain(std::iter::once(derived.effective()));
         if !crate::mcp_installation::lineage_approvals_agree(lineage) {
-            return Err(GrantRefusal::Denied);
+            return Err(GrantRefusal::Denied.into());
         }
         // Only the operator-issued root records an approval, and a child
         // keeps or narrows one its actual parent still holds: it never
@@ -655,7 +666,7 @@ impl LocalGrantAuthority {
                 derived.effective(),
             )
         {
-            return Err(GrantRefusal::Denied);
+            return Err(GrantRefusal::Denied.into());
         }
         let record = GrantRecord {
             id,
@@ -679,6 +690,9 @@ impl LocalGrantAuthority {
             .now()
             .map_err(|_| GrantRefusal::Unavailable)?
             .unix_ms;
+        // Check the permit after acquiring both locks, at the same clock
+        // reading the generated owner uses to validate the parent chain.
+        check_commit_time(now_ms)?;
         self.apply_change(
             &mut owner,
             &mut publication,
@@ -698,7 +712,7 @@ impl LocalGrantAuthority {
         // poison since the reservation leaves it retained but unusable until
         // reconstruction.
         let _ = publication.publish();
-        lineage_ref(&owner, &record)
+        lineage_ref(&owner, &record).map_err(E::from)
     }
 
     /// Issue the child of `intent`, or recover it when this owner already
@@ -718,8 +732,9 @@ impl LocalGrantAuthority {
     ///
     /// Then, under the mutex, the intended id is looked up. A retained
     /// record must be exactly the intended child (parent, issuer, grantee,
-    /// subject and effective bounds) and is resolved as a controller lineage
-    /// for the grantee, without another append. Otherwise the child is
+    /// subject and effective bounds, with neither a child rule nor a carried
+    /// approval) and is resolved as a controller lineage for the grantee,
+    /// without another append. Otherwise the child is
     /// appended through the held reservation, when its effective bounds are
     /// controller-compatible (an unrestricted lifetime), after a final clock
     /// read inside the conjunct's window. A recovery takes the same final
@@ -830,6 +845,8 @@ impl LocalGrantAuthority {
             // Only exactly the intended child is recovered; an id naming
             // any other grant is refused, never accepted or replaced.
             if retained.parent.as_ref() != Some(&parent.id)
+                || retained.child_approval.is_some()
+                || retained.approval.is_some()
                 || retained.issuer != actor
                 || retained.grantee != grantee
                 || retained.represented_subject != represented_subject
@@ -1204,9 +1221,9 @@ impl LocalGrantAuthority {
         Ok(())
     }
 
-    /// Apply one accepted administrative change. With durable custody the
-    /// change is acknowledged by the store before it is installed; callers
-    /// publish the change only after this returns `Ok`. The store refuses a
+    /// Return the owner's transition, including a refusal that spent nothing.
+    /// With durable custody an append must be acknowledged before the change
+    /// is installed or the transition returned to the caller. The store refuses a
     /// `guard` that does not hold its admission fence, with nothing appended.
     fn apply_change(
         &self,
@@ -1214,7 +1231,7 @@ impl LocalGrantAuthority {
         publication: &mut crate::publication::LocalPublicationGuard<'_>,
         guard: &AdmissionGuard,
         input: GrantAuthorityInput,
-    ) -> Result<(), GrantRefusal> {
+    ) -> Result<GrantAuthorityMachineTransition, GrantRefusal> {
         require_custody(owner)?;
         match &self.durable {
             Some(durable) => {
@@ -1223,10 +1240,7 @@ impl LocalGrantAuthority {
                 meerkat_core::protected_section::assert_effect_marked("grants.change");
                 durable.apply(owner, publication, guard, input)
             }
-            None => owner
-                .apply(input)
-                .map(|_| ())
-                .map_err(|_| GrantRefusal::Denied),
+            None => owner.apply(input).map_err(|_| GrantRefusal::Denied),
         }
     }
 

@@ -37,6 +37,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ScopeQuarantined`(key: String, name: String, version: u64, commit_ids: Set<String>)
 - `ScopePoisoned`(scope: String, cause: ScopePoisonCause)
 - `RecoverScope`(scope: String)
+- `DispatchBatch`(pinned: u64, in_window: Bool)
 
 ## Signals
 
@@ -56,6 +57,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ScopePoisonRecorded`(scope: String, cause: ScopePoisonCause)
 - `ScopeRecovered`(scope: String, generation: u64)
 - `ScopeRecoveryRefused`(scope: String, reason: ScopeRecoveryRefusal)
+- `BatchDispatchGranted`(pinned: u64)
+- `BatchDispatchRefused`(pinned: u64)
 
 ## Invariants
 - `unopened_holds_nothing`
@@ -72,6 +75,64 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `waited_holder_needs_a_timed_out_acquire`
 
 ## Transitions
+### `DispatchBatchLive`
+- From: `Live`
+- On: `DispatchBatch`(pinned, in_window)
+- Guards:
+  - `current_window`
+- Emits: `BatchDispatchGranted`
+- To: `Live`
+
+### `DispatchBatchStale`
+- From: `Live`
+- On: `DispatchBatch`(pinned, in_window)
+- Guards:
+  - `stale_or_expired`
+- Emits: `BatchDispatchRefused`
+- To: `Live`
+
+### `DispatchBatchNotLiveUnopened`
+- From: `Unopened`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `Unopened`
+
+### `DispatchBatchNotLiveStopped`
+- From: `Stopped`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `Stopped`
+
+### `DispatchBatchNotLiveAcquiring`
+- From: `Acquiring`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `Acquiring`
+
+### `DispatchBatchNotLiveProving`
+- From: `Proving`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `Proving`
+
+### `DispatchBatchNotLiveResuming`
+- From: `Resuming`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `Resuming`
+
+### `DispatchBatchNotLiveWaitingOut`
+- From: `WaitingOut`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `WaitingOut`
+
+### `DispatchBatchNotLiveLost`
+- From: `Lost`
+- On: `DispatchBatch`(pinned, in_window)
+- Emits: `BatchDispatchRefused`
+- To: `Lost`
+
 ### `Open`
 - From: `Unopened`
 - On: `Open`(token)
@@ -1175,6 +1236,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### Scenarios
 - `writer_fence_open` — host_store_writer_fence_machine.rs::an_open_installs_its_grant_once makes the writer live under the open's token, whatever token the store answered, and refuses a second open in every later phase
+- `writer_fence_dispatch` — host_store_writer_fence_machine.rs::each_batch_attempt_needs_a_live_matching_token_and_clock tests every phase, the time boundary and a pinned token left over from before reacquisition
 - `writer_fence_stop` — host_store_writer_fence_machine.rs::a_live_writer_stops_on_a_failed_renew_or_a_closed_window anchors the window on a renew that started inside it, and stops the writer on a failed or timed-out renew, a renew that started after the window closed, or a window seen closed
 - `writer_fence_renew_answers` — host_store_writer_fence_machine.rs::renew_answers_never_resume_a_stopped_writer ignores a renew that answers once the writer stopped and a fenced-out answer naming the writer's own newer token, loses the realm to any other fenced-out answer, and refuses a renew answer where no renew can be in flight
 - `writer_fence_resume` — host_store_writer_fence_machine.rs::a_stopped_writer_resumes_only_through_a_proved_grant re-acquires from Stopped alone, takes its own recorded lease over, proves the grant with a clean listing, installs its token and resumes on its first renew, and refuses a re-acquire while live, in flight, unopened or lost

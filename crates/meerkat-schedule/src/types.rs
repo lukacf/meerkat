@@ -872,6 +872,16 @@ pub(crate) fn validate_occurrence_machine_projection(
     let machine = &occurrence.machine_state;
     validate_occurrence_machine_recovery(machine)?;
     validate_occurrence_index_projection(occurrence)?;
+    if let Some(id) = &machine.resident_session_id {
+        if !matches!(&occurrence.target_snapshot, TargetBinding::Identity(_))
+            || machine.resident_binding_open
+        {
+            return Err(
+                "resident session binding conflicts with occurrence target or permit".into(),
+            );
+        }
+        SessionId::parse(&id.0).map_err(|error| format!("invalid resident session id: {error}"))?;
+    }
     if trigger_stable_key(&occurrence.trigger_snapshot)? != machine.trigger_key.0
         || occurrence.target_snapshot.stable_key()? != machine.target_binding_key.0
         || optional_session_id_to_machine(target_materialized_session_id(
@@ -3485,6 +3495,11 @@ struct OccurrenceMachineStateWire {
     missed_due_times: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     condition_not_met: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resident_session_id: Option<String>,
+    // Older dispatches lack both fields. They have no first-delivery permit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resident_binding_open: bool,
 }
 
 impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateWire {
@@ -3570,6 +3585,8 @@ impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateW
                 .map(|occurrence_id| occurrence_id.0.clone()),
             missed_due_times: state.missed_due_times,
             condition_not_met: state.condition_not_met,
+            resident_session_id: state.resident_session_id.as_ref().map(|id| id.0.clone()),
+            resident_binding_open: state.resident_binding_open,
         }
     }
 }
@@ -3659,6 +3676,8 @@ impl TryFrom<OccurrenceMachineStateWire> for occ_dsl::OccurrenceLifecycleMachine
             superseded_by_occurrence: wire.superseded_by_occurrence.map(occ_dsl::OccurrenceId),
             missed_due_times: wire.missed_due_times,
             condition_not_met: wire.condition_not_met,
+            resident_session_id: wire.resident_session_id.map(occ_dsl::SessionId),
+            resident_binding_open: wire.resident_binding_open,
         })
     }
 }

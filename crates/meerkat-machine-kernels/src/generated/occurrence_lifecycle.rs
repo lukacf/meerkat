@@ -1003,6 +1003,10 @@ pub enum OccurrenceLifecycleInputVariant {
     RecordReplacedDueTimes,
     #[serde(rename = "ResolveCondition")]
     ResolveCondition,
+    #[serde(rename = "ClassifyDeferredRedrive")]
+    ClassifyDeferredRedrive,
+    #[serde(rename = "ResolveResidentSession")]
+    ResolveResidentSession,
 }
 impl OccurrenceLifecycleInputVariant {
     pub fn as_str(&self) -> &'static str {
@@ -1037,6 +1041,8 @@ impl OccurrenceLifecycleInputVariant {
             Self::PlanStandsFor => "PlanStandsFor",
             Self::RecordReplacedDueTimes => "RecordReplacedDueTimes",
             Self::ResolveCondition => "ResolveCondition",
+            Self::ClassifyDeferredRedrive => "ClassifyDeferredRedrive",
+            Self::ResolveResidentSession => "ResolveResidentSession",
         }
     }
 }
@@ -1074,6 +1080,8 @@ impl std::convert::TryFrom<&str> for OccurrenceLifecycleInputVariant {
             "PlanStandsFor" => Ok(Self::PlanStandsFor),
             "RecordReplacedDueTimes" => Ok(Self::RecordReplacedDueTimes),
             "ResolveCondition" => Ok(Self::ResolveCondition),
+            "ClassifyDeferredRedrive" => Ok(Self::ClassifyDeferredRedrive),
+            "ResolveResidentSession" => Ok(Self::ResolveResidentSession),
             other => Err(format!(
                 "invalid OccurrenceLifecycleInputVariant value `{other}`"
             )),
@@ -1707,6 +1715,8 @@ pub struct State {
     pub superseded_by_occurrence: Option<OccurrenceId>,
     pub missed_due_times: Option<u64>,
     pub condition_not_met: bool,
+    pub resident_session_id: Option<SessionId>,
+    pub resident_binding_open: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1814,6 +1824,7 @@ pub mod inputs {
         pub redelivery: ClaimRedelivery,
         pub detail: Option<String>,
         pub at_utc_ms: u64,
+        pub resident_identity: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveDueMisfire {
@@ -1888,6 +1899,19 @@ pub mod inputs {
         pub detail: Option<String>,
         pub at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyDeferredRedrive {
+        pub claim_token: ClaimToken,
+        pub redelivery: ClaimRedelivery,
+        pub now_utc_ms: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveResidentSession {
+        pub claim_token: ClaimToken,
+        pub session_id: Option<SessionId>,
+        pub existing_only: bool,
+        pub now_utc_ms: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1922,6 +1946,8 @@ pub enum Input {
     PlanStandsFor(inputs::PlanStandsFor),
     RecordReplacedDueTimes(inputs::RecordReplacedDueTimes),
     ResolveCondition(inputs::ResolveCondition),
+    ClassifyDeferredRedrive(inputs::ClassifyDeferredRedrive),
+    ResolveResidentSession(inputs::ResolveResidentSession),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -1960,6 +1986,8 @@ impl Input {
             Self::PlanStandsFor(_) => InputKind::PlanStandsFor,
             Self::RecordReplacedDueTimes(_) => InputKind::RecordReplacedDueTimes,
             Self::ResolveCondition(_) => InputKind::ResolveCondition,
+            Self::ClassifyDeferredRedrive(_) => InputKind::ClassifyDeferredRedrive,
+            Self::ResolveResidentSession(_) => InputKind::ResolveResidentSession,
         }
     }
 }
@@ -1995,6 +2023,8 @@ pub enum InputKind {
     PlanStandsFor,
     RecordReplacedDueTimes,
     ResolveCondition,
+    ClassifyDeferredRedrive,
+    ResolveResidentSession,
 }
 
 pub mod effects {
@@ -2071,6 +2101,15 @@ pub mod effects {
     pub struct ReclaimedAfterAdmission {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReclaimedAfterUnprovenDispatch {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeferredRedriveClassified {
+        pub allowed: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResidentSessionResolved {
+        pub session_id: Option<SessionId>,
+        pub observe_only: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2100,6 +2139,8 @@ pub enum Effect {
     DueReclaimExhausted(effects::DueReclaimExhausted),
     ReclaimedAfterAdmission(effects::ReclaimedAfterAdmission),
     ReclaimedAfterUnprovenDispatch(effects::ReclaimedAfterUnprovenDispatch),
+    DeferredRedriveClassified(effects::DeferredRedriveClassified),
+    ResidentSessionResolved(effects::ResidentSessionResolved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -2128,6 +2169,8 @@ pub enum EffectKind {
     DueReclaimExhausted,
     ReclaimedAfterAdmission,
     ReclaimedAfterUnprovenDispatch,
+    DeferredRedriveClassified,
+    ResidentSessionResolved,
 }
 
 #[allow(non_camel_case_types)]
@@ -2297,6 +2340,7 @@ pub enum TransitionId {
     RecordReceiptDeliveryFailed,
     ClaimPending,
     DispatchStartedFromClaimed,
+    DispatchAcceptedAfterSupersession,
     DispatchAcceptedFromDispatching,
     DispatchDeduplicatedFromDispatching,
     AwaitCompletionFromDispatching,
@@ -2319,9 +2363,11 @@ pub enum TransitionId {
     TargetProbeReadyClaimed,
     TargetProbeBusyAllowedByPolicy,
     TargetProbeBusySkipByPolicy,
+    TargetProbeMissingBoundResident,
     TargetProbeMissingSkipByPolicy,
     TargetProbeMissingMisfireByPolicy,
     DueMisfirePending,
+    UnprovenLateNotAdmittedAfterSupersession,
     SupersedePendingOrLive,
     SupersedeAlreadySuperseded,
     LateCompleteAfterSupersession,
@@ -2333,6 +2379,10 @@ pub enum TransitionId {
     LateDeliveryFailureAfterSupersession,
     RenewLeaseFromDispatching,
     RenewLeaseFromAwaitingCompletion,
+    BindResidentSession,
+    ResolveBoundResidentSession,
+    DeferredRedriveAllowed,
+    DeferredRedriveStopped,
     LeaseExpiredFromClaimed,
     LeaseExpiredFromDispatching,
     LeaseExpiredFromAwaitingCompletion,
@@ -2473,5 +2523,7 @@ pub fn initial_state() -> State {
         superseded_by_occurrence: None,
         missed_due_times: None,
         condition_not_met: false,
+        resident_session_id: None,
+        resident_binding_open: false,
     }
 }

@@ -18,8 +18,9 @@ use meerkat_machine_schema::catalog::dsl::durable_decision::{
     DecisionDigest, DecisionParty, DurableDecisionCleanup, DurableDecisionEffect,
     DurableDecisionInput, DurableDecisionMachineAuthority, DurableDecisionMachineMutator,
     DurableDecisionMachineState, DurableDecisionMachineTransition,
-    DurableDecisionMachineTransitionError, DurableDecisionNotice, DurableDecisionPhase,
-    DurableDecisionRefusal, DurableDecisionReviewVerdict, DurableDecisionStage,
+    DurableDecisionMachineTransitionError, DurableDecisionNotice, DurableDecisionObservation,
+    DurableDecisionPhase, DurableDecisionRefusal, DurableDecisionReviewVerdict,
+    DurableDecisionStage,
 };
 
 type Authority = DurableDecisionMachineAuthority;
@@ -274,20 +275,25 @@ fn authorize_with(request: &str, approver_current: bool, now_ms: u64) -> Input {
     }
 }
 
-fn release(now_ms: u64) -> Input {
-    Input::ReleaseExecution { now_ms }
-}
-
-fn record(request: &str, now_ms: u64) -> Input {
-    Input::RecordExecuted {
+fn observe(observation: DurableDecisionObservation, request: &str, now_ms: u64) -> Input {
+    Input::ObserveExecution {
+        observation,
         operation_id: OPERATION.to_owned(),
         request_digest: digest(request),
         now_ms,
     }
 }
 
+fn release(now_ms: u64) -> Input {
+    observe(DurableDecisionObservation::Absent, REQUEST, now_ms)
+}
+
+fn record(request: &str, now_ms: u64) -> Input {
+    observe(DurableDecisionObservation::Committed, request, now_ms)
+}
+
 fn close_refused(now_ms: u64) -> Input {
-    Input::CloseRefused { now_ms }
+    observe(DurableDecisionObservation::Refused, REQUEST, now_ms)
 }
 
 fn settle(delivered: bool) -> Input {
@@ -310,36 +316,34 @@ fn settle_reply(reply: &str) -> Input {
 
 /// An authority parked in `phase` for the routable human-stage test hold.
 fn authority_in(phase: Phase) -> Authority {
+    authority_with_notice_route(phase, true)
+}
+
+fn authority_with_notice_route(phase: Phase, notice_routable: bool) -> Authority {
     let mut authority = Authority::new();
+    if phase != Phase::Unheld {
+        apply(&mut authority, hold_with(None, notice_routable));
+    }
     match phase {
-        Phase::Unheld => {}
-        Phase::Open => {
-            apply(&mut authority, hold());
-        }
+        Phase::Unheld | Phase::Open => {}
         Phase::Approved => {
-            apply(&mut authority, hold());
             apply(&mut authority, Decision::valid(true).input());
         }
         Phase::Rejected => {
-            apply(&mut authority, hold());
             apply(&mut authority, Decision::valid(false).input());
         }
         Phase::Expired => {
-            apply(&mut authority, hold());
             apply(&mut authority, expire(DEADLINE));
         }
         Phase::Withdrawn => {
-            apply(&mut authority, hold());
             apply(&mut authority, withdraw(REQUESTER, false, HELD_AT + 5));
         }
         Phase::Executed => {
-            apply(&mut authority, hold());
             apply(&mut authority, Decision::valid(true).input());
             apply(&mut authority, authorize(REQUEST, HELD_AT + 20));
             apply(&mut authority, record(REQUEST, HELD_AT + 30));
         }
         Phase::ExecutionRefused => {
-            apply(&mut authority, hold());
             apply(&mut authority, Decision::valid(true).input());
             apply(&mut authority, close_refused(HELD_AT + 20));
         }
@@ -378,6 +382,11 @@ fn label(effect: &Effect) -> String {
         Effect::Rejected { .. } => "Rejected".to_owned(),
         Effect::Expired { .. } => "Expired".to_owned(),
         Effect::Withdrawn { .. } => "Withdrawn".to_owned(),
+        Effect::InspectReceipt { .. } => "InspectReceipt".to_owned(),
+        Effect::SeekAuthorization { .. } => "SeekAuthorization".to_owned(),
+        Effect::DeliverNotice { .. } => "DeliverNotice".to_owned(),
+        Effect::ExecutorIdle { .. } => "ExecutorIdle".to_owned(),
+        Effect::ReceiptPending { .. } => "ReceiptPending".to_owned(),
         Effect::ExecutionAuthorized { .. } => "ExecutionAuthorized".to_owned(),
         Effect::ExecutionReleased { .. } => "ExecutionReleased".to_owned(),
         Effect::Executed { .. } => "Executed".to_owned(),
@@ -424,7 +433,7 @@ enum Expected {
 
 #[test]
 fn every_command_class_in_every_phase_is_total_and_only_mutates_where_intended() {
-    let commands: [(&str, fn() -> Input); 21] = [
+    let commands: [(&str, fn() -> Input); 23] = [
         ("Hold", hold),
         ("HoldOther", conflicting_hold),
         ("HoldUnnamed", unnamed_hold),
@@ -437,10 +446,18 @@ fn every_command_class_in_every_phase_is_total_and_only_mutates_where_intended()
         ("Withdraw", || withdraw(REQUESTER, false, HELD_AT + 1)),
         ("ExpireEarly", || expire(DEADLINE - 1)),
         ("ExpireAtDeadline", || expire(DEADLINE)),
+        ("PlanExecutor", || Input::PlanExecutor {}),
         ("Authorize", || authorize(REQUEST, HELD_AT + 40)),
         ("AuthorizeAtDeadline", || authorize(REQUEST, DEADLINE)),
         ("AuthorizeRevoked", || {
             authorize_revoked(REQUEST, HELD_AT + 40)
+        }),
+        ("Unavailable", || {
+            observe(
+                DurableDecisionObservation::Unavailable,
+                REQUEST,
+                HELD_AT + 40,
+            )
         }),
         ("Release", || release(HELD_AT + 40)),
         ("Record", || record(REQUEST, HELD_AT + 40)),
@@ -472,11 +489,15 @@ fn every_command_class_in_every_phase_is_total_and_only_mutates_where_intended()
             (Phase::Open | Phase::Approved, "ExpireAtDeadline") => {
                 Advance(Phase::Expired, &["Expired"])
             }
+            (Phase::Open, "PlanExecutor") => SelfLoop(&["ExecutorIdle"]),
+            (Phase::Approved, "PlanExecutor") => SelfLoop(&["SeekAuthorization"]),
+            (_, "PlanExecutor") if ended => SelfLoop(&["DeliverNotice"]),
             (
                 Phase::Open,
                 "Authorize"
                 | "AuthorizeAtDeadline"
                 | "AuthorizeRevoked"
+                | "Unavailable"
                 | "Release"
                 | "Record"
                 | "CloseRefused",
@@ -493,7 +514,9 @@ fn every_command_class_in_every_phase_is_total_and_only_mutates_where_intended()
                 Phase::ExecutionRefused,
                 &["ExecutionRefused", "Refused(NotEligible)"],
             ),
-            (Phase::Approved, "Release" | "Record") => SelfLoop(&["Refused(NotAuthorized)"]),
+            (Phase::Approved, "Unavailable" | "Release" | "Record") => {
+                SelfLoop(&["Refused(NotAuthorized)"])
+            }
             (Phase::Approved, "CloseRefused") => {
                 Advance(Phase::ExecutionRefused, &["ExecutionRefused"])
             }
@@ -504,6 +527,7 @@ fn every_command_class_in_every_phase_is_total_and_only_mutates_where_intended()
                 "Authorize"
                 | "AuthorizeAtDeadline"
                 | "AuthorizeRevoked"
+                | "Unavailable"
                 | "Release"
                 | "Record"
                 | "CloseRefused",
@@ -1644,6 +1668,141 @@ fn withdraw_is_open_only_by_requester_or_host() {
 // ===========================================================================
 
 #[test]
+fn executor_plans_exactly_one_action_without_changing_the_decision() {
+    fn assert_plan(authority: &mut Authority, expected: Effect) {
+        let before = authority.state().clone();
+        let plan = apply(authority, Input::PlanExecutor {});
+        assert_eq!(plan.effects(), &[expected], "plan for {before:?}");
+        assert_eq!(authority.state(), &before);
+    }
+
+    let idle = || Effect::ExecutorIdle {
+        decision_id: DECISION.to_owned(),
+    };
+    for routable in [true, false] {
+        let mut open = authority_with_notice_route(Phase::Open, routable);
+        assert_plan(&mut open, idle());
+
+        let mut approved = authority_with_notice_route(Phase::Approved, routable);
+        assert_plan(
+            &mut approved,
+            Effect::SeekAuthorization {
+                decision_id: DECISION.to_owned(),
+            },
+        );
+        apply(&mut approved, authorize(REQUEST, DEADLINE - 1));
+        let inspect = || Effect::InspectReceipt {
+            decision_id: DECISION.to_owned(),
+        };
+        assert_plan(&mut approved, inspect());
+        // A deadline cannot resolve an outstanding execution receipt.
+        apply(&mut approved, expire(DEADLINE));
+        assert_plan(&mut approved, inspect());
+    }
+
+    for phase in ENDED_PHASES {
+        for delivered in [true, false] {
+            let mut ended = authority_in(phase);
+            assert_eq!(ended.state().notice, DurableDecisionNotice::Owed);
+            assert_plan(
+                &mut ended,
+                Effect::DeliverNotice {
+                    decision_id: DECISION.to_owned(),
+                },
+            );
+            apply(&mut ended, settle(delivered));
+            let settled = if delivered {
+                DurableDecisionNotice::Delivered
+            } else {
+                DurableDecisionNotice::Failed
+            };
+            assert_eq!(ended.state().notice, settled);
+            assert_plan(&mut ended, idle());
+        }
+        let mut unroutable = authority_with_notice_route(phase, false);
+        assert_eq!(
+            unroutable.state().notice,
+            DurableDecisionNotice::NotRequired
+        );
+        assert_plan(&mut unroutable, idle());
+    }
+}
+
+#[test]
+fn only_an_exact_execution_observation_can_settle_a_permit() {
+    use DurableDecisionObservation::{Absent, Committed, Refused, Unavailable};
+
+    fn assert_unchanged(authority: &mut Authority, input: Input, expected: Effect) {
+        let before = authority.state().clone();
+        let transition = apply(authority, input);
+        assert_eq!(
+            transition.effects(),
+            &[expected],
+            "observation for {before:?}"
+        );
+        assert_eq!(authority.state(), &before);
+    }
+
+    let refused = |reason| Effect::Refused {
+        decision_id: DECISION.to_owned(),
+        reason,
+    };
+    for phase in [Phase::Open].into_iter().chain(ENDED_PHASES) {
+        let mut authority = authority_in(phase);
+        assert_unchanged(
+            &mut authority,
+            observe(Unavailable, REQUEST, DEADLINE),
+            refused(DurableDecisionRefusal::NotApproved),
+        );
+    }
+
+    let mut authority = authority_in(Phase::Approved);
+    assert_unchanged(
+        &mut authority,
+        observe(Unavailable, REQUEST, HELD_AT + 15),
+        refused(DurableDecisionRefusal::NotAuthorized),
+    );
+    apply(&mut authority, authorize(REQUEST, HELD_AT + 20));
+    assert!(authority.state().permit_issued);
+    for now_ms in [DEADLINE - 1, DEADLINE, DEADLINE + 1] {
+        assert_unchanged(
+            &mut authority,
+            observe(Unavailable, REQUEST, now_ms),
+            Effect::ReceiptPending {
+                decision_id: DECISION.to_owned(),
+            },
+        );
+        for observation in [Unavailable, Absent, Refused, Committed] {
+            for stale in [
+                observe(observation, OTHER_REQUEST, now_ms),
+                Input::ObserveExecution {
+                    observation,
+                    operation_id: "another-operation".to_owned(),
+                    request_digest: digest(REQUEST),
+                    now_ms,
+                },
+            ] {
+                assert_unchanged(
+                    &mut authority,
+                    stale,
+                    refused(DurableDecisionRefusal::BindingMismatch),
+                );
+            }
+        }
+    }
+
+    // The bound receipt can still settle the same permit after the deadline.
+    let settled = apply(&mut authority, observe(Committed, REQUEST, DEADLINE + 2));
+    assert_eq!(labels(&settled), ["Executed"]);
+    assert_eq!(authority.state().lifecycle_phase, Phase::Executed);
+    assert!(!authority.state().permit_issued);
+    assert_eq!(
+        authority.state().executed_request_digest,
+        Some(digest(REQUEST))
+    );
+}
+
+#[test]
 fn execution_is_authorized_only_while_approved_with_the_held_binding() {
     let mut authority = authority_in(Phase::Approved);
     let authorized = apply(&mut authority, authorize(REQUEST, HELD_AT + 20));
@@ -1657,11 +1816,19 @@ fn execution_is_authorized_only_while_approved_with_the_held_binding() {
         }]
     );
     assert!(authority.state().permit_issued);
-    // A retry authorizes again under the same outstanding permit.
+    // A concurrent retry cannot receive another permit while the first
+    // owner still owes settlement, even before the deadline.
     let before = authority.state().clone();
-    let again = apply(&mut authority, authorize(REQUEST, HELD_AT + 21));
-    assert_eq!(labels(&again), ["ExecutionAuthorized"]);
-    assert_eq!(authority.state(), &before);
+    for now_ms in [HELD_AT + 21, DEADLINE, DEADLINE + 1] {
+        for retry in [
+            authorize(REQUEST, now_ms),
+            authorize_revoked(REQUEST, now_ms),
+        ] {
+            let owed = apply(&mut authority, retry);
+            assert_eq!(refusal(&owed), DurableDecisionRefusal::SettlementOwed);
+            assert_eq!(authority.state(), &before);
+        }
+    }
 
     // Another request or another operation is refused.
     let mut authority = authority_in(Phase::Approved);

@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "35a80342527480f65404c27141bffca31fce6e7e446835a51011cb02161b6082",
-    "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
-    "incoming_companion_sha256": "54901c14468d16cab33dd0cde744c111a920189f84bcfcf6f11fbf13d419f0e1",
-    "output_companion_sha256": "d6d2625ec5d8a3e38dbc87d00d22d4364130b9e741dc8efba0c78a813bd45988",
+    "model_sha256": "45a7ba84a6c49f13208d0de7293e3acd2005fd33adc37d9a1ef232be589ff71d",
+    "config_sha256": "91980270e7c3973984664c2cec8689fcfed19c132a7f951eca08f30619454bd8",
+    "incoming_companion_sha256": "c1d24fc7d46db68c39a2e2b8bbe5e50816eac87d2a11884c29e45dd6d4be8910",
+    "output_companion_sha256": "1fceea11b3548d12fd596f632822ba54ca6982eab4f00645de3d07a483fd4cdf",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -2869,10 +2869,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "35a80342527480f65404c27141bffca31fce6e7e446835a51011cb02161b6082",
-    "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
-    "incoming_companion_sha256": "54901c14468d16cab33dd0cde744c111a920189f84bcfcf6f11fbf13d419f0e1",
-    "output_companion_sha256": "61e2dd7d6ec4fddd3d6b57186252f1a5db02a3c3c29f88f79aa4615823fb3195",
+    "model_sha256": "45a7ba84a6c49f13208d0de7293e3acd2005fd33adc37d9a1ef232be589ff71d",
+    "config_sha256": "f65188f0cb31eeedfb589f5bc09822fbc9bae437b4b51d1caf215937d7bc08d4",
+    "incoming_companion_sha256": "c1d24fc7d46db68c39a2e2b8bbe5e50816eac87d2a11884c29e45dd6d4be8910",
+    "output_companion_sha256": "b20a336c3a824dae4ccc9f7af24c5d8928db35314f1bf54abe3d4d4222ea41d9",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"
@@ -4640,28 +4640,6 @@
         "StringValues",
         "LiveDelegationWorkerOwnershipValues"
       ],
-      "AuthorizeOperatorDurableTailRepairIdle": [
-        "SessionIdValues",
-        "StringValues",
-        "RunIdValues",
-        "DurableTailRecoveryClassValues",
-        "DurableRecoveryObservedLifecycleValues",
-        "DurableRecoveryObservedRunValues",
-        "0..2",
-        "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
-      ],
-      "AuthorizeOperatorDurableTailRepairRefuseIdle": [
-        "SessionIdValues",
-        "StringValues",
-        "RunIdValues",
-        "DurableTailRecoveryClassValues",
-        "DurableRecoveryObservedLifecycleValues",
-        "DurableRecoveryObservedRunValues",
-        "0..2",
-        "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
-      ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentAttached": [
         "SessionIdValues",
         "StringValues",
@@ -4671,7 +4649,9 @@
         "DurableRecoveryObservedRunValues",
         "0..2",
         "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
+        "DurableRecoveryInputEvidenceValues",
+        "StringValues",
+        "OptionStringValues"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentDestroyed": [
         "SessionIdValues",
@@ -4682,7 +4662,9 @@
         "DurableRecoveryObservedRunValues",
         "0..2",
         "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
+        "DurableRecoveryInputEvidenceValues",
+        "StringValues",
+        "OptionStringValues"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentInitializing": [
         "SessionIdValues",
@@ -4693,7 +4675,9 @@
         "DurableRecoveryObservedRunValues",
         "0..2",
         "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
+        "DurableRecoveryInputEvidenceValues",
+        "StringValues",
+        "OptionStringValues"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentRunning": [
         "SessionIdValues",
@@ -4704,7 +4688,9 @@
         "DurableRecoveryObservedRunValues",
         "0..2",
         "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
+        "DurableRecoveryInputEvidenceValues",
+        "StringValues",
+        "OptionStringValues"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentStopped": [
         "SessionIdValues",
@@ -4715,29 +4701,9 @@
         "DurableRecoveryObservedRunValues",
         "0..2",
         "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
-      ],
-      "AuthorizeOperatorDurableTailRepairRefuseRetired": [
-        "SessionIdValues",
+        "DurableRecoveryInputEvidenceValues",
         "StringValues",
-        "RunIdValues",
-        "DurableTailRecoveryClassValues",
-        "DurableRecoveryObservedLifecycleValues",
-        "DurableRecoveryObservedRunValues",
-        "0..2",
-        "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
-      ],
-      "AuthorizeOperatorDurableTailRepairRetired": [
-        "SessionIdValues",
-        "StringValues",
-        "RunIdValues",
-        "DurableTailRecoveryClassValues",
-        "DurableRecoveryObservedLifecycleValues",
-        "DurableRecoveryObservedRunValues",
-        "0..2",
-        "DurableRecoveryPriorCommitValues",
-        "DurableRecoveryInputEvidenceValues"
+        "OptionStringValues"
       ],
       "AuthorizeStoredInputStateSeedIdle": [
         "StringValues",
@@ -5527,6 +5493,10 @@
       "ChangeLaneStopped": [
         "StringValues",
         "InputLaneValues"
+      ],
+      "CheckToolGrantRun": [
+        "RunIdValues",
+        "BOOLEAN"
       ],
       "ClaimCompositionResidencyAttached": [
         "SessionIdValues",
@@ -6512,6 +6482,23 @@
       "ClassifyOperationTerminalityTerminalIdle": [
         "StringValues",
         "OperationStatusValues"
+      ],
+      "ClassifyOperatorTailRowIdle": [
+        "StringValues",
+        "RunIdValues",
+        "StringValues",
+        "StringValues",
+        "RecoveredInputObservedPhaseValues",
+        "OptionRunIdValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "BOOLEAN",
+        "OptionRunIdValues",
+        "BOOLEAN"
       ],
       "ClassifyPlainEventAttached": [
         "StringValues"
@@ -17411,6 +17398,8 @@
       "cfg:WorkIdValues": "{\"workid_1\", \"workid_2\"}",
       "cfg:WorkOriginValues": "{\"External\", \"Internal\", \"Ingest\"}",
       "model:MapStringLiveContextRowDispositionValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in LiveContextRowDispositionValues }",
+      "model:MapStringRecoveredInputObservedPhaseValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in RecoveredInputObservedPhaseValues }",
+      "model:MapStringRunIdValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in RunIdValues }",
       "model:MapStringStringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in StringValues }",
       "model:MapStringU64Values": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in StringValues, v \\in NatValues }",
       "model:MapU64StringValues": "{[x \\in {} |-> None]} \\cup { [x \\in {k} |-> v] : k \\in NatValues, v \\in StringValues }",
@@ -17440,6 +17429,7 @@
       "model:OptionRuntimeCompletionTerminalObservationValues": "{None} \\cup {Some(x) : x \\in RuntimeCompletionTerminalObservationValues}",
       "model:OptionRuntimeEpochIdValues": "{None} \\cup {Some(x) : x \\in RuntimeEpochIdValues}",
       "model:OptionRuntimeLifecycleObservedStateValues": "{None} \\cup {Some(x) : x \\in RuntimeLifecycleObservedStateValues}",
+      "model:OptionSessionIdValues": "{None} \\cup {Some(x) : x \\in SessionIdValues}",
       "model:OptionStringValues": "{None} \\cup {Some(x) : x \\in StringValues}",
       "model:OptionSupervisorRotationRejectionKindValues": "{None} \\cup {Some(x) : x \\in SupervisorRotationRejectionKindValues}",
       "model:OptionTargetReasoningEffortVerdictValues": "{None} \\cup {Some(x) : x \\in TargetReasoningEffortVerdictValues}",
@@ -19165,28 +19155,6 @@
         "provider_turn_correlation",
         "worker_ownership"
       ],
-      "AuthorizeOperatorDurableTailRepairIdle": [
-        "candidate_run_id",
-        "class",
-        "observed_lifecycle",
-        "observed_current_run",
-        "prior_commit",
-        "input_evidence",
-        "session_id",
-        "candidate_id",
-        "last_committed_sequence"
-      ],
-      "AuthorizeOperatorDurableTailRepairRefuseIdle": [
-        "candidate_run_id",
-        "class",
-        "observed_lifecycle",
-        "observed_current_run",
-        "prior_commit",
-        "input_evidence",
-        "session_id",
-        "candidate_id",
-        "last_committed_sequence"
-      ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentAttached": [
         "session_id",
         "candidate_id",
@@ -19196,7 +19164,9 @@
         "observed_current_run",
         "last_committed_sequence",
         "prior_commit",
-        "input_evidence"
+        "input_evidence",
+        "plan_token",
+        "reviewed_plan_token"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentDestroyed": [
         "session_id",
@@ -19207,7 +19177,9 @@
         "observed_current_run",
         "last_committed_sequence",
         "prior_commit",
-        "input_evidence"
+        "input_evidence",
+        "plan_token",
+        "reviewed_plan_token"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentInitializing": [
         "session_id",
@@ -19218,7 +19190,9 @@
         "observed_current_run",
         "last_committed_sequence",
         "prior_commit",
-        "input_evidence"
+        "input_evidence",
+        "plan_token",
+        "reviewed_plan_token"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentRunning": [
         "session_id",
@@ -19229,7 +19203,9 @@
         "observed_current_run",
         "last_committed_sequence",
         "prior_commit",
-        "input_evidence"
+        "input_evidence",
+        "plan_token",
+        "reviewed_plan_token"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentStopped": [
         "session_id",
@@ -19240,29 +19216,9 @@
         "observed_current_run",
         "last_committed_sequence",
         "prior_commit",
-        "input_evidence"
-      ],
-      "AuthorizeOperatorDurableTailRepairRefuseRetired": [
-        "candidate_run_id",
-        "class",
-        "observed_lifecycle",
-        "observed_current_run",
-        "prior_commit",
         "input_evidence",
-        "session_id",
-        "candidate_id",
-        "last_committed_sequence"
-      ],
-      "AuthorizeOperatorDurableTailRepairRetired": [
-        "candidate_run_id",
-        "class",
-        "observed_lifecycle",
-        "observed_current_run",
-        "prior_commit",
-        "input_evidence",
-        "session_id",
-        "candidate_id",
-        "last_committed_sequence"
+        "plan_token",
+        "reviewed_plan_token"
       ],
       "AuthorizeStoredInputStateSeedIdle": [
         "phase",
@@ -20037,6 +19993,10 @@
       "ChangeLaneStopped": [
         "input_id",
         "new_lane"
+      ],
+      "CheckToolGrantRun": [
+        "run_id",
+        "dispatch"
       ],
       "ClaimCompositionResidencyAttached": [
         "session_id",
@@ -21022,6 +20982,23 @@
       "ClassifyOperationTerminalityTerminalIdle": [
         "status",
         "operation_id"
+      ],
+      "ClassifyOperatorTailRowIdle": [
+        "candidate_id",
+        "candidate_run_id",
+        "input_id",
+        "row_digest",
+        "phase",
+        "row_run",
+        "stranded",
+        "cursor_present",
+        "cursor_bound",
+        "ended_present",
+        "ended_bound",
+        "receipt_bound",
+        "redeliverable",
+        "inspected_run",
+        "receipts_empty"
       ],
       "ClassifyPlainEventAttached": [
         "source_name"
@@ -31562,15 +31539,6 @@
         "candidate_id",
         "session_id"
       ],
-      "AuthorizeOperatorDurableTailRepairIdle": [
-        "candidate_id",
-        "session_id"
-      ],
-      "AuthorizeOperatorDurableTailRepairRefuseIdle": [
-        "candidate_id",
-        "last_committed_sequence",
-        "session_id"
-      ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentAttached": [
         "candidate_id",
         "candidate_run_id",
@@ -31579,7 +31547,9 @@
         "last_committed_sequence",
         "observed_current_run",
         "observed_lifecycle",
+        "plan_token",
         "prior_commit",
+        "reviewed_plan_token",
         "session_id"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentDestroyed": [
@@ -31590,7 +31560,9 @@
         "last_committed_sequence",
         "observed_current_run",
         "observed_lifecycle",
+        "plan_token",
         "prior_commit",
+        "reviewed_plan_token",
         "session_id"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentInitializing": [
@@ -31601,7 +31573,9 @@
         "last_committed_sequence",
         "observed_current_run",
         "observed_lifecycle",
+        "plan_token",
         "prior_commit",
+        "reviewed_plan_token",
         "session_id"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentRunning": [
@@ -31612,7 +31586,9 @@
         "last_committed_sequence",
         "observed_current_run",
         "observed_lifecycle",
+        "plan_token",
         "prior_commit",
+        "reviewed_plan_token",
         "session_id"
       ],
       "AuthorizeOperatorDurableTailRepairRefuseNonQuiescentStopped": [
@@ -31623,16 +31599,9 @@
         "last_committed_sequence",
         "observed_current_run",
         "observed_lifecycle",
+        "plan_token",
         "prior_commit",
-        "session_id"
-      ],
-      "AuthorizeOperatorDurableTailRepairRefuseRetired": [
-        "candidate_id",
-        "last_committed_sequence",
-        "session_id"
-      ],
-      "AuthorizeOperatorDurableTailRepairRetired": [
-        "candidate_id",
+        "reviewed_plan_token",
         "session_id"
       ],
       "AuthorizeStoredInputStateSeedIdle": [
@@ -32143,6 +32112,23 @@
       ],
       "ClassifyOperationTerminalityTerminalIdle": [
         "operation_id"
+      ],
+      "ClassifyOperatorTailRowIdle": [
+        "candidate_id",
+        "candidate_run_id",
+        "cursor_bound",
+        "cursor_present",
+        "ended_bound",
+        "ended_present",
+        "input_id",
+        "inspected_run",
+        "phase",
+        "receipt_bound",
+        "receipts_empty",
+        "redeliverable",
+        "row_digest",
+        "row_run",
+        "stranded"
       ],
       "ClassifyPlainEventAttached": [
         "source_name"

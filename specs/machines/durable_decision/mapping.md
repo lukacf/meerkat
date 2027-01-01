@@ -16,8 +16,10 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `durable_decision_review` — durable_decision_machine.rs::review_allows_denies_escalates_and_refuses_another_reviewer lets the sealed reviewer allow, deny or escalate a presented decision, hands an escalation to the human approver, and refuses another reviewer, missing evidence, a changed subject, a missing presentation and a verdict in the human stage
 - `durable_decision_deadline` — durable_decision_machine.rs::a_touch_at_the_deadline_records_expiry and an_approved_decision_expires_at_its_deadline_unless_a_permit_is_outstanding record the expiry of an open decision at any touch at or after its deadline, let an approved decision with no outstanding permit lapse at its deadline, and hold the expiry off while a permit is outstanding
 - `durable_decision_withdrawal` — durable_decision_machine.rs::withdraw_is_open_only_by_requester_or_host withdraws an open decision by its requester or the host before its deadline and refuses another withdrawer and a decided decision
+- `durable_decision_executor_plan` — durable_decision_machine.rs::executor_plans_exactly_one_action_without_changing_the_decision checks the exact action and decision ID across both permit states, every notice status at each end and the open phase
 - `durable_decision_execution` — durable_decision_machine.rs::execution_is_authorized_only_while_approved_with_the_held_binding, executed_replays_and_a_mismatched_binding_is_refused, a_permit_outstanding_across_the_deadline_settles_executed_or_expired and close_refused_never_follows_executed authorize a permit only for the held binding of an approved decision, record the execution only under an outstanding permit, replay it, release a permit with no commit, and close a permanent refusal
 - `durable_decision_approver_currentness` — durable_decision_machine.rs::an_approver_who_is_no_longer_current_gets_no_permit refuses a permit when the approver who decided is no longer current, ends a decision with no outstanding permit refused with its notice owed, and holds one whose permit is outstanding until its owner settles it
+- `durable_decision_observation` — durable_decision_machine.rs::only_an_exact_execution_observation_can_settle_a_permit keeps an outstanding permit on unreadable evidence and rejects stale observations
 - `durable_decision_notice` — durable_decision_machine.rs::notice_is_owed_once_at_the_end_for_routable_decisions owes one requester notice at every end of a routable decision, settles it delivered or failed, replays the same receipt and refuses a contradicting one, an unroutable requester's and a notice before the end
 - `durable_decision_cleanup` — durable_decision_machine.rs::a_cleanup_is_opened_under_a_permit_and_settled_after_the_end opens an owner's cleanup only while it holds its permit, replays an open cleanup, keeps it owed across a release, a refusal and an expiry, settles it only after the decision ended, refuses a settlement before the end and once nothing is owed, and refuses an opening outside an approved decision
 - `durable_decision_reply` — durable_decision_machine.rs::one_reply_settles_for_an_executed_decision settles the first reply of an executed decision by its digest, replays the same one, refuses another, and refuses a reply of a decision that did not execute
@@ -273,6 +275,45 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ExpireSettledExecutionRefused`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_terminal_latch`
+- `PlanInspectReceipt`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanSeekAuthorization`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanDeliverNoticeRejected`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanDeliverNoticeExpired`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanDeliverNoticeWithdrawn`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanDeliverNoticeExecuted`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanDeliverNoticeExecutionRefused`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanIdleOpen`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanIdleRejected`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanIdleExpired`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanIdleWithdrawn`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanIdleExecuted`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `PlanIdleExecutionRefused`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
 - `AuthorizeExecution`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_execution`
@@ -303,6 +344,33 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AuthorizeExecutionRefusedNotApprovedExecutionRefused`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_terminal_latch`
+- `AwaitExecutionReceipt`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotAuthorized`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotApprovedOpen`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotApprovedRejected`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotApprovedExpired`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotApprovedWithdrawn`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotApprovedExecuted`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ObservationRefusedNotApprovedExecutionRefused`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
+- `ExecutionObservationMismatch`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
 - `ReleaseExecution`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_execution`
@@ -572,6 +640,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ExecutionAuthorized`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_execution`
+- `InspectReceipt`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `SeekAuthorization`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `DeliverNotice`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `ExecutorIdle`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_executor_plan`
+- `ReceiptPending`
+  - anchors: `durable_decision`
+  - scenarios: `durable_decision_observation`
 - `ExecutionReleased`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_deadline`, `durable_decision_execution`
@@ -589,7 +672,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `durable_decision_notice`
 - `Refused`
   - anchors: `durable_decision`
-  - scenarios: `durable_decision_hold`, `durable_decision_human_decision`, `durable_decision_review`, `durable_decision_deadline`, `durable_decision_withdrawal`, `durable_decision_execution`, `durable_decision_approver_currentness`, `durable_decision_notice`, `durable_decision_cleanup`, `durable_decision_reply`, `durable_decision_terminal_latch`
+  - scenarios: `durable_decision_hold`, `durable_decision_human_decision`, `durable_decision_review`, `durable_decision_deadline`, `durable_decision_withdrawal`, `durable_decision_execution`, `durable_decision_approver_currentness`, `durable_decision_observation`, `durable_decision_notice`, `durable_decision_cleanup`, `durable_decision_reply`, `durable_decision_terminal_latch`
 - `CleanupOwed`
   - anchors: `durable_decision`
   - scenarios: `durable_decision_cleanup`

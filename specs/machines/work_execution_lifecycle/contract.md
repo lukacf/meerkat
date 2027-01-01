@@ -32,6 +32,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ConfirmWorkClosed`
 - `RefuseWorkClosure`(detail: String)
 - `ClassifyRetryEligibility`
+- `ClassifyDelivery`(delivery: WorkExecutionDelivery, observed_run: WorkExecutionRun, realizing_run_id: String, after_repair: Bool)
 
 ## Signals
 
@@ -51,6 +52,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `EvidenceProjected`(binding_id: String, run_id: String)
 - `WorkClosed`(binding_id: String)
 - `RetryEligibilityClassified`(eligible: Bool)
+- `DeliveryClassified`(action: WorkExecutionDeliveryAction)
+
+## Helpers
+- `delivery_action`(launch_requested: Bool, delivery: WorkExecutionDelivery, observed_run: WorkExecutionRun, realizing_run_id: String, selected_run_id: String, after_repair: Bool) -> `WorkExecutionDeliveryAction`
 
 ## Invariants
 - `identified_after_bind`
@@ -245,6 +250,90 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `EvidenceProjected`
 - To: `EvidenceProjected`
 
+### `ClassifyRequestedDeliveryLaunchRequested`
+- From: `LaunchRequested`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `LaunchRequested`
+
+### `ClassifyOutstandingDeliveryLaunchUncertain`
+- From: `LaunchUncertain`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `LaunchUncertain`
+
+### `ClassifyOutstandingDeliveryLaunchQuarantined`
+- From: `LaunchQuarantined`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `LaunchQuarantined`
+
+### `ClassifyOutstandingDeliveryRunning`
+- From: `Running`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `Running`
+
+### `ClassifyOutstandingDeliveryEvidenceProjectionRequested`
+- From: `EvidenceProjectionRequested`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `EvidenceProjectionRequested`
+
+### `ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested`
+- From: `FailureEvidenceProjectionRequested`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `FailureEvidenceProjectionRequested`
+
+### `ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested`
+- From: `CancellationEvidenceProjectionRequested`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `CancellationEvidenceProjectionRequested`
+
+### `ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested`
+- From: `LaunchFailureEvidenceProjectionRequested`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `LaunchFailureEvidenceProjectionRequested`
+
+### `ClassifyOutstandingDeliveryWorkClosureRequested`
+- From: `WorkClosureRequested`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `WorkClosureRequested`
+
+### `ClassifyOutstandingDeliveryFlowFailed`
+- From: `FlowFailed`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `FlowFailed`
+
+### `ClassifyOutstandingDeliveryFlowCanceled`
+- From: `FlowCanceled`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `FlowCanceled`
+
+### `ClassifyOutstandingDeliveryEvidenceProjected`
+- From: `EvidenceProjected`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `EvidenceProjected`
+
+### `ClassifyOutstandingDeliveryWorkClosed`
+- From: `WorkClosed`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `WorkClosed`
+
+### `ClassifyOutstandingDeliveryLaunchFailed`
+- From: `LaunchFailed`
+- On: `ClassifyDelivery`(delivery, observed_run, realizing_run_id, after_repair)
+- Emits: `DeliveryClassified`
+- To: `LaunchFailed`
+
 ### `ClassifyRetryEligibilityTerminalFlowFailed`
 - From: `FlowFailed`
 - On: `ClassifyRetryEligibility`()
@@ -337,7 +426,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ## Coverage
 ### Code Anchors
-- `work_execution_lifecycle` (machine `WorkExecutionLifecycleMachine`): `crates/meerkat-workgraph/src/execution_machine.rs` — WorkExecutionMachine owns the durable bind, launch uncertainty, Flow observation, evidence projection, and WorkGraph closure handoff lifecycle
+- `work_execution_lifecycle` (machine `WorkExecutionLifecycleMachine`): `crates/meerkat-workgraph/src/execution_machine.rs` — WorkExecutionMachine owns the durable bind, launch uncertainty, Flow observation, evidence projection, and WorkGraph closure handoff lifecycle. It classifies delivery evidence for a requested launch and for every subsequent phase without advancing the attempt.
 
 ### Scenarios
 - `work_execution_recovery_and_completion` — A binding commits before launch, ambiguous launch remains fail-closed, Flow success requests idempotent evidence, and closure feedback records either WorkClosed or EvidenceProjected

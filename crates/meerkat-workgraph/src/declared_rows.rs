@@ -351,14 +351,16 @@ impl WorkDeclaredGrant {
     /// through a different route. Older declarations without terms keep
     /// their existing ordering by grant name.
     pub fn conflicts_with(&self, other: &Self) -> bool {
-        (self.terms.is_some() || other.terms.is_some())
-            && self.name != other.name
-            && self.holder == other.holder
-            && self.work == other.work
-            && self
-                .scope
+        kernel::grants_conflict(
+            self.terms.is_some(),
+            other.terms.is_some(),
+            self.name == other.name,
+            self.holder == other.holder,
+            self.work == other.work,
+            self.scope
                 .topics()
-                .any(|topic| other.scope.topics().any(|candidate| topic == candidate))
+                .any(|topic| other.scope.topics().any(|candidate| topic == candidate)),
+        )
     }
 
     /// The host's name for the grant.

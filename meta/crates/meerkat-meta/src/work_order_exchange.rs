@@ -135,7 +135,7 @@
 //! seat is read so, for an apply and for the host's read
 //! ([`declared_seat_now`]), and a new offer, which knows its acceptor by
 //! the member id in its key, is answered under both texts that name that
-//! member ([`WorkOrderExchange::offer_answer`]). A row that names its
+//! member ([`WorkOrderExchange::offer_facts`]). A row that names its
 //! acceptor by the member's name therefore holds the member as a row that
 //! names it by its member id does. The members a row lets offer, and the
 //! acceptor's key the carrier writes for an order from another mob, are
@@ -2149,34 +2149,146 @@ pub enum OfferAnswer {
     NotKnown,
 }
 
-impl OfferAnswer {
-    /// The one answer for a member that rows may name by two texts, its
-    /// member id and its name, from the answer under each
-    /// ([`WorkOrderExchange::offer_answer`]).
-    ///
-    /// Not known where either is not known: a state that passes is not
-    /// decided by what stands under the other text. Else not applied where
-    /// either is: a row that names the member and that no apply reached
-    /// holds the member, whatever stands under the other text. Else applied
-    /// in this load: with the one seat where only one text is declared or
-    /// both name the same seat, and not applied where the two name
-    /// different seats, which no one member sits in. Not declared only
-    /// where neither text is declared.
-    #[must_use]
-    pub(crate) fn stricter_of(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::NotKnown, _) | (_, Self::NotKnown) => Self::NotKnown,
-            (Self::NotApplied, _) | (_, Self::NotApplied) => Self::NotApplied,
-            (Self::AppliedInThisLoad(one), Self::AppliedInThisLoad(two)) => {
-                if one == two {
-                    Self::AppliedInThisLoad(one)
+/// One observation of the exchange. Both reference answers include Core's
+/// judgement of the current load. Keep the original pins until the handoff
+/// has chosen a reference, including when a roster read is needed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OfferFacts {
+    pub(crate) by_id: OfferAnswer,
+    pub(crate) by_name: OfferAnswer,
+    pub(crate) apply_owed: bool,
+}
+
+mod offer_handoff {
+    use super::{OfferAnswer, OfferFacts};
+    use meerkat_machine_dsl::machine;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Reference {
+        NotDeclared,
+        Applied,
+        NotApplied,
+        NotKnown,
+    }
+
+    impl From<OfferAnswer> for Reference {
+        fn from(answer: OfferAnswer) -> Self {
+            match answer {
+                OfferAnswer::NotDeclared => Self::NotDeclared,
+                OfferAnswer::AppliedInThisLoad(_) => Self::Applied,
+                OfferAnswer::NotApplied => Self::NotApplied,
+                OfferAnswer::NotKnown => Self::NotKnown,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Eligibility {
+        ExchangeOnly,
+        Eligible,
+        Private,
+        Unavailable,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Selection {
+        ById,
+        ByName,
+        NotApplied,
+        NotKnown,
+    }
+
+    machine! {
+        machine OfferHandoffMachine {
+            version: 1,
+            rust: "meerkat_meta" / "offer_handoff",
+            state { lifecycle_phase: OfferPhase, }
+            init(Ready) {}
+            terminal [Answered]
+            phase OfferPhase { Ready, Answered, }
+            input OfferInput {
+                Observe {
+                    by_id: Enum<Reference>,
+                    by_name: Enum<Reference>,
+                    equal: bool,
+                    apply_owed: bool,
+                    eligible: Enum<Eligibility>,
+                },
+            }
+            effect OfferEffect { Answer { selection: Enum<Selection> }, }
+            disposition Answer => local seam SurfaceResultAlignment,
+
+            // An owed apply can supply a missing pin. It cannot reconcile
+            // two different seats or displace an existing, consistent pin.
+            helper select_reference(
+                by_id: Enum<Reference>, by_name: Enum<Reference>,
+                equal: bool, apply_owed: bool, eligible: Enum<Eligibility>
+            ) -> Enum<Selection> {
+                if eligible == Eligibility::Unavailable || by_id == Reference::NotKnown || by_name == Reference::NotKnown {
+                    Selection::NotKnown
                 } else {
-                    Self::NotApplied
+                    if by_id == Reference::NotApplied || by_name == Reference::NotApplied {
+                        if apply_owed { Selection::NotKnown } else { Selection::NotApplied }
+                    } else {
+                        if (by_id == Reference::Applied && by_name == Reference::Applied && !equal)
+                            || (eligible == Eligibility::Private && (by_id == Reference::Applied || by_name == Reference::Applied))
+                        {
+                            Selection::NotApplied
+                        } else {
+                            if by_name == Reference::Applied { Selection::ByName } else { Selection::ById }
+                        }
+                    }
                 }
             }
-            (Self::AppliedInThisLoad(seat), Self::NotDeclared)
-            | (Self::NotDeclared, Self::AppliedInThisLoad(seat)) => Self::AppliedInThisLoad(seat),
-            (Self::NotDeclared, Self::NotDeclared) => Self::NotDeclared,
+
+            transition AnswerOffer {
+                on input Observe { by_id, by_name, equal, apply_owed, eligible }
+                guard { self.lifecycle_phase == Phase::Ready }
+                to Answered
+                emit Answer { selection: select_reference(by_id, by_name, equal, apply_owed, eligible) }
+            }
+        }
+    }
+
+    impl OfferFacts {
+        /// For exchange reads and the hold of a member whose seat the mob
+        /// checks at commit, only the standing of the declaration is asked.
+        pub(super) fn standing(self) -> OfferAnswer {
+            self.answer(Eligibility::ExchangeOnly)
+        }
+
+        pub(crate) fn for_party(self, eligible: Option<bool>) -> OfferAnswer {
+            self.answer(match eligible {
+                Some(true) => Eligibility::Eligible,
+                Some(false) => Eligibility::Private,
+                None => Eligibility::Unavailable,
+            })
+        }
+
+        fn answer(self, eligible: Eligibility) -> OfferAnswer {
+            let input = OfferInput::Observe {
+                by_id: self.by_id.into(),
+                by_name: self.by_name.into(),
+                equal: self.by_id == self.by_name,
+                apply_owed: self.apply_owed,
+                eligible,
+            };
+            let Ok(step) = OfferHandoffMachineAuthority::new().apply(input) else {
+                tracing::error!("the exchange handoff refused an offer observation");
+                return OfferAnswer::NotKnown;
+            };
+            match step.into_effects().as_slice() {
+                [OfferEffect::Answer { selection }] => match selection {
+                    Selection::ById => self.by_id,
+                    Selection::ByName => self.by_name,
+                    Selection::NotApplied => OfferAnswer::NotApplied,
+                    Selection::NotKnown => OfferAnswer::NotKnown,
+                },
+                _ => {
+                    tracing::error!("the exchange handoff did not give one answer");
+                    OfferAnswer::NotKnown
+                }
+            }
         }
     }
 }
@@ -2301,7 +2413,7 @@ impl SeatLookup for NoSeats {
 /// How a member that a row names stands in this load. For a member a row
 /// names as its acceptor it is what an offer to the member would be
 /// answered, from the one function that answers the offer's commit
-/// ([`WorkOrderExchange::offer_answer`]): the read and the door say one
+/// ([`WorkOrderExchange::offer_facts`]): the read and the door say one
 /// thing of a member. For a member that may offer it is the seat an apply
 /// marked for it, and "not known" while an apply of this run is still
 /// owed. It is no reading of the member's seat: a pin is of one seat and
@@ -4734,33 +4846,14 @@ impl WorkOrderExchange {
         }
     }
 
-    /// How `member` of `mob` stands for a new offer: THE ONE ANSWER, given
-    /// to the commit of an offer and to the host's read of a declared
-    /// member's standing alike, so the two never say different things of
-    /// one member. It is the machine's answer, with one case read from the
-    /// machine's own facts beside it: while the machine owes an apply of
-    /// this run its pin ([`machine_owes_an_apply`]: of the declaration an
-    /// apply of this run is owed), a member a row
-    /// names that the machine answers as not applied is "not known". This
-    /// load tried to pin it and has not; the carrier's next pass makes the
-    /// apply, and the answer ends with it. A member whose seat an earlier
-    /// apply pinned is answered "not known" by the machine itself while
-    /// this run has not declared the table that stands, and only then:
-    /// under a table this run declared it keeps its pin and its offers
-    /// while an apply is owed (the outcome of a write is not known, or the
-    /// lost write had not stored). Where this run did not declare the
-    /// table and no apply of it is owed, the machine's answers stand as
-    /// they are until an operator applies. A write that is under way
-    /// changes none of this: the declaration of an apply in flight is no
-    /// owed one, and what was owed before it stays owed until that apply's
-    /// end ([`machine_owes_an_apply`]). Where the stored declaration could
-    /// not be read the state stands until an operator acts, and the answer
-    /// stays "not applied". The caller holds a side of the guard, whose
-    /// state is `state`.
-    fn offer_under_the_guard(&self, state: &ExchangeState, mob: &str, member: &str) -> OfferAnswer {
-        let mut machine = self.machine();
-        let answered = machine.offer_to(mob, member);
-        let answer = match answered {
+    /// Project a single lifecycle answer unchanged. Only the handoff
+    /// interprets that answer alongside an owed apply or a second pin.
+    fn offer_reference(
+        machine: &mut WorkExchangeLifecycle,
+        mob: &str,
+        member: &str,
+    ) -> OfferAnswer {
+        match machine.offer_to(mob, member) {
             Ok(Ok(WorkExchangeOfferAnswer::NotDeclared)) => OfferAnswer::NotDeclared,
             Ok(Ok(WorkExchangeOfferAnswer::AppliedInThisLoad(seat))) => {
                 OfferAnswer::AppliedInThisLoad(member_seat_of(seat))
@@ -4773,13 +4866,6 @@ impl WorkOrderExchange {
                 tracing::error!(mob, member, answer = ?other, "an offer's standing was not answered");
                 OfferAnswer::NotKnown
             }
-        };
-        let pin_owed =
-            answer == OfferAnswer::NotApplied && machine_owes_an_apply(state, &mut machine);
-        if pin_owed {
-            OfferAnswer::NotKnown
-        } else {
-            answer
         }
     }
 
@@ -4837,30 +4923,25 @@ impl WorkOrderExchange {
         }
     }
 
-    /// How the member seated under `member` of `mob` stands for a new
-    /// offer, whichever text a row names it by: what the commit of an offer
-    /// and the hold of that commit are answered, which know a member by the
-    /// member id its key holds.
-    ///
-    /// A row keeps the text its host wrote for a member: a member's name,
-    /// or a member id. So the one answer ([`Self::offer_under_the_guard`])
-    /// is asked under the member id and, where a name names the same member
-    /// ([`crate::member_comms_id::work_order_member_name_of`]), under that
-    /// name as well, both under this one side of the guard, and the two
-    /// make one answer ([`OfferAnswer::stricter_of`]): a member a row names
-    /// by its name is held as a member a row names by its member id is. A
-    /// member id that is its own name is asked once. The caller holds a
-    /// side of the guard, whose state is `state`.
-    fn offer_to_the_member_under_the_guard(
+    /// A row may name a member by id or by name. Read both references
+    /// and the owed apply under the same exchange guard. An id that is its
+    /// own name has no second declaration to ask about.
+    fn offer_facts_under_the_guard(
         &self,
         state: &ExchangeState,
         mob: &str,
         member: &str,
-    ) -> OfferAnswer {
-        let by_member_id = self.offer_under_the_guard(state, mob, member);
-        match crate::member_comms_id::work_order_member_name_of(member) {
-            Some(name) => by_member_id.stricter_of(self.offer_under_the_guard(state, mob, &name)),
-            None => by_member_id,
+    ) -> OfferFacts {
+        let mut machine = self.machine();
+        let by_id = Self::offer_reference(&mut machine, mob, member);
+        let by_name = crate::member_comms_id::work_order_member_name_of(member)
+            .map_or(OfferAnswer::NotDeclared, |name| {
+                Self::offer_reference(&mut machine, mob, &name)
+            });
+        OfferFacts {
+            by_id,
+            by_name,
+            apply_owed: machine_owes_an_apply(state, &mut machine),
         }
     }
 
@@ -4877,14 +4958,18 @@ impl WorkOrderExchange {
     /// rows are asked under the member id and under the name that names
     /// the same member, so the answer is the one for that member whichever
     /// of the two its host declared
-    /// ([`Self::offer_to_the_member_under_the_guard`]).
+    /// ([`Self::offer_facts_under_the_guard`]).
+    pub(crate) fn offer_facts(&self, mob: &str, member: &str) -> OfferFacts {
+        self.offer_facts_under_the_guard(&self.read_side(), mob, member)
+    }
+
+    #[cfg(test)]
     pub fn offer_answer(&self, mob: &str, member: &str) -> OfferAnswer {
-        let state = self.read_side();
-        self.offer_to_the_member_under_the_guard(&state, mob, member)
+        self.offer_facts(mob, member).standing()
     }
 
     /// Run `operation` exactly once with the answer for `member` of `mob`
-    /// ([`Self::offer_answer`]),
+    /// ([`Self::offer_facts`]),
     /// under the guard's read side: no apply's mark, no swap, no pin and no
     /// load's forgetting is made while the operation is inside. Nothing is
     /// awaited inside, and the operation takes no part of this owner.
@@ -4897,7 +4982,9 @@ impl WorkOrderExchange {
         operation: impl FnOnce(OfferAnswer) -> T,
     ) -> T {
         let state = self.read_side();
-        let answer = self.offer_to_the_member_under_the_guard(&state, mob, member);
+        let answer = self
+            .offer_facts_under_the_guard(&state, mob, member)
+            .standing();
         operation(answer)
     }
 
@@ -5188,7 +5275,7 @@ impl WorkOrderExchange {
     /// one hold of the read side: "applied in this load" is the pinned
     /// seat, "not known" is not known, and every other answer is not
     /// pinned. It is the member's answer, whichever text the row names it
-    /// by ([`Self::offer_to_the_member_under_the_guard`]): a member that
+    /// by ([`Self::offer_facts_under_the_guard`]): a member that
     /// one row names by its name and another by its member id stands the
     /// same in both, as an offer to it is answered once. For the host's own
     /// read.
@@ -5206,7 +5293,8 @@ impl WorkOrderExchange {
             .map(|((mob, member), pairs)| {
                 let answer = {
                     let seated_as = crate::member_comms_id::work_order_acceptor_member_id(&member);
-                    self.offer_to_the_member_under_the_guard(&state, &mob, &seated_as)
+                    self.offer_facts_under_the_guard(&state, &mob, &seated_as)
+                        .standing()
                 };
                 let standing = match answer {
                     OfferAnswer::AppliedInThisLoad(seat) => MemberStanding::Pinned(seat),
@@ -5275,12 +5363,13 @@ pub struct ExchangeReading<'a> {
 }
 
 impl ExchangeReading<'_> {
-    /// [`WorkOrderExchange::offer_answer`], under this read: the member is
+    /// [`WorkOrderExchange::offer_facts`], under this read: the member is
     /// asked about under its member id and under the name that names it,
     /// in this one hold.
     pub fn offer_answer(&self, mob: &str, member: &str) -> OfferAnswer {
         self.owner
-            .offer_to_the_member_under_the_guard(&self.held, mob, member)
+            .offer_facts_under_the_guard(&self.held, mob, member)
+            .standing()
     }
 
     /// [`WorkOrderExchange::generation_for`], under this read.

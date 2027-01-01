@@ -131,12 +131,22 @@ pub trait RuntimeDeliveryHost: Send + Sync {
         session_id: &SessionId,
     ) -> Option<Result<HostingClaim, HostingRefused>>;
 
-    /// The session serving a continuation delivery address now. The default
+    /// The session serving a member job or continuation address now. The default
     /// serves a session address (`rt:session:{id}`) by that session and
     /// reports every other address as not served; hosts with mob members
     /// resolve member addresses through their roster.
     async fn resolve_address(&self, address: &LogicalRuntimeId) -> crate::AddressResolution {
         default_address_resolution(address)
+    }
+
+    /// Confirm a member job's serving session without a second wake.
+    /// Hosts with mobs forward to [`crate::ContinuationHostBindings::observe_member_session`].
+    /// Without that evidence the member's job stays pending.
+    async fn observe_member_session(
+        &self,
+        _address: &LogicalRuntimeId,
+    ) -> crate::AddressResolution {
+        crate::AddressResolution::NotServed
     }
 
     /// Observe the incarnation behind a continuation delivery address
@@ -1468,18 +1478,17 @@ async fn run_pass(
             owner.ownership.inbox().clone(),
             Arc::clone(&owner.router),
             owner.cold.applies_cold_deliveries(),
-        );
+        )
+        .with_address_observer(Arc::clone(&owner.host));
         if via_address {
             applier = applier.with_address_session(session_id.clone());
         }
         if let Some(continuations) = owner.host.continuation_sink(&session_id).await {
-            applier = applier
-                .with_continuations(
-                    continuations,
-                    session_id.clone(),
-                    owner.host.retained_job_source(),
-                )
-                .with_address_observer(Arc::clone(&owner.host));
+            applier = applier.with_continuations(
+                continuations,
+                session_id.clone(),
+                owner.host.retained_job_source(),
+            );
         }
         loop {
             match applier.apply_pending(&runtime_id, DELIVERY_PAGE).await {
@@ -1497,8 +1506,8 @@ async fn run_pass(
                     if let Some(row) = drain.blocked {
                         if row.reason == crate::BlockedDeliveryReason::AddressRetired {
                             // The address retired after this pass resolved it:
-                            // the drain released its reservation and admitted
-                            // nothing, and nothing drains the address again.
+                            // no new effect may enter the retired incarnation.
+                            // The continuation path also releases its reservation.
                             blocked.remove(&runtime_id);
                             owner.awaiting.remove(&runtime_id);
                             break;

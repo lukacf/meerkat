@@ -231,6 +231,7 @@ impl Fixture {
             tier: GrantDecisionTier::Human,
             assurance: GrantDecisionAssurance::PersonAuthenticated,
             request_digest: Sha256Digest::of(b"placeholder"),
+            consent_digest: Some(Sha256Digest::of(name.as_bytes())),
             requester: GrantPrincipal::new(who("requester")).expect("requester"),
             work: work("approved-work-1"),
             operation: None,
@@ -293,6 +294,7 @@ impl Fixture {
             who("branch"),
             offered(),
             approval,
+            u64::MAX,
         )
     }
 
@@ -400,6 +402,59 @@ fn approved_child(fixture: &Fixture, parent: &GrantLineageRef) -> Vec<GrantLinea
         .issue(parent, "approval-child", approval)
         .expect("approval child");
     vec![parent.clone(), child]
+}
+
+#[test]
+fn plain_controller_recovery_refuses_a_child_rule_or_carried_approval() {
+    let store = Arc::new(InMemoryGrantOwnerStore::new());
+    let fixture = Fixture::durable(store.clone());
+    let plain = fixture.plain_parent();
+    let guard = AdmissionGuard::none();
+    fixture
+        .authority
+        .issue_child_with_child_rule(
+            &guard,
+            &who("owner-agent"),
+            &plain,
+            id("ruled-child"),
+            who("branch"),
+            delegation(0),
+            rule(GrantDeviceTrust::Refused),
+        )
+        .expect("a controller-compatible child with its own rule");
+    let ruled = fixture.ruled_parent(rule(GrantDeviceTrust::Refused));
+    let approval = fixture.approval(&ruled, "decision-1");
+    fixture
+        .issue(&ruled, "approved-child", approval)
+        .expect("a child carrying an approval");
+    drop(fixture);
+
+    let restored = Fixture::restored(store.clone());
+    let before = store.inspect().expect("issued children");
+    for (parent, child, requested) in [
+        (plain, "ruled-child", delegation(0)),
+        (ruled, "approved-child", offered()),
+    ] {
+        let intent = ChildGrantIntent {
+            issuer: who("owner-agent"),
+            parent_lineage: vec![parent],
+            id: id(child),
+            grantee: who("branch"),
+            represented_subject: None,
+            requested,
+        };
+        let validity = ChildGrantValidity {
+            not_before_ms: NOW_MS,
+            expires_at_ms: NOW_MS + WINDOW_MS,
+            deadline: Instant::now() + std::time::Duration::from_millis(WINDOW_MS),
+        };
+        let recovered =
+            restored
+                .authority
+                .issue_or_recover_child_under_exclusion(&guard, &intent, || Ok(validity));
+        assert_eq!(recovered, Err(ChildGrantRefusal::Denied));
+    }
+    assert_eq!(store.inspect().as_ref(), Some(&before));
 }
 
 #[test]
@@ -569,6 +624,7 @@ fn an_approval_child_must_have_depth_zero_a_window_and_uses() {
             who("branch"),
             delegable,
             approval,
+            u64::MAX,
         ),
         Err(ApprovalChildRefusal::Unbounded)
     );
@@ -586,6 +642,7 @@ fn an_approval_child_must_have_depth_zero_a_window_and_uses() {
             who("branch"),
             unbounded,
             approval,
+            u64::MAX,
         ),
         Err(ApprovalChildRefusal::Unbounded)
     );
@@ -598,6 +655,84 @@ fn an_approval_child_must_have_depth_zero_a_window_and_uses() {
         Err(ApprovalChildRefusal::Unbounded)
     );
     assert!(!fixture.machine_accepts_child(&parent, no_use));
+}
+
+#[test]
+fn approval_child_permit_expires_at_the_owner_clock_read_before_append() {
+    let store = Arc::new(InMemoryGrantOwnerStore::new());
+    let fixture = Fixture::durable(store.clone());
+    let parent = fixture.ruled_parent(rule(GrantDeviceTrust::Refused));
+    let approval = fixture.approval(&parent, "decision-1");
+    let before = store.inspect().expect("parent issuance");
+    let issue = |deadline_at_ms| {
+        fixture.authority.issue_approval_child(
+            &AdmissionGuard::none(),
+            &who("owner-agent"),
+            &parent,
+            id("approval-child"),
+            who("branch"),
+            offered(),
+            approval.clone(),
+            deadline_at_ms,
+        )
+    };
+    // The child would be usable for another 15 minutes. Its issuance
+    // permit can still have expired between the caller and the owner.
+    for deadline in [NOW_MS - 1, NOW_MS] {
+        assert_eq!(issue(deadline), Err(ApprovalChildRefusal::DeadlineReached));
+        assert_eq!(store.inspect().as_ref(), Some(&before));
+        assert_eq!(
+            fixture.authority.issued_reference(&id("approval-child")),
+            Ok(None)
+        );
+    }
+    let child = issue(NOW_MS + 1).expect("one millisecond left on the permit");
+    assert_eq!(fixture.record(&child).approval.as_ref(), Some(&approval));
+    assert_eq!(
+        store.inspect().expect("journal").changes.len(),
+        before.changes.len() + 1
+    );
+    drop(fixture);
+    assert_eq!(
+        Fixture::restored(store).record(&child).approval,
+        Some(approval)
+    );
+}
+
+#[test]
+fn approval_child_permit_requires_a_subject_but_an_older_journal_still_restores() {
+    let store = Arc::new(InMemoryGrantOwnerStore::new());
+    let fixture = Fixture::durable(store.clone());
+    let parent = fixture.ruled_parent(rule(GrantDeviceTrust::Refused));
+    let mut old = fixture.approval(&parent, "decision-1");
+    old.consent_digest = None;
+    assert_eq!(
+        fixture.issue(&parent, "approval-child", old.clone()),
+        Err(ApprovalChildRefusal::MissingConsentDigest)
+    );
+    let child = approved_child(&fixture, &parent).pop().expect("child");
+    let mut journal = store.inspect().expect("journal");
+    let last = journal.changes.last_mut().expect("issued child");
+    let durable::GrantOwnerChangeKind::Issued { record } = &mut last.kind else {
+        panic!("expected the issued child");
+    };
+    record.approval = Some(old.clone());
+    let encoded = serde_json::to_string(last).expect("old change");
+    assert!(!encoded.contains("consent_digest"));
+    *last = serde_json::from_str(&encoded).expect("decode the old record");
+    let legacy_store = Arc::new(InMemoryGrantOwnerStore::new());
+    let guard = AdmissionGuard::none();
+    legacy_store
+        .create(&guard, &journal.identity)
+        .expect("copy identity");
+    for change in &journal.changes {
+        legacy_store.append(&guard, change).expect("copy record");
+    }
+    legacy_store.release();
+    assert_eq!(
+        Fixture::restored(legacy_store).record(&child).approval,
+        Some(old)
+    );
 }
 
 #[test]
@@ -672,6 +807,63 @@ fn consume_use_spends_once_and_advances_the_revision() {
 }
 
 #[test]
+fn a_spend_requires_the_generated_consumption_of_the_exact_leaf() {
+    let fixture = Fixture::new();
+    let parent = fixture.ruled_parent(rule(GrantDeviceTrust::Refused));
+    let lineage = approved_child(&fixture, &parent);
+    let leaf = fixture.record(&lineage[1]);
+    let mut owner = GrantAuthorityMachineAuthority::recover_from_state(owner_state(&fixture))
+        .expect("recover the generated owner");
+    let spend = |approver_current| GrantAuthorityInput::ConsumeUse {
+        namespace: parent.authority_namespace.clone(),
+        generation: parent.authority_generation,
+        incarnation: parent.authority_incarnation,
+        executor: leaf.grantee.clone(),
+        represented_subject: None,
+        requester: Some(principal(who("requester")).expect("requester")),
+        work: Some(work("approved-work-1")),
+        operation: None,
+        leaf: leaf.clone(),
+        chain: vec![fixture.record(&parent), leaf.clone()],
+        now_ms: NOW_MS,
+        approver_current,
+    };
+    let mut different = leaf.clone();
+    different.approval.as_mut().expect("approval").work = work("other-work");
+    let refusal = owner.apply(spend(false)).expect("refusal transition");
+    assert_eq!(
+        approval::spend_verdict(&refusal, &leaf),
+        Err(ConsumeUseRefusal::ApproverNotCurrent)
+    );
+    assert_eq!(
+        approval::spend_verdict(&refusal, &different),
+        Err(ConsumeUseRefusal::Unavailable)
+    );
+    let consumed = owner.apply(spend(true)).expect("consume transition");
+    assert_eq!(approval::spend_verdict(&consumed, &leaf), Ok(()));
+    assert_eq!(
+        approval::spend_verdict(&consumed, &different),
+        Err(ConsumeUseRefusal::Unavailable)
+    );
+    // Neither the revision-changing revoke nor its accepted no-op replay
+    // supplies a verdict about the spend.
+    let before = owner.state().revision;
+    for _ in 0..2 {
+        let revoked = owner
+            .apply(GrantAuthorityInput::Revoke {
+                actor: leaf.issuer.clone(),
+                record: leaf.clone(),
+            })
+            .expect("revoke");
+        assert_eq!(owner.state().revision, before + 1);
+        assert_eq!(
+            approval::spend_verdict(&revoked, &leaf),
+            Err(ConsumeUseRefusal::Unavailable)
+        );
+    }
+}
+
+#[test]
 fn a_revoked_approver_blocks_the_use_and_spends_nothing() {
     let fixture = Fixture::new();
     let parent = fixture.ruled_parent(rule(GrantDeviceTrust::Refused));
@@ -743,6 +935,38 @@ impl GrantOwnerStore for Scripted {
             }
         }
     }
+}
+
+#[test]
+fn a_durable_approver_refusal_neither_appends_nor_publishes() {
+    let store = Scripted::new();
+    let fixture = Fixture::durable(store.clone());
+    let parent = fixture.ruled_parent(rule(GrantDeviceTrust::Refused));
+    let lineage = approved_child(&fixture, &parent);
+    let prepared = resolve_own(&fixture, &lineage, None).expect("unspent");
+    let before = store.inner.inspect().expect("journal");
+    store.fail_next(GrantStoreError::Refused, false);
+    assert_eq!(
+        consume_own(&fixture, &lineage, false),
+        Err(ConsumeUseRefusal::ApproverNotCurrent)
+    );
+    assert!(prepared.check_current().is_ok());
+    assert_eq!(store.inner.inspect().as_ref(), Some(&before));
+    // The scripted failure is still armed for the first genuine spend.
+    assert_eq!(
+        consume_own(&fixture, &lineage, true),
+        Err(ConsumeUseRefusal::Unavailable)
+    );
+    assert!(prepared.check_current().is_ok());
+    assert_eq!(store.inner.inspect().as_ref(), Some(&before));
+    consume_own(&fixture, &lineage, true).expect("acknowledged spend");
+    assert!(prepared.check_current().is_err());
+    let after = store.inner.inspect().expect("journal");
+    assert_eq!(after.changes.len(), before.changes.len() + 1);
+    assert!(matches!(
+        &after.changes.last().expect("spend").kind,
+        durable::GrantOwnerChangeKind::Consumed { grant_id } if grant_id == &lineage[1].grant_id
+    ));
 }
 
 #[test]

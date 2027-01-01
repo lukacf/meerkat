@@ -82,8 +82,8 @@ use crate::store::{CreatedIdentityRowExpectation, CreatedIdentityRowWrite, Ident
 
 /// One identity change's operation: the id its caller chose and the
 /// canonical digest of its normalized request. A retry with the same id and
-/// digest replays the committed change; another digest under the same id is
-/// refused ([`IdentityChangeRefusal::OperationReused`]), and nothing changes.
+/// digest replays the committed change. A decision permit also requires the
+/// same consent. A mismatch is [`IdentityChangeRefusal::OperationReused`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IdentityOperation {
@@ -1260,8 +1260,8 @@ pub(super) fn refused(refusal: IdentityChangeRefusal) -> MobError {
     MobError::IdentityChangeRefused { refusal }
 }
 
-/// Test seam: holds of a mob's next change step of one kind (`unlist` or
-/// `update`), each consumed once, so a row can act between the handle's
+/// Test seam: holds of a mob's next change step of one kind, each
+/// consumed once, so a row can act between the handle's
 /// preparation of the step and the step itself.
 #[cfg(test)]
 static CHANGE_STEP_HOLDS_FOR_TEST: std::sync::Mutex<Vec<ArmedChangeStepHold>> =
@@ -1284,7 +1284,7 @@ pub(in crate::runtime) struct ChangeStepHold {
     pub(in crate::runtime) release: oneshot::Sender<()>,
 }
 
-/// Hold `mob_id`'s next `step` (`unlist` or `update`), consumed once.
+/// Hold `mob_id`'s next `step` (`unlist`, `update` or `commit-create`), consumed once.
 #[cfg(test)]
 pub(in crate::runtime) fn hold_next_change_step_for_test(
     mob_id: &MobId,
@@ -1538,15 +1538,21 @@ impl CreatedEntryFacts {
 // Admission facts and the machine's verdicts
 // ---------------------------------------------------------------------------
 
-/// The facts of a change's admission the handle observes: its consent's form,
-/// whether a decision's permit binds the change and admits a commit now, and
-/// whether the requester is the host operator. The actor observes the
-/// store's receipt and the grant itself.
-#[derive(Debug, Clone, Copy)]
+/// A decision permit's immutable evidence. Its deadline is checked in
+/// the actor after the receipt read, including on the final create step.
+#[derive(Debug, Clone)]
+pub(super) struct ChangePermitEvidence {
+    pub(super) consent: ConsentProvenance,
+    pub(super) deadline_at_ms: u64,
+}
+
+/// The change's immutable admission facts. The actor observes the receipt,
+/// current grant and time at admission.
+#[derive(Debug, Clone)]
 pub(super) struct ChangeAdmissionFacts {
+    pub(super) permit: Option<Box<ChangePermitEvidence>>,
     pub(super) consent: mob_dsl::IdentityChangeConsentKind,
     pub(super) permit_binds: bool,
-    pub(super) permit_admits: bool,
     pub(super) host_operator: bool,
 }
 
@@ -1985,30 +1991,6 @@ pub(super) struct ChangeAttribution {
     pub(super) consent: IdentityChangeConsent,
 }
 
-/// The admission facts of a change's consent, before the clock reading the
-/// permit's deadline is taken.
-#[derive(Clone, Copy)]
-pub(super) struct ConsentFacts<'a> {
-    consent: mob_dsl::IdentityChangeConsentKind,
-    permit: Option<&'a DecisionExecutionPermit>,
-    permit_binds: bool,
-    host_operator: bool,
-}
-
-impl ConsentFacts<'_> {
-    /// The change's admission facts at the clock reading `now_ms`.
-    pub(super) fn at(&self, now_ms: u64) -> ChangeAdmissionFacts {
-        ChangeAdmissionFacts {
-            consent: self.consent,
-            permit_binds: self.permit_binds,
-            permit_admits: self
-                .permit
-                .is_some_and(|permit| permit.admits_commit_at(now_ms)),
-            host_operator: self.host_operator,
-        }
-    }
-}
-
 impl ChangeAttribution {
     /// The attribution of a change of `operation` by `requester` under
     /// `consent`; an agent's grant must admit this very operation and
@@ -2084,11 +2066,11 @@ impl ChangeAttribution {
 
     /// The consent facts of a change of `operation` under `consent`, by a
     /// requester that is the host operator or not.
-    pub(super) fn facts_of<'a>(
-        consent: IdentityChangeConsentInput<'a>,
+    pub(super) fn facts_of(
+        consent: IdentityChangeConsentInput<'_>,
         operation: &IdentityOperation,
         host_operator: bool,
-    ) -> ConsentFacts<'a> {
+    ) -> ChangeAdmissionFacts {
         let (kind, permit) = match consent {
             IdentityChangeConsentInput::Policy(_) => {
                 (mob_dsl::IdentityChangeConsentKind::Policy, None)
@@ -2111,9 +2093,14 @@ impl ChangeAttribution {
                 _ => false,
             }
         });
-        ConsentFacts {
+        ChangeAdmissionFacts {
             consent: kind,
-            permit,
+            permit: permit.map(|permit| {
+                Box::new(ChangePermitEvidence {
+                    consent: permit.consent().clone(),
+                    deadline_at_ms: permit.deadline_at_ms(),
+                })
+            }),
             permit_binds,
             host_operator,
         }
@@ -2181,6 +2168,11 @@ pub(super) enum CreateCommitted {
 
 /// One step of a store-owned identity change on the actor.
 pub(super) enum IdentityChangeCommand {
+    /// Read the operation receipt in order with the actor's commit steps.
+    ObserveReceipt {
+        operation: IdentityOperation,
+        reply_tx: oneshot::Sender<Result<Option<IdentityChangeReceipt>, MobError>>,
+    },
     /// Plan a create.
     PlanCreate {
         operation: IdentityOperation,
@@ -2363,9 +2355,9 @@ impl DeclaredChangeWrite {
         Self {
             operation,
             facts: ChangeAdmissionFacts {
+                permit: None,
                 consent: kind,
                 permit_binds: true,
-                permit_admits: true,
                 host_operator: true,
             },
             grant: None,
@@ -2728,6 +2720,9 @@ impl IdentityChangeCommand {
     /// Answer the command with `error`, unserved.
     pub(super) fn reply_error(self, error: MobError) {
         match self {
+            Self::ObserveReceipt { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(error));
+            }
             Self::PlanCreate { reply_tx, .. } => {
                 let _ = reply_tx.send(Err(error));
             }
@@ -3385,7 +3380,6 @@ impl super::MobHandle {
             decided,
             consent: consent_record,
         } = ChangeAttribution::of(requester, consent, &operation)?;
-        let facts = |now_ms: u64| attribution_facts.at(now_ms);
         let grant_request =
             IdentityGrantRequest::for_specs(identities.iter().map(|request| &request.spec));
 
@@ -3395,7 +3389,7 @@ impl super::MobHandle {
             .send_actor_command(|reply_tx| {
                 super::MobCommand::IdentityChange(Box::new(IdentityChangeCommand::PlanCreate {
                     operation: operation.clone(),
-                    facts: facts(now_ms()),
+                    facts: attribution_facts.clone(),
                     grant: grant.clone(),
                     decided,
                     grant_request,
@@ -3459,7 +3453,7 @@ impl super::MobHandle {
                 super::MobCommand::IdentityChange(Box::new(IdentityChangeCommand::CommitCreate {
                     commit: Box::new(CreateCommit {
                         operation,
-                        facts: facts(now_ms()),
+                        facts: attribution_facts,
                         grant,
                         decided,
                         requester: requester_record,
@@ -3542,6 +3536,26 @@ impl super::MobHandle {
         self.send_actor_command(|reply_tx| {
             super::MobCommand::IdentityChange(Box::new(IdentityChangeCommand::SetHeld {
                 held,
+                reply_tx,
+            }))
+        })
+        .await?
+    }
+
+    /// The receipt of this exact operation and request, if any, for
+    /// settlement after a lost reply or cancellation. Unlike the snapshot
+    /// from [`Self::identity_operation`], this read queues behind earlier
+    /// identity writes, including those whose caller dropped the reply.
+    ///
+    /// The actor requires the List scope. A missing actor, unsupported
+    /// storage or unreadable receipt is an error, leaving settlement open.
+    pub async fn ordered_identity_receipt(
+        &self,
+        operation: IdentityOperation,
+    ) -> Result<Option<IdentityChangeReceipt>, MobError> {
+        self.send_actor_command(|reply_tx| {
+            super::MobCommand::IdentityChange(Box::new(IdentityChangeCommand::ObserveReceipt {
+                operation,
                 reply_tx,
             }))
         })
@@ -3855,7 +3869,7 @@ impl super::MobHandle {
             identity: identity.clone(),
             expected_spec_digest,
             operation,
-            facts: consent_facts.at(now_ms()),
+            facts: consent_facts,
             grant,
             decided,
             requester,
@@ -4684,7 +4698,7 @@ impl super::MobHandle {
         )];
         let change = DeclaredChangeWrite {
             operation,
-            facts: attribution_facts.at(now_ms()),
+            facts: attribution_facts,
             grant,
             decided,
             requester: requester_record,

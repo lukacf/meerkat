@@ -3983,6 +3983,21 @@ impl meerkat::RuntimeDeliveryHost for SessionRuntimeDeliveryHost {
         }
     }
 
+    async fn observe_member_session(
+        &self,
+        address: &meerkat_runtime::LogicalRuntimeId,
+    ) -> meerkat::AddressResolution {
+        match self.runtime.upgrade() {
+            Some(runtime) => {
+                runtime
+                    .continuation_bindings
+                    .observe_member_session(address)
+                    .await
+            }
+            None => meerkat::AddressResolution::NotServed,
+        }
+    }
+
     async fn observe_address(
         &self,
         address: &meerkat_runtime::LogicalRuntimeId,
@@ -4504,9 +4519,19 @@ impl SessionRuntime {
     }
 
     async fn persisted_keep_alive(&self, session_id: &SessionId) -> Result<bool, RpcError> {
+        self.persisted_keep_alive_typed(session_id)
+            .await
+            .map_err(RuntimeExecutorUnready::into_rpc)
+    }
+
+    async fn persisted_keep_alive_typed(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, RuntimeExecutorUnready> {
         let session = self
-            .load_persisted_session_tolerating_tail(session_id)
-            .await?
+            .load_persisted_session_tolerating_tail_typed(session_id)
+            .await
+            .map_err(RuntimeExecutorUnready::session_read)?
             .ok_or_else(|| Self::session_not_found_rpc(session_id))?;
         let metadata = session
             .restored_metadata()
@@ -4531,11 +4556,11 @@ impl SessionRuntime {
     async fn staged_or_persisted_keep_alive(
         &self,
         session_id: &SessionId,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<bool, RuntimeExecutorUnready> {
         if let Some(keep_alive) = self.staged_sessions.keep_alive(session_id).await {
             return Ok(keep_alive);
         }
-        self.persisted_keep_alive(session_id).await
+        self.persisted_keep_alive_typed(session_id).await
     }
 
     async fn live_session_is_stale(
@@ -10552,9 +10577,8 @@ impl SessionRuntime {
     }
 
     /// The one body of [`Self::ensure_runtime_executor_on_adapter_with_turn_boundary`].
-    /// Every refusal is the RPC error that function answers, except the
-    /// hosting claim's and the cold attach's, which stay the session error
-    /// until [`RuntimeExecutorUnready::into_rpc`] maps it as before.
+    /// Session reads, the hosting claim and the cold attach retain their
+    /// typed session errors until [`RuntimeExecutorUnready::into_rpc`].
     async fn ensure_runtime_executor_on_adapter_typed(
         self: &Arc<Self>,
         adapter: &Arc<MeerkatMachine>,
@@ -10653,8 +10677,9 @@ impl SessionRuntime {
         // open at a committed round exists, and the attach below, not this
         // read, decides that run's provisional tail.
         let persisted_session_exists = self
-            .load_persisted_session_tolerating_tail(session_id)
-            .await?
+            .load_persisted_session_tolerating_tail_typed(session_id)
+            .await
+            .map_err(RuntimeExecutorUnready::session_read)?
             .is_some();
         let adapter_registration_exists = adapter.contains_session(session_id).await;
         // An actor whose task ended with the host's runtime it ran on is not
@@ -10669,7 +10694,7 @@ impl SessionRuntime {
             && match self.service.has_live_session(session_id).await {
                 Ok(exists) => exists,
                 Err(SessionError::NotFound { .. }) => false,
-                Err(error) => return Err(session_error_to_rpc(error).into()),
+                Err(error) => return Err(RuntimeExecutorUnready::session_read(error)),
             };
         let session_exists = adapter_registration_exists
             || self.staged_sessions.contains(session_id).await
@@ -14908,19 +14933,26 @@ impl SessionRuntime {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<Session>, RpcError> {
+        self.load_persisted_session_tolerating_tail_typed(session_id)
+            .await
+            .map_err(session_error_to_rpc)
+    }
+
+    async fn load_persisted_session_tolerating_tail_typed(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Session>, SessionError> {
         let Some(session) = self
             .service
             .load_committed_session_tolerating_tail(session_id)
-            .await
-            .map_err(session_error_to_rpc)?
+            .await?
         else {
             return Ok(None);
         };
         if self
             .service
             .session_archived_by_authority(session_id, &session)
-            .await
-            .map_err(session_error_to_rpc)?
+            .await?
         {
             return Ok(None);
         }
@@ -18177,11 +18209,12 @@ pub(crate) fn session_instruction_error_to_rpc(
     }
 }
 
-/// Why readying a session's runtime executor refused. A refusal of the
-/// hosting claim or of the cold attach is kept as the session error it is,
-/// so that a caller can answer by its typed class; every other refusal is
-/// the RPC error a caller of the RPC surface is answered.
+/// Session observations, the hosting claim and the cold attach keep their
+/// typed errors so a scheduled delivery can distinguish an unreadable
+/// session from a refused attach. Other refusals retain their RPC errors.
 enum RuntimeExecutorUnready {
+    /// The session observation failed before the executor could be readied.
+    SessionRead(Box<SessionError>),
     /// The hosting claim or the cold attach refused.
     ColdAttach(Box<SessionError>),
     /// Any other refusal.
@@ -18195,11 +18228,15 @@ impl From<RpcError> for RuntimeExecutorUnready {
 }
 
 impl RuntimeExecutorUnready {
+    fn session_read(error: SessionError) -> Self {
+        Self::SessionRead(Box::new(error))
+    }
+
     /// The RPC error a caller of the RPC surface is answered: a session
     /// error by [`session_error_to_rpc`], any other refusal as it is.
     fn into_rpc(self) -> RpcError {
         match self {
-            Self::ColdAttach(error) => session_error_to_rpc(*error),
+            Self::SessionRead(error) | Self::ColdAttach(error) => session_error_to_rpc(*error),
             Self::Rpc(error) => error,
         }
     }

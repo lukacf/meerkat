@@ -208,6 +208,11 @@ const WITNESS_SITES: &[(&str, WitnessSite, usize)] = &[
         1,
     ),
     (
+        "crates/meerkat-runtime/tests/tool_grants.rs",
+        WitnessSite::Test,
+        1,
+    ),
+    (
         "crates/meerkat/tests/factory_build_agent.rs",
         WitnessSite::Test,
         1,

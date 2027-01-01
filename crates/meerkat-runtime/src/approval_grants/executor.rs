@@ -26,19 +26,23 @@ use meerkat_authorization_contracts::constraints::LifetimeBound;
 use meerkat_authorization_contracts::derived_child::DerivedChildRestrictions;
 use meerkat_authorization_contracts::work_association::GrantLineageRef;
 use meerkat_core::approval::decision::{
-    ConsentProvenance, DecisionCleanup, DecisionEvidence, DecisionId, DecisionKind, DecisionPhase,
-    DecisionReference, DecisionTier, StoredDecision,
+    DecisionCleanup, DecisionEvidence, DecisionId, DecisionKind, DecisionPhase, DecisionReference,
+    DecisionTier, StoredDecision,
 };
 use meerkat_core::approval::{ApprovalAssurance, ApprovalConsentDeliveryState};
 
 use super::ApprovalGrants;
 use super::body::{
-    GrantChildRequest, approval_branch_principal, approval_grant_id, branch_controller_grant_id,
-    decision_of_branch_controller,
+    ApprovalBranchKey, GrantChildRequest, approval_branch_principal, approval_grant_id,
+    branch_controller_grant_id, branch_of_controller,
 };
 use super::ingress::ApprovalCarriedIngress;
-use super::offer::{approval_child_request, branch_controller_intent, child_terms};
-use super::seams::{AccessOutcome, ApprovalBranchError, ApprovalBranchRequest};
+use super::offer::{
+    approval_child_request, branch_controller_intent, branch_controller_request, child_terms,
+};
+use super::seams::{
+    AccessOutcome, ApprovalBranchError, ApprovalBranchRequest, ApprovedWorkAdmission,
+};
 use crate::decision::{
     DecisionDeferral, DecisionError, DecisionExecution, DecisionExecutionPermit, DecisionExecutor,
     DecisionExecutorRecordUnavailable, DecisionPassOutcome, DecisionRefusal,
@@ -56,9 +60,11 @@ use crate::decision::{
 /// from the decision. Both are appended under the grant log's admission
 /// fence, taken without waiting: while another holder holds it, the
 /// decision is released with neither issued, and a later pass executes it
-/// again. A commit landed exactly when that grant exists. The
-/// decision's notice admits the approved work into the branch the execution
-/// opened, then tells the origin it was approved; an admission that fails
+/// again. Only a retained child carrying the held approval proves a commit.
+/// An uncertain append leaves its permit outstanding until the grant owner
+/// can answer from the journal.
+/// The decision's notice admits the approved work into the branch the
+/// execution opened, then tells the origin it was approved. An admission that fails
 /// for good tells the origin it was refused, and a notice delivered once
 /// that branch ended tells the origin how the request ended, from the
 /// decision's reply fact. An ended decision that executed nothing retires
@@ -91,25 +97,27 @@ fn refused(reference: &str) -> DecisionExecution {
     }
 }
 
-/// The approval a permit's provenance carries: a person's decision for the
-/// rule's approver id, with the decider's assurance. `None` for anything
-/// else: kinds of this track are decided by people only.
-fn approval_of(
+/// The same evidence is available under the permit and after a restart.
+/// Project it identically for issuance and receipt comparison.
+pub(super) fn approval_of(
     decision: &StoredDecision,
-    permit: &DecisionExecutionPermit,
     request: &GrantChildRequest,
 ) -> Option<GrantApproval> {
-    let ConsentProvenance::Decided {
-        decision_id,
-        tier: DecisionTier::Human,
+    let outcome = decision.outcome.as_ref()?;
+    let DecisionEvidence::Human {
+        assurance,
         approver_id,
-        evidence: DecisionEvidence::Human { assurance, .. },
+        presented_digest,
+        approve: true,
         ..
-    } = permit.consent()
+    } = &outcome.evidence
     else {
         return None;
     };
-    if decision_id != &decision.decision_id {
+    if outcome.tier != DecisionTier::Human
+        || approver_id != &decision.descriptor.approver_id
+        || presented_digest != &decision.descriptor.subject_digest
+    {
         return None;
     }
     let assurance = match assurance {
@@ -119,11 +127,12 @@ fn approval_of(
     };
     let terms = &request.terms;
     Some(GrantApproval {
-        decision_id: decision_id.clone(),
+        decision_id: decision.decision_id.clone(),
         approver_id: approver_id.clone(),
         tier: GrantDecisionTier::Human,
         assurance,
-        request_digest: permit.request_digest().clone(),
+        request_digest: decision.descriptor.request_digest.clone(),
+        consent_digest: Some(super::body::consent_digest(decision)?),
         requester: GrantPrincipal::new(terms.requester.clone()).ok()?,
         work: terms.work.clone(),
         operation: terms.operation.clone(),
@@ -282,90 +291,169 @@ pub(crate) enum WatchedCleanup {
 /// Whether the cleanup of a decision is due now, as a sweep reads it.
 enum Due {
     /// Its work is over: undo what its execution created.
-    Now,
+    Now(CleanupTarget),
     /// Its execution may still be in flight, or its work may still run.
     NotYet,
     /// It cannot be told now: nothing is done this pass.
     Unknown,
-    /// Its cleanup is settled and no controller grant of it is left: a
-    /// branch its host would not retire stays listed, and nothing more is
-    /// done or reported for it.
-    Settled,
+    /// This decision has no outstanding cleanup for this branch.
+    NotOwned,
+}
+
+/// A derived id locates a grant. The retained approval identifies the
+/// operation that issued it. Issued ids are never reused.
+enum ApprovalReceipt {
+    Absent,
+    OtherGrant,
+    Issued(GrantLineageRef, Option<u64>),
+}
+
+/// Capture both owner references before any host await. In particular,
+/// an absent controller is never replaced by a later grant at its id.
+#[derive(Clone)]
+pub(super) struct CleanupTarget {
+    key: ApprovalBranchKey,
+    issuer: meerkat_core::PrincipalRef,
+    controller: Option<GrantLineageRef>,
 }
 
 impl ApprovalGrants {
-    /// The issued approval-carried grant of `decision`, when one landed.
+    /// Read the immutable issuance facts, even after expiry or revocation.
+    /// GrantAuthority binds the approval's digest to the issued terms.
     fn issued_approval(
         &self,
-        decision: &DecisionId,
-    ) -> Result<Option<GrantLineageRef>, GrantRefusal> {
-        let id = approval_grant_id(decision).ok_or(GrantRefusal::Denied)?;
-        self.0.grants.issued_reference(&id)
+        request: &GrantChildRequest,
+        approval: &GrantApproval,
+    ) -> Result<ApprovalReceipt, GrantRefusal> {
+        // A replacement owner cannot establish either presence or absence
+        // in the original journal. The exact parent survives revocation.
+        if approval.consent_digest.is_none() || request.controller_lineage.is_empty() {
+            return Err(GrantRefusal::Unavailable);
+        }
+        let parent = request.parent_lineage.last().ok_or(GrantRefusal::Denied)?;
+        self.0.grants.retained_grant(parent)?;
+        let id = approval_grant_id(&approval.decision_id).ok_or(GrantRefusal::Denied)?;
+        let Some(reference) = self.0.grants.issued_reference(&id)? else {
+            return Ok(ApprovalReceipt::Absent);
+        };
+        let retained = self.0.grants.retained_grant(&reference)?;
+        if retained
+            .approval
+            .as_ref()
+            .is_some_and(|held| held.consent_digest.is_none())
+        {
+            return Err(GrantRefusal::Unavailable);
+        }
+        let mut expected = request.parent_lineage.clone();
+        expected.push(reference.clone());
+        if self.0.grants.retained_lineage(&reference)? != expected
+            || retained.approval.as_ref() != Some(approval)
+            || retained.issuer != request.terms.issuer
+            || retained.grantee != request.terms.grantee
+            || retained.represented_subject != request.terms.represented_subject
+        {
+            return Ok(ApprovalReceipt::OtherGrant);
+        }
+        // The child is the operation's receipt. A missing or inconsistent
+        // controller blocks admission and cleanup, never proof of issuance.
+        Ok(ApprovalReceipt::Issued(
+            reference,
+            window_end(&retained.restrictions),
+        ))
     }
 
-    /// Undo what the execution of `decision` created outside the decision
-    /// store: retire its approval branch (retiring a retired or never
-    /// opened branch is done), then revoke the branch's controller grant
-    /// when one was issued and is not revoked. Each step is taken once; a
-    /// step that cannot be taken now is logged and left to the next pass,
-    /// which finds the unrevoked controller grant or the open branch again.
-    pub(crate) async fn undo(&self, decision: &DecisionId) -> Cleanup {
-        self.undo_as(decision, Attempter::Pass).await.into()
-    }
-
-    /// [`Self::undo`], made by `by`, answering whether a step that was not
-    /// taken may be taken later.
-    async fn undo_as(&self, decision: &DecisionId, by: Attempter) -> Attempt {
-        let inner = &self.0;
-        match inner.branches.retire(decision).await {
-            Ok(()) => {}
-            Err(ApprovalBranchError::Refused(reason)) => by.note(
-                decision,
-                &reason,
-                "the host refused to retire the approval branch; its controller grant is \
-                 revoked all the same",
-            ),
-            Err(error) => {
-                return by.left(
-                    decision,
-                    &error,
-                    "the approval branch cannot be retired now",
-                    "the next pass retires it",
-                    true,
-                );
+    /// Check the controller against the held lineage and the same derived
+    /// child restrictions as issuance, even after expiry or revocation.
+    /// None means a different grant occupies our controller id.
+    fn cleanup_target(
+        &self,
+        key: ApprovalBranchKey,
+        request: &GrantChildRequest,
+    ) -> Result<Option<CleanupTarget>, GrantRefusal> {
+        let grants = &self.0.grants;
+        let id = branch_controller_grant_id(&key).ok_or(GrantRefusal::Denied)?;
+        let controller = grants.issued_reference(&id)?;
+        if let Some(reference) = &controller {
+            let retained = grants.retained_grant(reference)?;
+            let mut expected = request.controller_lineage.clone();
+            let parent = grants.retained_grant(expected.last().ok_or(GrantRefusal::Denied)?)?;
+            expected.push(reference.clone());
+            let derived = DerivedChildRestrictions::new(
+                parent.restrictions,
+                branch_controller_request(&request.terms.grantee),
+            )
+            .map_err(|_| GrantRefusal::Denied)?;
+            if grants.retained_lineage(reference)? != expected
+                || retained.approval.is_some()
+                || retained.child_approval.is_some()
+                || retained.issuer != request.approval_branch_of
+                || retained.grantee != request.terms.grantee
+                || retained.represented_subject != request.terms.represented_subject
+                || &retained.restrictions != derived.effective()
+            {
+                return Ok(None);
             }
         }
-        let Some(id) = branch_controller_grant_id(decision) else {
-            tracing::error!(
-                decision = %decision,
-                "the decision derives no branch controller grant id"
+        Ok(Some(CleanupTarget {
+            key,
+            issuer: request.approval_branch_of.clone(),
+            controller,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn executed_target(&self, decision: &DecisionId) -> Option<CleanupTarget> {
+        let row = self.0.decisions.get(decision).ok()?;
+        let request = GrantChildRequest::of(&row).ok()?;
+        let approval = approval_of(&row, &request)?;
+        match self.issued_approval(&request, &approval).ok()? {
+            ApprovalReceipt::Issued(..) => self
+                .cleanup_target(ApprovalBranchKey::of(&row)?, &request)
+                .ok()?,
+            _ => None,
+        }
+    }
+
+    /// The crash cut after undo and before cleanup settlement.
+    #[cfg(test)]
+    pub(super) async fn undo(&self, decision: &DecisionId) -> Cleanup {
+        let Some(target) = self.executed_target(decision) else {
+            return Cleanup::Pending;
+        };
+        self.undo_as(&target, Attempter::Pass).await.into()
+    }
+
+    async fn undo_as(&self, target: &CleanupTarget, by: Attempter) -> Attempt {
+        let inner = &self.0;
+        let decision = &target.key.decision;
+        let controller = if let Some(reference) = &target.controller {
+            match inner
+                .grants
+                .unrevoked_grants(|candidate| *candidate == reference.grant_id)
+            {
+                Ok(unrevoked) => unrevoked.contains(reference).then_some(reference),
+                Err(refusal) => {
+                    return by.refused_by_the_grant_owner(
+                        decision,
+                        refusal,
+                        "the controller's revocation cannot be read now",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(error) = inner.branches.retire(&target.key).await {
+            return by.left(
+                decision,
+                &error,
+                "the approval branch was not retired",
+                "the next pass retires it",
+                matches!(error, ApprovalBranchError::Unavailable(_)),
             );
-            return Attempt::NotNow;
-        };
-        let reference = match inner.grants.unrevoked_grants(|candidate| *candidate == id) {
-            Ok(mut unrevoked) => match unrevoked.pop() {
-                Some(reference) => reference,
-                // Never issued, or revoked already.
-                None => return Attempt::Done,
-            },
-            Err(refusal) => {
-                return by.refused_by_the_grant_owner(
-                    decision,
-                    refusal,
-                    "the grant owner cannot say now whether the branch controller grant is \
-                     revoked",
-                );
-            }
-        };
-        let issuer = match inner.grants.retained_grant(&reference) {
-            Ok(retained) => retained.issuer,
-            Err(refusal) => {
-                return by.refused_by_the_grant_owner(
-                    decision,
-                    refusal,
-                    "the branch controller grant cannot be read now",
-                );
-            }
+        }
+        let Some(reference) = controller else {
+            return Attempt::Done;
         };
         let Some(custody) = inner.controller_custody.upgrade() else {
             tracing::warn!(
@@ -374,7 +462,7 @@ impl ApprovalGrants {
             );
             return Attempt::NotNow;
         };
-        match custody.revoke_controller(&inner.grants, &issuer, &reference) {
+        match custody.revoke_controller(&inner.grants, &target.issuer, reference) {
             Ok(()) => Attempt::Done,
             Err(refusal) => by.refused_by_the_grant_owner(
                 decision,
@@ -384,19 +472,18 @@ impl ApprovalGrants {
         }
     }
 
-    /// Undo what the execution of `decision` created ([`Self::undo`]), then
-    /// settle the decision's cleanup fact. A decision that owes none (its
-    /// execution never opened one) is done once both steps are.
-    pub(crate) async fn clean_up(&self, decision: &DecisionId) -> Cleanup {
-        self.clean_up_as(decision, Attempter::Pass).await.into()
+    #[cfg(test)]
+    pub(super) async fn clean_up(&self, decision: &DecisionId) -> Cleanup {
+        let Some(target) = self.executed_target(decision) else {
+            return Cleanup::Pending;
+        };
+        self.clean_up_as(&target, Attempter::Pass).await.into()
     }
 
-    /// [`Self::clean_up`], made by `by`, answering whether a step that was
-    /// not taken may be taken later. A decision that cannot be read, or is
-    /// not found, when its cleanup fact is settled stays so however often
-    /// it is asked.
-    async fn clean_up_as(&self, decision: &DecisionId, by: Attempter) -> Attempt {
-        match self.undo_as(decision, by).await {
+    /// Settle only after both owner operations succeeded.
+    async fn clean_up_as(&self, target: &CleanupTarget, by: Attempter) -> Attempt {
+        let decision = &target.key.decision;
+        match self.undo_as(target, by).await {
             Attempt::Done => {}
             left => return left,
         }
@@ -439,90 +526,87 @@ impl ApprovalGrants {
         let inner = &self.0;
         let decision_id = &decision.decision_id;
         let grantee = &request.approval_branch_of;
-        let approval = match self.issued_approval(decision_id) {
-            Ok(Some(approval)) => approval,
-            Ok(None) => {
-                return self
-                    .admission_refused(decision_id, request, "the approval grant was never issued")
-                    .await;
+        let expected = approval_of(decision, request)?;
+        if decision.state.cleanup == DecisionCleanup::Settled {
+            return self.branch_ended(decision_id, request).await;
+        }
+        let receipt = self.issued_approval(request, &expected).ok()?;
+        let (approval, expires_at_ms) = match receipt {
+            ApprovalReceipt::Issued(reference, Some(end))
+                if decision.state.cleanup == DecisionCleanup::Owed =>
+            {
+                (reference, end)
             }
-            Err(_) => return None,
+            _ => {
+                // An older executor could have recorded an execution solely
+                // by id. Do not admit work or retire someone else's branch.
+                inner
+                    .replies
+                    .notify_origin(&request.origin, decision_id, AccessOutcome::Refused)
+                    .await?;
+                return Some(ApprovalConsentDeliveryState::Failed {
+                    reason: "the held work has no matching approval branch".into(),
+                });
+            }
         };
+        let target = self
+            .cleanup_target(ApprovalBranchKey::of(decision)?, request)
+            .ok()??;
+        let controller = target.controller.clone()?;
         // Only the branch the execution opened runs the approved work. Once
         // it ended (its work ran, or its window passed, before this notice's
         // receipt was recorded), nothing is forked, and the origin is told
         // how its request ended. A host that cannot list every open branch
         // now answers unavailable, and the notice waits for a later pass.
         match inner.branches.open_branches().await {
-            Ok(open) if open.contains(decision_id) => {}
+            Ok(open) if open.contains(&target.key) => {}
             Ok(_) => return self.branch_ended(decision_id, request).await,
             Err(_) => return None,
         }
+        // A retry after admission only owes the origin's notification.
+        // A changed grantee or unavailable seat cannot undo accepted work.
+        if let Some(admission) = inner.branches.admission(&target.key).await.ok()? {
+            return self
+                .notify_admitted(target, request, admission, expires_at_ms)
+                .await;
+        }
         let Some(branch) = approval_branch_principal(grantee, decision_id) else {
             return self
-                .admission_refused(
-                    decision_id,
-                    request,
-                    "the asking agent has no branch principal",
-                )
+                .admission_refused(&target, request, "the asking agent has no branch principal")
                 .await;
         };
         let Some(basis) = inner.branches.grantee_basis(grantee) else {
             return self
                 .admission_refused(
-                    decision_id,
+                    &target,
                     request,
                     "the asking agent can no longer be branched",
                 )
                 .await;
         };
-        let controller = match branch_controller_grant_id(decision_id)
-            .map(|id| inner.grants.issued_reference(&id))
+        if basis.controller_grant_lineage != request.controller_lineage
+            || basis.represented_subject != request.terms.represented_subject
         {
-            Some(Ok(Some(controller))) => controller,
-            Some(Ok(None)) | None => {
-                return self
-                    .admission_refused(
-                        decision_id,
-                        request,
-                        "the branch controller grant was never issued",
-                    )
-                    .await;
-            }
-            Some(Err(_)) => return None,
-        };
-        let expires_at_ms = match inner.grants.retained_grant(&approval) {
-            Ok(retained) => match window_end(&retained.restrictions) {
-                Some(end) => end,
-                None => {
-                    return self
-                        .admission_refused(decision_id, request, "the approval grant has no window")
-                        .await;
-                }
-            },
-            Err(GrantRefusal::Unavailable) => return None,
-            Err(_) => {
-                return self
-                    .admission_refused(decision_id, request, "the approval grant is not retained")
-                    .await;
-            }
-        };
-        if self.now_ms().is_some_and(|now| now >= expires_at_ms) {
+            return self
+                .admission_refused(&target, request, "the controller authority changed")
+                .await;
+        }
+        if self.now_ms()? >= expires_at_ms {
             return self
                 .admission_refused(
-                    decision_id,
+                    &target,
                     request,
                     "the approval grant's window ended before its work was admitted",
                 )
                 .await;
         }
-        let seat = match inner.branches.seat(decision_id).await {
+        let seat = match inner.branches.seat(&target.key).await {
             Ok(seat) => seat,
             Err(ApprovalBranchError::Unavailable(_)) => return None,
             Err(_) => {
                 return self
                     .admission_refused(
-                        decision_id,
+                        &target,
                         request,
                         "the approval branch cannot run the approved work",
                     )
@@ -546,7 +630,7 @@ impl ApprovalGrants {
             Err(error) => {
                 tracing::error!(decision = %decision_id, %error, "approved work cannot be bound");
                 return self
-                    .admission_refused(decision_id, request, "the approved work cannot be bound")
+                    .admission_refused(&target, request, "the approved work cannot be bound")
                     .await;
             }
         };
@@ -555,13 +639,24 @@ impl ApprovalGrants {
             Err(ApprovalBranchError::Unavailable(_)) => return None,
             Err(_) => {
                 return self
-                    .admission_refused(decision_id, request, "the approved work cannot be enrolled")
+                    .admission_refused(&target, request, "the approved work cannot be enrolled")
                     .await;
             }
         };
+        // Seating may have awaited a different runtime. Re-observe the
+        // window immediately before crossing the admission boundary.
+        if self.now_ms()? >= expires_at_ms {
+            return self
+                .admission_refused(
+                    &target,
+                    request,
+                    "the approval window ended while seating the branch",
+                )
+                .await;
+        }
         let admission = match inner
             .branches
-            .admit(decision_id, bound.input, custody)
+            .admit(&target.key, bound.input, custody)
             .await
         {
             Ok(admission) => admission,
@@ -569,19 +664,26 @@ impl ApprovalGrants {
             Err(_) => {
                 return self
                     .admission_refused(
-                        decision_id,
+                        &target,
                         request,
                         "the approval branch refused the approved work",
                     )
                     .await;
             }
         };
-        // The origin learns its request was approved once the work is
-        // admitted, never before; nothing of the work reaches it.
-        inner
-            .replies
-            .notify_origin(&request.origin, decision_id, AccessOutcome::Approved)
-            .await?;
+        self.notify_admitted(target, request, admission, expires_at_ms)
+            .await
+    }
+
+    async fn notify_admitted(
+        &self,
+        target: CleanupTarget,
+        request: &GrantChildRequest,
+        admission: ApprovedWorkAdmission,
+        expires_at_ms: u64,
+    ) -> Option<ApprovalConsentDeliveryState> {
+        let inner = &self.0;
+        let decision_id = target.key.decision.clone();
         let receipt = ApprovalConsentDeliveryState::Admitted {
             session_id: admission.session_id,
             input_id: admission.input_id,
@@ -594,24 +696,37 @@ impl ApprovalGrants {
             .is_ok_and(|mut watched| watched.insert(decision_id.clone()));
         if watching {
             let watcher = self.clone();
-            let decision_id = decision_id.clone();
             let ended = admission.ended;
             crate::tokio::spawn(async move {
-                let left_ms = watcher
-                    .now_ms()
-                    .map_or(0, |now| expires_at_ms.saturating_sub(now));
                 crate::tokio::select! {
                     () = ended => {}
-                    () = crate::tokio::time::sleep(Duration::from_millis(left_ms)) => {}
+                    () = watcher.wait_for_window_end(expires_at_ms) => {}
                 }
                 // Held weakly from here on: the watcher keeps nothing of the
                 // host alive while it waits to attempt the cleanup again.
                 let composition = Arc::downgrade(&watcher.0);
                 drop(watcher);
-                Self::clean_up_until_done(composition, &decision_id).await;
+                Self::clean_up_until_done(composition, &target).await;
             });
         }
+        // Losing the notification must not lose the run's end observer.
+        inner
+            .replies
+            .notify_origin(&request.origin, &decision_id, AccessOutcome::Approved)
+            .await?;
         Some(receipt)
+    }
+
+    /// A timer is a wake-up, never evidence that a grant expired.
+    pub(super) async fn wait_for_window_end(&self, expires_at_ms: u64) {
+        loop {
+            let pause = match self.now_ms() {
+                Some(now) if now >= expires_at_ms => return,
+                Some(now) => Duration::from_millis(expires_at_ms - now),
+                None => Duration::from_secs(1),
+            };
+            crate::tokio::time::sleep(pause).await;
+        }
     }
 
     /// The watcher's cleanup of `decision`, attempted until it is done: one
@@ -647,8 +762,9 @@ impl ApprovalGrants {
     /// debug by the later ones.
     pub(super) async fn clean_up_until_done(
         composition: Weak<super::Inner>,
-        decision: &DecisionId,
+        target: &CleanupTarget,
     ) -> WatchedCleanup {
+        let decision = &target.key.decision;
         let mut pause = CLEANUP_RETRY_FIRST;
         let mut repeat = false;
         loop {
@@ -657,7 +773,7 @@ impl ApprovalGrants {
             };
             let watcher = Self(inner);
             let attempt = watcher
-                .clean_up_as(decision, Attempter::Watcher { repeat })
+                .clean_up_as(target, Attempter::Watcher { repeat })
                 .await;
             let end = match attempt {
                 Attempt::Done => Some(WatchedCleanup::Done),
@@ -686,15 +802,19 @@ impl ApprovalGrants {
     /// settle the notice failed.
     async fn admission_refused(
         &self,
-        decision_id: &DecisionId,
+        target: &CleanupTarget,
         request: &GrantChildRequest,
         reason: &str,
     ) -> Option<ApprovalConsentDeliveryState> {
         self.0
             .replies
-            .notify_origin(&request.origin, decision_id, AccessOutcome::Refused)
+            .notify_origin(
+                &request.origin,
+                &target.key.decision,
+                AccessOutcome::Refused,
+            )
             .await?;
-        let _ = self.clean_up(decision_id).await;
+        let _ = self.clean_up_as(target, Attempter::Pass).await;
         Some(ApprovalConsentDeliveryState::Failed {
             reason: reason.to_owned(),
         })
@@ -751,8 +871,20 @@ impl ApprovalGrants {
         request: &GrantChildRequest,
         outcome: AccessOutcome,
     ) -> Option<ApprovalConsentDeliveryState> {
-        if self.clean_up(&decision.decision_id).await == Cleanup::Pending {
-            return None;
+        let branch_open = if decision.state.cleanup == DecisionCleanup::Owed {
+            let key = ApprovalBranchKey::of(decision)?;
+            Some(self.0.branches.open_branches().await.ok()?.contains(&key))
+        } else {
+            None
+        };
+        match self.cleanup_due(decision, branch_open) {
+            Due::NotOwned => {}
+            Due::Now(target) => {
+                if self.clean_up_as(&target, Attempter::Pass).await != Attempt::Done {
+                    return None;
+                }
+            }
+            Due::NotYet | Due::Unknown => return None,
         }
         self.0
             .replies
@@ -760,113 +892,91 @@ impl ApprovalGrants {
             .await
     }
 
-    /// Whether the cleanup of `decision` is due, read from its decision
-    /// (`branch_open`: whether the host lists its branch open, `None` when
-    /// the host could not list its branches now; `controller_unrevoked`:
-    /// whether its branch controller grant is unrevoked, `None` when the
-    /// grant owner could not say now).
-    fn cleanup_due(
-        &self,
-        decision: &DecisionId,
-        branch_open: Option<bool>,
-        controller_unrevoked: Option<bool>,
-    ) -> Due {
-        match self.0.decisions.get(decision) {
-            // Undone and settled: a branch its host would not retire stays
-            // listed, and nothing more is done or reported for it.
-            Ok(row)
-                if row.state.cleanup == DecisionCleanup::Settled
-                    && controller_unrevoked == Some(false) =>
-            {
-                Due::Settled
-            }
-            Ok(row) => match row.state.phase {
-                // Its execution may be in flight, or run again.
-                DecisionPhase::Open | DecisionPhase::Approved => Due::NotYet,
-                // Nothing runs once its branch is gone, or its window passed.
-                DecisionPhase::Executed => match branch_open {
-                    Some(false) => Due::Now,
-                    _ => self.window_passed(decision),
-                },
-                DecisionPhase::Rejected
-                | DecisionPhase::Expired
-                | DecisionPhase::Withdrawn
-                | DecisionPhase::ExecutionRefused => Due::Now,
-            },
-            // A decision this binary cannot read (or that is gone) is
-            // cleaned up once its approval grant's window must have passed.
-            Err(DecisionError::Unreadable { .. } | DecisionError::NotFound(_)) => {
-                self.window_passed(decision)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    decision = %decision,
-                    %error,
-                    "the decision cannot be read now; its cleanup waits for the next pass"
-                );
-                Due::Unknown
-            }
+    /// The decision id is shared across stores holding the same subject.
+    /// A listing only locates work. This decision must owe a
+    /// cleanup and the grant journal must agree before either the sweep or
+    /// an ended notice can undo anything.
+    fn cleanup_due(&self, row: &StoredDecision, branch_open: Option<bool>) -> Due {
+        if row.state.cleanup != DecisionCleanup::Owed {
+            return Due::NotOwned;
         }
-    }
-
-    /// Whether the window of the approval-carried grant of `decision` has
-    /// passed, read from the grant owner: with no such grant issued, no
-    /// work can run in the branch, and its cleanup is due now.
-    fn window_passed(&self, decision: &DecisionId) -> Due {
-        let approval = match self.issued_approval(decision) {
-            Ok(Some(approval)) => approval,
-            Ok(None) => return Due::Now,
-            Err(_) => return Due::Unknown,
+        if matches!(
+            row.state.phase,
+            DecisionPhase::Open | DecisionPhase::Approved
+        ) {
+            return Due::NotYet;
+        }
+        let Ok(request) = GrantChildRequest::of(row) else {
+            return Due::Unknown;
         };
-        match self.0.grants.retained_grant(&approval) {
-            Ok(retained) => match (window_end(&retained.restrictions), self.now_ms()) {
-                (_, None) => Due::Unknown,
-                (Some(end), Some(now)) if now < end => Due::NotYet,
-                _ => Due::Now,
-            },
-            Err(GrantRefusal::Unavailable) => Due::Unknown,
-            Err(_) => Due::Now,
+        let Some(approval) = approval_of(row, &request) else {
+            return Due::Unknown;
+        };
+        match self.issued_approval(&request, &approval) {
+            Err(_) => Due::Unknown,
+            Ok(ApprovalReceipt::Absent | ApprovalReceipt::OtherGrant) => {
+                if row.state.phase == DecisionPhase::Executed {
+                    return Due::Unknown;
+                }
+                let Some(key) = ApprovalBranchKey::of(row) else {
+                    return Due::Unknown;
+                };
+                match self.cleanup_target(key, &request) {
+                    Ok(Some(target))
+                        if target.controller.is_some() || branch_open == Some(true) =>
+                    {
+                        Due::Now(target)
+                    }
+                    Ok(_) => Due::NotOwned,
+                    Err(_) => Due::Unknown,
+                }
+            }
+            Ok(ApprovalReceipt::Issued(_, end)) => {
+                let Some(key) = ApprovalBranchKey::of(row) else {
+                    return Due::Unknown;
+                };
+                let Ok(Some(target)) = self.cleanup_target(key, &request) else {
+                    return Due::Unknown;
+                };
+                if target.controller.is_none() {
+                    return Due::Unknown;
+                }
+                if row.state.phase != DecisionPhase::Executed {
+                    return Due::NotOwned;
+                }
+                if branch_open == Some(false) {
+                    return Due::Now(target);
+                }
+                match (end, self.now_ms()) {
+                    (Some(end), Some(now)) if now < end => Due::NotYet,
+                    (Some(_), Some(_)) => Due::Now(target),
+                    _ => Due::Unknown,
+                }
+            }
         }
     }
 
-    /// Core's sweep of the cleanup that is due, from durable state: the
-    /// unrevoked branch controller grants, read from the grant owner's
-    /// resident state (restored whole from its journal: no store is read
-    /// and nothing is woken), and the branches the host lists open; for
-    /// each, one read of its decision. A branch whose decision may still
-    /// execute, or whose work may still run within its window, is kept; for
-    /// every other one the branch is retired, its controller grant revoked
-    /// and its decision's cleanup fact settled. A decision whose cleanup is
-    /// settled and whose controller grant is revoked is left as it is: a
-    /// branch its host would not retire stays listed, and its cleanup is
-    /// reported once, by the pass that settled it. Each step that cannot be
-    /// taken now is left for the next pass. The loop runs it at each pass
-    /// ([`DecisionExecutor::sweep`]).
+    /// Open branches and unrevoked controllers locate potential cleanup
+    /// work. A missing or unreadable decision cannot authorize its cleanup.
+    /// Once its owner can answer, a later pass tries again.
     pub(crate) async fn sweep(&self) -> Vec<(DecisionId, DecisionPassOutcome)> {
         let inner = &self.0;
         let mut hits = BTreeSet::new();
-        // The decisions whose branch controller grant is unrevoked, when the
-        // grant owner can say now.
-        let unrevoked = match inner
+        match inner
             .grants
-            .unrevoked_grants(|id| decision_of_branch_controller(id).is_some())
+            .unrevoked_grants(|id| branch_of_controller(id).is_some())
         {
-            Ok(grants) => Some(
+            Ok(grants) => hits.extend(
                 grants
                     .iter()
-                    .filter_map(|grant| decision_of_branch_controller(&grant.grant_id))
-                    .collect::<BTreeSet<_>>(),
+                    .filter_map(|grant| branch_of_controller(&grant.grant_id)),
             ),
             Err(refusal) => {
                 tracing::warn!(
                     %refusal,
                     "the grant owner cannot list the branch controller grants now"
                 );
-                None
             }
-        };
-        if let Some(unrevoked) = &unrevoked {
-            hits.extend(unrevoked.iter().cloned());
         }
         let open = match inner.branches.open_branches().await {
             Ok(open) => Some(open.into_iter().collect::<BTreeSet<_>>()),
@@ -879,20 +989,31 @@ impl ApprovalGrants {
             hits.extend(open.iter().cloned());
         }
         let mut outcomes = Vec::new();
-        for decision in hits {
-            let branch_open = open.as_ref().map(|open| open.contains(&decision));
-            let controller_unrevoked = unrevoked
-                .as_ref()
-                .map(|unrevoked| unrevoked.contains(&decision));
-            let outcome = match self.cleanup_due(&decision, branch_open, controller_unrevoked) {
-                Due::NotYet | Due::Settled => continue,
-                Due::Unknown => DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled),
-                Due::Now => match self.clean_up(&decision).await {
-                    Cleanup::Done => DecisionPassOutcome::CleanupSettled,
-                    Cleanup::Pending => {
-                        DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled)
-                    }
+        for key in hits {
+            let decision = key.decision.clone();
+            let branch_open = open.as_ref().map(|open| open.contains(&key));
+            let due = match inner.decisions.get(&decision) {
+                Ok(row) => match ApprovalBranchKey::of(&row) {
+                    Some(expected) if expected == key => self.cleanup_due(&row, branch_open),
+                    Some(_) => continue,
+                    None => Due::Unknown,
                 },
+                Err(error) => {
+                    tracing::warn!(%decision, %error, "the decision cannot be read for cleanup");
+                    Due::Unknown
+                }
+            };
+            let outcome = match due {
+                Due::NotYet | Due::NotOwned => continue,
+                Due::Unknown => DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled),
+                Due::Now(target) => {
+                    match Cleanup::from(self.clean_up_as(&target, Attempter::Pass).await) {
+                        Cleanup::Done => DecisionPassOutcome::CleanupSettled,
+                        Cleanup::Pending => {
+                            DecisionPassOutcome::Deferred(DecisionDeferral::CleanupUnsettled)
+                        }
+                    }
+                }
             };
             outcomes.push((decision, outcome));
         }
@@ -927,14 +1048,21 @@ impl DecisionExecutor for GrantDecisionExecutor {
         let Ok(request) = GrantChildRequest::of(decision) else {
             return refused("malformed_request");
         };
-        let Some(approval) = approval_of(decision, permit, &request) else {
+        let Some(approval) = approval_of(decision, &request) else {
             return refused("not_a_human_decision");
         };
+        let descriptor = &decision.descriptor;
         let decision_id = &decision.decision_id;
-        // A commit that already landed under this decision is its commit.
-        match self.grants.issued_approval(decision_id) {
-            Ok(Some(_)) => return DecisionExecution::Committed,
-            Ok(None) => {}
+        if !permit.binds(&descriptor.operation_id, &descriptor.request_digest)
+            || decision.decided_consent().as_ref() != Some(permit.consent())
+        {
+            return DecisionExecution::Released;
+        }
+        match self.grants.issued_approval(&request, &approval) {
+            Ok(ApprovalReceipt::Issued(..)) => return DecisionExecution::Committed,
+            Ok(ApprovalReceipt::OtherGrant) => return refused("decision_carried"),
+            Ok(ApprovalReceipt::Absent) => {}
+            Err(GrantRefusal::Denied) => return refused("parent_refused"),
             Err(_) => return DecisionExecution::Released,
         }
         let grantee = &request.approval_branch_of;
@@ -992,17 +1120,23 @@ impl DecisionExecutor for GrantDecisionExecutor {
         let Some(basis) = inner.branches.grantee_basis(grantee) else {
             return refused("approval_branch_unavailable");
         };
-        if basis.represented_subject != parent.represented_subject {
+        if basis.represented_subject != parent.represented_subject
+            || basis.controller_grant_lineage != request.controller_lineage
+        {
             return refused("approval_branch_unavailable");
         }
         let Some(expires_at_ms) = window_end(derived.effective()) else {
             return refused("terms_unbounded");
         };
-        let Some(intent) = branch_controller_intent(decision_id, grantee, &basis, &branch) else {
+        let Some(key) = ApprovalBranchKey::of(decision) else {
+            return DecisionExecution::Released;
+        };
+        let Some(intent) = branch_controller_intent(&key, grantee, &basis, &branch) else {
             return DecisionExecution::Released;
         };
         // The decision owes the cleanup of what follows before any of it
-        // exists.
+        // exists. On refusal the pass sweeps after settlement, with the
+        // same ownership checks as a restart. Never undo by id here.
         if let Err(error) = inner.decisions.owe_cleanup(permit) {
             tracing::warn!(
                 decision = %decision_id,
@@ -1014,7 +1148,7 @@ impl DecisionExecutor for GrantDecisionExecutor {
         match inner
             .branches
             .open(&ApprovalBranchRequest {
-                decision: decision_id.clone(),
+                key,
                 grantee: grantee.clone(),
                 branch: branch.clone(),
                 expires_at_ms,
@@ -1023,10 +1157,7 @@ impl DecisionExecutor for GrantDecisionExecutor {
         {
             Ok(()) => {}
             Err(ApprovalBranchError::Unavailable(_)) => return DecisionExecution::Released,
-            Err(_) => {
-                let _ = self.grants.undo(decision_id).await;
-                return refused("approval_branch_unavailable");
-            }
+            Err(_) => return refused("approval_branch_unavailable"),
         }
         // The branch's controller grant: a child of the grantee's own,
         // recovered on retry.
@@ -1067,11 +1198,7 @@ impl DecisionExecutor for GrantDecisionExecutor {
             .issue_or_recover_child_under_exclusion(&guard, &intent, || Ok(validity))
         {
             Ok(_) => {}
-            Err(ChildGrantRefusal::Denied) => {
-                drop(guard);
-                let _ = self.grants.undo(decision_id).await;
-                return refused("approval_branch_unavailable");
-            }
+            Err(ChildGrantRefusal::Denied) => return refused("approval_branch_unavailable"),
             Err(_) => return DecisionExecution::Released,
         }
         // The approval-carried grant, before the permit's deadline.
@@ -1092,29 +1219,37 @@ impl DecisionExecutor for GrantDecisionExecutor {
             id,
             terms.grantee.clone(),
             requested,
-            approval,
+            approval.clone(),
+            permit.deadline_at_ms(),
         );
         drop(guard);
         match issued {
             Ok(_) => DecisionExecution::Committed,
-            Err(ApprovalChildRefusal::Unavailable) => DecisionExecution::Released,
-            Err(ApprovalChildRefusal::AlreadyIssued | ApprovalChildRefusal::DecisionCarried) => {
-                match self.grants.issued_approval(decision_id) {
-                    Ok(Some(_)) => DecisionExecution::Committed,
-                    Ok(None) => refused("decision_carried"),
-                    Err(_) => DecisionExecution::Released,
+            // Unavailable includes both a refused write and an uncertain
+            // append. The latter ends custody, so the read cannot answer
+            // until the next owner restores the journal.
+            Err(
+                reason @ (ApprovalChildRefusal::Unavailable
+                | ApprovalChildRefusal::AlreadyIssued
+                | ApprovalChildRefusal::DecisionCarried),
+            ) => match self.grants.issued_approval(&request, &approval) {
+                Ok(ApprovalReceipt::Issued(..)) => DecisionExecution::Committed,
+                Ok(ApprovalReceipt::Absent) if reason == ApprovalChildRefusal::Unavailable => {
+                    DecisionExecution::Released
                 }
-            }
-            Err(refusal) => {
-                let _ = self.grants.undo(decision_id).await;
-                refused(match refusal {
-                    ApprovalChildRefusal::BelowRule => "assurance_below_rule",
-                    ApprovalChildRefusal::TermsDiffer => "terms_changed",
-                    ApprovalChildRefusal::Unbounded => "terms_unbounded",
-                    ApprovalChildRefusal::NoChildRule => "no_child_approval_rule",
-                    _ => "parent_refused",
-                })
-            }
+                Ok(ApprovalReceipt::Absent | ApprovalReceipt::OtherGrant) => {
+                    refused("decision_carried")
+                }
+                Err(_) => DecisionExecution::Indeterminate,
+            },
+            Err(ApprovalChildRefusal::DeadlineReached) => DecisionExecution::Released,
+            Err(refusal) => refused(match refusal {
+                ApprovalChildRefusal::BelowRule => "assurance_below_rule",
+                ApprovalChildRefusal::TermsDiffer => "terms_changed",
+                ApprovalChildRefusal::Unbounded => "terms_unbounded",
+                ApprovalChildRefusal::NoChildRule => "no_child_approval_rule",
+                _ => "parent_refused",
+            }),
         }
     }
 
@@ -1122,9 +1257,14 @@ impl DecisionExecutor for GrantDecisionExecutor {
         &self,
         decision: &StoredDecision,
     ) -> Result<bool, DecisionExecutorRecordUnavailable> {
+        let request = GrantChildRequest::of(decision)
+            .map_err(|error| DecisionExecutorRecordUnavailable(error.to_string()))?;
+        let approval = approval_of(decision, &request).ok_or_else(|| {
+            DecisionExecutorRecordUnavailable("the held approval cannot be read".into())
+        })?;
         self.grants
-            .issued_approval(&decision.decision_id)
-            .map(|issued| issued.is_some())
+            .issued_approval(&request, &approval)
+            .map(|receipt| matches!(receipt, ApprovalReceipt::Issued(..)))
             .map_err(|refusal| DecisionExecutorRecordUnavailable(refusal.to_string()))
     }
 

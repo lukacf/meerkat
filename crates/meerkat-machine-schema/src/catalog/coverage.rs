@@ -649,6 +649,37 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         .effects(&["TurnCheckCompaction"]),
                 ),
                 machine_anchor(
+                    "meerkat_archive_tail_recovery",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/recovery.rs",
+                    "Archive recovery supplies its lease or revalidated absence and the persisted lifecycle. Only SessionArchiveTailCommitAuthorized specifies a repair and its reasserted phase.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "AuthorizeArchiveTailRecoveryRefuseIdle",
+                            "AuthorizeArchiveTailRecoveryHoldIdle",
+                            "AuthorizeArchiveTailRecoveryCommitIdle",
+                        ])
+                        .effects(&["SessionArchiveTailCommitAuthorized"]),
+                ),
+                machine_anchor(
+                    "meerkat_stranded_tail_repair",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/recovery.rs",
+                    "resolve-held-tail classifies each nonterminal row with ClassifyOperatorTailRow and applies AuthorizeStrandedTailRepair on the same registered authority before the fenced boundary.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "RouteOperatorTailRepairIdle",
+                            "ClassifyOperatorTailRowIdle",
+                            "AuthorizeStrandedTailRepairPreviewIdle",
+                            "AuthorizeOperatorDurableTailRepairPreviewIdle",
+                            "AuthorizeOperatorDurableTailRepairPreviewRetired",
+                            "AuthorizeStrandedTailRepairHoldIdle",
+                            "AuthorizeStrandedTailRepairRefuseIdle",
+                            "AuthorizeStrandedTailRepairIdle",
+                        ])
+                        .effects(&["OperatorTailRouted", "OperatorTailRowClassified", "OperatorTailPreview"]),
+                ),
+                machine_anchor(
                     "meerkat_build_release_ingress",
                     "MeerkatMachine",
                     "crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs",
@@ -656,6 +687,13 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     CoverageClaims::none()
                         .transitions(&["ClassifyBuildReleaseIngressIdle"])
                         .effects(&["BuildReleaseIngressClassified"]),
+                ),
+                machine_anchor(
+                    "meerkat_tool_grant_run",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/tool_grant/service.rs",
+                    "The session grant gate asks CheckToolGrantRun after reading grants. Only the current turn can open names at a model boundary or present its run for a gated dispatch.",
+                    CoverageClaims::none().transitions(&["CheckToolGrantRun"]),
                 ),
                 machine_anchor(
                     "meerkat_turn_boundary_cancellation",
@@ -862,6 +900,35 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
         machine_manifest_from_schema(
             &dsl_mob_machine(),
             &[
+                machine_anchor(
+                    "mob_scheduled_flow_recovery",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/run.rs",
+                    "Resolve a scheduled Flow against its exact run and the replay policy, deferring when the observation is uncertain",
+                    CoverageClaims::none().transitions(&[
+                        "ObserveExistingScheduledFlowRunning",
+                        "RedriveReplayableScheduledFlowRunning",
+                        "DeferUncertainScheduledFlowRunning",
+                    ]),
+                ),
+                machine_anchor(
+                    "mob_instruction_attempt_feedback",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/runtime/actor/operator_instructions.rs",
+                    "Bind the delivery attempt to the current member and consume the generated verdict on its feedback before applying a receipt or block",
+                    CoverageClaims::none().transitions(&[
+                        "BindMemberInstructionAttemptRunning",
+                        "BindMemberInstructionAttemptStopped",
+                        "AuthorizeMemberInstructionFeedbackCurrentRunning",
+                        "AuthorizeMemberInstructionFeedbackCurrentStopped",
+                        "AuthorizeMemberInstructionFeedbackCurrentCompleted",
+                        "AuthorizeMemberInstructionFeedbackCurrentDestroyed",
+                        "AuthorizeMemberInstructionFeedbackStaleRunning",
+                        "AuthorizeMemberInstructionFeedbackStaleStopped",
+                        "AuthorizeMemberInstructionFeedbackStaleCompleted",
+                        "AuthorizeMemberInstructionFeedbackStaleDestroyed",
+                    ]),
+                ),
                 machine_anchor(
                     "mob_handle_surface",
                     "MobMachine",
@@ -1597,9 +1664,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "schedule_lifecycle",
                 "ScheduleLifecycleMachine",
                 "crates/meerkat-schedule/src/lifecycle.rs",
-                "Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules",
+                "Schedule::apply domain-facing lifecycle transition seam over create, revise, update planning config active or paused, planning window, pause, resume, delete, supersede pending occurrences, sync target snapshot for active or paused materialized session bindings, record spent for an active, paused, already ended or deleted schedule, expire for an active or paused schedule at or after its expiry, before it, with none, already ended or deleted, revision, and planning cursor rules. It authorizes retirement of an active or paused wait timer at the observed revision.",
                 CoverageClaims::none()
                     .transitions(&[
+                        "PermitWaitTimerRetirementActive",
+                        "PermitWaitTimerRetirementPaused",
                         "CreateSchedule",
                         "ReviseActive",
                         "RevisePaused",
@@ -1817,6 +1886,14 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         ]),
                 ),
                 scenario(
+                    "occurrence_superseded_target_reply",
+                    "A sweep commits before a target answers. A late acceptance or deduplication preserves the sweep receipt. A negative reply on a started but unproven reclaim past its deadline also preserves the supersession.",
+                    CoverageClaims::none().transitions(&[
+                        "DispatchAcceptedAfterSupersession",
+                        "UnprovenLateNotAdmittedAfterSupersession",
+                    ]),
+                ),
+                scenario(
                     "occurrence_recorded_dispatch_reclaim",
                     "classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired",
                     CoverageClaims::none()
@@ -1835,6 +1912,24 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ReclaimedAfterAdmission",
                             "ReclaimedAfterUnprovenDispatch",
                         ]),
+                ),
+                scenario(
+                    "occurrence_resident_session",
+                    "bind the first resident dispatch to one session and permit only observation there when its resident has moved",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "BindResidentSession",
+                            "ResolveBoundResidentSession",
+                            "TargetProbeMissingBoundResident",
+                        ])
+                        .effects(&["ResidentSessionResolved"]),
+                ),
+                scenario(
+                    "occurrence_deferred_redrive",
+                    "a deferred delivery may repeat under its live dispatch claim through the deadline millisecond, checked again at renewal time, while an unproven late lookup never repeats under that claim",
+                    CoverageClaims::none()
+                        .transitions(&["DeferredRedriveAllowed", "DeferredRedriveStopped"])
+                        .effects(&["DeferredRedriveClassified"]),
                 ),
                 scenario(
                     "occurrence_lease_recovery",
@@ -2535,6 +2630,28 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ExpireSettledWithdrawn",
                         "ExpireSettledExecuted",
                         "ExpireSettledExecutionRefused",
+                        "PlanInspectReceipt",
+                        "PlanSeekAuthorization",
+                        "PlanDeliverNoticeRejected",
+                        "PlanDeliverNoticeExpired",
+                        "PlanDeliverNoticeWithdrawn",
+                        "PlanDeliverNoticeExecuted",
+                        "PlanDeliverNoticeExecutionRefused",
+                        "PlanIdleOpen",
+                        "PlanIdleRejected",
+                        "PlanIdleExpired",
+                        "PlanIdleWithdrawn",
+                        "PlanIdleExecuted",
+                        "PlanIdleExecutionRefused",
+                        "AwaitExecutionReceipt",
+                        "ObservationRefusedNotAuthorized",
+                        "ExecutionObservationMismatch",
+                        "ObservationRefusedNotApprovedOpen",
+                        "ObservationRefusedNotApprovedRejected",
+                        "ObservationRefusedNotApprovedExpired",
+                        "ObservationRefusedNotApprovedWithdrawn",
+                        "ObservationRefusedNotApprovedExecuted",
+                        "ObservationRefusedNotApprovedExecutionRefused",
                         "AuthorizeExecution",
                         "AuthorizeExecutionAtDeadline",
                         "AuthorizeExecutionRefusedSettlementOwed",
@@ -2635,6 +2752,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "Rejected",
                         "Expired",
                         "Withdrawn",
+                        "InspectReceipt",
+                        "SeekAuthorization",
+                        "DeliverNotice",
+                        "ExecutorIdle",
+                        "ReceiptPending",
                         "ExecutionAuthorized",
                         "ExecutionReleased",
                         "Executed",
@@ -2811,6 +2933,32 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         ]),
                 ),
                 scenario(
+                    "durable_decision_executor_plan",
+                    "durable_decision_machine.rs::executor_plans_exactly_one_action_without_changing_the_decision checks the exact action and decision ID across both permit states, every notice status at each end and the open phase",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "PlanInspectReceipt",
+                            "PlanSeekAuthorization",
+                            "PlanDeliverNoticeRejected",
+                            "PlanDeliverNoticeExpired",
+                            "PlanDeliverNoticeWithdrawn",
+                            "PlanDeliverNoticeExecuted",
+                            "PlanDeliverNoticeExecutionRefused",
+                            "PlanIdleOpen",
+                            "PlanIdleRejected",
+                            "PlanIdleExpired",
+                            "PlanIdleWithdrawn",
+                            "PlanIdleExecuted",
+                            "PlanIdleExecutionRefused",
+                        ])
+                        .effects(&[
+                            "InspectReceipt",
+                            "SeekAuthorization",
+                            "DeliverNotice",
+                            "ExecutorIdle",
+                        ]),
+                ),
+                scenario(
                     "durable_decision_execution",
                     "durable_decision_machine.rs::execution_is_authorized_only_while_approved_with_the_held_binding, executed_replays_and_a_mismatched_binding_is_refused, a_permit_outstanding_across_the_deadline_settles_executed_or_expired and close_refused_never_follows_executed authorize a permit only for the held binding of an approved decision, record the execution only under an outstanding permit, replay it, release a permit with no commit, and close a permanent refusal",
                     CoverageClaims::none()
@@ -2859,6 +3007,23 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "permit_is_outstanding_only_while_approved",
                             "ended_decisions_owe_their_notice",
                         ]),
+                ),
+                scenario(
+                    "durable_decision_observation",
+                    "durable_decision_machine.rs::only_an_exact_execution_observation_can_settle_a_permit keeps an outstanding permit on unreadable evidence and rejects stale observations",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "AwaitExecutionReceipt",
+                            "ObservationRefusedNotAuthorized",
+                            "ExecutionObservationMismatch",
+                            "ObservationRefusedNotApprovedOpen",
+                            "ObservationRefusedNotApprovedRejected",
+                            "ObservationRefusedNotApprovedExpired",
+                            "ObservationRefusedNotApprovedWithdrawn",
+                            "ObservationRefusedNotApprovedExecuted",
+                            "ObservationRefusedNotApprovedExecutionRefused",
+                        ])
+                        .effects(&["ReceiptPending", "Refused"]),
                 ),
                 scenario(
                     "durable_decision_notice",
@@ -3179,6 +3344,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "generated runtime delivery identity, sequence, ordered application, and out-of-band acknowledgement authority with mechanical store CAS",
                 CoverageClaims::none()
                     .transitions(&[
+                        "PrepareDeliveryAddress",
+                        "HoldDeliveryAddress",
+                        "AdmitDeliveryRecipientRoute",
+                        "HoldLegacyDeliveryRecipient",
+                        "HoldRepointedDeliveryRecipient",
                         "CommitNewDelivery",
                         "ReuseCommittedDelivery",
                         "ApplyNextDelivery",
@@ -3190,6 +3360,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "AdvanceAcknowledgedPrefixNothingParked",
                     ])
                     .effects(&[
+                        "DeliveryAddressReady",
+                        "DeliveryAddressHeld",
+                        "DeliveryRecipientRouteAdmitted",
+                        "DeliveryRecipientSessionUnknown",
+                        "DeliveryRecipientRepointed",
                         "DeliveryCommitted",
                         "DeliveryReused",
                         "DeliveryApplied",
@@ -4560,9 +4735,23 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "work_execution_lifecycle",
                 "WorkExecutionLifecycleMachine",
                 "crates/meerkat-workgraph/src/execution_machine.rs",
-                "WorkExecutionMachine owns the durable bind, launch uncertainty, Flow observation, evidence projection, and WorkGraph closure handoff lifecycle",
+                "WorkExecutionMachine owns the durable bind, launch uncertainty, Flow observation, evidence projection, and WorkGraph closure handoff lifecycle. It classifies delivery evidence for a requested launch and for every subsequent phase without advancing the attempt.",
                 CoverageClaims::none()
                     .transitions(&[
+                        "ClassifyRequestedDeliveryLaunchRequested",
+                        "ClassifyOutstandingDeliveryLaunchUncertain",
+                        "ClassifyOutstandingDeliveryLaunchQuarantined",
+                        "ClassifyOutstandingDeliveryRunning",
+                        "ClassifyOutstandingDeliveryEvidenceProjectionRequested",
+                        "ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested",
+                        "ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested",
+                        "ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested",
+                        "ClassifyOutstandingDeliveryWorkClosureRequested",
+                        "ClassifyOutstandingDeliveryFlowFailed",
+                        "ClassifyOutstandingDeliveryFlowCanceled",
+                        "ClassifyOutstandingDeliveryEvidenceProjected",
+                        "ClassifyOutstandingDeliveryWorkClosed",
+                        "ClassifyOutstandingDeliveryLaunchFailed",
                         "BindExecution",
                         "RecoverLaunchRequest",
                         "RecoverUncertainLaunch",
@@ -4644,7 +4833,16 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ClaimSettled",
                         "StartDiscussionFencedRunning",
                         "SealResultFencedMerging",
-                        "RecordCleanupSettledFencedConcluded",
+                        "RecordCleanupNotSealedEmpty",
+                        "RecordCleanupNotSealedPreparing",
+                        "RecordCleanupNotSealedRunning",
+                        "RecordCleanupNotSealedMerging",
+                        "RecordCleanupFencedPreparing",
+                        "RecordCleanupFencedRunning",
+                        "RecordCleanupFencedMerging",
+                        "RecordCleanupFencedConcluded",
+                        "RecordCleanupFencedCleanupDebt",
+                        "RecordCleanupFencedSettled",
                         "OpenEmpty",
                         "OpenEmptyMalformed",
                         "OpenReplayPreparing",
@@ -4667,6 +4865,10 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "RecordCleanupSettledAfterDebt",
                         "RecordCleanupSettledReplay",
                         "RecordCleanupDebtAlreadySettled",
+                        "CleanupTargetMatchConcluded",
+                        "CleanupTargetMatchCleanupDebt",
+                        "CleanupTargetUnprovedConcluded",
+                        "CleanupTargetUnprovedCleanupDebt",
                         "ClassifyRecoveryPreparing",
                         "ClassifyRecoveryRunning",
                         "ClassifyRecoveryMerging",
@@ -4690,6 +4892,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "CleanupDebtRecorded",
                         "CleanupSettlementReplayed",
                         "CleanupRejected",
+                        "CleanupTargetClassified",
                         "RecoveryClassified",
                         "ClaimGranted",
                         "ClaimRenewed",
@@ -4791,8 +4994,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "StartMergeFencedRunning",
                             "SealResultFencedMerging",
                             "SealInterruptedResultFencedRunning",
-                            "RecordCleanupSettledFencedConcluded",
-                            "RecordCleanupDebtFencedConcluded",
+                            "RecordCleanupFencedConcluded",
                         ])
                         .effects(&[
                             "ClaimGranted",
@@ -4804,6 +5006,23 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "claim_identity_and_epoch_agree",
                             "only_a_bound_record_is_claimable",
                         ]),
+                ),
+                scenario(
+                    "temporary_council_cleanup_requires_creation_receipt",
+                    "Only a sealed council with cleanup outstanding may retire or destroy a live or retained target, and only at its recorded creation incarnation",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "CleanupTargetUnprovedEmpty",
+                            "CleanupTargetUnprovedPreparing",
+                            "CleanupTargetUnprovedRunning",
+                            "CleanupTargetUnprovedMerging",
+                            "CleanupTargetMatchConcluded",
+                            "CleanupTargetUnprovedConcluded",
+                            "CleanupTargetMatchCleanupDebt",
+                            "CleanupTargetUnprovedCleanupDebt",
+                            "CleanupTargetUnprovedSettled",
+                        ])
+                        .effects(&["CleanupTargetClassified"]),
                 ),
                 scenario(
                     "temporary_council_interrupted_recovery_and_cleanup_convergence",
@@ -4820,12 +5039,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "RecordCleanupSettledConcluded",
                             "RecordCleanupSettledAfterDebt",
                             "RecordCleanupSettledReplay",
-                            "RecordCleanupSettledNotSealedPreparing",
-                            "RecordCleanupSettledNotSealedRunning",
+                            "RecordCleanupNotSealedPreparing",
+                            "RecordCleanupNotSealedRunning",
                             "RecordCleanupDebtConcluded",
                             "RecordCleanupDebtRetry",
                             "RecordCleanupDebtAlreadySettled",
-                            "RecordCleanupDebtNotSealedPreparing",
                             "ClassifyRecoveryEmpty",
                             "ClassifyRecoveryPreparing",
                             "ClassifyRecoveryRunning",
@@ -5128,6 +5346,15 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "OpenAgainResuming",
                         "OpenAgainWaitingOut",
                         "OpenLost",
+                        "DispatchBatchLive",
+                        "DispatchBatchStale",
+                        "DispatchBatchNotLiveUnopened",
+                        "DispatchBatchNotLiveStopped",
+                        "DispatchBatchNotLiveAcquiring",
+                        "DispatchBatchNotLiveProving",
+                        "DispatchBatchNotLiveResuming",
+                        "DispatchBatchNotLiveWaitingOut",
+                        "DispatchBatchNotLiveLost",
                         "WindowClosedLive",
                         "WindowClosedNotLiveStopped",
                         "WindowClosedNotLiveAcquiring",
@@ -5285,6 +5512,8 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ScopePoisonRecorded",
                         "ScopeRecovered",
                         "ScopeRecoveryRefused",
+                        "BatchDispatchGranted",
+                        "BatchDispatchRefused",
                     ])
                     .invariants(&[
                         "unopened_holds_nothing",
@@ -5318,6 +5547,23 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         ])
                         .effects(&["WriterOpened", "RequestRefused"])
                         .invariants(&["unopened_holds_nothing"]),
+                ),
+                scenario(
+                    "writer_fence_dispatch",
+                    "host_store_writer_fence_machine.rs::each_batch_attempt_needs_a_live_matching_token_and_clock tests every phase, the time boundary and a pinned token left over from before reacquisition",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "DispatchBatchLive",
+                            "DispatchBatchStale",
+                            "DispatchBatchNotLiveUnopened",
+                            "DispatchBatchNotLiveStopped",
+                            "DispatchBatchNotLiveAcquiring",
+                            "DispatchBatchNotLiveProving",
+                            "DispatchBatchNotLiveResuming",
+                            "DispatchBatchNotLiveWaitingOut",
+                            "DispatchBatchNotLiveLost",
+                        ])
+                        .effects(&["BatchDispatchGranted", "BatchDispatchRefused"]),
                 ),
                 scenario(
                     "writer_fence_stop",
@@ -6574,9 +6820,32 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "work_wait_lifecycle",
                 "WorkWaitLifecycleMachine",
                 "crates/meerkat-workgraph/src/wait_machine.rs",
-                "WorkWaitMachine domain-facing lifecycle transition seam over Open, ObserveDeadline, ObserveConditionMet, RecordWakeDelivered, RecordWakeUndeliverable, RecordWakeOwnerNotFound, RecordWakeNeverDeliveredHere, ObserveEvidenceCount, and ObserveItemClosed; effects WaitOpened, WaitDeadlineObserved, WaitConditionObserved, WaiterWakeOwed, OwnerWakeOwed, WakeDeliveryObserved, WaitEvidenceObserved; invariants waiting_has_no_end, ended_wait_records_its_end, timeout_never_precedes_its_deadline, owner_wake_only_at_timeout, delivered_wake_was_owed, undeliverable_wake_was_owed, no_wake_is_both_delivered_and_undeliverable, owner_not_found_wake_was_owed, owner_not_found_wake_has_no_other_end, evidence_baseline_only_on_an_opened_wait, judged_over_entries_only_on_an_opened_wait, close_first_wake_only_ends_a_wait_for_evidence_or_over_entries, item_closed_is_a_wait_for_evidence_its_items_close_ended; the fixed deadline, the evidence baseline of a wait for evidence, whether a wait is judged over its item's entries, the one ending of a wait, the wakes that ending owes, and how each of them ends: delivered, undeliverable, or because its owner was not found until the deadline plus a fixed age had passed",
+                "WorkWaitMachine domain-facing lifecycle transition seam over Open, ObserveDeadline, ObserveConditionMet, RecordWakeDelivered, RecordWakeUndeliverable, RecordWakeOwnerNotFound, RecordWakeNeverDeliveredHere, ObserveEvidenceCount, and ObserveItemClosed; effects WaitOpened, WaitDeadlineObserved, WaitConditionObserved, WaiterWakeOwed, OwnerWakeOwed, WakeDeliveryObserved, WaitEvidenceObserved; invariants waiting_has_no_end, ended_wait_records_its_end, timeout_never_precedes_its_deadline, owner_wake_only_at_timeout, delivered_wake_was_owed, undeliverable_wake_was_owed, no_wake_is_both_delivered_and_undeliverable, owner_not_found_wake_was_owed, owner_not_found_wake_has_no_other_end, evidence_baseline_only_on_an_opened_wait, judged_over_entries_only_on_an_opened_wait, close_first_wake_only_ends_a_wait_for_evidence_or_over_entries, item_closed_is_a_wait_for_evidence_its_items_close_ended; the fixed deadline, the evidence baseline of a wait for evidence, whether a wait is judged over its item's entries, the one ending of a wait, the wakes that ending owes, and how each of them ends: delivered, undeliverable, or because its owner was not found until the deadline plus a fixed age had passed. It authorizes timer retirement and decides each wake from the observation, age, recipient and delivery evidence.",
                 CoverageClaims::none()
                     .transitions(&[
+                        "PermitWaitTimerRetirementSatisfied",
+                        "PermitWaitTimerRetirementTimedOut",
+                        "PermitWaitTimerRetirementItemClosed",
+                        "WakeObservationOwnerMissing",
+                        "WakeObservationHolderRefused",
+                        "WakeObservationCachedForAge",
+                        "WakeObservationSessionRefused",
+                        "WakeObservationRetry",
+                        "WakeObservationKeep",
+                        "WakeAgeReached",
+                        "WakeAgeBefore",
+                        "DecideWakeBlocked",
+                        "DecideWakeRetain",
+                        "DecideWakeRetry",
+                        "DecideWakeUnanswered",
+                        "DecideWakeLookup",
+                        "DecideWakeNameCutoff",
+                        "DecideWakeDenied",
+                        "DecideWakeDeliver",
+                        "DecideWakeReduced",
+                        "DecideWakeReportAbsent",
+                        "DecideWakeReportRefused",
+                        "DecideWakeReportGone",
                         "Open",
                         "ObserveDeadlineNotDue",
                         "ObserveDeadlineTimedOut",
@@ -10770,17 +11039,17 @@ pub fn canonical_composition_coverage_manifests() -> Vec<CompositionCoverageMani
             &schedule_runtime_bundle_composition(),
             &[
                 route_anchor(
-                    "schedule_driver",
+                    "schedule_revision_commit",
                     "revision_supersede_enters_occurrence_authority",
-                    "crates/meerkat-schedule/src/driver.rs",
-                    "mechanical scheduler driver precursor for runtime-target claim, revision supersede, handoff, lease expiry, delivery failure, and completion feedback",
+                    "crates/meerkat-schedule/src/store.rs",
+                    "PendingSupersession carries the revision and store time from the schedule to the occurrence",
                     CoverageClaims::none(),
                 ),
                 route_anchor(
-                    "runtime_delivery_precursor",
-                    "revision_supersede_enters_occurrence_authority",
-                    "crates/meerkat-rpc/src/session_runtime.rs",
-                    "runtime-owned prompt/event delivery precursor that scheduling must hand off into for dispatch, completion, failure, and lease recovery",
+                    "schedule_supersession_feedback",
+                    "occurrence_supersede_ack_returns_to_schedule",
+                    "crates/meerkat-schedule/src/store.rs",
+                    "apply_supersession_feedback returns the occurrence acknowledgement to the schedule",
                     CoverageClaims::none(),
                 ),
                 route_anchor(
@@ -10793,18 +11062,14 @@ pub fn canonical_composition_coverage_manifests() -> Vec<CompositionCoverageMani
             ],
             &[
                 scenario(
-                    "runtime-delivery-feedback",
-                    "DispatchToRuntime is realized by runtime-owned delivery and closed by typed completion feedback",
-                    CoverageClaims::none(),
-                ),
-                scenario(
-                    "runtime-lease-expiry",
-                    "runtime owner fairness still allows lease expiry to return a stuck occurrence to claimable",
-                    CoverageClaims::none(),
+                    "runtime-supersession-ack",
+                    "the occurrence returns its identity and superseding revision to the schedule",
+                    CoverageClaims::none()
+                        .routes(&["occurrence_supersede_ack_returns_to_schedule"]),
                 ),
                 scenario(
                     "runtime-revision-supersede",
-                    "schedule revision supersede enters occurrence authority before runtime handoff so stale pending work is cancelled explicitly",
+                    "the schedule sends a revision change to the occurrence for a runtime target",
                     CoverageClaims::none()
                         .routes(&["revision_supersede_enters_occurrence_authority"]),
                 ),
@@ -10814,17 +11079,17 @@ pub fn canonical_composition_coverage_manifests() -> Vec<CompositionCoverageMani
             &schedule_mob_bundle_composition(),
             &[
                 route_anchor(
-                    "schedule_driver",
+                    "schedule_revision_commit",
                     "revision_supersede_enters_occurrence_authority",
-                    "crates/meerkat-schedule/src/driver.rs",
-                    "mechanical scheduler driver precursor for mob-target claim, revision supersede, handoff, lease expiry, delivery failure, and completion feedback",
+                    "crates/meerkat-schedule/src/store.rs",
+                    "PendingSupersession carries the revision and store time from the schedule to the occurrence",
                     CoverageClaims::none(),
                 ),
                 route_anchor(
-                    "mob_delivery_precursor",
-                    "revision_supersede_enters_occurrence_authority",
-                    "crates/meerkat-mob-mcp/src/lib.rs",
-                    "mob-owned action delivery precursor that scheduling must hand off into for dispatch, completion, target materialization failure, and lease recovery",
+                    "schedule_supersession_feedback",
+                    "occurrence_supersede_ack_returns_to_schedule",
+                    "crates/meerkat-schedule/src/store.rs",
+                    "apply_supersession_feedback returns the occurrence acknowledgement to the schedule",
                     CoverageClaims::none(),
                 ),
                 route_anchor(
@@ -10837,18 +11102,14 @@ pub fn canonical_composition_coverage_manifests() -> Vec<CompositionCoverageMani
             ],
             &[
                 scenario(
-                    "mob-delivery-feedback",
-                    "DispatchToMob is realized by mob-owned delivery and closed by typed completion feedback",
-                    CoverageClaims::none(),
-                ),
-                scenario(
-                    "materialization-failure-classification",
-                    "mob-side delivery failure preserves explicit TargetMaterializationFailed classification",
-                    CoverageClaims::none(),
+                    "mob-supersession-ack",
+                    "the occurrence returns its identity and superseding revision to the schedule",
+                    CoverageClaims::none()
+                        .routes(&["occurrence_supersede_ack_returns_to_schedule"]),
                 ),
                 scenario(
                     "mob-revision-supersede",
-                    "schedule revision supersede enters occurrence authority before mob handoff so stale pending work is cancelled explicitly",
+                    "the schedule sends a revision change to the occurrence for a mob target",
                     CoverageClaims::none()
                         .routes(&["revision_supersede_enters_occurrence_authority"]),
                 ),

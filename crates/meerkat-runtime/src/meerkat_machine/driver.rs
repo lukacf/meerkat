@@ -8753,9 +8753,20 @@ pub(super) async fn load_boundary_receipt_for_runtime(
     run_id: &RunId,
     sequence: u64,
 ) -> Result<Option<RunBoundaryReceipt>, crate::store::RuntimeStoreError> {
-    store
+    let receipt = store
         .load_boundary_receipt(runtime_id, run_id, sequence)
-        .await
+        .await?;
+    // A foreign payload is neither an observed commit nor proof of absence.
+    // Check the physical key before normalization can consume or requeue.
+    if receipt
+        .as_ref()
+        .is_some_and(|row| &row.run_id != run_id || row.sequence != sequence)
+    {
+        return Err(crate::store::RuntimeStoreError::Corrupt(format!(
+            "boundary receipt disagrees with its key for {runtime_id}, run {run_id}, sequence {sequence}"
+        )));
+    }
+    Ok(receipt)
 }
 
 #[cfg(test)]

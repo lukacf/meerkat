@@ -500,7 +500,7 @@ pub use meerkat_workgraph::{
     AttentionTurnStart, StartedAttentionTurn, WORKGRAPH_ATTENTION_TURN_START_DISPATCH_CONTEXT_KEY,
     workgraph_attention_attempt_continuation_key, workgraph_attention_overlay_with_started_turn,
     workgraph_attention_projection_currency, workgraph_attention_session_handover_target,
-    workgraph_attention_started_turn_from_overlay,
+    workgraph_attention_session_target, workgraph_attention_started_turn_from_overlay,
 };
 pub use meerkat_workgraph::{
     WORK_AUDIENCE_MAX_BYTES, WORK_AUDIENCE_MEMBERSHIP_MEMBER, WorkAudience,
@@ -880,10 +880,10 @@ pub use meerkat_jobs::SqliteDetachedJobStore;
 pub use meerkat_jobs::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CanonicalArgumentsHash,
     CheckpointRef, DetachedJobError, DetachedJobService, DetachedJobStore, ExecutionIntentId,
-    FenceToken, InteractionLineageId, JobCancelCause, JobDeliveryKind, JobDescription,
-    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading, JobHealthSnapshot,
-    JobId, JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase, JobProgress,
-    JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
+    FenceToken, InteractionLineageId, JobCancelCause, JobDeliveryKind, JobDeliveryTargets,
+    JobDescription, JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthReading,
+    JobHealthSnapshot, JobId, JobNotification, JobOutboxCommitSignal, JobOutboxEntry, JobPhase,
+    JobProgress, JobProgressKind, JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSpec,
     JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication, JobTerminalKind,
     JobTerminalResult, MemoryDetachedJobStore, OriginMemberId, RestartClass, RunnerHandleRef,
     RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,

@@ -338,12 +338,19 @@ impl MeerkatMachine {
     /// `session_id`'s scoped tool grant seam, carried on its runtime
     /// bindings. A mob member's build turns it into the member's seam
     /// ([`SessionToolGrants::for_member`]).
-    pub(super) fn session_tool_grants(&self, session_id: &SessionId) -> Arc<dyn SessionToolGrants> {
-        Arc::new(RuntimeSessionToolGrants::new(
-            Arc::clone(&self.tool_grant_service),
-            self.tool_grant_deadlines.clone(),
-            session_id.clone(),
-        ))
+    pub(super) fn session_tool_grants(
+        &self,
+        session_id: &SessionId,
+        authority: Arc<crate::handles::HandleDslAuthority>,
+    ) -> Arc<dyn SessionToolGrants> {
+        Arc::new(
+            RuntimeSessionToolGrants::new(
+                Arc::clone(&self.tool_grant_service),
+                self.tool_grant_deadlines.clone(),
+                session_id.clone(),
+            )
+            .with_run_authority(authority),
+        )
     }
 
     /// Arm the deadline driver of the session serving `subject` (its own

@@ -18,8 +18,8 @@
 //! - **Never release after a commit.** A commit an executor reports is
 //!   recorded executed; when that record fails, the permit stays outstanding
 //!   and the next pass settles it first.
-//! - **Settle first.** Within a pass the loop settles every permit it
-//!   authorizes before it moves on. A permit a store records as outstanding
+//! - **Settle first.** An indeterminate execution leaves its permit
+//!   outstanding until the owner can report the outcome. A permit a store records as outstanding
 //!   when a pass reads it was left by an earlier executor of its kind, an
 //!   earlier pass that was dropped, or a settlement call that failed, and
 //!   nothing holds it any more: an execution whose future is dropped commits
@@ -48,13 +48,16 @@ use async_trait::async_trait;
 use meerkat_core::approval::ApprovalConsentDeliveryState;
 use meerkat_core::approval::consent::ConsentEligibilityAnswer;
 use meerkat_core::approval::decision::{
-    DECISION_PAGE_MAX, DecisionExecutorClaim, DecisionId, DecisionKind, DecisionNotice,
-    DecisionPhase, DecisionReference, StoredDecision, UnreadableDecision,
+    DECISION_PAGE_MAX, DecisionExecutorClaim, DecisionId, DecisionKind, DecisionPhase,
+    DecisionReference, StoredDecision, UnreadableDecision,
 };
 
 use super::DecisionWriteMode;
 use super::permit::DecisionExecutionPermit;
-use super::service::{DecisionError, DecisionListing, DecisionRefusal, DurableDecisionService};
+use super::service::{
+    DecisionError, DecisionListing, DecisionRefusal, DurableDecisionService, ExecutorStep,
+    Settlement, executor_step,
+};
 
 /// How one execution of a held request ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +65,11 @@ use super::service::{DecisionError, DecisionListing, DecisionRefusal, DurableDec
 pub enum DecisionExecution {
     /// The held request was committed under the permit.
     Committed,
-    /// Nothing was committed, and the attempt may be made again: the
-    /// decision stays approved.
+    /// The attempt may have committed. Only the owner's record can now
+    /// establish the outcome, even after the deadline. Keep the permit.
+    Indeterminate,
+    /// The owner certifies that nothing committed or can still land.
+    /// The decision machine determines whether the deadline permits retry.
     Released,
     /// The owner refused the held request permanently, with this typed
     /// reference; nothing was committed.
@@ -87,6 +93,9 @@ pub trait DecisionExecutor: Send + Sync {
     /// ([`DecisionExecutionPermit::binds`]), before its deadline
     /// ([`DecisionExecutionPermit::admits_commit_at`]), and seals its
     /// consent ([`DecisionExecutionPermit::consent`]).
+    ///
+    /// A lost acknowledgement or an uncertain commit must return
+    /// [`DecisionExecution::Indeterminate`]. A release certifies absence.
     ///
     /// The returned future may be dropped at any await (the host drops the
     /// pass). Nothing it started may commit after that unless
@@ -156,7 +165,7 @@ pub enum DecisionDeferral {
     /// its evidence was no longer current when the authorization committed,
     /// or its answer is of a kind this version does not know.
     ApproverUnsettled,
-    /// The executor could not read its own record of the operation.
+    /// The executor cannot establish the outcome of its operation yet.
     RecordUnavailable,
     /// The notice could not be delivered now.
     NoticeUndelivered,
@@ -455,29 +464,42 @@ impl DecisionExecutorLoop {
                 return;
             }
         };
-        match row.state.phase {
-            DecisionPhase::Approved => {
-                let row = if row.state.permit_issued {
-                    match self.settle_first(executor.as_ref(), &row, pass).await {
-                        Some(released) => released,
-                        None => return,
+        match executor_step(&row) {
+            Ok(ExecutorStep::InspectReceipt) => {
+                if let Some(released) = self.settle_first(executor.as_ref(), &row, pass).await {
+                    // A release may expire the decision. Only the machine can
+                    // select another attempt. New notices run on the next pass.
+                    match executor_step(&released) {
+                        Ok(ExecutorStep::SeekAuthorization) => {
+                            self.execute(executor.as_ref(), &released, pass).await
+                        }
+                        Ok(ExecutorStep::Idle | ExecutorStep::DeliverNotice) => {}
+                        Ok(ExecutorStep::InspectReceipt) => pass.record(
+                            &row.decision_id,
+                            DecisionPassOutcome::Failed(DecisionError::Machine(
+                                "permit still outstanding after release".into(),
+                            )),
+                        ),
+                        Err(error) => {
+                            pass.record(&row.decision_id, DecisionPassOutcome::Failed(error))
+                        }
                     }
-                } else {
-                    row
-                };
-                self.execute(executor.as_ref(), &row, pass).await;
+                }
             }
-            _ if row.state.notice == DecisionNotice::Owed => {
-                self.deliver_notice(executor.as_ref(), &row, pass).await;
+            Ok(ExecutorStep::SeekAuthorization) => {
+                self.execute(executor.as_ref(), &row, pass).await
             }
-            _ => {}
+            Ok(ExecutorStep::DeliverNotice) => {
+                self.deliver_notice(executor.as_ref(), &row, pass).await
+            }
+            Ok(ExecutorStep::Idle) => {}
+            Err(error) => pass.record(&row.decision_id, DecisionPassOutcome::Failed(error)),
         }
     }
 
     /// Settle a permit outstanding when the pass read it: it has no live
     /// holder. A landed commit is recorded executed; with none, the permit
-    /// is released, and the decision returned when it is still approved,
-    /// for execution now.
+    /// is released and the resulting decision returned for planning.
     async fn settle_first(
         &self,
         executor: &dyn DecisionExecutor,
@@ -485,39 +507,25 @@ impl DecisionExecutorLoop {
         pass: &mut DecisionExecutorPass,
     ) -> Option<StoredDecision> {
         let decision_id = &row.decision_id;
-        match executor.committed(row).await {
-            Ok(true) => {
-                let outcome = match self.service.record_executed(
-                    decision_id,
-                    &row.descriptor.operation_id,
-                    &row.descriptor.request_digest,
-                ) {
-                    Ok(_) => DecisionPassOutcome::SettledExecuted,
-                    Err(error) => DecisionPassOutcome::Failed(error),
-                };
-                pass.record(decision_id, outcome);
-                None
+        let observation = match executor.committed(row).await {
+            Ok(true) => DecisionExecution::Committed,
+            Ok(false) => DecisionExecution::Released,
+            Err(_) => DecisionExecution::Indeterminate,
+        };
+        let outcome = match self.service.settle_observation(row, observation) {
+            Ok((released, Settlement::Released)) => {
+                pass.record(decision_id, DecisionPassOutcome::SettledReleased);
+                return Some(released);
             }
-            Ok(false) => match self.service.release_after_restart(decision_id) {
-                Ok(released) => {
-                    pass.record(decision_id, DecisionPassOutcome::SettledReleased);
-                    (released.state.phase == DecisionPhase::Approved
-                        && !released.state.permit_issued)
-                        .then_some(released)
-                }
-                Err(error) => {
-                    pass.record(decision_id, DecisionPassOutcome::Failed(error));
-                    None
-                }
-            },
-            Err(_) => {
-                pass.record(
-                    decision_id,
-                    DecisionPassOutcome::Deferred(DecisionDeferral::RecordUnavailable),
-                );
-                None
+            Ok((_, Settlement::Committed)) => DecisionPassOutcome::SettledExecuted,
+            Ok((_, Settlement::Refused)) => DecisionPassOutcome::ExecutionRefused,
+            Ok((_, Settlement::Pending)) => {
+                DecisionPassOutcome::Deferred(DecisionDeferral::RecordUnavailable)
             }
-        }
+            Err(error) => DecisionPassOutcome::Failed(error),
+        };
+        pass.record(decision_id, outcome);
+        None
     }
 
     /// Authorize an approved decision with no outstanding permit, execute
@@ -556,25 +564,15 @@ impl DecisionExecutorLoop {
                 return;
             }
         };
-        let outcome = match executor.execute(row, &permit).await {
-            DecisionExecution::Committed => match self.service.record_executed(
-                decision_id,
-                permit.operation_id(),
-                permit.request_digest(),
-            ) {
-                Ok(_) => DecisionPassOutcome::Executed,
-                Err(error) => DecisionPassOutcome::Failed(error),
-            },
-            DecisionExecution::Released => match self.service.release_execution(permit) {
-                Ok(_) => DecisionPassOutcome::Released,
-                Err(error) => DecisionPassOutcome::Failed(error),
-            },
-            DecisionExecution::Refused(reference) => {
-                match self.service.close_refused(permit, &reference) {
-                    Ok(_) => DecisionPassOutcome::ExecutionRefused,
-                    Err(error) => DecisionPassOutcome::Failed(error),
-                }
+        let observation = executor.execute(row, &permit).await;
+        let outcome = match self.service.settle_observation(row, observation) {
+            Ok((_, Settlement::Committed)) => DecisionPassOutcome::Executed,
+            Ok((_, Settlement::Released)) => DecisionPassOutcome::Released,
+            Ok((_, Settlement::Refused)) => DecisionPassOutcome::ExecutionRefused,
+            Ok((_, Settlement::Pending)) => {
+                DecisionPassOutcome::Deferred(DecisionDeferral::RecordUnavailable)
             }
+            Err(error) => DecisionPassOutcome::Failed(error),
         };
         pass.record(decision_id, outcome);
     }

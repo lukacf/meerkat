@@ -4,7 +4,7 @@ use super::{Connector, mcpb::StagedMcpb};
 use meerkat_core::{
     AgentToolDispatcher, EphemeralToolBindingFingerprint, McpObservationInstallation,
     McpObservationSlot, McpOperationObservation, McpServerAccess, SessionRuntimeBindings,
-    ToolGrantId, ToolGrantIssuer, ToolGrantSubject, ToolSourceKind,
+    ToolGrantId, ToolGrantSubject, ToolSourceKind,
     approval::decision::{Sha256Digest, StoredDecision},
 };
 use meerkat_mcp::McpRouterAdapter;
@@ -51,26 +51,15 @@ async fn check_grant(
         .list_tool_grants(&body.subject, None)
         .await
         .map_err(|_| AttachError::Grant)?;
-    verify_active(&listing, decision, body)
+    verify_active(&listing, decision)
 }
 
-fn verify_active(
-    listing: &ToolGrantListing,
-    decision: &StoredDecision,
-    body: &ToolGrantIssueBody,
-) -> Result<(), AttachError> {
-    let id = ToolGrantId::approved(&decision.decision_id);
+fn verify_active(listing: &ToolGrantListing, decision: &StoredDecision) -> Result<(), AttachError> {
     if !listing.unreadable.is_empty()
         || !listing.grants.iter().any(|grant| {
             grant.status == ToolGrantStatus::Active
                 && grant.run_scope.is_none()
-                && grant.record.grant_id == id
-                && matches!(&grant.record.issuer, ToolGrantIssuer::Approval { approval_id }
-                    if approval_id == decision.decision_id.as_str())
-                && grant.record.subject == body.subject
-                && grant.record.target == body.target
-                && grant.record.reason == body.reason
-                && grant.expires_at_ms.checked_sub(grant.issued_at_ms) == Some(body.duration_ms)
+                && matches!(grant.issued_for(decision), Ok(true))
         })
     {
         return Err(AttachError::Grant);
@@ -447,7 +436,7 @@ impl Attachment {
             return Err(AttachError::Grant);
         }
         if issued {
-            verify_active(&listing, decision, &body)?;
+            verify_active(&listing, decision)?;
         } else if !scope
             .hidden_only_by_closed_grant_gate(&offer.tool)
             .unwrap_or(false)

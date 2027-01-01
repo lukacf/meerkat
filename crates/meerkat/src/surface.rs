@@ -181,8 +181,8 @@ pub use schedule_host::{
     mob_member_schedule_identity, parse_mob_member_schedule_identity,
     recover_mob_member_identity_from_session_target, runtime_delivery_dispatch_from_admission,
     schedule_delivery_idempotency_key, schedule_host_supported, schedule_runtime_correlation_id,
-    schedule_runtime_delivery_idempotency_key, scheduled_turn_context, spawn_schedule_host,
-    try_recover_mob_member_identity_from_session_target,
+    schedule_runtime_delivery_idempotency_key, schedule_session_read_error, scheduled_turn_context,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use schedule_host::{

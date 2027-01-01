@@ -8272,8 +8272,8 @@ impl MobHostActor {
             .await;
             return;
         }
-        match service.revoke(reference.capability_id(), true).await {
-            Ok(outcome) => {
+        match service.revoke_exact(&reference, true).await {
+            Ok((outcome, cleanup)) => {
                 let outcome = match outcome {
                     crate::forked_participant::ForkedParticipantRevocationOutcome::Revoked {
                         cleanup_pending,
@@ -8282,7 +8282,11 @@ impl MobHostActor {
                         BridgeForkedParticipantRevocationOutcome::PendingAttachedRelease
                     }
                     crate::forked_participant::ForkedParticipantRevocationOutcome::Converged => {
-                        BridgeForkedParticipantRevocationOutcome::Converged
+                        // Older V6 senders used Converged even while attached.
+                        // Repeat the owner's explicit terminal receipt instead.
+                        BridgeForkedParticipantRevocationOutcome::Revoked {
+                            cleanup_pending: cleanup == crate::machines::forked_participant_lifecycle::ForkedParticipantCleanupState::Pending,
+                        }
                     }
                 };
                 self.send_reply(

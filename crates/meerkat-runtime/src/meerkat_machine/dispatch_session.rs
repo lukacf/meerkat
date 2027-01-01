@@ -1625,7 +1625,6 @@ impl MeerkatMachine {
         pending_boundary_admissions: meerkat_core::PendingBoundaryAdmissions,
     ) -> Result<meerkat_core::SessionRuntimeBindings, RuntimeDriverError> {
         let compaction_runtime_epoch_id = dsl::RuntimeEpochId::from_domain(&epoch_id);
-        let tool_grants = self.session_tool_grants(&session_id);
         let shared_handle_authority = Arc::new(
             crate::handles::HandleDslAuthority::from_shared_with_runtime_gates(
                 Arc::clone(&dsl_authority_shared),
@@ -1634,6 +1633,8 @@ impl MeerkatMachine {
                 durability_health,
             ),
         );
+        let tool_grants =
+            self.session_tool_grants(&session_id, Arc::clone(&shared_handle_authority));
         let peer_comms_install = crate::handles::RuntimePeerCommsHandle::generated_install_factory(
             Arc::clone(&shared_handle_authority),
         )

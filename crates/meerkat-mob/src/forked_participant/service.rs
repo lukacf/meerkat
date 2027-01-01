@@ -1086,6 +1086,43 @@ impl ForkedParticipantService {
         .await?
     }
 
+    /// Read the local owner's exact release receipt after lost teardown feedback.
+    ///
+    /// Drive the generated release on a private copy only. A new release would
+    /// be an attachment mutation, which remains the member owner's job. Only
+    /// the replay effect proves this attachment was already released.
+    pub async fn local_release_recorded(
+        store: &dyn ForkedParticipantStore,
+        capability: &ForkedParticipantRef,
+        attachment_id: &ForkedParticipantAttachmentId,
+    ) -> Result<bool, ForkedParticipantError> {
+        if !matches!(
+            capability.owner_route(),
+            ForkedParticipantOwnerRoute::Local { .. }
+        ) {
+            return Err(ForkedParticipantError::ForeignRoute {
+                detail: "a local read cannot confirm a host attachment".to_string(),
+            });
+        }
+        let record = store.load_exact(capability).await?;
+        let mut authority = fp::ForkedParticipantLifecycleMachineAuthority::recover_from_state(
+            record.machine_state,
+        )
+        .map_err(machine_refused)?;
+        let transition = fp::ForkedParticipantLifecycleMachineMutator::apply(
+            &mut authority,
+            fp::ForkedParticipantLifecycleInput::Release {
+                attachment_id: attachment_id.as_str().to_owned(),
+            },
+        )
+        .map_err(machine_refused)?;
+        Ok(matches!(
+            transition.effects(),
+            [fp::ForkedParticipantLifecycleEffect::ReleaseReplayed { attachment_id: recorded }]
+                if recorded == attachment_id.as_str()
+        ))
+    }
+
     /// Release the exact active attachment.
     pub async fn release(
         &self,
@@ -1159,8 +1196,41 @@ impl ForkedParticipantService {
         capability_id: &ForkedParticipantCapabilityId,
         caller_authorized: bool,
     ) -> Result<ForkedParticipantRevocationOutcome, ForkedParticipantError> {
+        self.revoke_record(RecordLookup::CapabilityId(capability_id), caller_authorized)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// A holder presents the entire reference. Return the cleanup state from
+    /// the same owner observation so the bridge can repeat a terminal receipt.
+    pub(crate) async fn revoke_exact(
+        &self,
+        capability: &ForkedParticipantRef,
+        caller_authorized: bool,
+    ) -> Result<
+        (
+            ForkedParticipantRevocationOutcome,
+            fp::ForkedParticipantCleanupState,
+        ),
+        ForkedParticipantError,
+    > {
+        self.revoke_record(RecordLookup::Exact(capability), caller_authorized)
+            .await
+    }
+
+    async fn revoke_record(
+        &self,
+        lookup: RecordLookup<'_>,
+        caller_authorized: bool,
+    ) -> Result<
+        (
+            ForkedParticipantRevocationOutcome,
+            fp::ForkedParticipantCleanupState,
+        ),
+        ForkedParticipantError,
+    > {
         let owner_route = self.owner_route.clone();
-        self.transition(RecordLookup::CapabilityId(capability_id), move |record| {
+        self.transition(lookup, move |record| {
             if record.sidecar.owner_route != owner_route {
                 return Err(ForkedParticipantError::ForeignRoute {
                     detail: "the record's route is not the route this owner serves".to_string(),
@@ -1209,7 +1279,10 @@ impl ForkedParticipantService {
             };
 
             match (outcome, denial) {
-                (Some(outcome), _) => Ok(TransitionPlan { outcome, next }),
+                (Some(outcome), _) => Ok(TransitionPlan {
+                    outcome: (outcome, authority.state().cleanup_state),
+                    next,
+                }),
                 (None, Some(reason)) => Err(ForkedParticipantError::RevocationDenied { reason }),
                 (None, None) => Err(ForkedParticipantError::MachineRefused {
                     detail: "revoke produced no typed verdict".to_string(),

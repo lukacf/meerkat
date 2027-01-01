@@ -231,6 +231,72 @@ async fn work_order_member_placed_with_work_orders_stands_in_its_seat() {
     );
 }
 
+/// The host must report exactly the recorded generation. Vary facts on
+/// one real published snapshot to cover interrupted and stale bindings
+/// that an ordinary, completed spawn would not expose to the caller.
+#[tokio::test]
+async fn work_order_seat_agrees_with_the_published_lifecycle_and_exact_binding() {
+    use crate::machines::mob_machine as dsl;
+    use crate::work_order_host::member_standing;
+
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let member = AgentIdentity::from("reviewer");
+    spawn_worker(&handle, &member).await;
+    let seat = roster_seat(&handle, &member).await;
+    let published = handle.machine_state_watch_rx.borrow().clone();
+    let id = dsl::AgentIdentity::from_domain(&member);
+    let runtime = published.identity_to_runtime[&id].clone();
+    for mask in 0..512u16 {
+        let mut state = published.clone();
+        if mask & 1 != 0 {
+            state
+                .member_restore_failures
+                .insert(id.clone(), "failed".to_owned());
+        }
+        if mask & 2 != 0 {
+            state.live_runtime_ids.remove(&runtime);
+        }
+        if mask & 4 != 0 {
+            state
+                .member_state_markers
+                .insert(runtime.clone(), dsl::MobMemberState::Retiring);
+        }
+        if mask & 8 != 0 {
+            state
+                .pending_session_ingress_detach_runtime_ids
+                .insert(runtime.clone());
+        }
+        if mask & 16 != 0 {
+            state
+                .identity_runtime_generations
+                .insert(id.clone(), dsl::Generation(seat.member_generation + 1));
+        }
+        if mask & 32 != 0 {
+            state.member_session_bindings.remove(&id);
+        }
+        if mask & 64 != 0 {
+            state.destroy_admitted = true;
+        }
+        if mask & 128 != 0 {
+            state.lifecycle_phase = dsl::MobPhase::Destroyed;
+        }
+        if mask & 256 != 0 {
+            state.identity_to_runtime.remove(&id);
+        }
+        let lifecycle = state.member_lifecycle_for_identity(&id).status;
+        let acts = matches!(
+            lifecycle,
+            dsl::MobMemberLifecycleStatus::Active | dsl::MobMemberLifecycleStatus::Broken
+        );
+        let observed = member_standing(&state, handle.incarnation(), &member).seat();
+        assert_eq!(
+            observed,
+            (mask < 16 && acts).then_some(seat),
+            "mask={mask} lifecycle={lifecycle:?}"
+        );
+    }
+}
+
 /// A key the mob does not know is "not applied": "not declared" is an
 /// answer a host gives knowing its table, and the mob does not know these.
 #[tokio::test]

@@ -13956,6 +13956,7 @@ impl<'a> MachineTlaCompiler<'a> {
                 "({} \\in {})",
                 self.render_expr_with_types(value, env, binding_env, binding_types),
                 self.render_collection_domain(collection, env, binding_env, binding_types)
+                    .0
             ),
             Expr::MapContainsKey { map, key } => format!(
                 "({} \\in DOMAIN {})",
@@ -14068,15 +14069,14 @@ impl<'a> MachineTlaCompiler<'a> {
                 };
                 let mut nested_bindings = binding_env.clone();
                 nested_bindings.insert(binding.clone(), binding.clone());
+                let (domain, item_ty) =
+                    self.render_collection_domain(over, env, binding_env, binding_types);
                 let mut nested_binding_types = binding_types.clone();
-                if let Some(item_ty) = self.collection_item_type(over, binding_types) {
+                if let Some(item_ty) = item_ty {
                     nested_binding_types.insert(binding.clone(), item_ty);
                 }
                 format!(
-                    "({} {} \\in {} : {})",
-                    keyword,
-                    binding,
-                    self.render_collection_domain(over, env, binding_env, binding_types),
+                    "({keyword} {binding} \\in {domain} : {})",
                     self.render_expr_with_types(body, env, &nested_bindings, &nested_binding_types)
                 )
             }
@@ -14210,52 +14210,45 @@ impl<'a> MachineTlaCompiler<'a> {
         }
     }
 
+    /// Membership and quantification range over sets in TLA+. Derive both
+    /// the domain and the bound variable's type from the same collection,
+    /// including when the sequence itself is the result of a map read.
     fn render_collection_domain(
         &self,
         over: &Expr,
         env: &BTreeMap<String, String>,
         binding_env: &BTreeMap<String, String>,
         binding_types: &BTreeMap<String, TypeRef>,
-    ) -> String {
+    ) -> (String, Option<TypeRef>) {
         let rendered = self.render_expr_with_types(over, env, binding_env, binding_types);
-        match self.collection_item_type(over, binding_types) {
-            Some(_) if self.is_sequence_expr(over, binding_types) => {
-                format!("SeqElements({rendered})")
-            }
-            _ => rendered,
-        }
-    }
-
-    fn collection_item_type(
-        &self,
-        expr: &Expr,
-        binding_types: &BTreeMap<String, TypeRef>,
-    ) -> Option<TypeRef> {
-        match expr {
-            Expr::Field(name) => self
-                .schema
-                .state
-                .fields
-                .iter()
-                .find(|field| field.name == *name)
-                .and_then(|field| match &field.ty {
-                    TypeRef::Seq(inner) | TypeRef::Set(inner) => Some((**inner).clone()),
-                    _ => None,
-                }),
-            Expr::Binding(name) => binding_types.get(name).and_then(|ty| match ty {
-                TypeRef::Seq(inner) | TypeRef::Set(inner) => Some((**inner).clone()),
-                _ => None,
-            }),
-            Expr::EnumStringSetPayload { .. } => Some(TypeRef::String),
+        let ty = match over {
+            Expr::Field(_) | Expr::Binding(_) => self.scalar_expr_type(over, binding_types),
             Expr::SeqLiteral(items) => {
-                if let Some(first) = items.first() {
-                    self.scalar_expr_type(first, binding_types)
-                } else {
-                    Some(TypeRef::String)
+                let item = items
+                    .first()
+                    .and_then(|first| self.infer_expr_type_for_render(first, binding_types))
+                    .unwrap_or(TypeRef::String);
+                Some(TypeRef::Seq(Box::new(item)))
+            }
+            Expr::EmptySet => Some(TypeRef::Set(Box::new(TypeRef::String))),
+            // Inside a quantifier, get_cloned(k).get("value") retains its
+            // Option payload projection. Only the "value" key unwraps an
+            // Option. A plain map may itself have a key spelled "value".
+            Expr::MapGet { map, key } => {
+                match self.infer_expr_type_for_render(map, binding_types) {
+                    Some(TypeRef::Map(_, value)) => Some(*value),
+                    Some(TypeRef::Option(value)) if matches!(key.as_ref(), Expr::String(k) if k == "value") => {
+                        Some(*value)
+                    }
+                    _ => None,
                 }
             }
-            Expr::MapKeys(_) | Expr::EmptySet => Some(TypeRef::String),
-            _ => None,
+            _ => self.infer_expr_type_for_render(over, binding_types),
+        };
+        match ty {
+            Some(TypeRef::Seq(item)) => (format!("SeqElements({rendered})"), Some(*item)),
+            Some(TypeRef::Set(item)) => (rendered, Some(*item)),
+            _ => (rendered, None),
         }
     }
 
@@ -14340,23 +14333,6 @@ impl<'a> MachineTlaCompiler<'a> {
         self.map_value_type(expr, binding_types)
             .map(|ty| default_absent_map_value_expr(&ty))
             .unwrap_or_else(|| "None".into())
-    }
-
-    fn is_sequence_expr(&self, expr: &Expr, binding_types: &BTreeMap<String, TypeRef>) -> bool {
-        match expr {
-            Expr::Field(name) => self
-                .schema
-                .state
-                .fields
-                .iter()
-                .find(|field| field.name == *name)
-                .is_some_and(|field| matches!(field.ty, TypeRef::Seq(_))),
-            Expr::Binding(name) => binding_types
-                .get(name)
-                .is_some_and(|ty| matches!(ty, TypeRef::Seq(_))),
-            Expr::SeqLiteral(_) => true,
-            _ => false,
-        }
     }
 }
 

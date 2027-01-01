@@ -1215,6 +1215,18 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "PlanBoundaryCompletion",
     "EnterExtractionCancelled",
     "ClassifyBuildReleaseIngressIdle",
+    "RouteOperatorTailRepairIdle",
+    "ClassifyOperatorTailRowIdle",
+    "AuthorizeStrandedTailRepairPreviewIdle",
+    "AuthorizeOperatorDurableTailRepairPreviewIdle",
+    "AuthorizeOperatorDurableTailRepairPreviewRetired",
+    "AuthorizeStrandedTailRepairHoldIdle",
+    "AuthorizeStrandedTailRepairRefuseIdle",
+    "AuthorizeStrandedTailRepairIdle",
+    "AuthorizeArchiveTailRecoveryRefuseIdle",
+    "AuthorizeArchiveTailRecoveryHoldIdle",
+    "AuthorizeArchiveTailRecoveryCommitIdle",
+    "CheckToolGrantRun",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

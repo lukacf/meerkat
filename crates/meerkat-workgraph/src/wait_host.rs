@@ -372,6 +372,20 @@ pub struct WorkWaitSweep {
     pub failures: Vec<WorkWaitSweepFailure>,
 }
 
+/// Access to the item for the reader of this wake, judged in the same
+/// read that limits the wake's contents. Only a decided refusal can
+/// support a host's report that it never delivers to this holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkWaitItemAccess {
+    /// This reader may see the item. Checklist details can still be withheld.
+    Given,
+    /// This reader is known to lack access.
+    Withheld,
+    /// The host could not establish access. Keep the holder's wake owed.
+    Unavailable,
+}
+
 /// One wake a store owes, with what a host needs to deliver it and to report
 /// the delivery.
 ///
@@ -385,6 +399,10 @@ pub struct WorkWaitOwedWake {
     /// The wake: its stable key, wait, item, recipient and reason. The
     /// reason is the wait machine's cause unless its details are withheld.
     pub wake: WorkWaitWake,
+    /// The recorded recipient's access, or the second reader's own access
+    /// after [`WorkWaitHost::owed_wake_as_also_given_to`]. The projected
+    /// reason always respects both readers' restrictions.
+    pub item_access: WorkWaitItemAccess,
     pub realm_id: String,
     pub namespace: WorkNamespace,
     /// The deadline the wait was opened with.
@@ -454,28 +472,6 @@ impl WorkWaitHost {
         self
     }
 
-    /// The wake as its recipient may be told it.
-    ///
-    /// On a store that keeps audiences the recipient is judged as a reader
-    /// of the item as the item stands now, by the audiences the host gives
-    /// it now. A recipient that is not given the item gets the wake with
-    /// [`WorkWaitWakeReason::ItemNotReadable`] in the place of the machine's
-    /// cause. Checklist-wide facts additionally need a reader of every audience;
-    /// if only those facts are withheld the reason is [`WorkWaitWakeReason::DetailsNotReadable`].
-    /// The wait's own record is not changed: it ended as its machine says, and the wake is
-    /// owed and delivered once as before.
-    ///
-    /// What cannot be decided is decided against the recipient. A store
-    /// that could not say whether it keeps audiences
-    /// ([`crate::WorkGraphStore::audience_keeping`]) gives the
-    /// reduced wake. A recipient whose membership cannot be read belongs to
-    /// no audience: it may receive the cause of an ordinary wait on a public
-    /// item, but not checklist-wide facts on a store that keeps audiences.
-    async fn as_its_recipient_is_given(&self, wait: &WorkWait, wake: WorkWaitWake) -> WorkWaitWake {
-        self.as_a_reader_is_given(&wait.realm_id, &wait.namespace, wait.on, wake, None)
-            .await
-    }
-
     /// An owed wake as the owner `reader` may be told it besides the
     /// recipient the wait's record names.
     ///
@@ -484,143 +480,111 @@ impl WorkWaitHost {
     /// names. [`Self::owed_wakes`] judged the wake for the recorded
     /// recipient. This judges it once more, the same way, as `reader`: by
     /// the audiences the host gives that key now, bound as its own tool
-    /// calls are. The answer says what both are given and nothing more: a
-    /// reason that withholds the cause is never given back, and a reader
-    /// that is not given the item gets
-    /// [`WorkWaitWakeReason::ItemNotReadable`]. On a store that keeps no
-    /// audiences the wake is answered as it is. Nothing is stored.
+    /// calls are. The wake's reason discloses only what both may see.
+    /// [`WorkWaitOwedWake::item_access`] describes the new reader alone,
+    /// even when the recorded recipient's access limited the reason.
+    /// Nothing is stored.
     pub async fn owed_wake_as_also_given_to(
         &self,
         owed: &WorkWaitOwedWake,
         reader: &WorkOwnerKey,
     ) -> WorkWaitOwedWake {
         let mut judged = owed.clone();
-        judged.wake = self
+        judged.item_access = self
             .as_a_reader_is_given(
                 &owed.realm_id,
                 &owed.namespace,
                 owed.on,
-                judged.wake,
+                &mut judged.wake,
                 Some(reader),
             )
             .await;
         judged
     }
 
-    /// Whether the owner `reader`, judged alone, is given the item the owed
-    /// wake `owed` names.
-    ///
-    /// For a host that delivers a wake to somebody the record names by no
-    /// key of its own (the mob member an agent key that holds a name alone
-    /// names) and has to know whether that party itself may be told of the
-    /// item, whatever the recorded key is given.
-    /// [`Self::owed_wake_as_also_given_to`] answers what both are given, and
-    /// from a wake that was already withheld it cannot say which of the two
-    /// is not given the item. This answers for `reader` alone, and reads
-    /// nothing of `owed` but the item it names.
-    ///
-    /// `reader` is judged as [`Self::owed_wakes`] judges a recipient: as a
-    /// reader of the item as the item stands now, by the audiences the host
-    /// gives that key now, bound as its own tool calls are. On a store that
-    /// keeps no audiences every reader is given every item, and nobody is
-    /// asked.
-    ///
-    /// What cannot be decided is decided against the reader: a store that
-    /// could not say whether it keeps audiences
-    /// ([`crate::WorkGraphStore::audience_keeping`]), and a store that
-    /// could not be read for the item, answer `false`. Nothing is stored.
+    /// Whether the owner `reader`, judged alone, is given the item.
+    /// This disclosure check returns false on an unavailable read. To settle
+    /// a holder's wake, use [`WorkWaitOwedWake::item_access`] on the result
+    /// of [`Self::owed_wake_as_also_given_to`] to distinguish the two cases.
     pub async fn owed_wake_item_is_given_to(
         &self,
         owed: &WorkWaitOwedWake,
         reader: &WorkOwnerKey,
     ) -> bool {
-        match self.store.audience_keeping() {
-            crate::store::WorkGraphAudienceKeeping::NotKept => return true,
-            crate::store::WorkGraphAudienceKeeping::Kept => {}
-            crate::store::WorkGraphAudienceKeeping::NotKnown => {
-                tracing::warn!(
-                    wake_key = %owed.wake.wake_key,
-                    "the store could not say whether it keeps named audiences; an owner judged alone is taken as not given the wake's item"
-                );
-                return false;
-            }
-        }
-        let grant = self.owner_grant(reader).await;
-        match self
-            .store
-            .reader_is_given_item(&owed.realm_id, &owed.namespace, &owed.wake.item_id, &grant)
+        self.owed_wake_as_also_given_to(owed, reader)
             .await
-        {
-            Ok(given) => given,
-            Err(error) => {
-                tracing::warn!(
-                    wake_key = %owed.wake.wake_key,
-                    error = %error,
-                    "whether an owner judged alone is given a wake's item could not be decided; it is taken as not given the item"
-                );
-                false
-            }
-        }
+            .item_access
+            == WorkWaitItemAccess::Given
     }
 
-    /// The one judgment of what a wake tells: for the recipient the wake
-    /// names, or for `reader` in its place. A reason is only ever replaced
-    /// by one that tells less.
+    /// Project the wake for one reader and return that reader's access.
+    /// The projection can only withhold more. An earlier reader's restriction
+    /// cannot decide whether the current reader may receive a reduced wake.
     async fn as_a_reader_is_given(
         &self,
         realm_id: &str,
         namespace: &WorkNamespace,
         on: WorkWaitOn,
-        mut wake: WorkWaitWake,
+        wake: &mut WorkWaitWake,
         reader: Option<&WorkOwnerKey>,
-    ) -> WorkWaitWake {
-        // The store is asked in the form that keeps a failed read apart
-        // from "keeps none": a store that could not say may hold an item
-        // with an audience, so its wakes are handed reduced.
+    ) -> WorkWaitItemAccess {
         let keeping = self.store.audience_keeping();
         match keeping {
-            crate::store::WorkGraphAudienceKeeping::NotKept => return wake,
+            crate::store::WorkGraphAudienceKeeping::NotKept => return WorkWaitItemAccess::Given,
             crate::store::WorkGraphAudienceKeeping::Kept => {}
             crate::store::WorkGraphAudienceKeeping::NotKnown => {
                 tracing::warn!(
                     wake_key = %wake.wake_key,
-                    "the store could not say whether it keeps named audiences; the wake says only that the wait ended"
+                    "the store could not say whether it keeps named audiences"
                 );
-                withhold(&mut wake, WorkWaitWakeReason::DetailsNotReadable);
-                return wake;
+                withhold(wake, WorkWaitWakeReason::DetailsNotReadable);
+                return WorkWaitItemAccess::Unavailable;
             }
         }
         let reader = match reader {
             Some(owner_key) => self.owner_grant(owner_key).await,
             None => self.recipient_grant(&wake.recipient).await,
         };
+        // An unreadable membership still permits public items. A denial
+        // under that restricted grant cannot establish a lasting refusal.
+        let grant = reader.as_ref().unwrap_or(&crate::audience::NO_AUDIENCE);
         match self
             .store
-            .reader_is_given_item(realm_id, namespace, &wake.item_id, &reader)
+            .reader_is_given_item(realm_id, namespace, &wake.item_id, grant)
             .await
         {
-            Ok(false) => withhold(&mut wake, WorkWaitWakeReason::ItemNotReadable),
-            Ok(true) if !on.is_item() && reader.reads_checklist_waits(|| keeping) != Some(true) => {
-                withhold(&mut wake, WorkWaitWakeReason::DetailsNotReadable);
+            Ok(false) => {
+                withhold(wake, WorkWaitWakeReason::ItemNotReadable);
+                if reader.is_some() {
+                    WorkWaitItemAccess::Withheld
+                } else {
+                    WorkWaitItemAccess::Unavailable
+                }
             }
-            Ok(true) => {}
+            Ok(true) => {
+                if !on.is_item() && grant.reads_checklist_waits(|| keeping) != Some(true) {
+                    withhold(wake, WorkWaitWakeReason::DetailsNotReadable);
+                }
+                WorkWaitItemAccess::Given
+            }
             Err(error) => {
                 tracing::warn!(
                     wake_key = %wake.wake_key,
                     error = %error,
-                    "whether a wake's recipient is given its item could not be decided; withholding wait details"
+                    "whether a wake's recipient is given its item could not be decided"
                 );
-                withhold(&mut wake, WorkWaitWakeReason::DetailsNotReadable);
+                withhold(wake, WorkWaitWakeReason::DetailsNotReadable);
+                WorkWaitItemAccess::Unavailable
             }
         }
-        wake
     }
 
-    /// The audiences the host gives a wake's recipient now.
+    /// No grant means the membership read failed. A host without a
+    /// membership source has a known empty grant.
     async fn recipient_grant(
         &self,
         recipient: &WorkWaitWakeRecipient,
-    ) -> crate::WorkGraphAudienceGrant {
+    ) -> Option<crate::WorkGraphAudienceGrant> {
         let session_id = match recipient {
             WorkWaitWakeRecipient::Waiter {
                 target: GoalAttentionTarget::Session { session_id },
@@ -633,32 +597,30 @@ impl WorkWaitHost {
             }
         };
         let Some(host) = &self.recipients else {
-            return crate::WorkGraphAudienceGrant::outside_every_audience();
+            return Some(crate::WorkGraphAudienceGrant::outside_every_audience());
         };
         Self::grant_of(host.for_session_caller(session_id).await)
     }
 
-    /// The audiences the host gives the owner `owner_key` now.
-    async fn owner_grant(&self, owner_key: &WorkOwnerKey) -> crate::WorkGraphAudienceGrant {
+    async fn owner_grant(&self, owner_key: &WorkOwnerKey) -> Option<crate::WorkGraphAudienceGrant> {
         let Some(host) = &self.recipients else {
-            return crate::WorkGraphAudienceGrant::outside_every_audience();
+            return Some(crate::WorkGraphAudienceGrant::outside_every_audience());
         };
         Self::grant_of(host.for_caller(owner_key.clone()).await)
     }
 
-    /// The audiences of a caller the host bound, and none where it could
-    /// not be bound.
     fn grant_of(
         bound: Result<crate::WorkGraphService, WorkGraphError>,
-    ) -> crate::WorkGraphAudienceGrant {
+    ) -> Option<crate::WorkGraphAudienceGrant> {
         match bound {
-            Ok(bound) => bound.audience_grant().clone(),
+            Ok(bound) if bound.audience_membership_unreadable() => None,
+            Ok(bound) => Some(bound.audience_grant().clone()),
             Err(error) => {
                 tracing::warn!(
                     error = %error,
-                    "a wake's recipient could not be bound as a caller; it is judged as belonging to no audience"
+                    "a wake's recipient could not be bound as a caller"
                 );
-                crate::WorkGraphAudienceGrant::outside_every_audience()
+                None
             }
         }
     }
@@ -753,10 +715,13 @@ impl WorkWaitHost {
             let Some(ended_at) = wait.ended_at() else {
                 continue;
             };
-            for wake in wait.undelivered_wakes() {
-                let wake = self.as_its_recipient_is_given(wait, wake).await;
+            for mut wake in wait.undelivered_wakes() {
+                let item_access = self
+                    .as_a_reader_is_given(&wait.realm_id, &wait.namespace, wait.on, &mut wake, None)
+                    .await;
                 wakes.push(WorkWaitOwedWake {
                     wake,
+                    item_access,
                     realm_id: wait.realm_id.clone(),
                     namespace: wait.namespace.clone(),
                     deadline_at: wait.deadline_at,

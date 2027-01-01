@@ -54,8 +54,8 @@ pub struct TemporaryCouncilRecord {
     /// `temporary_mob_id`: whether its create was issued, and the
     /// incarnation that create made. Seating and cleanup act on that
     /// incarnation only. `None` in a record written before this was
-    /// recorded: such a record cannot name its mob, and its cleanup falls
-    /// back to the id under the guards its coordinator documents.
+    /// recorded. Such a record cannot authorize retirement or destruction
+    /// of a mob found under the id, even if every seat matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_mob_custody: Option<TemporaryCouncilMobCustody>,
     /// Absolute deadline computed once, with checked arithmetic, before work.
@@ -114,6 +114,130 @@ pub struct TemporaryCouncilRecoveryVerdict {
 }
 
 impl TemporaryCouncilRecord {
+    /// Project the original custody and this attempt independently. Keep
+    /// the raw receipt count so duplicate slot numbers survive conversion
+    /// to sets. The lifecycle owner checks the correspondence and decides
+    /// whether this council still owes work.
+    #[must_use]
+    pub fn cleanup_input(
+        &self,
+        claim_id: String,
+        claim_epoch: u64,
+        cleanup: &TemporaryCouncilCleanupReceipt,
+    ) -> TemporaryCouncilLifecycleInput {
+        use crate::forked_participant::ForkedParticipantOwnerRoute;
+        use std::collections::BTreeSet;
+
+        let mut orders = BTreeSet::new();
+        let mut acquired = BTreeSet::new();
+        let mut seated = BTreeSet::new();
+        let mut references = BTreeSet::new();
+        let mut hosted = BTreeSet::new();
+        let mut host_releases = BTreeSet::new();
+        for slot in &self.participants {
+            orders.insert(slot.order);
+            let key = slot.order.to_string();
+            if slot.acquisition.may_exist() {
+                acquired.insert(key.clone());
+            }
+            if slot.seated {
+                seated.insert(key.clone());
+            }
+            if slot.host_release.as_ref() == Some(&slot.attachment_id) {
+                host_releases.insert(key.clone());
+            }
+            let Ok(capability) = slot.held_capability() else {
+                continue;
+            };
+            if slot.seated
+                && matches!(
+                    capability.owner_route(),
+                    ForkedParticipantOwnerRoute::Host { .. }
+                )
+            {
+                hosted.insert(key.clone());
+            }
+            if self
+                .council_id
+                .capability_request_id(slot.order)
+                .as_ref()
+                .ok()
+                == Some(&slot.capability_request_id)
+                && self.council_id.attachment_id(slot.order).as_ref().ok()
+                    == Some(&slot.attachment_id)
+                && (!slot.seated
+                    || slot.seated_session_id.as_ref() == Some(capability.fork_session_id()))
+            {
+                references.insert(key);
+            }
+        }
+        TemporaryCouncilLifecycleInput::RecordCleanup {
+            claim_id,
+            claim_epoch,
+            acquired,
+            seated,
+            references,
+            hosted,
+            host_releases,
+            released: cleanup
+                .released_participants
+                .iter()
+                .map(u32::to_string)
+                .collect(),
+            revoked: cleanup
+                .revoked_participants
+                .iter()
+                .map(u32::to_string)
+                .collect(),
+            entry_count: (cleanup.released_participants.len() + cleanup.revoked_participants.len())
+                as u64,
+            duplicate_slots: orders.len() != self.participants.len(),
+            destroyed: cleanup.temporary_mob_destroyed,
+            has_debt: !cleanup.debts.is_empty(),
+            budget_exhausted: cleanup.budget_exhausted,
+            creation_pending: matches!(
+                self.temporary_mob_custody,
+                Some(TemporaryCouncilMobCustody::Creating)
+            ),
+        }
+    }
+
+    /// Ask the council owner about a live mob or a destroy already in
+    /// progress. Only the creation receipt can identify the target. The
+    /// caller must still fence the effect at the observed incarnation.
+    pub fn owns_cleanup_target(
+        &self,
+        observed: meerkat_core::service::MobIncarnationId,
+    ) -> Result<bool, TemporaryCouncilLifecycleMachineTransitionError> {
+        let created_incarnation = match self.temporary_mob_custody {
+            Some(TemporaryCouncilMobCustody::Created { incarnation }) => incarnation.to_string(),
+            _ => String::new(),
+        };
+        let mut authority = TemporaryCouncilLifecycleMachineAuthority::recover_from_state(
+            self.machine_state.clone(),
+        )?;
+        let transition = TemporaryCouncilLifecycleMachineMutator::apply(
+            &mut authority,
+            TemporaryCouncilLifecycleInput::ClassifyCleanupTarget {
+                created_incarnation,
+                observed_incarnation: observed.to_string(),
+            },
+        )?;
+        for effect in transition.effects() {
+            if let TemporaryCouncilLifecycleEffect::CleanupTargetClassified { owned } = effect {
+                return Ok(*owned);
+            }
+        }
+        Err(
+            TemporaryCouncilLifecycleMachineTransitionError::NoMatchingTransition {
+                phase: self.machine_state.lifecycle_phase,
+                trigger: TemporaryCouncilLifecycleMachineTransitionTrigger::Input(
+                    TemporaryCouncilLifecycleInputVariant::ClassifyCleanupTarget,
+                ),
+            },
+        )
+    }
+
     /// Ask the canonical machine what this record still owes.
     ///
     /// This is the ONLY phase predicate in the system: no caller re-derives
@@ -283,6 +407,8 @@ pub(crate) mod contract_tests {
                 acquisition: crate::temporary_council::TemporaryCouncilAcquisition::NotAttempted,
                 seated: false,
                 seated_session_id: None,
+                host_retirement_scope: None,
+                host_release: None,
             }],
             exchanges: Vec::new(),
             result: None,
@@ -294,6 +420,90 @@ pub(crate) mod contract_tests {
             updated_at: now,
             council_id,
         }
+    }
+
+    #[test]
+    fn cleanup_checks_the_original_host_seat_and_unattached_slot() {
+        use crate::forked_participant::ForkedParticipantOwnerRoute;
+        use crate::machines::mob_machine::HostId;
+        use crate::store::forked_participant::contract_tests as fork;
+        use crate::temporary_council::TemporaryCouncilAcquisition;
+
+        let mut council = record("slot-proof");
+        let mut other = council.participants[0].clone();
+        other.order = 1;
+        other.capability_request_id = council
+            .council_id
+            .capability_request_id(1)
+            .expect("second request");
+        other.attachment_id = council
+            .council_id
+            .attachment_id(1)
+            .expect("second attachment");
+        council.participants.push(other);
+        for slot in &mut council.participants {
+            let mut held = fork::record(slot.capability_request_id.as_str());
+            if slot.order == 0 {
+                held.sidecar.owner_route = ForkedParticipantOwnerRoute::Host {
+                    realm_id: fork::realm(),
+                    host_id: HostId::from("host-a"),
+                };
+                slot.seated = true;
+                slot.seated_session_id = Some(held.planned_child_session_id.clone());
+            }
+            slot.acquisition = TemporaryCouncilAcquisition::Acquired;
+            slot.capability_ref = fork::activated(&held).sidecar.capability_ref;
+        }
+        let mut cleanup = TemporaryCouncilCleanupReceipt {
+            attempted_at: Utc::now(),
+            attempts: 1,
+            temporary_mob_destroyed: true,
+            released_participants: vec![0],
+            revoked_participants: vec![1],
+            debts: Vec::new(),
+            budget_exhausted: false,
+        };
+        let check = |record: &TemporaryCouncilRecord, receipt: &TemporaryCouncilCleanupReceipt| {
+            machine_state(&[
+                TemporaryCouncilLifecycleInput::Open {
+                    request_fingerprint: record.request_fingerprint.clone(),
+                },
+                TemporaryCouncilLifecycleInput::Claim {
+                    claim_id: "holder".into(),
+                    lease_expired: false,
+                },
+                TemporaryCouncilLifecycleInput::SealInterruptedResult {
+                    claim_id: "holder".into(),
+                    claim_epoch: 1,
+                },
+                record.cleanup_input("holder".into(), 1, receipt),
+            ])
+            .lifecycle_phase
+        };
+        let debt = TemporaryCouncilLifecycleState::CleanupDebt;
+        let paid = TemporaryCouncilLifecycleState::Settled;
+        assert_eq!(check(&council, &cleanup), debt);
+        council.participants[0].host_release = Some(council.participants[1].attachment_id.clone());
+        assert_eq!(check(&council, &cleanup), debt);
+        council.participants[0].host_release = Some(council.participants[0].attachment_id.clone());
+        assert_eq!(check(&council, &cleanup), paid);
+
+        cleanup.revoked_participants.push(1);
+        assert_eq!(check(&council, &cleanup), debt);
+        cleanup.revoked_participants.clear();
+        assert_eq!(check(&council, &cleanup), debt);
+        cleanup.revoked_participants.push(1);
+        let mut missing = council.clone();
+        missing.participants[1].acquisition = TemporaryCouncilAcquisition::Pending;
+        missing.participants[1].capability_ref = None;
+        assert_eq!(check(&missing, &cleanup), debt);
+        missing.participants[1].capability_ref = council.participants[0].capability_ref.clone();
+        assert_eq!(check(&missing, &cleanup), debt);
+        let mut stale = council.clone();
+        stale.participants[0].seated_session_id = Some(SessionId::new());
+        assert_eq!(check(&stale, &cleanup), debt);
+        council.temporary_mob_custody = Some(TemporaryCouncilMobCustody::Creating);
+        assert_eq!(check(&council, &cleanup), debt);
     }
 
     fn sealed_result(record: &TemporaryCouncilRecord) -> TemporaryCouncilResult {
@@ -425,6 +635,17 @@ pub(crate) mod contract_tests {
         let unfinished = store.list_unfinished().await.expect("list unfinished");
         assert_eq!(unfinished.len(), 2);
 
+        let mut settled = settling.clone();
+        settled.result = Some(sealed_result(&settling));
+        settled.cleanup = Some(TemporaryCouncilCleanupReceipt {
+            attempted_at: Utc::now(),
+            attempts: 1,
+            temporary_mob_destroyed: true,
+            released_participants: Vec::new(),
+            revoked_participants: Vec::new(),
+            debts: Vec::new(),
+            budget_exhausted: false,
+        });
         let settled_state = machine_state(&[
             TemporaryCouncilLifecycleInput::Open {
                 request_fingerprint: "tcf1:sha256:settling".to_string(),
@@ -445,22 +666,12 @@ pub(crate) mod contract_tests {
                 claim_id: "contract-claim".to_string(),
                 claim_epoch: 1,
             },
-            TemporaryCouncilLifecycleInput::RecordCleanupSettled {
-                claim_id: "contract-claim".to_string(),
-                claim_epoch: 1,
-            },
+            settled.cleanup_input(
+                "contract-claim".into(),
+                1,
+                settled.cleanup.as_ref().expect("receipt"),
+            ),
         ]);
-        let mut settled = settling.clone();
-        settled.result = Some(sealed_result(&settling));
-        settled.cleanup = Some(TemporaryCouncilCleanupReceipt {
-            attempted_at: Utc::now(),
-            attempts: 1,
-            temporary_mob_destroyed: true,
-            released_participants: vec![0],
-            revoked_participants: Vec::new(),
-            debts: Vec::new(),
-            budget_exhausted: false,
-        });
         settled.machine_state = settled_state;
         assert_eq!(
             settled.machine_state.lifecycle_phase,
@@ -477,6 +688,18 @@ pub(crate) mod contract_tests {
             .await
             .expect("load")
             .expect("present");
+        indebted.cleanup = Some(TemporaryCouncilCleanupReceipt {
+            attempted_at: Utc::now(),
+            attempts: 2,
+            temporary_mob_destroyed: false,
+            released_participants: Vec::new(),
+            revoked_participants: Vec::new(),
+            debts: vec![TemporaryCouncilCleanupDebt {
+                subject: "mob:council--settling".to_string(),
+                detail: "destroy failed".to_string(),
+            }],
+            budget_exhausted: false,
+        });
         indebted.machine_state = machine_state(&[
             TemporaryCouncilLifecycleInput::Open {
                 request_fingerprint: "tcf1:sha256:settling".to_string(),
@@ -497,23 +720,12 @@ pub(crate) mod contract_tests {
                 claim_id: "contract-claim".to_string(),
                 claim_epoch: 1,
             },
-            TemporaryCouncilLifecycleInput::RecordCleanupDebt {
-                claim_id: "contract-claim".to_string(),
-                claim_epoch: 1,
-            },
+            indebted.cleanup_input(
+                "contract-claim".into(),
+                1,
+                indebted.cleanup.as_ref().expect("receipt"),
+            ),
         ]);
-        indebted.cleanup = Some(TemporaryCouncilCleanupReceipt {
-            attempted_at: Utc::now(),
-            attempts: 2,
-            temporary_mob_destroyed: false,
-            released_participants: Vec::new(),
-            revoked_participants: Vec::new(),
-            debts: vec![TemporaryCouncilCleanupDebt {
-                subject: "mob:council--settling".to_string(),
-                detail: "destroy failed".to_string(),
-            }],
-            budget_exhausted: false,
-        });
         store.commit(&indebted).await.expect("commit debt");
         assert_eq!(
             store

@@ -531,7 +531,7 @@ rkat session show <SESSION_ID>
 rkat session no-action-record <SESSION_ID> [--run-id <RUN_ID>]
 rkat session export-atif <SESSION_ID> [--output <FILE>]
 rkat session repair-wholeblob <SESSION_ID> [--apply [--accept-shorter]] [--runtime-store <FILE>] [--json]
-rkat session resolve-held-tail <SESSION_ID> [--apply] [--runtime-store <FILE>] [--json]
+rkat session resolve-held-tail <SESSION_ID> [--apply <PLAN_TOKEN>] [--runtime-store <FILE>] [--json]
 rkat session delete <SESSION_ID>
 rkat session interrupt <SESSION_ID>
 ```
@@ -563,8 +563,10 @@ session whose every send reports `reload_required`; see
 session's tail as ambiguous (`tail_held_for_recovery`), or holds an
 interrupted tail beside inputs another run left staged or queued (a shape
 only pre-release builds of 0.9.5, or a store fault, leave), and what the
-repair keeps, answers, ends and requeues. With `--apply` it commits a repair
-the runtime machine authorizes as an interrupted run. Stop every host of the
+repair keeps, answers, ends and requeues. Review the preview and pass the
+displayed token to `--apply`. The JSON field is `repair.plan_token`.
+The runtime checks the reviewed plan again before committing the interrupted
+run. If the plan changed, review a fresh preview. Stop every host of the
 session first: the repair is refused while the persisted lifecycle row is
 not quiescent, and an idle live host is not detected. A row a host left
 `Stopped` when it ended before unregistering (no current run, no unregister

@@ -504,6 +504,15 @@ pub mod inputs {
     pub struct RecordExpiryTold {
         pub at_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PermitWaitTimerRetirement {
+        pub settled: bool,
+        pub has_pending: bool,
+        pub has_claimed: bool,
+        pub has_dispatching: bool,
+        pub has_awaiting_completion: bool,
+        pub has_ended: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -524,6 +533,7 @@ pub enum Input {
     SetExpiry(inputs::SetExpiry),
     ChooseOverdue(inputs::ChooseOverdue),
     RecordExpiryTold(inputs::RecordExpiryTold),
+    PermitWaitTimerRetirement(inputs::PermitWaitTimerRetirement),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -544,6 +554,7 @@ impl Input {
             Self::SetExpiry(_) => InputKind::SetExpiry,
             Self::ChooseOverdue(_) => InputKind::ChooseOverdue,
             Self::RecordExpiryTold(_) => InputKind::RecordExpiryTold,
+            Self::PermitWaitTimerRetirement(_) => InputKind::PermitWaitTimerRetirement,
         }
     }
 }
@@ -565,6 +576,7 @@ pub enum InputKind {
     SetExpiry,
     ChooseOverdue,
     RecordExpiryTold,
+    PermitWaitTimerRetirement,
 }
 
 pub mod effects {
@@ -613,6 +625,8 @@ pub enum TransitionId {
     SyncTargetSnapshotPaused,
     PauseActiveOrPaused,
     ResumeActiveOrPaused,
+    PermitWaitTimerRetirementActive,
+    PermitWaitTimerRetirementPaused,
     DeleteActive,
     DeletePaused,
     DeleteDeleted,

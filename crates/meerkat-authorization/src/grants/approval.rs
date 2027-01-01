@@ -37,9 +37,9 @@ use meerkat_core::auth::PrincipalRef;
 use serde::Serialize;
 
 use super::dsl::{
-    ChildApprovalRule, GrantApproval, GrantAuthorityInput, GrantAuthorityPhase,
-    GrantDecisionAssurance, GrantDecisionTier, GrantDeviceTrust, GrantOperationBinding,
-    GrantPrincipal, GrantRecord,
+    ChildApprovalRule, GrantApproval, GrantAuthorityEffect, GrantAuthorityInput,
+    GrantAuthorityMachineTransition, GrantAuthorityPhase, GrantDecisionAssurance,
+    GrantDecisionTier, GrantDeviceTrust, GrantOperationBinding, GrantPrincipal, GrantRecord,
 };
 use super::{
     GrantRefusal, LineageResolutionRefusal, LineageUse, LocalGrantAuthority, ResolvedGrant,
@@ -241,10 +241,27 @@ pub enum ApprovalChildRefusal {
     /// The id names a grant this owner already issued.
     #[error("grant id already issued")]
     AlreadyIssued,
-    /// The owner cannot say now, or the operation's admission guard does not
-    /// hold the fence of this owner's store; nothing was issued.
+    /// A new issuance requires the digest of the recorded consent.
+    #[error("approval has no consent digest")]
+    MissingConsentDigest,
+    /// The permit deadline was reached before the owner could issue the child.
+    #[error("approval execution deadline reached")]
+    DeadlineReached,
+    /// The owner cannot establish issuance now. This includes failure to
+    /// hold the admission fence and loss of the journal acknowledgement.
+    /// Check the owner's record before treating the child as absent.
     #[error("grant authority unavailable")]
     Unavailable,
+}
+
+impl From<GrantRefusal> for ApprovalChildRefusal {
+    fn from(refusal: GrantRefusal) -> Self {
+        match refusal {
+            GrantRefusal::Duplicate => Self::AlreadyIssued,
+            GrantRefusal::Unavailable | GrantRefusal::AdmissionFence => Self::Unavailable,
+            GrantRefusal::Denied | GrantRefusal::ControllerInUse => Self::ParentRefused,
+        }
+    }
 }
 
 /// The host's answer, at a use's spend, for the person who decided the
@@ -315,6 +332,21 @@ pub enum ConsumeUseRefusal {
     Uncertain,
 }
 
+/// Project only the generated verdict for this exact spend. An unrelated
+/// accepted transition cannot admit an operation, even if it changed state.
+pub(super) fn spend_verdict(
+    transition: &GrantAuthorityMachineTransition,
+    expected: &GrantRecord,
+) -> Result<(), ConsumeUseRefusal> {
+    match transition.effects() {
+        [GrantAuthorityEffect::UseConsumed { leaf }] if leaf == expected => Ok(()),
+        [GrantAuthorityEffect::UseRefusedApproverNotCurrent { leaf }] if leaf == expected => {
+            Err(ConsumeUseRefusal::ApproverNotCurrent)
+        }
+        _ => Err(ConsumeUseRefusal::Unavailable),
+    }
+}
+
 impl LocalGrantAuthority {
     /// [`issue_root`](Self::issue_root) of a root whose children must each
     /// carry a person's decision for `rule`'s approver id. `guard` is the
@@ -365,12 +397,15 @@ impl LocalGrantAuthority {
             requested,
             Some(rule),
             None,
+            |_| Ok(()),
         )
     }
 
     /// Issue the approval-carried child of `parent` that executing an
     /// approved decision produces: `approval` comes from the decision's
-    /// execution permit. The generated owner refuses a parent without a
+    /// execution permit. Its exclusive `deadline_at_ms` limits issuance
+    /// independently of the lifetime of the grant once issued.
+    /// The generated owner refuses a parent without a
     /// child rule, a decision below the rule, terms other than the approved
     /// request's, a child that could be delegated or has no window or no
     /// use, and a decision another grant carries. `guard` is the operation's
@@ -379,9 +414,9 @@ impl LocalGrantAuthority {
     /// [`Self::admission_fences`].
     ///
     /// # Errors
-    /// The typed [`ApprovalChildRefusal`]; nothing is issued.
-    /// [`ApprovalChildRefusal::Unavailable`] also when `guard` does not hold
-    /// the fence of this owner's store.
+    /// [`ApprovalChildRefusal::Unavailable`] includes an uncertain append
+    /// and a guard that does not hold the owner's fence. Consult the grant
+    /// record before treating the operation as absent.
     #[allow(clippy::too_many_arguments)]
     pub fn issue_approval_child(
         &self,
@@ -392,7 +427,13 @@ impl LocalGrantAuthority {
         grantee: PrincipalRef,
         requested: ExecutionRestrictions,
         approval: GrantApproval,
+        deadline_at_ms: u64,
     ) -> Result<GrantLineageRef, ApprovalChildRefusal> {
+        // Earlier journals may lack this field. Only restore can read such
+        // approvals, never a new issuance under an execution permit.
+        if approval.consent_digest.is_none() {
+            return Err(ApprovalChildRefusal::MissingConsentDigest);
+        }
         self.classify_approval_child(caller, parent, &id, &grantee, &requested, &approval)?;
         self.issue_child_carrying(
             guard,
@@ -403,16 +444,12 @@ impl LocalGrantAuthority {
             requested,
             None,
             Some(approval),
+            |now_ms| {
+                (now_ms < deadline_at_ms)
+                    .then_some(())
+                    .ok_or(ApprovalChildRefusal::DeadlineReached)
+            },
         )
-        .map_err(|refusal| match refusal {
-            GrantRefusal::Duplicate => ApprovalChildRefusal::AlreadyIssued,
-            GrantRefusal::Unavailable | GrantRefusal::AdmissionFence => {
-                ApprovalChildRefusal::Unavailable
-            }
-            GrantRefusal::Denied | GrantRefusal::ControllerInUse => {
-                ApprovalChildRefusal::ParentRefused
-            }
-        })
     }
 
     /// The typed reason the generated owner would refuse this approval
@@ -596,46 +633,42 @@ impl LocalGrantAuthority {
             .now()
             .map_err(|_| ConsumeUseRefusal::Unavailable)?
             .unix_ms;
-        let revision = owner.state().revision;
-        let applied = self.apply_change(
-            &mut owner,
-            &mut publication,
-            guard,
-            GrantAuthorityInput::ConsumeUse {
-                namespace: reference.authority_namespace.clone(),
-                generation: reference.authority_generation,
-                incarnation: reference.authority_incarnation,
-                executor,
-                represented_subject,
-                requester: facts.requester,
-                work: facts.work,
-                operation: facts.operation,
-                leaf,
-                chain,
-                now_ms,
-                approver_current,
-            },
-        );
-        if let Err(refusal) = applied {
-            // Custody was required above under this same owner lock, so an
-            // owner now in `Uncertain` recorded this spend's own append.
-            let uncertain = owner.state().lifecycle_phase == GrantAuthorityPhase::Uncertain;
-            return Err(if uncertain {
-                ConsumeUseRefusal::Uncertain
-            } else if matches!(
-                refusal,
-                GrantRefusal::Unavailable | GrantRefusal::AdmissionFence
-            ) {
-                ConsumeUseRefusal::Unavailable
-            } else {
-                ConsumeUseRefusal::Denied
-            });
-        }
-        if owner.state().revision == revision {
-            // The generated owner's refusal arm for an approver who is no
-            // longer current: nothing spent, nothing published.
-            return Err(ConsumeUseRefusal::ApproverNotCurrent);
-        }
+        let transition = self
+            .apply_change(
+                &mut owner,
+                &mut publication,
+                guard,
+                GrantAuthorityInput::ConsumeUse {
+                    namespace: reference.authority_namespace.clone(),
+                    generation: reference.authority_generation,
+                    incarnation: reference.authority_incarnation,
+                    executor,
+                    represented_subject,
+                    requester: facts.requester,
+                    work: facts.work,
+                    operation: facts.operation,
+                    leaf: leaf.clone(),
+                    chain,
+                    now_ms,
+                    approver_current,
+                },
+            )
+            .map_err(|refusal| {
+                // Custody was required above under this same owner lock, so an
+                // owner now in `Uncertain` recorded this spend's own append.
+                let uncertain = owner.state().lifecycle_phase == GrantAuthorityPhase::Uncertain;
+                if uncertain {
+                    ConsumeUseRefusal::Uncertain
+                } else if matches!(
+                    refusal,
+                    GrantRefusal::Unavailable | GrantRefusal::AdmissionFence
+                ) {
+                    ConsumeUseRefusal::Unavailable
+                } else {
+                    ConsumeUseRefusal::Denied
+                }
+            })?;
+        spend_verdict(&transition, &leaf)?;
         // Spent and acknowledged: every observation prepared before the
         // spend fails its final currentness check.
         let _ = publication.publish();

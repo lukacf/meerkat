@@ -1696,13 +1696,22 @@ pub fn workgraph_attention_attempt_continuation_key(attempt: &AttentionTurnAttem
     )
 }
 
-/// The hand-over target of a session, as the ledger is told it: the
-/// session's id as text. Whoever hands a turn to a session, and whoever
-/// later asks the ledger about a turn that session carries, names the
-/// target with this one function, so the two can only differ when the
-/// sessions do. The store compares targets; nothing here does.
+/// The session-only target for hosts without a durable admission history.
 pub fn workgraph_attention_session_handover_target(session_id: &meerkat_core::SessionId) -> String {
-    session_id.to_string()
+    workgraph_attention_session_target(session_id, None)
+}
+
+/// Name the target identically at start and recovery. The runtime supplies
+/// the identity of the durable history keeping the session's admission
+/// keys. The ledger compares the complete name, including that identity.
+pub fn workgraph_attention_session_target(
+    session_id: &meerkat_core::SessionId,
+    history: Option<uuid::Uuid>,
+) -> String {
+    match history {
+        Some(id) => format!("{session_id}@{id}"),
+        None => session_id.to_string(),
+    }
 }
 
 /// A store's attention weighing ledger, as `WorkGraphStore` hands it to this
@@ -1819,7 +1828,7 @@ impl WorkGraphService {
     /// the run resumes.
     ///
     /// `handover_target` names where the run would resume (for a session,
-    /// [`workgraph_attention_session_handover_target`]); it goes to the
+    /// [`workgraph_attention_session_target`]); it goes to the
     /// ledger as it is given, with the host's switch as this service
     /// carries it. [`AttentionTurnResume::Continue`] is the only answer on
     /// which the run goes on. On [`AttentionTurnResume::Superseded`] the

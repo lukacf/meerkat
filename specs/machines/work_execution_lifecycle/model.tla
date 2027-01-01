@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for WorkExecutionLifecycleMachine.
 
-CONSTANTS BooleanValues, NatValues, StringValues, WorkExecutionEvidenceKindValues
+CONSTANTS BooleanValues, NatValues, StringValues, WorkExecutionDeliveryActionValues, WorkExecutionDeliveryValues, WorkExecutionEvidenceKindValues, WorkExecutionRunValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -27,6 +27,8 @@ SeqRemoveAll(seq, values) == IF Len(values) = 0 THEN seq ELSE SeqRemoveAll(SeqRe
 VARIABLES phase, model_step_count, binding_id, run_id, revision, last_failure_detail, evidence_kind
 
 vars == << phase, model_step_count, binding_id, run_id, revision, last_failure_detail, evidence_kind >>
+
+delivery_action(launch_requested, delivery, observed_run, realizing_run_id, selected_run_id, after_repair) == (IF (delivery = "Failed") THEN "ReportFailure" ELSE (IF (observed_run = "Absent") THEN (IF (IF ~(launch_requested) THEN TRUE ELSE (IF after_repair THEN TRUE ELSE (delivery = "Begun"))) THEN "Await" ELSE (IF (delivery = "Absent") THEN "Begin" ELSE (IF (delivery = "Completed") THEN "ReportMissingRun" ELSE "Quarantine"))) ELSE (IF (delivery = "Absent") THEN "RejectUntrackedRun" ELSE (IF (delivery = "Completed") THEN "Admit" ELSE (IF ((delivery = "Begun") /\ ~(after_repair)) THEN "Repair" ELSE (IF ((delivery = "Realizing") /\ ~(after_repair) /\ (realizing_run_id = selected_run_id) /\ (observed_run = "Started")) THEN "CompleteRealization" ELSE "Quarantine"))))))
 
 Init ==
     /\ phase = "Absent"
@@ -308,6 +310,104 @@ RecordWorkClosureRefusal(detail) ==
     /\ UnchangedFrame_55e049da328809ca
 
 
+ClassifyRequestedDeliveryLaunchRequested(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "LaunchRequested"
+    /\ phase' = "LaunchRequested"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryLaunchUncertain(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "LaunchUncertain"
+    /\ phase' = "LaunchUncertain"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryLaunchQuarantined(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "LaunchQuarantined"
+    /\ phase' = "LaunchQuarantined"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryRunning(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "Running"
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "EvidenceProjectionRequested"
+    /\ phase' = "EvidenceProjectionRequested"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "FailureEvidenceProjectionRequested"
+    /\ phase' = "FailureEvidenceProjectionRequested"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "CancellationEvidenceProjectionRequested"
+    /\ phase' = "CancellationEvidenceProjectionRequested"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "LaunchFailureEvidenceProjectionRequested"
+    /\ phase' = "LaunchFailureEvidenceProjectionRequested"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryWorkClosureRequested(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "WorkClosureRequested"
+    /\ phase' = "WorkClosureRequested"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryFlowFailed(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "FlowFailed"
+    /\ phase' = "FlowFailed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryFlowCanceled(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "FlowCanceled"
+    /\ phase' = "FlowCanceled"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryEvidenceProjected(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "EvidenceProjected"
+    /\ phase' = "EvidenceProjected"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryWorkClosed(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "WorkClosed"
+    /\ phase' = "WorkClosed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
+ClassifyOutstandingDeliveryLaunchFailed(delivery, observed_run, realizing_run_id, after_repair) ==
+    /\ phase = "LaunchFailed"
+    /\ phase' = "LaunchFailed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_d0be54b2fc02a2da
+
+
 ClassifyRetryEligibilityTerminalFlowFailed ==
     /\ phase = "FlowFailed"
     /\ phase' = "FlowFailed"
@@ -445,6 +545,20 @@ Next ==
     \/ CommitFlowCancellationEvidenceProjection
     \/ CommitWorkClosure
     \/ (phase = "WorkClosureRequested") /\ \E detail \in StringValues : RecordWorkClosureRefusal(detail)
+    \/ (phase = "LaunchRequested") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyRequestedDeliveryLaunchRequested(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "LaunchUncertain") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryLaunchUncertain(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "LaunchQuarantined") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryLaunchQuarantined(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "Running") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryRunning(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "EvidenceProjectionRequested") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "FailureEvidenceProjectionRequested") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryFailureEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "CancellationEvidenceProjectionRequested") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryCancellationEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "LaunchFailureEvidenceProjectionRequested") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryLaunchFailureEvidenceProjectionRequested(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "WorkClosureRequested") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryWorkClosureRequested(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "FlowFailed") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryFlowFailed(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "FlowCanceled") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryFlowCanceled(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "EvidenceProjected") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryEvidenceProjected(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "WorkClosed") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryWorkClosed(delivery, observed_run, realizing_run_id, after_repair)
+    \/ (phase = "LaunchFailed") /\ \E delivery \in WorkExecutionDeliveryValues : \E observed_run \in WorkExecutionRunValues : \E realizing_run_id \in StringValues : \E after_repair \in BOOLEAN : ClassifyOutstandingDeliveryLaunchFailed(delivery, observed_run, realizing_run_id, after_repair)
     \/ ClassifyRetryEligibilityTerminalFlowFailed
     \/ ClassifyRetryEligibilityTerminalFlowCanceled
     \/ ClassifyRetryEligibilityTerminalEvidenceProjected

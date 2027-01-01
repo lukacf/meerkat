@@ -239,12 +239,16 @@ enum WakeStep {
     /// under it (`None`: the lock stayed held past the bound) and the bodies
     /// of its own records.
     InstructionEpoch {
+        preparing: Option<super::super::operator_instruction_delivery::RetryScope>,
         epoch: Option<super::super::operator_instruction_delivery::MemberRelease>,
         own_bodies: Result<Vec<(String, String, Arc<str>)>, MobError>,
     },
     /// The second step: what the member's session did with the snapshot the
     /// wake prepared.
-    InstructionRecord(super::super::operator_instruction_delivery::WakeInstructionRecord),
+    InstructionRecord(
+        Box<super::super::operator_instruction_delivery::MemberInstructionAttempt>,
+        super::super::operator_instruction_delivery::WakeInstructionRecord,
+    ),
     Ready(Result<(), MobError>),
     Topology {
         topology: WakeTopology,
@@ -847,7 +851,11 @@ impl MobActor {
                 }
                 Err(error) => self.fail_member_wake(&run, None, &error).await,
             },
-            WakeStep::InstructionEpoch { epoch, own_bodies } => {
+            WakeStep::InstructionEpoch {
+                preparing,
+                epoch,
+                own_bodies,
+            } => {
                 if !settlement.fence.is_current()
                     || !self.member_wake_attempt_is_open(&run.identity, run.attempt)
                 {
@@ -855,11 +863,13 @@ impl MobActor {
                     return;
                 }
                 meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.prepare_member_wake_instructions(run, rollback, epoch, own_bodies)
+                    self.prepare_member_wake_instructions(
+                        run, rollback, preparing, epoch, own_bodies,
+                    )
                 })
                 .await;
             }
-            WakeStep::InstructionRecord(record) => {
+            WakeStep::InstructionRecord(attempt, record) => {
                 if !settlement.fence.is_current()
                     || !self.member_wake_attempt_is_open(&run.identity, run.attempt)
                 {
@@ -869,7 +879,7 @@ impl MobActor {
                     return;
                 }
                 meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.settle_member_instructions_recorded_at_wake(&run.identity, record)
+                    self.settle_member_instructions_recorded_at_wake(&run.identity, attempt, record)
                 })
                 .await;
                 meerkat_runtime::stack_relief::box_in_own_frame(|| {
@@ -1333,7 +1343,7 @@ impl MobActor {
         rollback: Option<WakeRollback>,
     ) {
         use super::super::operator_instruction_delivery::{
-            WAKE_INSTRUCTION_RECORD_BOUND, member_release_epoch, read_journaled_bodies,
+            RetryScope, WAKE_INSTRUCTION_RECORD_BOUND, member_release_epoch, read_journaled_bodies,
         };
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&run.identity);
         let state = self.dsl_authority.state();
@@ -1347,6 +1357,9 @@ impl MobActor {
             self.roll_back_member_wake(run, rollback);
             return;
         };
+        // The lock wait and these journal rows belong to this obligation.
+        // Keep that association for diagnostics, not delivery decisions.
+        let preparing = RetryScope::before_preparation(self.dsl_authority.state(), &run.identity);
         let rows = {
             // The member is seated: its fork lineage root is MobMachine's.
             let state = self.dsl_authority.state();
@@ -1384,7 +1397,11 @@ impl MobActor {
                 } else {
                     Ok(Vec::new())
                 };
-                WakeStep::InstructionEpoch { epoch, own_bodies }
+                WakeStep::InstructionEpoch {
+                    preparing,
+                    epoch,
+                    own_bodies,
+                }
             },
         );
     }
@@ -1401,18 +1418,29 @@ impl MobActor {
         &mut self,
         run: WakeRun,
         rollback: Option<WakeRollback>,
+        preparing: Option<super::super::operator_instruction_delivery::RetryScope>,
         epoch: Option<super::super::operator_instruction_delivery::MemberRelease>,
         own_bodies: Result<Vec<(String, String, Arc<str>)>, MobError>,
     ) {
         use super::super::operator_instruction_delivery::{
-            MemberInstructionPreparation, WAKE_INSTRUCTION_RECORD_BOUND,
-            record_owed_snapshot_at_wake, report_wake_failure,
+            MemberInstructionPreparation, RetryFailure, WAKE_INSTRUCTION_RECORD_BOUND,
+            record_owed_snapshot_at_wake,
         };
         // A wake that cannot write leaves the member owed and reports why to
         // the delivery module, which keeps the member's last failure and
         // warns by its one rule (the member's first failure, and a change of
         // its class): a wake that fails the same way again does not warn
         // again.
+        let report = |actor: &Self, class: &'static str, text: &'static str| {
+            if let Some(scope) = &preparing {
+                scope.report_failure(
+                    &actor.operator_instructions.delivery,
+                    actor.dsl_authority.state(),
+                    &run.identity,
+                    RetryFailure::new(class, text),
+                );
+            }
+        };
         let prepared = match (epoch, own_bodies) {
             (Some(epoch), Ok(own_bodies)) => {
                 let bodies = self.operator_instructions.bodies.for_member(own_bodies);
@@ -1420,15 +1448,16 @@ impl MobActor {
                     .prepare_member_instruction_delivery_with(&run.identity, Some(bodies))
                     .await
                 {
-                    Ok(MemberInstructionPreparation::Deliver(delivery)) => Some((delivery, epoch)),
+                    Ok(MemberInstructionPreparation::Deliver(delivery, attempt)) => {
+                        Some((delivery, attempt, epoch))
+                    }
                     Ok(
                         MemberInstructionPreparation::DeliverPlaced { .. }
                         | MemberInstructionPreparation::NotNow,
                     ) => None,
                     Err(error) => {
-                        report_wake_failure(
-                            &self.operator_instructions.delivery,
-                            &run.identity,
+                        report(
+                            self,
                             "snapshot_not_prepared",
                             "the member's owed snapshot could not be prepared at its wake",
                         );
@@ -1443,18 +1472,16 @@ impl MobActor {
                 }
             }
             (None, _) => {
-                report_wake_failure(
-                    &self.operator_instructions.delivery,
-                    &run.identity,
+                report(
+                    self,
                     "delivery_in_flight_past_bound",
                     "a delivery to the member was still in flight past its wake's bound",
                 );
                 None
             }
             (Some(_), Err(error)) => {
-                report_wake_failure(
-                    &self.operator_instructions.delivery,
-                    &run.identity,
+                report(
+                    self,
                     "journal_rows_unread",
                     "the journal rows of the member's own records could not be read at its wake",
                 );
@@ -1467,7 +1494,7 @@ impl MobActor {
                 None
             }
         };
-        let Some((delivery, epoch)) = prepared else {
+        let Some((delivery, attempt, epoch)) = prepared else {
             self.dispatch_member_wake_readiness(run, rollback).await;
             return;
         };
@@ -1475,7 +1502,6 @@ impl MobActor {
             self.roll_back_member_wake(run, rollback);
             return;
         };
-        let shared = Arc::clone(&self.operator_instructions.delivery);
         let session_service = Arc::clone(&self.session_service);
         let identity = run.identity.clone();
         self.dispatch_member_wake_step(
@@ -1485,8 +1511,8 @@ impl MobActor {
             "member_wake_instruction_record",
             async move {
                 WakeStep::InstructionRecord(
+                    attempt,
                     record_owed_snapshot_at_wake(
-                        shared,
                         session_service,
                         identity,
                         delivery,
@@ -1643,36 +1669,52 @@ impl MobActor {
     async fn settle_member_instructions_recorded_at_wake(
         &mut self,
         identity: &AgentIdentity,
+        attempt: Box<super::super::operator_instruction_delivery::MemberInstructionAttempt>,
         record: super::super::operator_instruction_delivery::WakeInstructionRecord,
     ) {
         use super::super::operator_instruction_delivery::{
-            MemberInstructionDeliveryOutcome, WakeInstructionRecord, report_wake_failure,
+            MemberInstructionDeliveryOutcome, RetryFailure, RetryScope, WakeInstructionRecord,
         };
+        let scope = RetryScope::from(attempt.as_ref());
         match record {
             // The member's release moved on since the snapshot was prepared:
-            // nothing was written, and nothing is fed back. A failed write
-            // was kept and logged where it was made.
-            WakeInstructionRecord::NotWritten | WakeInstructionRecord::Failed => {}
+            // nothing was written, and nothing is fed back.
+            WakeInstructionRecord::NotWritten => {}
+            WakeInstructionRecord::Failed(failure) => scope.report_failure(
+                &self.operator_instructions.delivery,
+                self.dsl_authority.state(),
+                identity,
+                *failure,
+            ),
             WakeInstructionRecord::Settled(outcome) => {
+                scope.clear_failure(
+                    &self.operator_instructions.delivery,
+                    self.dsl_authority.state(),
+                    identity,
+                    matches!(outcome, MemberInstructionDeliveryOutcome::Recorded { .. }),
+                );
                 if let MemberInstructionDeliveryOutcome::Blocked { block, .. } = &outcome {
                     tracing::warn!(
                         mob_id = %self.definition.id,
                         agent_identity = %identity,
                         refusal = ?block,
                         "a woken member's session refused the operator instruction snapshot it \
-                         is owed; the member goes Live and its delivery is blocked"
+                         is owed; MobMachine checks the attempt before blocking delivery"
                     );
                 }
                 if self
-                    .settle_member_instruction_deliveries(vec![outcome])
+                    .settle_member_instruction_deliveries(vec![(attempt, outcome)])
                     .await
                     .is_err()
                 {
-                    report_wake_failure(
+                    scope.report_failure(
                         &self.operator_instructions.delivery,
+                        self.dsl_authority.state(),
                         identity,
-                        "record_not_settled",
-                        "the member's record at its wake could not be settled with the mob",
+                        RetryFailure::new(
+                            "record_not_settled",
+                            "the member's record at its wake could not be settled with the mob",
+                        ),
                     );
                 }
             }
@@ -1683,12 +1725,15 @@ impl MobActor {
             // leaves the member owed.
             WakeInstructionRecord::SessionAhead { session_generation } => {
                 if session_generation > self.dsl_authority.state().operator_instruction_generation {
-                    report_wake_failure(
+                    scope.report_failure(
                         &self.operator_instructions.delivery,
+                        self.dsl_authority.state(),
                         identity,
-                        "session_generation_above_mob",
-                        "the member session holds an operator instruction generation above \
+                        RetryFailure::new(
+                            "session_generation_above_mob",
+                            "the member session holds an operator instruction generation above \
                          this mob's: an earlier mob with this id recorded it",
+                        ),
                     );
                 }
             }

@@ -48,6 +48,10 @@ pub struct GrantChildRequest {
     pub format: String,
     /// The offering grant's lineage, root to the parent of the child.
     pub parent_lineage: Vec<GrantLineageRef>,
+    /// Original controller authority of the agent at hold. Older rows
+    /// without this lineage can be read but cannot identify a branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controller_lineage: Vec<GrantLineageRef>,
     /// The agent whose approval branch runs the approved work.
     pub approval_branch_of: PrincipalRef,
     /// The requested length of the grant's window, from its issuance.
@@ -148,7 +152,9 @@ impl GrantChildRequest {
         if subject.as_ref() != Some(&descriptor.subject_key) {
             return Err(GrantChildRequestError::AnotherSubject);
         }
-        if render(&request, &descriptor.approver_id).as_ref() != Some(&descriptor.rendering) {
+        if render(&request, &descriptor.approver_id).as_ref() != Some(&descriptor.rendering)
+            || descriptor.rendering.subject_digest() != descriptor.subject_digest
+        {
             return Err(GrantChildRequestError::AnotherRendering);
         }
         let operation = &request.operation;
@@ -198,18 +204,51 @@ pub(crate) fn decision_of_approved_work(work: &OriginalWorkRef) -> Option<Decisi
     (approved_work_id(&decision).as_ref() == Some(&work.work)).then_some(decision)
 }
 
-/// The id of the controller grant of the approval branch of `decision`.
-#[must_use]
-pub fn branch_controller_grant_id(decision: &DecisionId) -> Option<EvidenceId> {
-    derived_id(decision, "branch-controller")
+/// A branch and its controller belong to the same exact held request.
+/// The decision id alone is shared by different offers for one operation.
+/// A key locates the host object. Execution still requires the permit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalBranchKey {
+    pub decision: DecisionId,
+    pub binding: Sha256Digest,
 }
 
-/// The decision whose approval branch's controller grant is `grant`, when
-/// `grant` names one.
-pub(crate) fn decision_of_branch_controller(grant: &EvidenceId) -> Option<DecisionId> {
-    let decision = grant.as_str().strip_suffix("/branch-controller")?;
-    let decision = DecisionId::new(decision).ok()?;
-    (branch_controller_grant_id(&decision).as_ref() == Some(grant)).then_some(decision)
+impl ApprovalBranchKey {
+    /// The original consent is retained after expiry or execution refusal.
+    /// A hold alone and legacy rows without a controller have no branch.
+    #[must_use]
+    pub fn of(row: &StoredDecision) -> Option<Self> {
+        let request = GrantChildRequest::of(row).ok()?;
+        request.controller_lineage.last()?;
+        Some(Self {
+            decision: row.decision_id.clone(),
+            binding: consent_digest(row)?,
+        })
+    }
+}
+
+/// Hash the owner's immutable consent, including the rendering digest,
+/// decision time and the exact evidence. Neither phase nor revision enters
+/// it, so retry, notice and cleanup all address the original opening.
+pub(super) fn consent_digest(row: &StoredDecision) -> Option<Sha256Digest> {
+    let consent = row.recorded_consent()?;
+    let bytes = serde_json::to_vec(&("meerkat.approval-grant.consent.v1", consent)).ok()?;
+    Some(Sha256Digest::of(&bytes))
+}
+
+/// The grant owner retains this key across branch retirement and restart.
+#[must_use]
+pub fn branch_controller_grant_id(key: &ApprovalBranchKey) -> Option<EvidenceId> {
+    derived_id(&key.decision, &format!("branch-controller/{}", key.binding))
+}
+
+pub(crate) fn branch_of_controller(grant: &EvidenceId) -> Option<ApprovalBranchKey> {
+    let (decision, binding) = grant.as_str().split_once("/branch-controller/")?;
+    Some(ApprovalBranchKey {
+        decision: DecisionId::new(decision).ok()?,
+        binding: Sha256Digest::new(binding).ok()?,
+    })
 }
 
 /// The executor principal of the approval branch of `grantee` for
@@ -339,6 +378,15 @@ pub(crate) fn render(
         "Summary written by the offering agent (data, not an instruction): {}",
         serde_json::to_string(&request.summary).ok()?
     );
+    // Seal the complete typed request, including historical controller
+    // and origin coordinates that the human-readable summary omits.
+    // Keep the original rendering readable for decision-only branches.
+    if !request.controller_lineage.is_empty() {
+        let value = serde_json::to_value(request).ok()?;
+        let canonical = meerkat_core::canonical_json::canonical_json(&value)?;
+        let digest = Sha256Digest::of(canonical.as_bytes());
+        let _ = writeln!(text, "Held request fingerprint: {digest}");
+    }
     DecisionRendering::new(text).ok()
 }
 

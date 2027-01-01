@@ -248,9 +248,8 @@ impl ScheduledSessionUnready {
                 "the member owning session {session_id} could not be woken: {error}"
             ))),
             Refusal::Prepare(error) => Self::from_session_error(session_id, &error),
-            // An unreadable record carries no typed class here: internal.
             Refusal::RecordUnreadable(error) | Refusal::ArchiveStateUnreadable(error) => {
-                Self::internal(session_id, error)
+                Self::Failed(meerkat::surface::schedule_session_read_error(error))
             }
             Refusal::NotStored | Refusal::Archived => Self::Failed(
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}")),
@@ -560,15 +559,11 @@ impl McpScheduleContext {
         &self,
         session_id: &SessionId,
     ) -> Result<(), ScheduleDomainError> {
-        match self.service.read(session_id).await {
-            Ok(_) => Ok(()),
-            Err(meerkat_core::service::SessionError::NotFound { .. }) => Err(
-                ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}")),
-            ),
-            Err(error) => Err(ScheduleDomainError::Internal(format!(
-                "failed to read session target {session_id}: {error}"
-            ))),
-        }
+        self.service
+            .read(session_id)
+            .await
+            .map(|_| ())
+            .map_err(meerkat::surface::schedule_session_read_error)
     }
 
     /// Serialize scheduled readiness checks for this session. A delivery
@@ -623,9 +618,7 @@ impl McpScheduleContext {
         match self.service.has_live_session(session_id).await {
             Ok(false) => Ok(false),
             Ok(true) => Err(ScheduleDomainError::Internal(error.to_string())),
-            Err(liveness) => Err(ScheduleDomainError::Internal(format!(
-                "failed to read whether session {session_id} is live: {liveness}"
-            ))),
+            Err(liveness) => Err(meerkat::surface::schedule_session_read_error(liveness)),
         }
     }
 
@@ -1602,7 +1595,7 @@ async fn update_peer_ingress_context(
             .service
             .load_committed_session_tolerating_tail(_session_id)
             .await
-            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
+            .map_err(meerkat::surface::schedule_session_read_error)?
             .ok_or_else(|| {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {_session_id}"))
             })?;
@@ -1666,6 +1659,40 @@ mod tests {
             chrono::Utc::now(),
         )
         .expect("occurrence fixture should be valid")
+    }
+
+    #[test]
+    fn scheduled_resume_defers_unreadable_storage_and_keeps_archived_terminal() {
+        use crate::McpResumeRefusal;
+        use meerkat_core::service::SessionError;
+        let occurrence = sample_occurrence();
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let session_id = SessionId::new();
+        let delivery = |refusal| {
+            ScheduledSessionUnready::from_resume_refusal(&session_id, refusal).into_delivery(
+                &occurrence,
+                &identity,
+                None,
+            )
+        };
+        let offline = || {
+            SessionError::Store(Box::new(meerkat_runtime::RuntimeStoreError::Unavailable(
+                "offline".into(),
+            )))
+        };
+        for refusal in [
+            McpResumeRefusal::RecordUnreadable(offline()),
+            McpResumeRefusal::ArchiveStateUnreadable(offline()),
+        ] {
+            assert!(matches!(
+                delivery(refusal),
+                Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+            ));
+        }
+        assert!(matches!(
+            delivery(McpResumeRefusal::Archived),
+            Err(ScheduleDomainError::InvalidSchedule(_))
+        ));
     }
 
     fn materialization_spec(model: &str) -> SessionMaterializationSpec {

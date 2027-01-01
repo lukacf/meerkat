@@ -150,7 +150,7 @@ impl ToolGrantIssueBody {
     ///
     /// # Errors
     /// [`ToolGrantRequestError::UnreadableRequest`] for another kind, another
-    /// body version, or a body that does not parse.
+    /// body version, a body that does not parse or an invalid binding.
     pub fn of(decision: &StoredDecision) -> Result<Self, ToolGrantRequestError> {
         if decision.descriptor.kind.as_str() != TOOL_GRANT_ISSUE_KIND {
             return Err(ToolGrantRequestError::UnreadableRequest(format!(
@@ -171,8 +171,22 @@ impl ToolGrantIssueBody {
                 decision.decision_id, body.body
             )));
         }
+        let descriptor = &decision.descriptor;
+        if descriptor.decision_id() != decision.decision_id
+            || descriptor.operation_id != grant_operation_id(&decision.decision_id)?
+            || descriptor.request_digest != Sha256Digest::of(descriptor.request.get().as_bytes())
+        {
+            return Err(ToolGrantRequestError::UnreadableRequest(format!(
+                "decision {} does not bind this grant request",
+                decision.decision_id
+            )));
+        }
         Ok(body)
     }
+}
+
+fn grant_operation_id(id: &DecisionId) -> Result<DecisionOperationId, DecisionContractError> {
+    DecisionOperationId::new(format!("tool_grant:{}", ToolGrantId::approved(id)))
 }
 
 /// The host's policy for the grant requests it holds.
@@ -505,7 +519,6 @@ fn tool_grant_hold(
         request.origin.request_key()
     ))?;
     let decision_id = DecisionId::derive(&kind, &subject_key);
-    let grant_id = ToolGrantId::approved(&decision_id);
     let approver_id = ApproverId::new(policy.approver_for(&request.subject))?;
     let body = ToolGrantIssueBody {
         body: TOOL_GRANT_ISSUE_BODY.to_owned(),
@@ -525,7 +538,7 @@ fn tool_grant_hold(
     let hold = DecisionHoldRequest::new(
         kind,
         subject_key,
-        DecisionOperationId::new(format!("tool_grant:{grant_id}"))?,
+        grant_operation_id(&decision_id)?,
         Sha256Digest::of(text.as_bytes()),
         DecisionRequestBody::new(raw)?,
         request.requester,
@@ -832,18 +845,18 @@ impl DecisionExecutor for ToolGrantIssueExecutor {
         if !permit.admits_commit_at(now_ms) {
             return DecisionExecution::Released;
         }
-        match self
-            .grants
-            .issue_approved_at(&decision.decision_id, &body, now_ms)
-            .await
-        {
+        match self.grants.issue_approved_at(decision, &body, now_ms).await {
             Ok(_) => DecisionExecution::Committed,
             Err(ToolGrantServiceError::InvalidWindow { .. }) => Self::refused("invalid_window"),
             Err(ToolGrantServiceError::EmptyTarget) => Self::refused("empty_target"),
             Err(ToolGrantServiceError::Conflict { .. }) => Self::refused("grant_id_taken"),
-            // Past the permit's deadline, or a store or clock failure:
-            // nothing was committed.
-            Err(_) => DecisionExecution::Released,
+            Err(ToolGrantServiceError::Machine { .. } | ToolGrantServiceError::Clock) => {
+                DecisionExecution::Released
+            }
+            // An insert can lose its acknowledgement, or a replay can fail
+            // to read the existing grant. Only the grant store can settle
+            // whether this decision issued a grant, even past its deadline.
+            Err(_) => DecisionExecution::Indeterminate,
         }
     }
 
@@ -852,7 +865,7 @@ impl DecisionExecutor for ToolGrantIssueExecutor {
         decision: &StoredDecision,
     ) -> Result<bool, DecisionExecutorRecordUnavailable> {
         self.grants
-            .issued_for(&decision.decision_id)
+            .issued_for(decision)
             .await
             .map(|row| row.is_some())
             .map_err(|error| DecisionExecutorRecordUnavailable(error.to_string()))

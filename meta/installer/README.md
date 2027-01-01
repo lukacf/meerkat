@@ -102,7 +102,7 @@ Wait for **Your colony is running** and choose **Open in Meta Console**.
 Try asking the producer “Suggest two ideas for a one-minute game about
 rescuing a lighthouse keeper. What choice would the player make?”
 
-![The running colony offers Open in Meta Console while the separate Game studio publishing controls are still stopped](../docs/images/forge/running.png)
+![The running colony offers Open in Meta Console](../docs/images/forge/running.png)
 
 The colony is running even when **Game studio** says **Stopped**.
 That control governs automatic publishing and the private player.

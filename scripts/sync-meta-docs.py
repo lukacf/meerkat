@@ -47,7 +47,7 @@ SITE_CONFIG = ROOT / "docs" / "docs.json"
 SOURCE_REPOSITORY = "https://github.com/lukacf/meerkat"
 STANDALONE_REPOSITORY = "https://github.com/lukacf/meerkat-meta"
 META_CRATE_MANIFEST = Path("crates") / "meerkat-meta" / "Cargo.toml"
-ASSET_PATHS = ("images", "logo.png")
+ASSET_PATHS = ("images", "logo.png", "forge/guide.css")
 ROOT_LINK_RE = re.compile(r'(?P<prefix>\]\(|(?:href|src)=["\'])/(?P<path>[^/])')
 REQUIRED_PAGE_ICONS = {
     "introduction": "boxes-stacked",

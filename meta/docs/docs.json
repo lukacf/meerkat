@@ -43,7 +43,8 @@
               "forge/quickstart",
               "forge/concepts",
               "forge/reference",
-              "forge/troubleshooting"
+              "forge/troubleshooting",
+              "forge/standalone"
             ]
           },
           {

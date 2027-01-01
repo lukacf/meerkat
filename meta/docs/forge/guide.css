@@ -1,0 +1,126 @@
+/* Only the illustrated Forge pages opt into these layouts. */
+.forge-guide {
+  --forge-accent: #a63c13;
+  --forge-rule: #e6e1d9;
+  --forge-paper: #f6f3ee;
+  max-width: 1080px;
+  container-type: inline-size;
+}
+.dark .forge-guide {
+  --forge-accent: #ffb48a;
+  --forge-rule: #413b37;
+  --forge-paper: #262422;
+}
+.forge-guide > p, .forge-guide > [data-as="p"] { max-width: 68ch; }
+.forge-guide [data-as="p"] { display: block; margin-block: 0 16px; }
+.forge-guide .forge-figure [data-as="p"], .forge-guide .forge-window [data-as="p"] { margin: 0; }
+.forge-guide .forge-compact { display: none; }
+@container (max-width: 530px) {
+  .forge-guide .forge-compact { display: block; max-width: 440px; margin-inline: auto; }
+  .forge-guide .forge-wide { display: none; }
+}
+.forge-guide .forge-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: 0 0 32px;
+}
+.forge-guide .forge-actions a {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 44px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--forge-accent);
+  background: none;
+  border: 0;
+  box-shadow: none;
+  text-decoration: none;
+}
+.forge-guide .forge-actions a:first-child {
+  color: #fff;
+  background: #aa4019;
+  padding: 0 18px;
+  border-radius: 10px;
+}
+.forge-guide .forge-actions a:first-child:hover { background: #893315; }
+.forge-guide .forge-actions a + a:hover { text-decoration: underline; }
+.forge-guide .forge-window {
+  padding: clamp(10px, 3cqw, 34px);
+  background: radial-gradient(ellipse at top right, #f8cfad, transparent 64%), linear-gradient(132deg, #f9f1e5, #ecdfcc);
+  border-radius: 18px;
+  margin-bottom: 48px;
+}
+.dark .forge-guide .forge-window { background: linear-gradient(132deg, #413933, #724738); }
+.forge-guide .forge-window img, .forge-guide .forge-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: none;
+  object-fit: contain;
+  margin: 0;
+  border-radius: 10px;
+}
+.forge-guide .forge-window img {
+  box-shadow: 0 8px 22px -10px #4f28184d, 0 0 0 1px #49200a18;
+}
+.forge-guide .forge-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: 5cqw;
+  align-items: start;
+  border-top: 1px solid var(--forge-rule);
+  padding-block: clamp(28px, 5cqw, 60px);
+}
+.forge-guide > :not(.forge-pair) + .forge-pair { margin-top: 36px; }
+.forge-guide .forge-pair h2, .forge-guide .forge-stages h3 { margin: 8px 0 14px; text-wrap: balance; }
+.forge-guide .forge-pair p { margin: 0 0 14px; }
+.forge-guide .forge-pair p:last-child, .forge-guide .forge-stages p { margin: 0; }
+.forge-guide .forge-label {
+  color: var(--forge-accent);
+  text-transform: uppercase;
+  letter-spacing: .12em;
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 700;
+}
+.forge-guide .forge-figure {
+  display: grid;
+  gap: 16px;
+  padding: clamp(10px, 1.8cqw, 20px);
+  background: var(--forge-paper);
+  border-radius: 16px;
+}
+.forge-guide .forge-figure > * { margin-block: 0; min-width: 0; }
+.forge-guide .forge-figure img {
+  padding: 10px;
+  background: #fffefa;
+  box-shadow: 0 2px 5px #40251c0a, 0 0 0 1px #49200a0e;
+}
+.forge-guide .forge-stages {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 28px;
+  margin-block: 32px 48px;
+}
+.forge-guide .forge-stages > div { border-top: 1px solid var(--forge-rule); padding-top: 16px; }
+.forge-guide .forge-prompt {
+  background: var(--forge-paper);
+  color: inherit;
+  font-style: normal;
+  border: 0;
+  border-radius: 0 18px 18px;
+  padding: 18px 24px;
+  margin-block: 20px;
+}
+@container (max-width: 740px) {
+  .forge-guide .forge-stages, .forge-guide .forge-pair { grid-template-columns: minmax(0,1fr); gap: 22px; }
+  .forge-guide .forge-figure img { padding: 6px; }
+  .forge-guide .forge-actions { gap: 4px 14px; }
+  .forge-guide .forge-actions a { font-size: 14px; gap: 8px; }
+}
+.forge-guide .forge-pair [data-as="p"]:last-child { margin-bottom: 0; }
+.forge-guide .forge-pair > div:first-child { padding-top: 12px; }
+.forge-guide .forge-prompt { max-width: 64ch; }

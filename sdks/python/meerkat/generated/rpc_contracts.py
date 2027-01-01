@@ -44,6 +44,7 @@ from .types import (
     ConfigWriteResult,
     CreateProfileParams,
     CreateScheduleRequest,
+    CreateSessionParams,
     DecisionGetParams,
     DecisionListParams,
     DecisionListResult,
@@ -308,6 +309,7 @@ from .types import (
     SessionTranscriptRewriteResult,
     SetSessionInstructionParams,
     SkillListResponse,
+    StartTurnParams,
     StopRunParams,
     StopRunResult,
     SystemPromptUpdateResult,
@@ -517,7 +519,7 @@ class RpcRequest(Protocol):
     def __call__(
         self,
         method: Literal["session/create"],
-        params: dict[str, Any],
+        params: CreateSessionParams,
         /,
     ) -> Awaitable[WireRunAnswer | DeferredCreateResult]: ...
 
@@ -661,7 +663,7 @@ class RpcRequest(Protocol):
     def __call__(
         self,
         method: Literal["turn/start"],
-        params: dict[str, Any],
+        params: StartTurnParams,
         /,
     ) -> Awaitable[WireRunAnswer]: ...
 

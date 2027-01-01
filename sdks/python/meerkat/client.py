@@ -73,6 +73,8 @@ from .no_action import parse_no_action_record
 from .reasoning_effort import ReasoningEffortLevel, parse_reasoning_effort_report
 from .generated.rpc_contracts import RpcRequest
 from .generated.types import (
+    CreateSessionParams,
+    StartTurnParams,
     CONTRACT_VERSION,
     ApprovalDecideParams,
     ApprovalGetParams,
@@ -814,6 +816,22 @@ RenderMetadata = TypedDict(
     "RenderMetadata",
     {"class": RenderClass, "salience": NotRequired[RenderSalience]},
 )
+
+
+def _forward_turn_build_settings(
+    params: StartTurnParams,
+    max_tokens: int | None,
+    output_schema: dict[str, Any] | None,
+    structured_output_retries: int | None,
+) -> None:
+    """Keep legacy options on the wire so the server can refuse each by name."""
+    wire = cast(dict[str, Any], params)
+    if max_tokens is not None:
+        wire["max_tokens"] = max_tokens
+    if output_schema is not None:
+        wire["output_schema"] = output_schema
+    if structured_output_retries is not None:
+        wire["structured_output_retries"] = structured_output_retries
 
 
 def _wire_value(value: Any) -> Any:
@@ -2040,7 +2058,7 @@ class MeerkatClient(_WorkRegisterMethods):
         self._require_grant_gate_support(grant_gated_tools)
         self._require_reasoning_effort_support(reasoning_effort)
         params = self._build_create_params(
-            prompt,
+            prompt=prompt,
             injected_context=injected_context,
             transient_turn_context=transient_turn_context,
             model=model,
@@ -2131,7 +2149,7 @@ class MeerkatClient(_WorkRegisterMethods):
         self._require_grant_gate_support(grant_gated_tools)
         self._require_reasoning_effort_support(reasoning_effort)
         params = self._build_create_params(
-            prompt,
+            prompt=prompt,
             injected_context=injected_context,
             transient_turn_context=transient_turn_context,
             model=model,
@@ -2237,7 +2255,7 @@ class MeerkatClient(_WorkRegisterMethods):
         self._require_grant_gate_support(grant_gated_tools)
         self._require_reasoning_effort_support(reasoning_effort)
         params = self._build_create_params(
-            prompt,
+            prompt=prompt,
             injected_context=injected_context,
             model=model,
             provider=provider,
@@ -2339,7 +2357,7 @@ class MeerkatClient(_WorkRegisterMethods):
         result = await self._request("session/read", {"session_id": session_id})
         return self._parse_session_details(result)
 
-    def _opt_out_of_turn_session_events(self, params: dict[str, Any]) -> None:
+    def _opt_out_of_turn_session_events(self, params: CreateSessionParams | StartTurnParams) -> None:
         """Ask the server not to write this turn's events as ``session/event``.
 
         A call that does not stream its turn reads only the run result, so
@@ -6386,7 +6404,7 @@ class MeerkatClient(_WorkRegisterMethods):
         auth_binding: TurnAuthBindingOverride | None = None,
     ) -> RunResult:
         self._require_reasoning_effort_support(reasoning_effort)
-        params: dict[str, Any] = {"session_id": session_id, "prompt": prompt}
+        params: StartTurnParams = {"session_id": session_id, "prompt": prompt}
         if injected_context is not None:
             params["injected_context"] = injected_context
         if transient_turn_context is not None:
@@ -6406,14 +6424,9 @@ class MeerkatClient(_WorkRegisterMethods):
             params["provider"] = provider
         if self_hosted_server_id is not None:
             params["self_hosted_server_id"] = self_hosted_server_id
-        if max_tokens is not None:
-            params["max_tokens"] = max_tokens
         if system_prompt is not None:
             params["system_prompt"] = system_prompt
-        if output_schema is not None:
-            params["output_schema"] = output_schema
-        if structured_output_retries is not None:
-            params["structured_output_retries"] = structured_output_retries
+        _forward_turn_build_settings(params, max_tokens, output_schema, structured_output_retries)
         if provider_params is not None:
             params["provider_params"] = provider_params
         if reasoning_effort is not None:
@@ -6454,7 +6467,7 @@ class MeerkatClient(_WorkRegisterMethods):
         request_id = self._request_id
         event_queue = self._dispatcher.subscribe_events(session_id)
         response_future = self._dispatcher.expect_response(request_id)
-        params: dict[str, Any] = {"session_id": session_id, "prompt": prompt}
+        params: StartTurnParams = {"session_id": session_id, "prompt": prompt}
         if injected_context is not None:
             params["injected_context"] = injected_context
         if transient_turn_context is not None:
@@ -6474,14 +6487,9 @@ class MeerkatClient(_WorkRegisterMethods):
             params["provider"] = provider
         if self_hosted_server_id is not None:
             params["self_hosted_server_id"] = self_hosted_server_id
-        if max_tokens is not None:
-            params["max_tokens"] = max_tokens
         if system_prompt is not None:
             params["system_prompt"] = system_prompt
-        if output_schema is not None:
-            params["output_schema"] = output_schema
-        if structured_output_retries is not None:
-            params["structured_output_retries"] = structured_output_retries
+        _forward_turn_build_settings(params, max_tokens, output_schema, structured_output_retries)
         if provider_params is not None:
             params["provider_params"] = provider_params
         if reasoning_effort is not None:
@@ -7740,8 +7748,8 @@ class MeerkatClient(_WorkRegisterMethods):
         shell_env: dict[str, str] | None = None,
         external_tools: list[dict[str, Any]] | None = None,
         grant_gated_tools: dict[str, list[str]] | None = None,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {"prompt": prompt}
+    ) -> CreateSessionParams:
+        params: CreateSessionParams = {"prompt": prompt}
         if injected_context is not None:
             params["injected_context"] = injected_context
         if transient_turn_context is not None:

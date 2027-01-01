@@ -36,6 +36,7 @@ import type {
   ConfigWriteResult,
   CreateProfileParams,
   CreateScheduleRequest,
+  CreateSessionParams,
   DecisionGetParams,
   DecisionListParams,
   DecisionListResult,
@@ -300,6 +301,7 @@ import type {
   SessionTranscriptRewriteResult,
   SetSessionInstructionParams,
   SkillListResponse,
+  StartTurnParams,
   StopRunParams,
   StopRunResult,
   SystemPromptUpdateResult,
@@ -429,7 +431,7 @@ export interface RpcMethodContracts {
     result: (MetaJobMutationResult) & Record<string, unknown>;
   };
   "session/create": {
-    params: Record<string, unknown>;
+    params: CreateSessionParams;
     result: (WireRunAnswer | DeferredCreateResult) & Record<string, unknown>;
   };
   "session/list": {
@@ -501,7 +503,7 @@ export interface RpcMethodContracts {
     result: unknown;
   };
   "turn/start": {
-    params: Record<string, unknown>;
+    params: StartTurnParams;
     result: (WireRunAnswer) & Record<string, unknown>;
   };
   "turn/interrupt": {

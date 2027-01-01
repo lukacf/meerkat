@@ -1123,17 +1123,6 @@ fn emitted_rpc_catalog_type_names_resolve_to_schema_artifacts() {
             .expect("parse rpc methods");
     let methods = rpc_methods["methods"].as_array().expect("methods array");
 
-    // Methods whose params embed deep `meerkat-core` domain graphs that do not
-    // yet derive `JsonSchema` (`ContentInput`, `ToolDef`, `PeerMeta`,
-    // `BudgetLimits`, hook/skill overlays). The request body is an open object
-    // in generated SDKs until these are promoted to contracts wire types. This
-    // allowlist must only SHRINK — adding a new entry is a regression and must
-    // be justified.
-    let unschematized_params: std::collections::BTreeSet<&str> =
-        ["CreateSessionParams", "StartTurnParams"]
-            .into_iter()
-            .collect();
-
     let resolves = |type_name: &str| -> bool {
         type_name
             .split('|')
@@ -1147,7 +1136,6 @@ fn emitted_rpc_catalog_type_names_resolve_to_schema_artifacts() {
         let name = method["name"].as_str().expect("method name");
         checked += 1;
         if let Some(params_type) = method.get("params_type").and_then(|value| value.as_str())
-            && !unschematized_params.contains(params_type)
             && !resolves(params_type)
         {
             missing.push(format!("{name}: params_type `{params_type}`"));
@@ -2030,4 +2018,65 @@ fn a_0910_reader_reads_run_scope_and_run_ended_as_unknown() {
         current_run["scope"],
         serde_json::json!({"kind": "current_run"})
     );
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn session_and_turn_request_schemas_match_rpc_ingress() {
+    use meerkat_contracts::wire::{CreateSessionParams, StartTurnParams};
+    use serde_json::json;
+
+    fn check<T: schemars::JsonSchema + serde::de::DeserializeOwned>(
+        requests: &[(serde_json::Value, bool)],
+    ) {
+        let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+        let validator = jsonschema::validator_for(&schema).expect("valid request schema");
+        assert!(schema["properties"].get("skill_references").is_none());
+        for (request, expected) in requests {
+            assert_eq!(
+                serde_json::from_value::<T>(request.clone()).is_ok(),
+                *expected,
+                "handler: {request}"
+            );
+            assert_eq!(validator.is_valid(request), *expected, "schema: {request}");
+        }
+    }
+
+    check::<CreateSessionParams>(&[
+        (json!({}), false),
+        (json!({"prompt":"hello"}), true),
+        (
+            json!({"prompt":[{"type":"text","text":"hello"}], "initial_turn":"deferred", "max_tokens":16}),
+            true,
+        ),
+        (json!({"prompt":"hello","initial_turn":"invalid"}), false),
+    ]);
+    check::<StartTurnParams>(&[
+        (json!({"prompt":"hello"}), false),
+        (json!({"session_id":"s"}), false),
+        (
+            json!({"session_id":"s","prompt":"hello","max_tokens":16}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","prompt":"hello","max_tokens":null}),
+            true,
+        ),
+        (
+            json!({"session_id":"s","prompt":"hello","unknown":true}),
+            false,
+        ),
+        (
+            json!({"session_id":"s","prompt":"hello","reasoning_effort":"low"}),
+            true,
+        ),
+        (
+            json!({"session_id":"s","prompt":"hello","reasoning_effort":{"action":"set","value":"high"}}),
+            true,
+        ),
+        (
+            json!({"session_id":"s","prompt":"hello","reasoning_effort":{"action":"clear"}}),
+            true,
+        ),
+    ]);
 }

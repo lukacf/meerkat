@@ -687,13 +687,17 @@ everything, and publishes nothing. Its `Release prebuild gate` job passes
 once the critical binaries and the Web SDK package succeeded; the trailing
 Intel macOS and Windows lanes keep running in the same run.
 
-The same command queues both Meta tiers (`make -C meta release-candidate`,
-core then trailing) and the native Connect and Forge downloads
-(`connect-forge-downloads.yml`) at the same commit, without waiting for Core.
-Set `RELEASE_WORKFLOW_DRY_RUN=1` to preview all four dispatches. If one
-fails, check which runs already exist for the commit and retry only missing
-dispatches. Follow the [Connect and Forge release guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/COLONY-RELEASE.md)
-to verify the Linux and macOS candidates and promote the tested files.
+The same command queues both Meta tiers (core then trailing) and four
+independent Connect and Forge runs at the selected commit. The standard
+run builds Linux x86_64 and Apple silicon. Linux ARM64, Intel Mac and
+Windows x64 each get a separate run.
+
+Set `RELEASE_WORKFLOW_DRY_RUN=1` to preview all seven requests, including
+Core. If a download request is unconfirmed, the dispatcher still tries the
+remaining sets. Check GitHub for the original runs before recovering only
+a confirmed missing set. Never repeat the entire prebuild. Follow the
+[Connect and Forge release guide](https://github.com/lukacf/meerkat/blob/main/meta/installer/release/COLONY-RELEASE.md)
+to identify the runs, verify the five candidates and promote the tested files.
 
 Meta's promotion refuses a candidate whose `crates/` tree differs from
 the tree of Core's tag. A promotion

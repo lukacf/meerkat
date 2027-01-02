@@ -29,7 +29,9 @@ builds with the backend the tag run selects (auto reads the repository's
 MEERKAT_RELEASE_BUILDBUDDY, never the local MEERKAT_BUILDBUDDY), and
 release.yml refuses a prebuild on any other backend. The command also starts
 Meta's two candidate tiers (core then trailing) and Connect and Forge's
-native downloads at the same commit. All builds can run concurrently.
+five native downloads at the same commit in four independent requests.
+Check existing workflow runs before recovering a missing selection. Never
+repeat the entire prebuild to recover a partial dispatch.
 Publication still requires the respective release checks and promotion.
 
 Environment equivalents:
@@ -353,12 +355,36 @@ meta_tiers=""
 if [[ "${mode}" == "prebuild" ]]; then
   meta_tiers="core trailing"
   # Preserve the workflow_dispatch identity checked by verify-colony-release.py.
-  # The workflow rejects a moved main before it builds either platform.
+  # The workflow rejects a moved main before it builds any platform.
   downloads=(
     gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat
     --ref main -f "source_sha=${prebuild_commit:-<the prebuild commit>}"
   )
 fi
+
+# Each run signs only its own builds. Keep the standard pair together and
+# send each additional target once, even if another request lost its reply.
+dispatch_downloads() {
+  local native_set code first_error=0
+  for native_set in standard linux-arm64 macos-x86_64 windows-x86_64; do
+    if [[ "${dry_run}" == "1" ]]; then
+      printf 'DRY-RUN %s -f native_set=%s\n' "${downloads[*]}" "${native_set}"
+      continue
+    fi
+    printf 'Requesting Connect and Forge %s at %s\n' "${native_set}" "${prebuild_commit}"
+    if "${downloads[@]}" -f "native_set=${native_set}"; then
+      printf 'Connect and Forge %s at %s: accepted\n' "${native_set}" "${prebuild_commit}"
+    else
+      code=$?
+      if [[ "${first_error}" == 0 ]]; then first_error="${code}"; fi
+      printf 'Connect and Forge %s at %s: unconfirmed (exit %s)\n' "${native_set}" "${prebuild_commit}" "${code}" >&2
+    fi
+  done
+  if [[ "${first_error}" != 0 ]]; then
+    echo "Check existing runs at ${prebuild_commit}. Recover only confirmed missing sets per meta/installer/release/COLONY-RELEASE.md. Do not repeat the prebuild." >&2
+  fi
+  return "${first_error}"
+}
 
 if [[ "${dry_run}" == "1" ]]; then
   printf 'DRY-RUN '
@@ -368,7 +394,7 @@ if [[ "${dry_run}" == "1" ]]; then
     printf 'DRY-RUN make -C meta release-candidate SOURCE_SHA=<the prebuild commit> TIER=%s RELEASE_TAG=\n' "${tier}"
   done
   if [[ "${mode}" == "prebuild" ]]; then
-    printf 'DRY-RUN %s\n' "${downloads[*]}"
+    dispatch_downloads
   fi
   exit 0
 fi
@@ -387,9 +413,4 @@ for tier in ${meta_tiers}; do
   # RELEASE_TAG is a VERSION alias here but a promotion input in Meta.
   make --no-print-directory -C meta release-candidate SOURCE_SHA="${prebuild_commit}" TIER="${tier}" RELEASE_TAG=
 done
-printf 'release workflow prebuild: dispatching Connect and Forge downloads of %s\n' "${prebuild_commit}"
-"${downloads[@]}" || {
-  status=$?
-  echo "Connect and Forge dispatch failed. Check for an existing run at ${prebuild_commit} before retrying only the missing dispatch. Core and Meta were already requested." >&2
-  exit "${status}"
-}
+dispatch_downloads

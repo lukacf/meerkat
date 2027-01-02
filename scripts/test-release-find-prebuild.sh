@@ -606,31 +606,68 @@ echo "release-find-prebuild contract holds"
   cat >"${TEST_ROOT}/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 echo "gh $*" >>calls
-if [[ "$3" == connect-forge-downloads.yml ]]; then exit "${DOWNLOAD_STATUS:-0}"; fi
+if [[ "$3" == connect-forge-downloads.yml ]]; then
+  case "${!#}" in
+    native_set=standard) exit "${STANDARD_STATUS:-0}" ;;
+    native_set=linux-arm64) exit "${ARM_STATUS:-0}" ;;
+    native_set=macos-x86_64) exit "${INTEL_STATUS:-0}" ;;
+    native_set=windows-x86_64) exit "${WINDOWS_STATUS:-0}" ;;
+    *) exit 99 ;;
+  esac
+fi
 STUB
   printf '%s\n' '#!/usr/bin/env bash' 'echo "make $*" >>calls' >"${TEST_ROOT}/bin/make"
   chmod +x "${TEST_ROOT}/bin/"{make,gh}
+  unset STANDARD_STATUS ARM_STATUS INTEL_STATUS WINDOWS_STATUS
   dispatch="${REPO_ROOT}/scripts/release-workflow-dispatch"
   cat >expected <<END
 gh workflow run release.yml --ref main -f prebuild_release_artifacts=true -f release_backend=github-hosted
 make --no-print-directory -C meta release-candidate SOURCE_SHA=${selected} TIER=core RELEASE_TAG=
 make --no-print-directory -C meta release-candidate SOURCE_SHA=${selected} TIER=trailing RELEASE_TAG=
-gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat --ref main -f source_sha=${selected}
+gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat --ref main -f source_sha=${selected} -f native_set=standard
+gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat --ref main -f source_sha=${selected} -f native_set=linux-arm64
+gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat --ref main -f source_sha=${selected} -f native_set=macos-x86_64
+gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat --ref main -f source_sha=${selected} -f native_set=windows-x86_64
 END
   "${dispatch}" --mode prebuild --version v1.2.3 --dry-run >preview
-  [[ "$(grep -c '^DRY-RUN ' preview)" == 4 ]] && grep -q 'connect-forge-downloads.yml' preview ||
-    fail "dry run should preview the four dispatches"
+  [[ "$(grep -c '^DRY-RUN ' preview)" == 7 ]] || fail "dry run should preview seven requests"
+  sed -n "/^DRY-RUN gh workflow run connect-forge-downloads/ {
+    s/^DRY-RUN //
+    s/<the prebuild commit>/${selected}/p
+  }" preview >preview-downloads
+  tail -n 4 expected | diff -u - preview-downloads || fail "preview should match all four native sets"
   if "${dispatch}" --mode prebuild --version v1.2.4 >log 2>&1; then
     fail "wrong version accepted"
   fi
-  [[ ! -e calls ]] || fail "dry run or mismatched version dispatched"
+  if "${dispatch}" --mode prebuild --version v1.2.3 --ref side >log 2>&1; then
+    fail "prebuild accepted a non-main ref"
+  fi
+  [[ ! -e calls ]] || fail "dry run or invalid prebuild dispatched"
   VERSION= RELEASE_TAG=v1.2.3 "${dispatch}" --mode prebuild >log
   diff -u expected calls || fail "prebuild dispatch order or commit"
-  : >calls
-  status=0
-  DOWNLOAD_STATUS=42 "${dispatch}" --mode prebuild --version v1.2.3 >log 2>&1 || status=$?
-  [[ "${status}" == 42 ]] || fail "lost the download dispatch failure"
-  diff -u expected calls || fail "a failed dispatch must not repeat earlier calls"
+  # A nonzero CLI exit can also mean a lost response after acceptance.
+  # Send every other selection once and leave reconciliation to the owner.
+  for scenario in first middle last multiple; do
+    : >calls
+    status=0
+    case "${scenario}" in
+      first) export STANDARD_STATUS=41; expected_status=41 ;;
+      middle) export ARM_STATUS=42; expected_status=42 ;;
+      last) export WINDOWS_STATUS=44; expected_status=44 ;;
+      multiple) export ARM_STATUS=42 INTEL_STATUS=43 WINDOWS_STATUS=44; expected_status=42 ;;
+    esac
+    "${dispatch}" --mode prebuild --version v1.2.3 >log 2>&1 || status=$?
+    [[ "${status}" == "${expected_status}" ]] || fail "${scenario}: lost first dispatch failure"
+    diff -u expected calls || fail "${scenario}: repeated or omitted a request"
+    grep -Fq "Check existing runs" log || fail "${scenario}: no recovery guidance"
+    for row in "standard:${STANDARD_STATUS:-0}" "linux-arm64:${ARM_STATUS:-0}" \
+               "macos-x86_64:${INTEL_STATUS:-0}" "windows-x86_64:${WINDOWS_STATUS:-0}"; do
+      result=accepted
+      [[ "${row#*:}" == 0 ]] || result="unconfirmed (exit ${row#*:})"
+      grep -Fq "${row%:*} at ${selected}: ${result}" log || fail "${scenario}: missing outcome for ${row}"
+    done
+    unset STANDARD_STATUS ARM_STATUS INTEL_STATUS WINDOWS_STATUS
+  done
   : >calls
   for mode in full assets packages web-sdk web-sdk-publish; do
     WEB_SDK_ARTIFACT_RUN_ID=123 "${dispatch}" --mode "${mode}" --version v1.2.3 >log

@@ -1634,19 +1634,36 @@ def job_selections(crates, partitions, isolate, extra=()):
 def coverage_problems(crates, selections, partitions, isolate):
     """What is wrong with `selections` as a census of `crates`: every crate
     is tested exactly once, nothing else is, each partition job tests its
-    ordinary partition (what `census --shard K/N` tests) without `isolate`,
-    and `isolate` is tested by the isolated job alone."""
+    stride with only the five intended placements, and the isolated job
+    tests only the isolated crate."""
     problems = []
     tested = [name for names in selections.values() for name in names or []]
     for name in crates:
         if tested.count(name) != 1:
             problems.append(f"{name} is tested {tested.count(name)} times")
     problems += [f"{name} is not a release crate" for name in sorted(set(tested) - set(crates))]
+    expected = {}
     for k in range(1, partitions + 1):
         code, ordinary = census_selects(["--shard", f"{k}/{partitions}"], crates)
-        expected = [name for name in ordinary if name != isolate] if code == 0 else None
-        if selections.get(str(k)) != expected:
-            problems.append(f"job {k} tests {selections.get(str(k))}, its partition without {isolate} is {expected}")
+        if code:
+            problems.append(f"could not establish the ordinary partition {k}")
+            continue
+        expected.update((name, str(k)) for name in ordinary if name != isolate)
+    if partitions == 8 and isolate == "meerkat-mob" and isolate in crates:
+        for peer, members in (
+            ("meerkat-mob-adaptive", ["meerkat-machine-codegen", "meerkat-mob-pack"]),
+            ("meerkat-machine-schema", ["meerkat-machine-kernels"]),
+            ("meerkat-live", ["meerkat-llm-core"]),
+            ("meerkat-gemini", ["meerkat-anthropic"]),
+        ):
+            if peer in expected:
+                for name in members:
+                    if name in expected:
+                        expected[name] = expected[peer]
+    for job in map(str, range(1, partitions + 1)):
+        wanted = [name for name in crates if expected.get(name) == job]
+        if selections.get(job) != wanted:
+            problems.append(f"job {job} tests {selections.get(job)}, expected {wanted}")
     if isolate in crates and selections.get(pcj.ISOLATED) != [isolate]:
         problems.append(f"the isolated job tests {selections.get(pcj.ISOLATED)}")
     return problems
@@ -2591,10 +2608,28 @@ class CensusJobs(unittest.TestCase):
         self.assertEqual(jobs, pcj.jobs(partitions))
         self.assertIn(isolate, crates)
         selections = self.assert_covered(crates, partitions, isolate)
-        changed = [job for job in jobs[:-1]
-                   if selections[job] != census_selects(["--shard", f"{job}/{partitions}"], crates)[1]]
-        self.assertEqual(len(changed), 1, "exactly the isolated crate's partition differs from the ordinary one")
         self.assertEqual([job for job, names in selections.items() if isolate in names], [pcj.ISOLATED])
+        self.assertEqual(selections[pcj.ISOLATED], [isolate])
+
+    def test_shared_builds_follow_the_peer_when_the_release_list_moves(self):
+        crates = ["meerkat-mob-pack", "meerkat-machine-codegen", "meerkat-mob", "meerkat-mob-adaptive"]
+        for prefix in ([], ["new"], [f"new-{i}" for i in range(7)]):
+            selected = self.assert_covered(prefix + crates, isolate="meerkat-mob")
+            peer_job = selected[str((len(prefix) + 3) % 8 + 1)]
+            self.assertEqual([name for name in peer_job if name in crates], [crates[0], crates[1], crates[3]])
+
+    def test_absent_peer_does_not_drop_a_crate_or_select_an_empty_census(self):
+        crates = ["meerkat-machine-kernels", "meerkat-mob", "meerkat-live", "meerkat-llm-core"]
+        selected = self.assert_covered(crates, isolate="meerkat-mob")
+        self.assertEqual(selected["1"], ["meerkat-machine-kernels"])
+        self.assertEqual(selected["3"], ["meerkat-live", "meerkat-llm-core"])
+        self.assertEqual(job_starts(crates, "4", 8, "meerkat-mob"), (0, None))
+
+    def test_other_partition_counts_and_isolates_keep_the_original_stride(self):
+        crates = ["meerkat-anthropic", "meerkat-mob", "meerkat-gemini"]
+        self.assert_covered(crates, 3, "meerkat-mob")
+        self.assert_covered(crates, 8, "meerkat-gemini")
+        self.assert_covered(crates, 8, "meerkat-anthropic")
 
     def test_a_crate_added_at_the_front(self):
         self.assert_covered(["crate-new", *self.crates()])

@@ -51,10 +51,9 @@ env:
   # The census writes its report once, after its last crate, so a runner lost
   # during one crate's check takes the verdicts of the crates before it with
   # it. A check that runs for hours is kept apart, so that the other crates'
-  # report does not depend on it. Every other crate stays in the partition
-  # the census's own stride puts it in:
-  # scripts/published_crates_standalone_jobs.py computes each job's crates
-  # from the release list and hands them to the census as `--crate`.
+  # report does not depend on it. Other jobs group some crates with shared
+  # dependencies. The plan command in published_crates_standalone_jobs.py
+  # shows the assignments for this isolate and partition count.
   STANDALONE_CENSUS_ISOLATED: meerkat-mob
 
 jobs:

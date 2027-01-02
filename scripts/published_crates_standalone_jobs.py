@@ -5,13 +5,14 @@ The census (`published_crates_standalone.py census`) tests its crates one
 after another and writes its report once, after the last. A runner lost
 under one crate's check takes the finished crates' verdicts with it. The
 workflow therefore gives the crate `--isolate` names a job of its own and
-leaves every other crate in the job the census's own stride puts it in:
+starts the other jobs from the census's stride. The eight-way workflow
+keeps a few crates with peers that build the same dependencies.
 
   published_crates_standalone_jobs.py run --job K --partitions N
       --isolate NAME --out DIR
-      The Kth of the N partitions of the release list (every Nth crate
-      starting at the Kth of scripts/release-rust-crates.sh, the stride
-      `census --shard K/N` applies), without NAME.
+      The Kth job, in release-list order, without NAME. With eight jobs
+      and meerkat-mob isolated, the placements in BUILD_WITH below move
+      whole crates. Other configurations use `census --shard K/N`'s stride.
 
   published_crates_standalone_jobs.py run --job isolated --partitions N
       --isolate NAME --out DIR
@@ -40,7 +41,7 @@ leaves every other crate in the job the census's own stride puts it in:
       the isolated job. It runs nothing.
 
 `run` hands the job's crates to `make published-crates-standalone-census`
-as `--crate` arguments and passes no `--shard`: the stride is applied here,
+as `--crate` arguments and passes no `--shard`. Selection happens here,
 once, over the whole list. A job without a crate (NAME was the only crate of
 its partition, or the list is shorter than N) does not start the census,
 because a census without `--crate` tests every release crate: it says that
@@ -106,9 +107,18 @@ def checked_list(crates: list[str], isolate: str) -> list[str]:
     return crates
 
 
-def partition(crates: list[str], k: int, n: int) -> list[str]:
-    """The census's stride: what `census --shard K/N` tests of `crates`."""
-    return crates[k - 1 :: n]
+# Group whole crates so Cargo can reuse matching build units within each
+# target directory. In particular, codegen's tests and the two Mob extensions
+# build meerkat-mob. Never combine their feature selections into one command.
+# The peer's position in the release list determines the job, even if a new
+# crate moves it. A missing peer leaves the crate on its original stride.
+BUILD_WITH = {
+    "meerkat-machine-codegen": "meerkat-mob-adaptive",
+    "meerkat-mob-pack": "meerkat-mob-adaptive",
+    "meerkat-machine-kernels": "meerkat-machine-schema",
+    "meerkat-llm-core": "meerkat-live",
+    "meerkat-anthropic": "meerkat-gemini",
+}
 
 
 def job_crates(crates: list[str], job: str, partitions: int, isolate: str) -> list[str]:
@@ -122,7 +132,14 @@ def job_crates(crates: list[str], job: str, partitions: int, isolate: str) -> li
         return [isolate]
     if not re.fullmatch(r"[1-9][0-9]*", job) or int(job) > partitions:
         raise UsageError(f"--job must be {ISOLATED} or K with 1 <= K <= {partitions}, got {job!r}")
-    return [name for name in partition(crates, int(job), partitions) if name != isolate]
+    ordinary = {name: str(i % partitions + 1) for i, name in enumerate(crates)}
+    peers = BUILD_WITH if partitions == 8 and isolate == "meerkat-mob" and isolate in ordinary else {}
+
+    def owner(name: str) -> str:
+        peer = peers.get(name)
+        return ordinary[peer] if peer in ordinary else ordinary[name]
+
+    return [name for name in crates if name != isolate and owner(name) == job]
 
 
 def jobs(partitions: int) -> list[str]:

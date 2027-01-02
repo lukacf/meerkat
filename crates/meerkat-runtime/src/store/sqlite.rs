@@ -8514,22 +8514,22 @@ ORDER BY runtime_id";
                 .transaction()
                 .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
             let mut candidates = Vec::new();
-            for (runtime_id, session_id, committed_head_token) in authorities {
-                let Ok(session_id) = meerkat_core::types::SessionId::parse(&session_id) else {
-                    continue;
-                };
-                let stored_head_token =
-                    meerkat_store::sqlite_store::stored_head_token_for_runtime_in_txn(
-                        &tx,
-                        &session_id,
-                    )
-                    .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-                if stored_head_token.is_some_and(|token| token != committed_head_token) {
-                    candidates.push((
-                        LogicalRuntimeId::new(runtime_id),
-                        session_id,
-                        committed_head_token,
-                    ));
+            {
+                let mut read_token =
+                    meerkat_store::sqlite_store::stored_head_token_reader_for_runtime_in_txn(&tx);
+                for (runtime_id, session_id, committed_head_token) in authorities {
+                    let Ok(session_id) = meerkat_core::types::SessionId::parse(&session_id) else {
+                        continue;
+                    };
+                    let stored_head_token = read_token(&session_id)
+                        .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
+                    if stored_head_token.is_some_and(|token| token != committed_head_token) {
+                        candidates.push((
+                            LogicalRuntimeId::new(runtime_id),
+                            session_id,
+                            committed_head_token,
+                        ));
+                    }
                 }
             }
             tx.commit()
@@ -10123,9 +10123,159 @@ ORDER BY runtime_id";
         Ok(())
     }
 
+    struct CatalogListRow {
+        runtime_id: LogicalRuntimeId,
+        session_id: String,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+        encoded: Vec<u8>,
+    }
+
+    impl CatalogListRow {
+        fn decode(&self) -> Result<crate::store::RuntimeSessionCatalogEntry, RuntimeStoreError> {
+            decode_runtime_session_catalog_entry(
+                &self.runtime_id,
+                &self.session_id,
+                self.created_at_ms,
+                self.updated_at_ms,
+                &self.encoded,
+            )
+        }
+    }
+
+    const CATALOG_PARALLEL_MIN_ROWS: usize = 768;
+
+    #[derive(Default)]
+    struct CatalogMatches {
+        skipped: usize,
+        entries: Vec<crate::store::RuntimeSessionCatalogEntry>,
+    }
+
+    fn decode_catalog_matches(
+        rows: &[CatalogListRow],
+        preceding_rows: usize,
+        page: &meerkat_core::service::SessionQuery,
+    ) -> Result<CatalogMatches, RuntimeStoreError> {
+        let mut matches = CatalogMatches::default();
+        let offset = page.offset.unwrap_or_default();
+        // Even if every preceding row matched, this many matches would
+        // still fall before the page. Count them without retaining labels.
+        let skip = offset.saturating_sub(preceding_rows);
+        // Even if none matched, no more than offset + limit can contribute.
+        let cap = offset.saturating_add(page.limit.unwrap_or(usize::MAX));
+        for row in rows {
+            let entry = row.decode()?;
+            if matches.skipped + matches.entries.len() < cap && entry.matches_page(page) {
+                if matches.skipped < skip {
+                    matches.skipped += 1;
+                } else {
+                    matches.entries.push(entry);
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    // Only the reader advances the SQLite snapshot and consumes pagination.
+    // Workers validate every row even when no more matches are needed.
+    fn read_catalog_batch(
+        rows: &[CatalogListRow],
+        page: &mut meerkat_core::service::SessionQuery,
+        entries: &mut Vec<crate::store::RuntimeSessionCatalogEntry>,
+    ) -> Result<(), RuntimeStoreError> {
+        let serial = |page: &mut meerkat_core::service::SessionQuery, entries: &mut Vec<_>| {
+            for row in rows {
+                let entry = row.decode()?;
+                if entry.take_for_page(page) {
+                    entries.push(entry);
+                }
+            }
+            Ok(())
+        };
+        // At most two helpers across concurrent listings. Small batches,
+        // resource-constrained hosts and contending callers stay serial.
+        static PARALLEL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if rows.len() < CATALOG_PARALLEL_MIN_ROWS
+            || !std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3)
+        {
+            return serial(page, entries);
+        }
+        let Ok(_permit) = PARALLEL.try_lock() else {
+            return serial(page, entries);
+        };
+        let (first, rest) = rows.split_at(rows.len() / 3);
+        let (middle, last) = rest.split_at(rest.len() / 2);
+        let parts = std::thread::scope(|scope| {
+            let query = &*page;
+            let start = |part, preceding| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    decode_catalog_matches(part, preceding, query)
+                })
+            };
+            let left = start(first, 0);
+            let center = start(middle, first.len());
+            let right = decode_catalog_matches(last, first.len() + middle.len(), query);
+            // Join in SQL order. A failed launch moves the work back to the reader.
+            let mut parts: [CatalogMatches; 3] = Default::default();
+            for (slot, (task, part, preceding)) in parts
+                .iter_mut()
+                .zip([(left, first, 0), (center, middle, first.len())])
+            {
+                *slot = match task {
+                    Ok(task) => task
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(_) => decode_catalog_matches(part, preceding, query),
+                }?;
+            }
+            parts[2] = right?;
+            Ok::<_, RuntimeStoreError>(parts)
+        })?;
+        for part in parts {
+            if let Some(offset) = &mut page.offset {
+                *offset -= part.skipped;
+            }
+            entries.extend(
+                part.entries
+                    .into_iter()
+                    .filter(|entry| entry.take_for_page(page)),
+            );
+        }
+        Ok(())
+    }
+
+    fn read_catalog_tail(
+        rows: impl Iterator<Item = rusqlite::Result<CatalogListRow>>,
+        page: &mut meerkat_core::service::SessionQuery,
+        entries: &mut Vec<crate::store::RuntimeSessionCatalogEntry>,
+    ) -> Result<(), RuntimeStoreError> {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for row in rows {
+            let row = match row {
+                Ok(row) => row,
+                Err(error) => {
+                    // A prior malformed entry takes precedence over this
+                    // later SQLite conversion or cursor failure.
+                    read_catalog_batch(&batch, page, entries)?;
+                    return Err(RuntimeStoreError::ReadFailed(error.to_string()));
+                }
+            };
+            bytes += row.encoded.len() + row.session_id.len() + row.runtime_id.0.len();
+            batch.push(row);
+            if batch.len() >= 4096 || bytes >= 2 * 1024 * 1024 {
+                read_catalog_batch(&batch, page, entries)?;
+                batch.clear();
+                bytes = 0;
+            }
+        }
+        read_catalog_batch(&batch, page, entries)
+    }
+
     fn list_runtime_session_catalog_entries_in_conn(
         conn: &Connection,
         filter: meerkat_core::SessionFilter,
+        mut page: Option<meerkat_core::service::SessionQuery>,
     ) -> Result<Vec<crate::store::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
         let created_after_ms = filter
             .created_after
@@ -10163,32 +10313,42 @@ ORDER BY runtime_id";
                 ",
             )
             .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-        let rows = statement
+        let mut rows = statement
             .query_map(
                 params![created_after_ms, updated_after_ms, limit, offset],
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, JsonColumnBytes>(4)?.into_bytes(),
-                    ))
+                    Ok(CatalogListRow {
+                        runtime_id: LogicalRuntimeId(row.get(0)?),
+                        session_id: row.get(1)?,
+                        created_at_ms: row.get(2)?,
+                        updated_at_ms: row.get(3)?,
+                        encoded: row.get::<_, JsonColumnBytes>(4)?.into_bytes(),
+                    })
                 },
             )
             .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-        rows.map(|row| {
-            let (runtime_id, session_id, created_at_ms, updated_at_ms, encoded) =
-                row.map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?;
-            decode_runtime_session_catalog_entry(
-                &LogicalRuntimeId(runtime_id),
-                &session_id,
-                created_at_ms,
-                updated_at_ms,
-                &encoded,
-            )
-        })
-        .collect()
+        let mut entries = Vec::new();
+        // Stream small pages on the reader. A selective label or large offset
+        // may still leave the page open after the first 768 rows.
+        let mut scanned = 0usize;
+        while page.as_ref().is_none_or(|query| {
+            query.limit.is_none() || (query.limit != Some(0) && scanned < CATALOG_PARALLEL_MIN_ROWS)
+        }) {
+            scanned += 1;
+            let Some(row) = rows.next() else {
+                return Ok(entries);
+            };
+            let entry = row
+                .map_err(|error| RuntimeStoreError::ReadFailed(error.to_string()))?
+                .decode()?;
+            if page.as_mut().is_none_or(|query| entry.take_for_page(query)) {
+                entries.push(entry);
+            }
+        }
+        if let Some(query) = &mut page {
+            read_catalog_tail(rows, query, &mut entries)?;
+        }
+        Ok(entries)
     }
 
     #[derive(Debug, Clone)]
@@ -16114,7 +16274,7 @@ ORDER BY runtime_id";
             let path = self.path.clone();
             spawn_blocking_holding_claim(move || {
                 let conn = open_runtime_connection(&path)?;
-                list_runtime_session_catalog_entries_in_conn(&conn, filter)
+                list_runtime_session_catalog_entries_in_conn(&conn, filter, None)
             })
             .await
             .map_err(|error| RuntimeStoreError::Internal(format!("Task join failed: {error}")))?
@@ -16769,6 +16929,23 @@ ORDER BY runtime_id";
     impl RuntimeStore for SqliteRuntimeStore {
         fn session_authority_ops(&self) -> &dyn crate::store::RuntimeSessionAuthorityOps {
             self
+        }
+
+        async fn list_visible_session_catalog_entries(
+            &self,
+            query: meerkat_core::service::SessionQuery,
+        ) -> Result<Vec<crate::store::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
+            let path = self.path.clone();
+            spawn_blocking_holding_claim(move || {
+                let conn = open_runtime_connection(&path)?;
+                list_runtime_session_catalog_entries_in_conn(
+                    &conn,
+                    meerkat_core::SessionFilter::default(),
+                    Some(query),
+                )
+            })
+            .await
+            .map_err(|error| RuntimeStoreError::Internal(format!("Task join failed: {error}")))?
         }
 
         async fn durable_input_history(
@@ -22880,6 +23057,7 @@ ORDER BY runtime_id";
                 list_runtime_session_catalog_entries_in_conn(
                     &tx,
                     meerkat_core::SessionFilter::default(),
+                    None,
                 )
                 .unwrap(),
                 vec![catalog],
@@ -33175,6 +33353,137 @@ ORDER BY runtime_id";
                     .len(),
                 1
             );
+        }
+
+        #[test]
+        fn paged_catalog_preserves_first_error_across_parallel_validation() {
+            let (_dir, store) = temp_store();
+            let mut conn = open_runtime_connection(&store.path).unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..4099 {
+                let id = format!("00000000-0000-4000-8000-{i:012}");
+                let json = serde_json::json!({
+                    "session_id": id,
+                    "persistence_profile": "whole_blob_v1",
+                    "created_at": {"secs_since_epoch": 1, "nanos_since_epoch": 0},
+                    "updated_at": {"secs_since_epoch": 2, "nanos_since_epoch": 0},
+                    "message_count": 0, "total_tokens": 0,
+                    "labels": {"team": if i == 1 { "b" } else { "a" }},
+                    "lifecycle_terminal": (i == 0).then_some("archived"),
+                    "runtime_state": "idle"
+                });
+                tx.prepare_cached(
+                    "INSERT INTO runtime_session_catalog
+                    (runtime_id,session_id,created_at_ms,updated_at_ms,entry_json)
+                    VALUES (?1,?2,1000,2000,?3)",
+                )
+                .unwrap()
+                .execute(params![format!("rt:session:{id}"), id, json.to_string()])
+                .unwrap();
+            }
+            let page = || {
+                list_runtime_session_catalog_entries_in_conn(
+                    &tx,
+                    meerkat_core::SessionFilter::default(),
+                    Some(meerkat_core::service::SessionQuery {
+                        labels: Some([("team".into(), "a".into())].into()),
+                        offset: Some(1),
+                        limit: Some(1),
+                    }),
+                )
+            };
+            let entries = page().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                entries[0].session_id().to_string(),
+                "00000000-0000-4000-8000-000000000003"
+            );
+            // The offset counts only visible matches across all three partitions.
+            let deep = || {
+                list_runtime_session_catalog_entries_in_conn(
+                    &tx,
+                    meerkat_core::SessionFilter::default(),
+                    Some(meerkat_core::service::SessionQuery {
+                        labels: Some([("team".into(), "a".into())].into()),
+                        offset: Some(4095),
+                        limit: Some(3),
+                    }),
+                )
+            };
+            let deep_entries = deep().unwrap();
+            assert_eq!(deep_entries.len(), 2);
+            assert_eq!(
+                deep_entries[0].session_id().to_string(),
+                "00000000-0000-4000-8000-000000004097"
+            );
+            assert_eq!(
+                deep_entries[1].session_id().to_string(),
+                "00000000-0000-4000-8000-000000004098"
+            );
+            // A page crossing the end of the serial prefix only needs one
+            // more match. Corruption beyond that match must still surface.
+            let crossing = || {
+                list_runtime_session_catalog_entries_in_conn(
+                    &tx,
+                    meerkat_core::SessionFilter::default(),
+                    Some(meerkat_core::service::SessionQuery {
+                        labels: Some([("team".into(), "a".into())].into()),
+                        offset: Some(765),
+                        limit: Some(2),
+                    }),
+                )
+            };
+            let pair = crossing().unwrap();
+            assert_eq!(pair.len(), 2);
+            assert_eq!(
+                pair[0].session_id().to_string(),
+                "00000000-0000-4000-8000-000000000767"
+            );
+            assert_eq!(
+                pair[1].session_id().to_string(),
+                "00000000-0000-4000-8000-000000000768"
+            );
+            // An earlier invalid match wins over one in the last partition.
+            tx.execute(
+                "UPDATE runtime_session_catalog SET created_at_ms=1001 WHERE rowid IN (1000, 3500)",
+                [],
+            )
+            .unwrap();
+            assert!(matches!(
+                deep(),
+                Err(RuntimeStoreError::SessionPersistenceAuthorityConflict { runtime_id, .. })
+                if runtime_id.ends_with("000000000999")
+            ));
+            tx.execute(
+                "UPDATE runtime_session_catalog SET created_at_ms=1000 WHERE rowid IN (1000, 3500)",
+                [],
+            )
+            .unwrap();
+            // The cursor reaches an invalid SQLite column after two earlier
+            // errors in distinct validation ranges. The earliest always wins.
+            tx.execute(
+                "UPDATE runtime_session_catalog SET entry_json=7 WHERE rowid=4099",
+                [],
+            )
+            .unwrap();
+            assert!(matches!(page(), Err(RuntimeStoreError::ReadFailed(_))));
+            assert!(matches!(deep(), Err(RuntimeStoreError::ReadFailed(_))));
+            assert!(matches!(crossing(), Err(RuntimeStoreError::ReadFailed(_))));
+            tx.execute(
+                "UPDATE runtime_session_catalog SET entry_json=x'7b' WHERE rowid=3000",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE runtime_session_catalog SET created_at_ms=1001 WHERE rowid=500",
+                [],
+            )
+            .unwrap();
+            assert!(matches!(
+                page(),
+                Err(RuntimeStoreError::SessionPersistenceAuthorityConflict { runtime_id, .. })
+                if runtime_id.ends_with("000000000499")
+            ));
         }
 
         #[tokio::test]

@@ -85,7 +85,7 @@ use meerkat_runtime::{
     RuntimeStoreError, RuntimeStoreWriteFence, VerifiedCommittedWholeBlobPayload,
     WholeBlobRunRebaseOutcome, WholeBlobStoreAuthority,
 };
-use meerkat_store::{SessionFilter, SessionStore, SessionStoreError};
+use meerkat_store::{SessionStore, SessionStoreError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, mpsc, watch};
@@ -4764,12 +4764,7 @@ fn view_from_authoritative_session(session: &Session) -> Result<SessionView, Ses
 fn listed_session_summary(
     entry: meerkat_runtime::store::RuntimeSessionCatalogEntry,
 ) -> Option<SessionSummary> {
-    if entry.lifecycle_terminal() == Some(meerkat_core::SessionLifecycleTerminal::Archived)
-        || matches!(
-            entry.runtime_state(),
-            Some(RuntimeState::Retired | RuntimeState::Destroyed)
-        )
-    {
+    if !entry.is_listed() {
         return None;
     }
     Some(SessionSummary {
@@ -21999,7 +21994,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError> {
         let catalog = self
             .runtime_store
-            .list_runtime_session_catalog_entries(SessionFilter::default())
+            .list_visible_session_catalog_entries(query)
             .await
             .map_err(|error| {
                 refusal_or_internal_error(error, |error| {
@@ -22009,7 +22004,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
         // Which sessions run a turn is the live actors' to say: one pass over
         // the live registry, no read of the store.
         let running = self.inner.sessions_running_a_turn().await;
-        let mut summaries: Vec<SessionSummary> = catalog
+        let summaries = catalog
             .into_iter()
             .filter_map(listed_session_summary)
             .map(|mut summary| {
@@ -22017,27 +22012,6 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                 summary
             })
             .collect();
-
-        // Filter by labels if specified (all k/v pairs must match).
-        if let Some(ref filter_labels) = query.labels {
-            summaries.retain(|s| {
-                filter_labels
-                    .iter()
-                    .all(|(k, v)| s.labels.get(k) == Some(v))
-            });
-        }
-
-        // Apply pagination
-        if let Some(offset) = query.offset {
-            if offset < summaries.len() {
-                summaries = summaries.split_off(offset);
-            } else {
-                summaries.clear();
-            }
-        }
-        if let Some(limit) = query.limit {
-            summaries.truncate(limit);
-        }
 
         Ok(summaries)
     }
@@ -65834,7 +65808,7 @@ mod tests {
 
         async fn list(
             &self,
-            filter: SessionFilter,
+            filter: meerkat_store::SessionFilter,
         ) -> Result<Vec<meerkat_core::SessionMeta>, SessionStoreError> {
             self.inner.list(filter).await
         }
@@ -70965,7 +70939,7 @@ mod tests {
 
             async fn list_runtime_session_catalog_entries(
                 &self,
-                filter: SessionFilter,
+                filter: meerkat_store::SessionFilter,
             ) -> Result<Vec<meerkat_runtime::store::RuntimeSessionCatalogEntry>, RuntimeStoreError>
             {
                 self.answer(Read::CatalogListing)?;

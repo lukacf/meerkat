@@ -11798,7 +11798,7 @@ comms = true
         );
     }
 
-    /// `cleanup_completed` is a four-way conjunction, and the response used to
+    /// `cleanup_completed` covers several phases, and the response used to
     /// carry only its result, so a blocked shutdown named no phase. These pin
     /// that each blocking phase is now distinguishable ON THE WIRE, which is
     /// what four undiagnosed CI occurrences actually needed.
@@ -11822,7 +11822,9 @@ comms = true
                     grant_count: 1,
                 },
                 retired_supervisor_cleanup: RetiredSupervisorCleanupOutcome::NothingPending,
-                mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::AlreadyShutDown,
+                mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::Completed(
+                    Default::default(),
+                ),
                 child_mob_stand_down: crate::ChildMobStandDownOutcome::NotConfigured,
                 member_mcp_settlement: crate::MemberMcpSettlement::NothingOwned,
             }
@@ -11851,6 +11853,53 @@ comms = true
         let blocked = diagnostics(&report);
         assert_eq!(blocked["mob_stop"], "failed");
         assert_eq!(blocked["drain"]["timed_out"], false);
+
+        // A successful Stop leaves the terminal teardown outstanding. A
+        // closed channel, a refusal, or an unsettled member alone blocks it.
+        let mut native = meerkat_mob::MobShutdownReport::default();
+        native.members.insert(
+            meerkat_mob::AgentIdentity::from("private-member"),
+            meerkat_mob::MemberShutdownOutcome::EffectCustodyRetained {
+                context: "private-context",
+            },
+        );
+        for (outcome, label) in [
+            (
+                crate::MobTerminalShutdownOutcome::Completed(native),
+                "completed_with_unsettled_members",
+            ),
+            (
+                crate::MobTerminalShutdownOutcome::AlreadyShutDown,
+                "already_shut_down",
+            ),
+            (
+                crate::MobTerminalShutdownOutcome::Refused {
+                    error: "private-error".into(),
+                },
+                "refused",
+            ),
+            (
+                crate::MobTerminalShutdownOutcome::ActorExitPending(Default::default()),
+                "actor_exit_pending",
+            ),
+            (
+                crate::MobTerminalShutdownOutcome::ActorTaskLost(Default::default()),
+                "actor_task_lost",
+            ),
+        ] {
+            let mut report = clean_report();
+            report.mob_terminal_shutdown = outcome;
+            let blocked = diagnostics(&report);
+            assert_eq!(
+                blocked["mob_terminal_shutdown"],
+                json!({ "outcome": label })
+            );
+            assert!(!blocked.to_string().contains("private-"));
+            assert_eq!(report.phases_not_completed(), ["mob_terminal_shutdown"]);
+            report.child_mob_stand_down =
+                crate::ChildMobStandDownOutcome::HeldUntilProcessExit { child_mobs: 1 };
+            assert!(!report.cleanup_retained_until_process_exit());
+        }
 
         // 3. identity authority not released
         let mut report = clean_report();
@@ -12129,7 +12178,7 @@ comms = true
             mob_stop: Ok(()),
             identity_authority_release: IdentityAuthorityReleaseOutcome::NotConfigured,
             retired_supervisor_cleanup: RetiredSupervisorCleanupOutcome::NothingPending,
-            mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::AlreadyShutDown,
+            mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::Completed(Default::default()),
             child_mob_stand_down: crate::ChildMobStandDownOutcome::NotConfigured,
             member_mcp_settlement: crate::MemberMcpSettlement::NothingOwned,
         };
@@ -12173,7 +12222,9 @@ comms = true
                     grant_count: 1,
                 },
                 retired_supervisor_cleanup: RetiredSupervisorCleanupOutcome::NothingPending,
-                mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::AlreadyShutDown,
+                mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::Completed(
+                    Default::default(),
+                ),
                 child_mob_stand_down: crate::ChildMobStandDownOutcome::NotConfigured,
                 member_mcp_settlement: crate::MemberMcpSettlement::NothingOwned,
             }
@@ -16097,18 +16148,8 @@ fn gateway_shutdown_request(message: &Value) -> Option<GatewayShutdownRequest> {
     })
 }
 
-/// Name WHICH cleanup phase blocked, for a failed shutdown only.
-///
-/// `cleanup_completed` is a four-way conjunction (drain not timed out, mob stop
-/// ok, identity authority released or unconfigured, zero orphan processes), and
-/// the wire response used to carry only its result. So a caller learned that
-/// cleanup failed and nothing about which of four unrelated phases failed,
-/// which left a recurring CI shutdown cluster undiagnosed across four
-/// occurrences: every test faithfully printed a response from which the cause
-/// had already been erased.
-///
-/// Typed rather than an encoded string list, so counts stay counts and a new
-/// phase can be added without re-parsing prose.
+/// Show the phases behind a failed cleanup decision, including native
+/// member settlement and actor exit. Keep counts typed and omit identities.
 fn gateway_shutdown_diagnostics(runtime_shutdown: Option<&UnifiedRuntimeShutdownReport>) -> Value {
     let Some(report) = runtime_shutdown else {
         // Distinct from any phase failing: there was no report at all, so
@@ -16130,6 +16171,9 @@ fn gateway_shutdown_diagnostics(runtime_shutdown: Option<&UnifiedRuntimeShutdown
         "mob_stop": match &report.mob_stop {
             Ok(()) => "ok",
             Err(_) => "failed",
+        },
+        "mob_terminal_shutdown": {
+            "outcome": report.mob_terminal_shutdown.diagnostic_label(),
         },
         "identity_authority_release": match &report.identity_authority_release {
             IdentityAuthorityReleaseOutcome::NotConfigured => {
@@ -22208,6 +22252,10 @@ impl GatewayRunResources {
                 tracing::info!(reason = %reason, signal = reason.signal().map(tracing::field::display),
                     cleanup_complete, runtime_cleanup_complete, runtime_retained_until_exit,
                     "rpc_gateway shutdown settled; returning to process owner");
+            } else if !cleanup_complete || !runtime_cleanup_complete || !writer_confirmed {
+                tracing::warn!(reason = %reason, signal = reason.signal().map(tracing::field::display),
+                    cleanup_complete, runtime_cleanup_complete, runtime_retained_until_exit,
+                    writer_confirmed, "rpc_gateway shutdown incomplete; exiting");
             } else {
                 tracing::info!(reason = %reason, signal = reason.signal().map(tracing::field::display),
                     cleanup_complete, runtime_cleanup_complete, runtime_retained_until_exit,
@@ -28233,7 +28281,7 @@ mod native_host_cleanup_tests {
             mob_stop: Ok(()),
             identity_authority_release: IdentityAuthorityReleaseOutcome::NotConfigured,
             retired_supervisor_cleanup: RetiredSupervisorCleanupOutcome::NothingPending,
-            mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::AlreadyShutDown,
+            mob_terminal_shutdown: crate::MobTerminalShutdownOutcome::Completed(Default::default()),
             child_mob_stand_down,
             member_mcp_settlement: crate::MemberMcpSettlement::NothingOwned,
         }

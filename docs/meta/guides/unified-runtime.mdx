@@ -854,11 +854,16 @@ if `report.mob_stop` is an error, `report.mob_terminal_shutdown` is
 root mob or stand down any durable child mobs it owns. The runtime logs one
 warning on that path, which says how the stop ended and what was skipped.
 
-Even when `mob_terminal_shutdown` is `Completed`, check its member report:
-not every member necessarily settled. The runtime waits for the root actor
-task only until its terminal shutdown deadline. Receiving the report does
-not prove that the task has exited or that dropping the runtime will free
-the state directory immediately for another runtime in the same process.
+Check `report.cleanup_completed()` before treating shutdown as successful.
+For the root mob, this requires `mob_terminal_shutdown` to be `Completed`
+with a clean Core member report. A pending unregister can keep the store
+in use even after the actor returns. A closed channel (`AlreadyShutDown`)
+leaves member settlement unknown.
+
+The runtime waits for the root actor only until its terminal shutdown
+deadline. `ActorExitPending` and `ActorTaskLost` preserve the member report
+when the actor replied but its normal return was not confirmed. Both
+withhold cleanup, even if the report shows every member unregistered.
 
 A runtime whose launch declares its mob to its mob set
 (`MobBootstrapSpec::declared`) is ended by `shutdown()`. In this release

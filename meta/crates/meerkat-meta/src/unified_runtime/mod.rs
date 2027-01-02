@@ -1027,13 +1027,7 @@ impl RetainedTeardown {
         let observed = Arc::clone(&runtime.retained_teardown_report);
         drop(runtime);
         let report = observed.get_or_init(|| report);
-        let terminal = &report.mob_terminal_shutdown;
-        if report.cleanup_completed()
-            && matches!(
-                terminal,
-                types::MobTerminalShutdownOutcome::Completed(native) if native.is_clean()
-            )
-        {
+        if report.cleanup_completed() {
             tracing::info!(
                 ?reason,
                 "a dropped idle composition closed its admission and shut down"
@@ -1042,7 +1036,7 @@ impl RetainedTeardown {
             tracing::warn!(
                 ?reason,
                 cleanup_completed = report.cleanup_completed(),
-                mob_terminal_shutdown = ?terminal,
+                mob_terminal_shutdown = ?report.mob_terminal_shutdown,
                 "a dropped idle composition shut down without complete cleanup"
             );
         }

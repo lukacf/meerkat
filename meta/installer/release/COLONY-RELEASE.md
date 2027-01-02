@@ -18,14 +18,19 @@ whether to publish, which platforms to include and when to announce them.
 ## Find the candidate
 
 The normal Meerkat prebuild (`make release-prebuild VERSION=vX.Y.Z`)
-starts Connect and Forge alongside Core and both Meta tiers. Record the
-`connect-forge-downloads.yml` run for the same commit. A prebuild never
-publishes downloads. The default `standard` set builds Linux x86_64 and
-Apple silicon. PRs rehearse that same pair.
+starts Connect and Forge alongside Core and both Meta tiers. It requests
+four independent runs of `connect-forge-downloads.yml` at the same commit.
+A prebuild never publishes downloads.
 
-For an additional platform, the release owner selects `linux-arm64`,
-`macos-x86_64` or `windows-x86_64` in the workflow's `native_set` input at the same commit.
-Each selection builds and attests just that target. Keep its run ID,
+| Selection (`native_set`) | Native builds |
+| --- | --- |
+| `standard` | Linux x86_64 and Apple silicon |
+| `linux-arm64` | Linux ARM64 |
+| `macos-x86_64` | Intel Mac |
+| `windows-x86_64` | Windows x64 |
+
+PRs rehearse only the standard pair. Each additional target builds and
+attests independently of the other runs. Keep each selection's run ID,
 attempt, ref, files and receipt together under the same private workspace.
 Verify native installation and the target's reviewed scan pins before
 publishing. An ad hoc Mac signature does not establish Developer ID
@@ -61,19 +66,28 @@ tag="colony-v${VERSION:?}"
 REF=refs/heads/main
 work=$(mktemp -d)
 targets=()
-NATIVE_SET=standard
 tool=meta/scripts/verify-colony-release.py
 gh run list --repo "$repo" --workflow connect-forge-downloads.yml \
   --event workflow_dispatch --commit "$sha" --json databaseId,attempt,headBranch,status,conclusion,url
 ```
 
-For each selected run, set `NATIVE_SET` to `standard`, `linux-arm64`,
-`macos-x86_64` or `windows-x86_64`. Keep the same shell and workspace for the whole release.
+Keep the same shell and workspace for the whole release. If all four runs
+are present, skip recovery and verify each run below.
 
-**Recovery only.** If a selected dispatch is missing, start just that set.
-Do not repeat the whole prebuild. If main has already advanced, use an
-existing paired tag on the selected commit and set `REF` to its full
-ref, for example `refs/tags/v$VERSION`.
+**Recovery only.** An `unconfirmed` request may have reached GitHub even
+if the CLI lost the response. The dispatcher continues with the other sets
+and reports the first error. Never repeat the whole prebuild.
+
+1. Match the commit and ref to the runs above. Inspect the build job names
+   with `gh run view "$RUN" --repo "$repo" --json jobs --jq '.jobs[].name'`
+   to identify each set. Retain accepted requests and existing runs.
+2. If a request is still uncertain, wait for the run records and reconcile
+   with the release owner. A queued run without job names or a single empty
+   listing does not establish absence. A failed build already has a run.
+3. Only after confirming a set is missing, set `NATIVE_SET` to that selection
+   and run the following command once. If main has advanced, use an
+   existing paired tag on the selected commit and set `REF` to its full
+   ref, for example `refs/tags/v$VERSION`.
 
 ```bash
 gh workflow run connect-forge-downloads.yml --repo "$repo" \

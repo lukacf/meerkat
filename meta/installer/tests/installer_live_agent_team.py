@@ -198,13 +198,21 @@ def start_until_ready_then_interrupt(team, work, name, definition, *, startup=No
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-    # A first start can run and settle a preparatory gateway before the serving one.
-    settled = [shutdown_fields(line) for line in log.read_text(errors="replace").splitlines()
-        if "rpc_gateway shutdown complete; exiting" in line]
-    check(settled and interrupt_stopped(settled[-1]) and all(
-        fields.get("cleanup_complete") == "true" and fields.get("runtime_cleanup_complete") == "true"
-        for fields in settled),
+    check(clean_interrupt(log.read_text(errors="replace").splitlines()),
         f"{name}: SIGINT stops the gateway with complete cleanup (signal or handshake path)")
+
+
+def clean_interrupt(lines):
+    # A first start can run and settle a preparatory gateway before the serving one.
+    last = None
+    for line in lines:
+        if "rpc_gateway shutdown incomplete; exiting" in line:
+            return False
+        if "rpc_gateway shutdown complete; exiting" in line:
+            last = shutdown_fields(line)
+            if last.get("cleanup_complete") != "true" or last.get("runtime_cleanup_complete") != "true":
+                return False
+    return last is not None and interrupt_stopped(last)
 
 
 def shutdown_fields(line):

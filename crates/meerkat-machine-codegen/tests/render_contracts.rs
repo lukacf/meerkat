@@ -3376,7 +3376,7 @@ fn scheduled_recovery_appends_to_the_published_mob_and_occurrence_enums() {
     let rendered = render_machine_kernel_module(&occurrence_lifecycle());
     let variants = transition_id_variants(&rendered);
     assert_eq!(
-        &variants[221..229],
+        &variants[221..232],
         &[
             "ConditionNotMetSkipsFromClaimed",
             "DispatchAcceptedAfterSupersession",
@@ -3386,27 +3386,32 @@ fn scheduled_recovery_appends_to_the_published_mob_and_occurrence_enums() {
             "ResolveBoundResidentSession",
             "DeferredRedriveAllowed",
             "DeferredRedriveStopped",
+            "TargetProbeBusyCheckAdmission",
+            "BusyNotAdmittedFromDispatching",
+            "BusyNotAdmittedAfterSupersession",
         ]
     );
     for name in ["Input", "InputKind"] {
         let variants = enum_variant_names(&rendered, name);
         assert_eq!(
-            &variants[29..32],
+            &variants[29..33],
             &[
                 "ResolveCondition",
                 "ClassifyDeferredRedrive",
                 "ResolveResidentSession",
+                "ResolveBusyNotAdmitted",
             ]
         );
     }
     for name in ["Effect", "EffectKind"] {
         let variants = enum_variant_names(&rendered, name);
         assert_eq!(
-            &variants[24..27],
+            &variants[24..28],
             &[
                 "ReclaimedAfterUnprovenDispatch",
                 "DeferredRedriveClassified",
                 "ResidentSessionResolved",
+                "CheckBusyAdmission",
             ]
         );
     }

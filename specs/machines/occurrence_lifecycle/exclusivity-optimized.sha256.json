@@ -6,12 +6,18 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "b77f0511d5d89037e0f1938e43d4deaa712be48ca9240bc5f814a20aaf8600a2",
-    "config_sha256": "9df1e6f4c63a9e16fa71c5530611ac88aeb2b83b77dbc2584c2baef3edb845ec",
-    "incoming_companion_sha256": "b05265ae7d8ca248eaa4848203139be7382f7d77152aedce2886ca9279d0fa3d",
-    "output_companion_sha256": "0b90c5deb19ba1051bc380f3fd775f82057bfcb26f92ac3fe2a0dbcfdf492ea6",
+    "model_sha256": "934c1b48c94656eb134e2118d3e7036ce509e3d6112302ff563cc6dabf999435",
+    "config_sha256": "f9782b63843ba2c1b01876dc3342d69f0902d1df1bea7c3cdaab5f2d661db53e",
+    "incoming_companion_sha256": "83143e8c9b3109975bf43130803356d8b3eb80b0e256d0cfcd1ee24a1eecca94",
+    "output_companion_sha256": "5e5681945bb340323d080091b72e65516e64f4ae6f0277a5712bef15f502bcde",
     "admitted_transitions": {
       "AwaitCompletionAfterSupersession": [
+        "0..2"
+      ],
+      "BusyNotAdmittedAfterSupersession": [
+        "0..2"
+      ],
+      "BusyNotAdmittedFromDispatching": [
         "0..2"
       ],
       "ClaimPending": [
@@ -338,6 +344,13 @@
         "OptionSessionIdValues"
       ],
       "TargetProbeBusyAllowedByPolicy": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "TargetProbeBusyCheckAdmission": [
         "OccurrenceTargetProbeOutcomeValues",
         "ClaimRedeliveryValues",
         "OptionStringValues",
@@ -405,7 +418,7 @@
     "domain_recipes": {
       "cfg:AdmissionEvidenceValues": "{\"Unrecorded\", \"Started\", \"Accepted\"}",
       "cfg:ClaimOwnerValues": "{\"claimowner_1\"}",
-      "cfg:ClaimRedeliveryValues": "{\"Ordinary\", \"AfterAdmission\", \"AfterUnprovenDispatch\"}",
+      "cfg:ClaimRedeliveryValues": "{\"Ordinary\", \"AfterAdmission\", \"AfterUnprovenDispatch\", \"BusyLookup\"}",
       "cfg:ClaimTokenValues": "{\"claimtoken_1\"}",
       "cfg:ClaimedDispatchSchedulePhaseValues": "{\"Active\", \"Paused\", \"Deleted\"}",
       "cfg:CorrelationIdValues": "{\"correlationid_1\"}",
@@ -417,7 +430,7 @@
       "cfg:MissingTargetPolicyValues": "{\"MarkMisfired\", \"Skip\"}",
       "cfg:NatValues": "{1}",
       "cfg:OccurrenceIdValues": "{\"occurrence-0\"}",
-      "cfg:OccurrenceLifecycleInputVariantValues": "{\"PlanOccurrence\", \"SyncTargetSnapshot\", \"RecordReceipt\", \"ClassifyDue\", \"ClassifyOccurrenceTerminality\", \"ClassifyClaimedDispatchDisposition\", \"ClassifyCompletionSupersession\", \"Claim\", \"DispatchStarted\", \"DispatchAccepted\", \"AwaitCompletion\", \"Complete\", \"ResolveRuntimeCompletion\", \"ResolveDeliveryCompletionFailure\", \"ResolveDeliveryFailure\", \"ResolveTargetProbe\", \"ResolveDueMisfire\", \"Supersede\", \"RenewLease\", \"LeaseExpired\", \"ReleaseLeaseForPausedSchedule\", \"ClassifyTransitionFailure\", \"ClassifyStaleCompletionArrival\", \"ResolveReclaimExhausted\", \"ResolveUnprovenLateNotAdmitted\", \"ReleaseClaimBeforeDispatch\", \"SupersedeByLaterDue\", \"PlanStandsFor\", \"RecordReplacedDueTimes\", \"ResolveCondition\", \"ClassifyDeferredRedrive\", \"ResolveResidentSession\"}",
+      "cfg:OccurrenceLifecycleInputVariantValues": "{\"PlanOccurrence\", \"SyncTargetSnapshot\", \"RecordReceipt\", \"ClassifyDue\", \"ClassifyOccurrenceTerminality\", \"ClassifyClaimedDispatchDisposition\", \"ClassifyCompletionSupersession\", \"Claim\", \"DispatchStarted\", \"DispatchAccepted\", \"AwaitCompletion\", \"Complete\", \"ResolveRuntimeCompletion\", \"ResolveDeliveryCompletionFailure\", \"ResolveDeliveryFailure\", \"ResolveTargetProbe\", \"ResolveDueMisfire\", \"Supersede\", \"RenewLease\", \"LeaseExpired\", \"ReleaseLeaseForPausedSchedule\", \"ClassifyTransitionFailure\", \"ClassifyStaleCompletionArrival\", \"ResolveReclaimExhausted\", \"ResolveUnprovenLateNotAdmitted\", \"ReleaseClaimBeforeDispatch\", \"SupersedeByLaterDue\", \"PlanStandsFor\", \"RecordReplacedDueTimes\", \"ResolveCondition\", \"ClassifyDeferredRedrive\", \"ResolveResidentSession\", \"ResolveBusyNotAdmitted\"}",
       "cfg:OccurrenceTargetProbeOutcomeValues": "{\"Ready\", \"Busy\", \"Missing\"}",
       "cfg:OccurrenceTransitionFailureRefusalKindValues": "{\"NoMatchingTransition\", \"GuardRejected\"}",
       "cfg:OverlapPolicyValues": "{\"AllowConcurrent\", \"SkipIfRunning\"}",
@@ -439,6 +452,12 @@
     },
     "binding_orders": {
       "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "BusyNotAdmittedAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "BusyNotAdmittedFromDispatching": [
         "at_utc_ms"
       ],
       "ClaimPending": [
@@ -769,6 +788,13 @@
         "at_utc_ms",
         "resident_identity"
       ],
+      "TargetProbeBusyCheckAdmission": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms",
+        "resident_identity"
+      ],
       "TargetProbeBusyExistingRedelivery": [
         "outcome",
         "redelivery",
@@ -829,6 +855,9 @@
     },
     "dead_bindings": {
       "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "BusyNotAdmittedAfterSupersession": [
         "at_utc_ms"
       ],
       "ClassifyCompletionSupersessionAlreadySuperseded": [
@@ -911,6 +940,10 @@
         "at_utc_ms",
         "detail"
       ],
+      "TargetProbeBusyCheckAdmission": [
+        "at_utc_ms",
+        "detail"
+      ],
       "TargetProbeBusyExistingRedelivery": [
         "at_utc_ms",
         "detail"
@@ -932,12 +965,18 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "b77f0511d5d89037e0f1938e43d4deaa712be48ca9240bc5f814a20aaf8600a2",
-    "config_sha256": "65bffac1a286ff179ad046eaa21192238ff41090cb81206a238c73de7fb71f88",
-    "incoming_companion_sha256": "b05265ae7d8ca248eaa4848203139be7382f7d77152aedce2886ca9279d0fa3d",
-    "output_companion_sha256": "0b90c5deb19ba1051bc380f3fd775f82057bfcb26f92ac3fe2a0dbcfdf492ea6",
+    "model_sha256": "934c1b48c94656eb134e2118d3e7036ce509e3d6112302ff563cc6dabf999435",
+    "config_sha256": "8c1c84a120386dbd6b5f6cd97affca606fb9f8d8966ab079e5b0440ccbbb60cf",
+    "incoming_companion_sha256": "83143e8c9b3109975bf43130803356d8b3eb80b0e256d0cfcd1ee24a1eecca94",
+    "output_companion_sha256": "5e5681945bb340323d080091b72e65516e64f4ae6f0277a5712bef15f502bcde",
     "admitted_transitions": {
       "AwaitCompletionAfterSupersession": [
+        "0..2"
+      ],
+      "BusyNotAdmittedAfterSupersession": [
+        "0..2"
+      ],
+      "BusyNotAdmittedFromDispatching": [
         "0..2"
       ],
       "ClaimPending": [
@@ -1270,6 +1309,13 @@
         "0..2",
         "BOOLEAN"
       ],
+      "TargetProbeBusyCheckAdmission": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2",
+        "BOOLEAN"
+      ],
       "TargetProbeBusyExistingRedelivery": [
         "OccurrenceTargetProbeOutcomeValues",
         "ClaimRedeliveryValues",
@@ -1331,7 +1377,7 @@
     "domain_recipes": {
       "cfg:AdmissionEvidenceValues": "{\"Unrecorded\", \"Started\", \"Accepted\"}",
       "cfg:ClaimOwnerValues": "{\"claimowner_1\", \"claimowner_2\"}",
-      "cfg:ClaimRedeliveryValues": "{\"Ordinary\", \"AfterAdmission\", \"AfterUnprovenDispatch\"}",
+      "cfg:ClaimRedeliveryValues": "{\"Ordinary\", \"AfterAdmission\", \"AfterUnprovenDispatch\", \"BusyLookup\"}",
       "cfg:ClaimTokenValues": "{\"claimtoken_1\", \"claimtoken_2\"}",
       "cfg:ClaimedDispatchSchedulePhaseValues": "{\"Active\", \"Paused\", \"Deleted\"}",
       "cfg:CorrelationIdValues": "{\"correlationid_1\", \"correlationid_2\"}",
@@ -1343,7 +1389,7 @@
       "cfg:MissingTargetPolicyValues": "{\"MarkMisfired\", \"Skip\"}",
       "cfg:NatValues": "{0, 1, 2}",
       "cfg:OccurrenceIdValues": "{\"occurrence-0\"}",
-      "cfg:OccurrenceLifecycleInputVariantValues": "{\"PlanOccurrence\", \"SyncTargetSnapshot\", \"RecordReceipt\", \"ClassifyDue\", \"ClassifyOccurrenceTerminality\", \"ClassifyClaimedDispatchDisposition\", \"ClassifyCompletionSupersession\", \"Claim\", \"DispatchStarted\", \"DispatchAccepted\", \"AwaitCompletion\", \"Complete\", \"ResolveRuntimeCompletion\", \"ResolveDeliveryCompletionFailure\", \"ResolveDeliveryFailure\", \"ResolveTargetProbe\", \"ResolveDueMisfire\", \"Supersede\", \"RenewLease\", \"LeaseExpired\", \"ReleaseLeaseForPausedSchedule\", \"ClassifyTransitionFailure\", \"ClassifyStaleCompletionArrival\", \"ResolveReclaimExhausted\", \"ResolveUnprovenLateNotAdmitted\", \"ReleaseClaimBeforeDispatch\", \"SupersedeByLaterDue\", \"PlanStandsFor\", \"RecordReplacedDueTimes\", \"ResolveCondition\", \"ClassifyDeferredRedrive\", \"ResolveResidentSession\"}",
+      "cfg:OccurrenceLifecycleInputVariantValues": "{\"PlanOccurrence\", \"SyncTargetSnapshot\", \"RecordReceipt\", \"ClassifyDue\", \"ClassifyOccurrenceTerminality\", \"ClassifyClaimedDispatchDisposition\", \"ClassifyCompletionSupersession\", \"Claim\", \"DispatchStarted\", \"DispatchAccepted\", \"AwaitCompletion\", \"Complete\", \"ResolveRuntimeCompletion\", \"ResolveDeliveryCompletionFailure\", \"ResolveDeliveryFailure\", \"ResolveTargetProbe\", \"ResolveDueMisfire\", \"Supersede\", \"RenewLease\", \"LeaseExpired\", \"ReleaseLeaseForPausedSchedule\", \"ClassifyTransitionFailure\", \"ClassifyStaleCompletionArrival\", \"ResolveReclaimExhausted\", \"ResolveUnprovenLateNotAdmitted\", \"ReleaseClaimBeforeDispatch\", \"SupersedeByLaterDue\", \"PlanStandsFor\", \"RecordReplacedDueTimes\", \"ResolveCondition\", \"ClassifyDeferredRedrive\", \"ResolveResidentSession\", \"ResolveBusyNotAdmitted\"}",
       "cfg:OccurrenceTargetProbeOutcomeValues": "{\"Ready\", \"Busy\", \"Missing\"}",
       "cfg:OccurrenceTransitionFailureRefusalKindValues": "{\"NoMatchingTransition\", \"GuardRejected\"}",
       "cfg:OverlapPolicyValues": "{\"AllowConcurrent\", \"SkipIfRunning\"}",
@@ -1365,6 +1411,12 @@
     },
     "binding_orders": {
       "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "BusyNotAdmittedAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "BusyNotAdmittedFromDispatching": [
         "at_utc_ms"
       ],
       "ClaimPending": [
@@ -1695,6 +1747,13 @@
         "at_utc_ms",
         "resident_identity"
       ],
+      "TargetProbeBusyCheckAdmission": [
+        "outcome",
+        "redelivery",
+        "detail",
+        "at_utc_ms",
+        "resident_identity"
+      ],
       "TargetProbeBusyExistingRedelivery": [
         "outcome",
         "redelivery",
@@ -1755,6 +1814,9 @@
     },
     "dead_bindings": {
       "AwaitCompletionAfterSupersession": [
+        "at_utc_ms"
+      ],
+      "BusyNotAdmittedAfterSupersession": [
         "at_utc_ms"
       ],
       "ClassifyCompletionSupersessionAlreadySuperseded": [
@@ -1834,6 +1896,10 @@
         "superseded_by_revision"
       ],
       "TargetProbeBusyAllowedByPolicy": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "TargetProbeBusyCheckAdmission": [
         "at_utc_ms",
         "detail"
       ],

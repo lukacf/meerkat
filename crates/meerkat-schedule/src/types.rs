@@ -3500,6 +3500,10 @@ struct OccurrenceMachineStateWire {
     // Older dispatches lack both fields. They have no first-delivery permit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     resident_binding_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unproven_in_window: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    busy_lookup_only: bool,
 }
 
 impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateWire {
@@ -3587,6 +3591,8 @@ impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateW
             condition_not_met: state.condition_not_met,
             resident_session_id: state.resident_session_id.as_ref().map(|id| id.0.clone()),
             resident_binding_open: state.resident_binding_open,
+            unproven_in_window: state.unproven_in_window,
+            busy_lookup_only: state.busy_lookup_only,
         }
     }
 }
@@ -3678,6 +3684,8 @@ impl TryFrom<OccurrenceMachineStateWire> for occ_dsl::OccurrenceLifecycleMachine
             condition_not_met: wire.condition_not_met,
             resident_session_id: wire.resident_session_id.map(occ_dsl::SessionId),
             resident_binding_open: wire.resident_binding_open,
+            unproven_in_window: wire.unproven_in_window,
+            busy_lookup_only: wire.busy_lookup_only,
         })
     }
 }

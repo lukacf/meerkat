@@ -117,6 +117,8 @@ pub enum ClaimRedelivery {
     AfterAdmission,
     #[serde(rename = "AfterUnprovenDispatch")]
     AfterUnprovenDispatch,
+    #[serde(rename = "BusyLookup")]
+    BusyLookup,
 }
 impl ClaimRedelivery {
     pub fn as_str(&self) -> &'static str {
@@ -124,6 +126,7 @@ impl ClaimRedelivery {
             Self::Ordinary => "Ordinary",
             Self::AfterAdmission => "AfterAdmission",
             Self::AfterUnprovenDispatch => "AfterUnprovenDispatch",
+            Self::BusyLookup => "BusyLookup",
         }
     }
 }
@@ -134,6 +137,7 @@ impl std::convert::TryFrom<&str> for ClaimRedelivery {
             "Ordinary" => Ok(Self::Ordinary),
             "AfterAdmission" => Ok(Self::AfterAdmission),
             "AfterUnprovenDispatch" => Ok(Self::AfterUnprovenDispatch),
+            "BusyLookup" => Ok(Self::BusyLookup),
             other => Err(format!("invalid ClaimRedelivery value `{other}`")),
         }
     }
@@ -1007,6 +1011,8 @@ pub enum OccurrenceLifecycleInputVariant {
     ClassifyDeferredRedrive,
     #[serde(rename = "ResolveResidentSession")]
     ResolveResidentSession,
+    #[serde(rename = "ResolveBusyNotAdmitted")]
+    ResolveBusyNotAdmitted,
 }
 impl OccurrenceLifecycleInputVariant {
     pub fn as_str(&self) -> &'static str {
@@ -1043,6 +1049,7 @@ impl OccurrenceLifecycleInputVariant {
             Self::ResolveCondition => "ResolveCondition",
             Self::ClassifyDeferredRedrive => "ClassifyDeferredRedrive",
             Self::ResolveResidentSession => "ResolveResidentSession",
+            Self::ResolveBusyNotAdmitted => "ResolveBusyNotAdmitted",
         }
     }
 }
@@ -1082,6 +1089,7 @@ impl std::convert::TryFrom<&str> for OccurrenceLifecycleInputVariant {
             "ResolveCondition" => Ok(Self::ResolveCondition),
             "ClassifyDeferredRedrive" => Ok(Self::ClassifyDeferredRedrive),
             "ResolveResidentSession" => Ok(Self::ResolveResidentSession),
+            "ResolveBusyNotAdmitted" => Ok(Self::ResolveBusyNotAdmitted),
             other => Err(format!(
                 "invalid OccurrenceLifecycleInputVariant value `{other}`"
             )),
@@ -1717,6 +1725,8 @@ pub struct State {
     pub condition_not_met: bool,
     pub resident_session_id: Option<SessionId>,
     pub resident_binding_open: bool,
+    pub unproven_in_window: bool,
+    pub busy_lookup_only: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1912,6 +1922,10 @@ pub mod inputs {
         pub existing_only: bool,
         pub now_utc_ms: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveBusyNotAdmitted {
+        pub at_utc_ms: u64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1948,6 +1962,7 @@ pub enum Input {
     ResolveCondition(inputs::ResolveCondition),
     ClassifyDeferredRedrive(inputs::ClassifyDeferredRedrive),
     ResolveResidentSession(inputs::ResolveResidentSession),
+    ResolveBusyNotAdmitted(inputs::ResolveBusyNotAdmitted),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -1988,6 +2003,7 @@ impl Input {
             Self::ResolveCondition(_) => InputKind::ResolveCondition,
             Self::ClassifyDeferredRedrive(_) => InputKind::ClassifyDeferredRedrive,
             Self::ResolveResidentSession(_) => InputKind::ResolveResidentSession,
+            Self::ResolveBusyNotAdmitted(_) => InputKind::ResolveBusyNotAdmitted,
         }
     }
 }
@@ -2025,6 +2041,7 @@ pub enum InputKind {
     ResolveCondition,
     ClassifyDeferredRedrive,
     ResolveResidentSession,
+    ResolveBusyNotAdmitted,
 }
 
 pub mod effects {
@@ -2110,6 +2127,8 @@ pub mod effects {
         pub session_id: Option<SessionId>,
         pub observe_only: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CheckBusyAdmission {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2141,6 +2160,7 @@ pub enum Effect {
     ReclaimedAfterUnprovenDispatch(effects::ReclaimedAfterUnprovenDispatch),
     DeferredRedriveClassified(effects::DeferredRedriveClassified),
     ResidentSessionResolved(effects::ResidentSessionResolved),
+    CheckBusyAdmission(effects::CheckBusyAdmission),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -2171,6 +2191,7 @@ pub enum EffectKind {
     ReclaimedAfterUnprovenDispatch,
     DeferredRedriveClassified,
     ResidentSessionResolved,
+    CheckBusyAdmission,
 }
 
 #[allow(non_camel_case_types)]
@@ -2405,6 +2426,9 @@ pub enum TransitionId {
     ResolveBoundResidentSession,
     DeferredRedriveAllowed,
     DeferredRedriveStopped,
+    TargetProbeBusyCheckAdmission,
+    BusyNotAdmittedFromDispatching,
+    BusyNotAdmittedAfterSupersession,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2525,5 +2549,7 @@ pub fn initial_state() -> State {
         condition_not_met: false,
         resident_session_id: None,
         resident_binding_open: false,
+        unproven_in_window: false,
+        busy_lookup_only: false,
     }
 }

@@ -6179,7 +6179,12 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum(
                 "ClaimRedelivery",
-                &["Ordinary", "AfterAdmission", "AfterUnprovenDispatch"],
+                &[
+                    "Ordinary",
+                    "AfterAdmission",
+                    "AfterUnprovenDispatch",
+                    "BusyLookup",
+                ],
             ),
             NamedTypeBinding::string_enum(
                 "ClaimedDispatchSchedulePhase",
@@ -6245,6 +6250,7 @@ pub fn occurrence_lifecycle_schema_metadata() -> MachineSchemaMetadata {
                     "ResolveCondition",
                     "ClassifyDeferredRedrive",
                     "ResolveResidentSession",
+                    "ResolveBusyNotAdmitted",
                 ],
             ),
             NamedTypeBinding::string_enum(

@@ -3318,6 +3318,7 @@ fn existing_delivery_absent(
             Some(identity.correlation_id.clone()),
             None,
         )),
+        ExistingDelivery::UnprovenBusy => ExistingDeliveryAnswer::NotAdmittedWhileBusy,
         _ => ExistingDeliveryAnswer::NotAdmittedPastDeadline,
     }
 }
@@ -3469,7 +3470,10 @@ impl SharedScheduleTargetAdapter {
             )
             .await;
         if not_admitted.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+            return Ok(match existing {
+                ExistingDelivery::UnprovenBusy => ExistingDeliveryAnswer::NotAdmittedWhileBusy,
+                _ => ExistingDeliveryAnswer::NotAdmittedPastDeadline,
+            });
         }
         let bypassed = !consumed.load(std::sync::atomic::Ordering::SeqCst)
             && matches!(

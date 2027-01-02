@@ -55,6 +55,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `condition_not_met`: `Bool`
 - `resident_session_id`: `Option<SessionId>`
 - `resident_binding_open`: `Bool`
+- `unproven_in_window`: `Bool`
+- `busy_lookup_only`: `Bool`
 
 ## Inputs
 - `PlanOccurrence`(occurrence_id: OccurrenceId, schedule_id: ScheduleId, schedule_revision: u64, occurrence_ordinal: u64, trigger_key: TriggerKey, target_binding_key: TargetBindingId, misfire_policy: MisfirePolicy, misfire_policy_key: String, overlap_policy: OverlapPolicy, overlap_policy_key: String, missing_target_policy: MissingTargetPolicy, missing_target_policy_key: String, target_materialized_session_id: Option<SessionId>, due_at_utc_ms: u64, misfire_deadline_utc_ms: u64)
@@ -89,6 +91,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolveCondition`(met: Bool, detail: Option<String>, at_utc_ms: u64)
 - `ClassifyDeferredRedrive`(claim_token: ClaimToken, redelivery: ClaimRedelivery, now_utc_ms: u64)
 - `ResolveResidentSession`(claim_token: ClaimToken, session_id: Option<SessionId>, existing_only: Bool, now_utc_ms: u64)
+- `ResolveBusyNotAdmitted`(at_utc_ms: u64)
 
 ## CI Profile Samples
 The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurrence-1"}`; the Deep profile and every composition explore each field's whole domain.
@@ -123,6 +126,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 - `ReclaimedAfterUnprovenDispatch`
 - `DeferredRedriveClassified`(allowed: Bool)
 - `ResidentSessionResolved`(session_id: Option<SessionId>, observe_only: Bool)
+- `CheckBusyAdmission`
 
 ## Helpers
 - `is_live_claim_phase`(phase: OccurrenceLifecycleState) -> `Bool`
@@ -1613,6 +1617,16 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
   - `existing_redelivery`
 - To: `Claimed`
 
+### `TargetProbeBusyCheckAdmission`
+- From: `Claimed`
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- Guards:
+  - `busy`
+  - `skip_if_running`
+  - `unproven_retry`
+- Emits: `CheckBusyAdmission`
+- To: `Claimed`
+
 ### `TargetProbeBusySkipByPolicy`
 - From: `Claimed`
 - On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -1674,6 +1688,21 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
   - ``
 - Emits: `Misfired`
 - To: `Misfired`
+
+### `BusyNotAdmittedFromDispatching`
+- From: `Dispatching`
+- On: `ResolveBusyNotAdmitted`(at_utc_ms)
+- Guards:
+  - ``
+- Emits: `Skipped`
+- To: `Skipped`
+
+### `BusyNotAdmittedAfterSupersession`
+- From: `Superseded`
+- On: `ResolveBusyNotAdmitted`(at_utc_ms)
+- Guards:
+  - ``
+- To: `Superseded`
 
 ### `UnprovenLateNotAdmittedFromClaimed`
 - From: `Claimed`

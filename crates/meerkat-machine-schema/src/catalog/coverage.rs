@@ -1902,6 +1902,9 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ClaimPendingAfterAdmission",
                             "ClaimPendingAfterUnprovenDispatch",
                             "TargetProbeBusyExistingRedelivery",
+                            "TargetProbeBusyCheckAdmission",
+                            "BusyNotAdmittedFromDispatching",
+                            "BusyNotAdmittedAfterSupersession",
                             "ReclaimExhaustedAfterAdmission",
                             "ReclaimExhaustedAfterUnprovenDispatch",
                             "UnprovenLateNotAdmittedFromClaimed",
@@ -1911,6 +1914,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "DueReclaimExhausted",
                             "ReclaimedAfterAdmission",
                             "ReclaimedAfterUnprovenDispatch",
+                            "CheckBusyAdmission",
                         ]),
                 ),
                 scenario(

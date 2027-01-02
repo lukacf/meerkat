@@ -668,6 +668,10 @@ pub enum OccurrenceLifecycleInput {
         detail: Option<String>,
         at_utc: DateTime<Utc>,
     },
+    /// The busy target checked the key and found no earlier admission.
+    ResolveBusyNotAdmitted {
+        at_utc: DateTime<Utc>,
+    },
     ResolveDueMisfire {
         detail: Option<String>,
         at_utc: DateTime<Utc>,
@@ -803,6 +807,8 @@ pub enum OccurrenceLifecycleEffect {
     /// earlier attempt recorded only its dispatch start: ask the target
     /// whether it admitted the delivery, and never deliver it fresh.
     ReclaimedAfterUnprovenDispatch,
+    /// Look for the original input without admitting new work on a busy target.
+    CheckBusyAdmission,
     OccurrenceTerminalityClassified {
         terminal: bool,
     },
@@ -2143,6 +2149,11 @@ fn convert_occurrence_input(
             detail: detail.clone(),
             at_utc_ms: occurrence_datetime_to_millis(*at_utc, "at_utc")?,
         },
+        OccurrenceLifecycleInput::ResolveBusyNotAdmitted { at_utc } => {
+            occ_dsl::OccurrenceLifecycleInput::ResolveBusyNotAdmitted {
+                at_utc_ms: occurrence_datetime_to_millis(*at_utc, "at_utc")?,
+            }
+        }
         OccurrenceLifecycleInput::ResolveDueMisfire { detail, at_utc } => {
             occ_dsl::OccurrenceLifecycleInput::ResolveDueMisfire {
                 detail: detail.clone(),
@@ -2652,6 +2663,7 @@ fn to_dsl_claim_redelivery(
     match redelivery {
         None => occ_dsl::ClaimRedelivery::Ordinary,
         Some(crate::driver::ExistingDelivery::Admitted) => occ_dsl::ClaimRedelivery::AfterAdmission,
+        Some(crate::driver::ExistingDelivery::UnprovenBusy) => occ_dsl::ClaimRedelivery::BusyLookup,
         Some(crate::driver::ExistingDelivery::UnprovenLate) => {
             occ_dsl::ClaimRedelivery::AfterUnprovenDispatch
         }
@@ -2738,6 +2750,9 @@ fn map_occurrence_effect(
         }
         occ_dsl::OccurrenceLifecycleEffect::ReclaimedAfterAdmission => {
             OccurrenceLifecycleEffect::ReclaimedAfterAdmission
+        }
+        occ_dsl::OccurrenceLifecycleEffect::CheckBusyAdmission => {
+            OccurrenceLifecycleEffect::CheckBusyAdmission
         }
         occ_dsl::OccurrenceLifecycleEffect::ReclaimedAfterUnprovenDispatch => {
             OccurrenceLifecycleEffect::ReclaimedAfterUnprovenDispatch
@@ -7908,6 +7923,72 @@ mod tests {
                 "a missing target keeps the missing-target policy for {existing:?}"
             );
         }
+    }
+
+    #[test]
+    fn in_window_busy_reclaim_requires_the_busy_probe_and_preserves_supersession() {
+        let (pending, due) = pending_after_attempts(1);
+        let at = due + Duration::seconds(10);
+        let claim = reclaim(&pending, at, AdmissionEvidence::Started)
+            .expect("unproven claim")
+            .into_occurrence();
+        let recovered = |row: &Occurrence| -> Occurrence {
+            serde_json::from_slice(&serde_json::to_vec(row).expect("encode")).expect("decode")
+        };
+        let start = |row: Occurrence| {
+            row.apply(OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: Some("original-key".into()),
+                at_utc: at,
+            })
+            .expect("start")
+            .into_occurrence()
+        };
+        let absent = OccurrenceLifecycleInput::ResolveBusyNotAdmitted { at_utc: at };
+        assert!(start(claim.clone()).apply(absent.clone()).is_err());
+        let checked = recovered(&claim)
+            .apply(OccurrenceLifecycleInput::ResolveTargetProbe {
+                outcome: OccurrenceTargetProbeOutcome::Busy,
+                redelivery: None,
+                detail: None,
+                at_utc: at,
+            })
+            .expect("busy probe");
+        assert_eq!(
+            checked.effects(),
+            &[OccurrenceLifecycleEffect::CheckBusyAdmission]
+        );
+        let dispatch = recovered(&start(checked.into_occurrence()));
+        let token = dispatch.claim_token().expect("dispatch token");
+        assert!(
+            dispatch
+                .allows_deferred_redrive(token, Some(crate::ExistingDelivery::UnprovenBusy), at)
+                .expect("lookup redrive")
+        );
+        assert!(
+            !dispatch
+                .allows_deferred_redrive(token, None, at)
+                .expect("fresh redrive")
+        );
+        let skipped = dispatch
+            .clone()
+            .apply(absent.clone())
+            .expect("negative answer")
+            .into_occurrence();
+        assert_eq!(skipped.phase, OccurrencePhase::Skipped);
+        assert_eq!(
+            skipped.failure_class,
+            Some(OccurrenceFailureClass::TargetBusy)
+        );
+        let swept = dispatch
+            .apply(OccurrenceLifecycleInput::Supersede {
+                superseded_by_revision: ScheduleRevision(2),
+                at_utc: at,
+            })
+            .expect("sweep before reply")
+            .into_occurrence();
+        let result = swept.clone().apply(absent).expect("late negative answer");
+        assert!(result.effects().is_empty());
+        assert_eq!(result.into_occurrence(), swept);
     }
 
     /// The unproven side of the reclaim cap, each guard at its boundary. A

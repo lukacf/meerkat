@@ -1417,6 +1417,9 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "ResolveBoundResidentSession",
             "DeferredRedriveAllowed",
             "DeferredRedriveStopped",
+            "TargetProbeBusyCheckAdmission",
+            "BusyNotAdmittedFromDispatching",
+            "BusyNotAdmittedAfterSupersession",
         ],
     ),
     // The member residency twins (archive-only retirements, a Dormant

@@ -73,7 +73,7 @@ pub use config::{
     WireLiveChannelCloseFailure, WireLiveChannelRefreshFailure, WireLiveCloseFailure,
     WireLiveConfigPropagationReport, WireLiveHotSwapSkip, WireLiveHotSwapSkipReason,
     WireLiveRefreshFailure, WireLiveSwapFailure, check_config_member_names, check_config_patch,
-    read_config_patch_body, require_config_object,
+    parse_json_refusing_repeats, read_config_patch_body, require_config_object,
 };
 pub use connection::{
     AuthLogoutParams, AuthStatusParams, BindingIdParams, ConnectorLoginCancelParams,

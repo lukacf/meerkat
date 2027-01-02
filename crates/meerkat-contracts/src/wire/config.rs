@@ -498,8 +498,15 @@ where
     use serde::de::Error as _;
 
     let text = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-    refuse_repeated_members(text.get()).map_err(D::Error::custom)?;
-    serde_json::from_str(text.get()).map_err(D::Error::custom)
+    parse_json_refusing_repeats(text.get()).map_err(D::Error::custom)
+}
+
+/// Parse one JSON value, rejecting repeated object member names at any depth.
+/// Compare decoded names before converting to a value that keeps only the last
+/// occurrence. Number handling remains that of the configured JSON reader.
+pub fn parse_json_refusing_repeats(text: &str) -> Result<Value, serde_json::Error> {
+    refuse_repeated_members(text)?;
+    serde_json::from_str(text)
 }
 
 /// Refuse a JSON text in which an object names a member twice, at any depth.

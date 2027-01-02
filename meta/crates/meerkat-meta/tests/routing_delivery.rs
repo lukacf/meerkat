@@ -2706,6 +2706,31 @@ fn only_entry_spends_quota_or_publishes_an_attempt() {
 }
 
 #[test]
+fn conflicting_text_status_is_unconfirmed_even_when_the_last_status_matches_structured() {
+    use meerkat_meta::runtime::DeliveryStatus;
+    let mut runtime = routing_delivery_runtime();
+    let request = DeliverySendRequest {
+        mob_id: None,
+        resolution: resolve_for_the_default_mob(&mut runtime, Some(1)),
+        payload: json!({
+            "fixture_structured": {"status": "sent"},
+            "fixture_blocks": [{
+                "type": "text",
+                "text": r#"{"status":"failed","status":"sent"}"#,
+            }]
+        }),
+        idempotency_key: Some("conflicting-receipt".into()),
+    };
+    let record = runtime.send_delivery(request.clone()).unwrap();
+    assert_eq!(record.status, DeliveryStatus::Unconfirmed);
+    assert_eq!(record.attempts.len(), 1);
+    assert_eq!(record.attempts[0].status, DeliveryStatus::Unconfirmed);
+    assert_eq!(runtime.send_delivery(request).unwrap(), record);
+    assert_eq!(deliveries_of(&runtime, None), [json!(record)]);
+    runtime.shutdown();
+}
+
+#[test]
 fn require_one_consistent_receipt_across_mcp_result_blocks() {
     use meerkat_meta::runtime::DeliveryStatus;
     let mut runtime = routing_delivery_runtime();

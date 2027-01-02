@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use meerkat_contracts::wire::parse_json_refusing_repeats;
 use meerkat_core::ToolDef;
 use meerkat_core::types::ContentBlock;
 use rmcp::{
@@ -234,12 +235,13 @@ pub(crate) fn project_tool_result(
     Ok((blocks, is_error))
 }
 
-/// True when `block` is text whose content parses to JSON equal to `data`.
+/// A repeated name makes a mirror ambiguous. Keep that text so the consumer
+/// sees all the evidence even when the last occurrence agrees with the data.
 fn is_text_serialization_of(block: &ContentBlock, data: &Value) -> bool {
     matches!(
         block,
         ContentBlock::Text { text }
-            if serde_json::from_str::<Value>(text).is_ok_and(|parsed| parsed == *data)
+            if parse_json_refusing_repeats(text).is_ok_and(|parsed| parsed == *data)
     )
 }
 

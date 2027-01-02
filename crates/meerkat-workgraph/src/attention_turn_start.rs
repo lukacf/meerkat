@@ -73,9 +73,9 @@
 //! started turn with its carrier and its place on a turn's overlay, and
 //! `WorkGraphService::complete_attention_turn`.
 
-use async_trait::async_trait;
 #[cfg(not(target_arch = "wasm32"))]
-use chrono::Utc;
+use crate::store::WeighingClock;
+use async_trait::async_trait;
 use serde::Deserialize as _;
 
 use crate::WorkGraphError;
@@ -353,7 +353,13 @@ impl AttentionWeighingLedger for SqliteWorkGraphStore {
         binding_id: &WorkAttentionBindingId,
         offer: AttentionTurnStartOffer,
     ) -> Result<AttentionTurnStartDecision, AttentionLedgerError> {
-        self.decide_attention_turn_start_at(realm_id, namespace, binding_id, offer, Utc::now())
+        self.decide_attention_turn_start_at(
+            realm_id,
+            namespace,
+            binding_id,
+            offer,
+            WeighingClock::Store,
+        )
     }
 
     async fn mark_unweighed(
@@ -370,7 +376,7 @@ impl AttentionWeighingLedger for SqliteWorkGraphStore {
             binding_id,
             expected_binding_revision,
             written_by,
-            Utc::now(),
+            WeighingClock::Store,
         )
     }
 
@@ -427,7 +433,13 @@ impl AttentionWeighingLedger for SqliteWorkGraphStore {
         binding_id: &WorkAttentionBindingId,
         ask: AttentionAttemptAsk,
     ) -> Result<AttentionAttemptReading, AttentionLedgerError> {
-        self.classify_attention_attempt_at(realm_id, namespace, binding_id, &ask, Utc::now())
+        self.classify_attention_attempt_at(
+            realm_id,
+            namespace,
+            binding_id,
+            &ask,
+            WeighingClock::Store,
+        )
     }
 }
 

@@ -603,9 +603,10 @@ impl SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         turn_starts_enabled: bool,
-        now: DateTime<Utc>,
+        clock: super::WeighingClock,
     ) -> Result<AttentionWeighingReading, WorkGraphError> {
         self.with_observation(|conn| {
+            let now = clock.sample();
             let binding =
                 select_attention(conn, realm_id, namespace, binding_id)?.ok_or_else(|| {
                     WorkGraphError::AttentionNotFound {

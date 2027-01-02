@@ -81,6 +81,8 @@ pub(crate) use attention_weighing::AttentionWitnessCondition;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use attention_weighing::AttentionWitnessHoldRefusal;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use attention_weighing::WeighingClock;
 // How a call on the SQLite store is run: the store's operations are the
 // view's, on the thread that calls them, and the store hands each one to a
 // blocking thread.
@@ -9702,7 +9704,7 @@ impl WorkGraphStore for OnThisThread<'_> {
             namespace,
             binding_id,
             turn_starts_enabled,
-            Utc::now(),
+            WeighingClock::Store,
         )
     }
 

@@ -49,14 +49,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
-#[cfg(not(target_arch = "wasm32"))]
-use chrono::Utc;
 use serde::Serialize;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::SqliteWorkGraphStore;
 #[cfg(not(target_arch = "wasm32"))]
-use super::attention_weighing::{AttentionLedgerError, AttentionReconciliation};
+use super::attention_weighing::{AttentionLedgerError, AttentionReconciliation, WeighingClock};
 use crate::WorkGraphError;
 use crate::attention_weighing_view::{AttentionWeighingRecordValue, AttentionWeighingVerdictValue};
 use crate::machines::work_attention_lifecycle as attention_dsl;
@@ -527,7 +525,7 @@ impl SqliteWorkGraphStore {
             namespace,
             binding_id,
             &reconciliation,
-            Utc::now(),
+            WeighingClock::Store,
         )
         .map(|reconciled| AttentionReconciledRecord {
             record: reconciled.record.into(),
@@ -560,7 +558,7 @@ impl SqliteWorkGraphStore {
             realm_id,
             namespace,
             scope.into(),
-            Utc::now(),
+            WeighingClock::Store,
         )
         .map(|records| {
             records

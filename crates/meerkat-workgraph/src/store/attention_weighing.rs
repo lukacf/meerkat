@@ -299,7 +299,8 @@ impl AttentionWriteAttribution {
 }
 
 /// What an item write carries for the weighing ledger: who made the write,
-/// as the origin of the commit says, and the clock the caller read. The
+/// as the origin of the commit says, and the clock the caller read.
+/// Each store observes leases on its own clock under its write lock. The
 /// store's item-moving methods that end in `_written_by` take one and make
 /// the mark in the write's own transaction, so the write and its mark
 /// commit together or not at all. Only this crate builds one, from the
@@ -3635,7 +3636,7 @@ impl MemoryWorkGraphState {
     ) -> Result<AttentionItemWriteMarks, AttentionMarkedWriteError> {
         let mut marks = AttentionItemWriteMarks::default();
         let writers_sessions = written_by.writers_sessions.as_slice();
-        let Some((written_by, now)) = &written_by.mark else {
+        let Some((written_by, _)) = &written_by.mark else {
             return Ok(marks);
         };
         if self.attention_continuity_witness.is_none() {
@@ -3671,6 +3672,9 @@ impl MemoryWorkGraphState {
             written_by,
             exchange,
         };
+        // The caller may have waited for session resolution and this
+        // guard. Observe the claim once for all bindings of the write.
+        let now = WeighingClock::Store.sample();
         for (key, row) in &self.attention_weighing {
             if !of_the_item(key, row) {
                 continue;
@@ -3689,11 +3693,11 @@ impl MemoryWorkGraphState {
                     previous_item_revision,
                     row,
                     ledger_epoch,
-                    *now,
+                    now,
                 )?
             } else {
                 // Every named writer is another for every other record.
-                mark_row_for_item_write(binding, item, row, ledger_epoch, write, *now)?
+                mark_row_for_item_write(binding, item, row, ledger_epoch, write, now)?
             };
             if let Some(next) = next {
                 marks.0.push((key.clone(), next));
@@ -5174,7 +5178,7 @@ pub(super) fn mark_in_item_write_transaction(
     written_by: &AttentionItemWriteMark,
 ) -> Result<(), AttentionMarkedWriteError> {
     let writers_sessions = written_by.writers_sessions.as_slice();
-    let Some((written_by, now)) = &written_by.mark else {
+    let Some((written_by, _)) = &written_by.mark else {
         return Ok(());
     };
     if !handle_holds_witness {
@@ -5212,6 +5216,9 @@ pub(super) fn mark_in_item_write_transaction(
         written_by,
         exchange,
     };
+    // The caller's event time can predate the lock. Observe the lease
+    // once for every binding moved or marked by this write.
+    let now = WeighingClock::Store.sample();
     for (row, binding) in &records {
         if record_is_the_writers_own(binding, written_by, writers_sessions)? {
             move_own_record_in_item_write_transaction(
@@ -5221,7 +5228,7 @@ pub(super) fn mark_in_item_write_transaction(
                 row.as_ref(),
                 binding,
                 ledger_epoch,
-                *now,
+                now,
             )?;
         } else {
             mark_binding_in_item_write_transaction(
@@ -5231,7 +5238,7 @@ pub(super) fn mark_in_item_write_transaction(
                 binding,
                 ledger_epoch,
                 write,
-                *now,
+                now,
             )?;
         }
     }
@@ -5919,10 +5926,12 @@ fn records_awaiting_in(
     realm_id: &str,
     namespace: &WorkNamespace,
     scope: attention_dsl::AttentionReconciliationScope,
-    now: DateTime<Utc>,
+    clock: WeighingClock,
     witness: Option<&dyn AttentionContinuityWitness>,
 ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
     let (ledger_epoch, continuity) = carried_continuity_for_a_read_in(conn, witness)?;
+    // The first read above has pinned this deferred transaction's snapshot.
+    let now = clock.sample();
     let mut statement = conn
         .prepare(
             "SELECT binding_id, item_id, target_key, epoch, row_revision, weighing_json,
@@ -6053,6 +6062,46 @@ enum WeighingAct<'a> {
     /// A completion, a withdrawal, an incomplete end or a reconciliation:
     /// it raises the ledger's count of resolutions.
     Resolution,
+}
+
+// A test can observe exactly when this thread next asks the store clock.
+#[cfg(test)]
+type SampleWeighingTime = Box<dyn FnOnce() -> DateTime<Utc>>;
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_WEIGHING_TIME: std::cell::Cell<Option<SampleWeighingTime>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The store samples time once after acquiring its guard or transaction.
+/// Only tests can supply an instant from outside that snapshot.
+#[derive(Clone, Copy)]
+pub(crate) enum WeighingClock {
+    Store,
+    #[cfg(test)]
+    Fixed(DateTime<Utc>),
+}
+
+#[cfg(test)]
+impl From<DateTime<Utc>> for WeighingClock {
+    fn from(now: DateTime<Utc>) -> Self {
+        Self::Fixed(now)
+    }
+}
+
+impl WeighingClock {
+    fn sample(self) -> DateTime<Utc> {
+        #[cfg(test)]
+        if let Self::Fixed(now) = self {
+            return now;
+        }
+        #[cfg(test)]
+        if let Some(sample) = NEXT_WEIGHING_TIME.with(std::cell::Cell::take) {
+            return sample();
+        }
+        Utc::now()
+    }
 }
 
 /// One weighing call's arguments.
@@ -6715,27 +6764,28 @@ impl SqliteWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
-        now: DateTime<Utc>,
+        clock: WeighingClock,
         act: WeighingAct<'_>,
         weigh: impl FnOnce(
             &WeighingScene,
         ) -> Result<(T, Option<AttentionWeighing>), AttentionLedgerError>,
     ) -> Result<T, AttentionLedgerError> {
         let witness = self.attention_continuity_witness();
-        let call = WeighingCall {
-            realm_id,
-            namespace,
-            binding_id,
-            now,
-            act,
-            witness,
-        };
         let mut movement = LedgerMovement::default();
         let answer = self
             .with_connection(|conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(ledger_store_error)?;
+                let now = clock.sample();
+                let call = WeighingCall {
+                    realm_id,
+                    namespace,
+                    binding_id,
+                    now,
+                    act,
+                    witness,
+                };
                 let answer = weigh_in_transaction(&tx, &call, &mut movement, weigh);
                 Ok(end_weighing(tx, witness, &mut movement, answer))
             })
@@ -6752,16 +6802,23 @@ impl SqliteWorkGraphStore {
         binding_id: &WorkAttentionBindingId,
         expected_binding_revision: u64,
         written_by: AttentionWriteAttribution,
-        now: DateTime<Utc>,
+        clock: impl Into<WeighingClock>,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let act = match written_by.writer() {
             Some(writer) => WeighingAct::NamedMark { writer },
             None => WeighingAct::Mark,
         };
-        self.weigh(realm_id, namespace, binding_id, now, act, |scene| {
-            let marked = mark_in(scene, expected_binding_revision, &written_by)?;
-            Ok((marked, Some(marked)))
-        })
+        self.weigh(
+            realm_id,
+            namespace,
+            binding_id,
+            clock.into(),
+            act,
+            |scene| {
+                let marked = mark_in(scene, expected_binding_revision, &written_by)?;
+                Ok((marked, Some(marked)))
+            },
+        )
     }
 
     pub(crate) fn decide_attention_turn_start_at(
@@ -6770,18 +6827,19 @@ impl SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         offer: AttentionTurnStartOffer,
-        now: DateTime<Utc>,
+        clock: impl Into<WeighingClock>,
     ) -> Result<AttentionTurnStartDecision, AttentionLedgerError> {
+        let clock = clock.into();
         if !offer.turn_starts_enabled
             && let Some(decision) =
-                self.decide_with_no_ledger(realm_id, namespace, binding_id, &offer, now)?
+                self.decide_with_no_ledger(realm_id, namespace, binding_id, &offer, clock)?
         {
             return Ok(decision);
         }
         let act = WeighingAct::Decision {
             handover_target: offer.handover_target.as_str(),
         };
-        self.weigh(realm_id, namespace, binding_id, now, act, |scene| {
+        self.weigh(realm_id, namespace, binding_id, clock, act, |scene| {
             decide_in(scene, &offer).map_err(AttentionLedgerError::from)
         })
     }
@@ -6797,9 +6855,11 @@ impl SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         offer: &AttentionTurnStartOffer,
-        now: DateTime<Utc>,
+        clock: WeighingClock,
     ) -> Result<Option<AttentionTurnStartDecision>, AttentionLedgerError> {
         let decision = self.with_connection(|conn| {
+            let tx = conn.transaction().map_err(ledger_store_error)?;
+            let conn = &tx;
             if ledger_head(conn) != LedgerHead::Absent {
                 return Ok(None);
             }
@@ -6823,7 +6883,7 @@ impl SqliteWorkGraphStore {
                 namespace: work_ref.namespace.clone(),
                 id: work_ref.item_id.clone(),
             })?;
-            let scene = weighing_scene(&binding, &item, None, 0, now)?;
+            let scene = weighing_scene(&binding, &item, None, 0, clock.sample())?;
             Ok(Some(decide_in(&scene, offer)?.0))
         })?;
         Ok(decision)
@@ -6840,12 +6900,17 @@ impl SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         ask: &AttentionAttemptAsk,
-        now: DateTime<Utc>,
+        clock: impl Into<WeighingClock>,
     ) -> Result<AttentionAttemptReading, AttentionLedgerError> {
         let act = WeighingAct::Attempt;
-        self.weigh(realm_id, namespace, binding_id, now, act, |scene| {
-            Ok((classify_attempt(scene, ask)?, None))
-        })
+        self.weigh(
+            realm_id,
+            namespace,
+            binding_id,
+            clock.into(),
+            act,
+            |scene| Ok((classify_attempt(scene, ask)?, None)),
+        )
     }
 
     pub(crate) fn complete_attention_turn(
@@ -6860,15 +6925,22 @@ impl SqliteWorkGraphStore {
         // The completion asks no claim, so the clock it is read at decides
         // nothing.
         let act = WeighingAct::Resolution;
-        self.weigh(realm_id, namespace, binding_id, Utc::now(), act, |scene| {
-            let weighed = complete_in(
-                scene,
-                item_revision,
-                offered_starts,
-                weighed_through_item_revision,
-            )?;
-            Ok((weighed, Some(weighed)))
-        })
+        self.weigh(
+            realm_id,
+            namespace,
+            binding_id,
+            WeighingClock::Store,
+            act,
+            |scene| {
+                let weighed = complete_in(
+                    scene,
+                    item_revision,
+                    offered_starts,
+                    weighed_through_item_revision,
+                )?;
+                Ok((weighed, Some(weighed)))
+            },
+        )
     }
 
     /// Withdraw a start whose hand-over was refused: see `withdraw_in`.
@@ -6881,10 +6953,17 @@ impl SqliteWorkGraphStore {
         offered_starts: u64,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let act = WeighingAct::Resolution;
-        self.weigh(realm_id, namespace, binding_id, Utc::now(), act, |scene| {
-            let withdrawn = withdraw_in(scene, item_revision, offered_starts)?;
-            Ok((withdrawn, Some(withdrawn)))
-        })
+        self.weigh(
+            realm_id,
+            namespace,
+            binding_id,
+            WeighingClock::Store,
+            act,
+            |scene| {
+                let withdrawn = withdraw_in(scene, item_revision, offered_starts)?;
+                Ok((withdrawn, Some(withdrawn)))
+            },
+        )
     }
 
     /// Record that a started turn's run ended without completing: see
@@ -6898,10 +6977,17 @@ impl SqliteWorkGraphStore {
         end: &AttentionTurnEnd,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let act = WeighingAct::Resolution;
-        self.weigh(realm_id, namespace, binding_id, Utc::now(), act, |scene| {
-            let ended = end_turn_in(scene, end)?;
-            Ok((ended, Some(ended)))
-        })
+        self.weigh(
+            realm_id,
+            namespace,
+            binding_id,
+            WeighingClock::Store,
+            act,
+            |scene| {
+                let ended = end_turn_in(scene, end)?;
+                Ok((ended, Some(ended)))
+            },
+        )
     }
 
     /// Reconcile a binding's record: see `reconcile_in`. The record and the
@@ -6912,23 +6998,24 @@ impl SqliteWorkGraphStore {
         namespace: &WorkNamespace,
         binding_id: &WorkAttentionBindingId,
         reconciliation: &AttentionReconciliation,
-        now: DateTime<Utc>,
+        clock: impl Into<WeighingClock>,
     ) -> Result<AttentionWeighing, AttentionLedgerError> {
         let witness = self.attention_continuity_witness();
-        let call = WeighingCall {
-            realm_id,
-            namespace,
-            binding_id,
-            now,
-            act: WeighingAct::Resolution,
-            witness,
-        };
         let mut movement = LedgerMovement::default();
         let answer = self
             .with_connection(|conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(ledger_store_error)?;
+                let now = clock.into().sample();
+                let call = WeighingCall {
+                    realm_id,
+                    namespace,
+                    binding_id,
+                    now,
+                    act: WeighingAct::Resolution,
+                    witness,
+                };
                 let answer = weigh_in_transaction(&tx, &call, &mut movement, |scene| {
                     let (reconciled, receipt) = reconcile_in(scene, reconciliation, now)?;
                     Ok(((reconciled, receipt), Some(reconciled)))
@@ -6951,13 +7038,18 @@ impl SqliteWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
         scope: attention_dsl::AttentionReconciliationScope,
-        now: DateTime<Utc>,
+        clock: impl Into<WeighingClock>,
     ) -> Result<Vec<AttentionRecordAwaiting>, AttentionLedgerError> {
         let witness = self.attention_continuity_witness();
         self.with_connection(|conn| {
             let tx = conn.transaction().map_err(ledger_store_error)?;
             Ok(records_awaiting_in(
-                &tx, realm_id, namespace, scope, now, witness,
+                &tx,
+                realm_id,
+                namespace,
+                scope,
+                clock.into(),
+                witness,
             ))
         })?
     }
@@ -14338,6 +14430,155 @@ pub(super) mod tests {
         // A reopen changes none of it.
         let scene = scene.reopen();
         assert_eq!(scene.row(&binding), Some(started));
+    }
+
+    /// The mark was prepared while the lease stood. The lease expires
+    /// when the write acquires the memory store's exclusive guard.
+    #[tokio::test]
+    async fn memory_attention_item_mark_observes_expiry_under_the_write_guard() {
+        let mut scene = Scene::new("marking at lease expiry").await;
+        scene.claim(scene.target.clone(), Some(3600)).await;
+        let expiry = scene
+            .item
+            .claim
+            .as_ref()
+            .expect("claim")
+            .lease_expires_at
+            .expect("lease");
+        let (next, event) = renamed(&scene.item);
+        let event_at = event.at;
+        let mark = AttentionItemWriteMark::new(
+            AttentionWriteAttribution::AnotherThanAPursuer { writer: operator() },
+            event_at,
+        );
+        let state = Arc::clone(&scene.store.inner);
+        super::NEXT_WEIGHING_TIME.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                if state.try_read().is_err() {
+                    expiry
+                } else {
+                    expiry - Duration::milliseconds(1)
+                }
+            })))
+        });
+        scene
+            .store
+            .update_item_cas_written_by(next, scene.item.revision, event, mark)
+            .await
+            .expect("commit the write and its mark");
+        let marked = scene.weighing().await;
+        assert_eq!(
+            marked.record,
+            attention_dsl::AttentionWeighingRecord::NeverWeighed
+        );
+        assert_eq!(marked.bound_claimed_at_utc_ms, 0);
+        let guard = scene.store.inner.read().await;
+        assert_eq!(guard.events.last().expect("event").event.at, event_at);
+    }
+
+    /// The clock probes the real file with a second writer. The lease is
+    /// live before the weighing transaction, expired once it owns the
+    /// writer lock. No sleep or scheduling assumptions are involved.
+    fn probe_weighing_clock(scene: &Durable, expiry: DateTime<Utc>) {
+        let mut probe = scene.raw();
+        probe
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no waiting for a lock");
+        super::NEXT_WEIGHING_TIME.with(|slot| {
+            slot.set(Some(Box::new(move || {
+                match probe.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    Ok(_) => expiry - Duration::milliseconds(1),
+                    Err(error) => {
+                        assert_eq!(
+                            error.sqlite_error_code(),
+                            Some(rusqlite::ErrorCode::DatabaseBusy)
+                        );
+                        expiry
+                    }
+                }
+            })))
+        });
+    }
+
+    #[tokio::test]
+    async fn sqlite_attention_item_mark_observes_expiry_after_the_callers_write_time() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("marking at lease expiry").await;
+        let owner = WorkOwner::new(binding.target.owner_key().expect("target"));
+        let item = scene.claim(&item, owner).await;
+        let expiry = item
+            .claim
+            .as_ref()
+            .expect("claim")
+            .lease_expires_at
+            .expect("lease");
+        let mark = AttentionItemWriteMark::new(
+            AttentionWriteAttribution::AnotherThanAPursuer { writer: operator() },
+            expiry - Duration::milliseconds(1),
+        );
+        let (next, _) = renamed(&item);
+        let mut conn = scene.raw();
+        probe_weighing_clock(&scene, expiry);
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("the write's transaction");
+        assert_eq!(
+            crate::store::update_item_tx(&tx, &next, item.revision).expect("write"),
+            1
+        );
+        super::mark_in_item_write_transaction(&tx, true, &next, item.revision, &mark)
+            .expect("the mark");
+        tx.commit().expect("commit the write and its mark");
+        let marked = scene.row(&binding).expect("marked").weighing;
+        assert_eq!(
+            marked.record,
+            attention_dsl::AttentionWeighingRecord::NeverWeighed
+        );
+        assert_eq!(marked.bound_claimed_at_utc_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn sqlite_attention_resume_samples_the_lease_inside_the_write_transaction() {
+        let scene = Durable::new(true);
+        let (item, binding) = scene.goal("resuming at lease expiry").await;
+        let owner = WorkOwner::new(binding.target.owner_key().expect("target"));
+        let item = scene.claim(&item, owner).await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let expiry = item
+            .claim
+            .as_ref()
+            .expect("claim")
+            .lease_expires_at
+            .expect("lease");
+        let turn = crate::StartedAttentionTurn::from_carrier(&serde_json::json!({
+            "version": 1,
+            "attempt": {
+                "realm_id": binding.work_ref.realm_id,
+                "namespace": binding.work_ref.namespace.as_str(),
+                "binding_id": binding.binding_id.as_str(),
+                "starts": 1,
+            },
+            "item_revision": item.revision,
+        }))
+        .expect("the recorded start");
+        let resume = || {
+            crate::attention_turn_start::resumed_attention_turn(
+                scene.store.as_ref(),
+                &turn,
+                TARGET,
+                true,
+            )
+        };
+        assert_eq!(
+            resume().await.expect("live lease"),
+            crate::AttentionTurnResume::Continue
+        );
+        probe_weighing_clock(&scene, expiry);
+        let answer = resume().await.expect("classify the resume");
+        assert_eq!(
+            answer,
+            crate::AttentionTurnResume::Held(crate::AttentionTurnResumeHeld::ClaimLost)
+        );
     }
 
     /// NO START BESIDE ANOTHER OWNER'S CLAIM. A record that was never bound

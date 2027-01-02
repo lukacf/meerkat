@@ -1445,7 +1445,7 @@ impl SqliteScheduleStore {
             {
                 return Ok(Err(refusal));
             }
-            write_occurrence_in_txn(&tx, write.occurrence())?;
+            write_raw_occurrence_in_txn(&tx, &write)?;
             tx.commit()?;
             Ok(Ok(write.into_transition_commit_after_store_commit()))
         })
@@ -1467,7 +1467,7 @@ impl SqliteScheduleStore {
                 }
             }
             for write in &writes {
-                write_occurrence_in_txn(&tx, write.occurrence())?;
+                write_raw_occurrence_in_txn(&tx, write)?;
             }
             tx.commit()?;
             Ok(Ok(writes
@@ -1806,8 +1806,7 @@ impl SqliteScheduleStore {
                     // attempts' admission, read before the expiry below
                     // records its own receipt. A receipt row that does not
                     // decode is this row's typed fault.
-                    let admission_evidence = match read_admission_evidence_in_txn(&tx, &occurrence)?
-                    {
+                    let admission_evidence = match read_admission_evidence(&tx, &occurrence)? {
                         Ok(admission_evidence) => admission_evidence,
                         Err(fault) => {
                             row_faults.push(fault);
@@ -2430,6 +2429,16 @@ impl ScheduleStore for SqliteScheduleStore {
             .map_err(into_schedule_store_error)
     }
 
+    async fn admission_evidence(
+        &self,
+        occurrence: &Occurrence,
+    ) -> Result<AdmissionEvidence, ScheduleStoreError> {
+        let occurrence = occurrence.clone();
+        self.with_conn(move |conn| read_dispatch_history(conn, &occurrence))
+            .await
+            .map_err(into_schedule_store_error)
+    }
+
     async fn claim_due_occurrences(
         &self,
         lease: &ScheduleExecutorLease,
@@ -2707,22 +2716,17 @@ type OccurrenceDueKey = (String, i64, i64);
 /// Reads through `schedule_occurrences_schedule_idx` (schedule, due time),
 /// an index of every schema version this store opens: the rows of one
 /// schedule and one due time, however many occurrences the schedule holds.
-const OCCURRENCE_OF_REVISION_AND_DUE_TIME_SQL: &str = r"
-SELECT occurrence_id
-FROM schedule_occurrences INDEXED BY schedule_occurrences_schedule_idx
+const OCCURRENCES_AT_DUE_TIME_SQL: &str = select_occurrences!(
+    r"
+FROM schedule_occurrences o INDEXED BY schedule_occurrences_schedule_idx
 WHERE schedule_id = ?1
   AND due_at_ms = ?2
-  AND schedule_revision = ?3
-LIMIT 1";
+  AND schedule_revision <= ?3"
+);
 
-/// The authorized write's own prior check, then the store's rule on new
-/// occurrences, both inside the write's transaction. `Some` when the
-/// occurrence the write was made from is no longer what the store holds.
-/// A write that brings a new occurrence (no row has its id) is also refused
-/// when a row of the same schedule, revision and due time exists, or an
-/// earlier new occurrence of the same call (`new_in_batch`) has them. A
-/// write that changes a row the store holds is never refused by that rule,
-/// so a file that already holds such a pair keeps serving it.
+/// Check the write's own prior, then the due time of a new occurrence.
+/// Earlier revisions can have started delivery since planning, even if
+/// they have already ended by the time this transaction reads them.
 fn verify_occurrence_write_in_txn(
     tx: &rusqlite::Transaction<'_>,
     write: &AuthorizedOccurrenceWrite,
@@ -2747,13 +2751,20 @@ fn verify_occurrence_write_in_txn(
         i64::try_from(occurrence.schedule_revision.0).unwrap_or(i64::MAX),
         millis(occurrence.due_at_utc),
     );
-    let held: Option<String> = tx
-        .query_row(
-            OCCURRENCE_OF_REVISION_AND_DUE_TIME_SQL,
-            params![key.0, key.2, key.1],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let mut stmt = tx.prepare_cached(OCCURRENCES_AT_DUE_TIME_SQL)?;
+    let mut held = None;
+    for row in stmt.query_and_then(params![key.0, key.2, key.1], indexed_occurrence)? {
+        let row = row?;
+        let evidence = if row.needs_dispatch_history(occurrence.schedule_revision) {
+            read_dispatch_history(tx, &row)?
+        } else {
+            AdmissionEvidence::None
+        };
+        if write.due_time_taken_by(&row, evidence) {
+            held = Some(row.occurrence_id.to_string());
+            break;
+        }
+    }
     let held = match held {
         Some(held) => Some(held),
         None if new_in_batch.contains(&key) => {
@@ -2763,12 +2774,12 @@ fn verify_occurrence_write_in_txn(
     };
     if let Some(held) = held {
         return Ok(Some(RefusedWrite(format!(
-            "schedule {} revision {} already has an occurrence due at {} ({held}); \
-             a second one ({}) is refused",
+            "schedule {} already has an occurrence due at {} ({held}), \
+             refusing another ({}) under revision {}",
             occurrence.schedule_id,
-            occurrence.schedule_revision.0,
             occurrence.due_at_utc.to_rfc3339(),
-            occurrence.occurrence_id
+            occurrence.occurrence_id,
+            occurrence.schedule_revision.0
         ))));
     }
     new_in_batch.insert(key);
@@ -3198,7 +3209,7 @@ fn read_newest_due_in_txn(
             )));
         }
     };
-    let admission_evidence = match read_admission_evidence_in_txn(tx, &newest)? {
+    let admission_evidence = match read_admission_evidence(tx, &newest)? {
         Ok(admission_evidence) => admission_evidence,
         Err(fault) => {
             return Ok(Some((
@@ -3325,23 +3336,37 @@ fn resolve_due_terminal_in_txn(
     Ok(Ok(write))
 }
 
+/// A failed receipt read must stop the plan or commit. Only a claim scan
+/// can isolate a faulty row and continue with its neighbors.
+fn read_dispatch_history(
+    conn: &Connection,
+    occurrence: &Occurrence,
+) -> Result<AdmissionEvidence, StoreError> {
+    read_admission_evidence(conn, occurrence)?.map_err(|fault| {
+        StoreError::Internal(format!(
+            "occurrence {}: {}",
+            occurrence.occurrence_id, fault.detail
+        ))
+    })
+}
+
 /// What one row's receipt history proves about its earlier attempts' target
 /// admission ([`AdmissionEvidence::from_receipt_stages`]). The receipts have
 /// no stage column, so this decodes the stage of each receipt of the
 /// occurrence ([`StoredReceiptStage`]) through the tolerant JSON column codec
 /// (TEXT or BLOB), read through the `(occurrence_id, recorded_at_ms)` index
-/// inside the claim transaction. A row that was never claimed
+/// within the calling transaction when claiming or committing. A row that was never claimed
 /// (`attempt_count == 0`) has no dispatch receipt and is not read. A receipt
 /// whose stage does not decode is the row's typed fault (`Ok(Err(fault))`),
 /// never skipped; a store read failure returns `Err`.
-fn read_admission_evidence_in_txn(
-    tx: &rusqlite::Transaction<'_>,
+fn read_admission_evidence(
+    conn: &Connection,
     occurrence: &Occurrence,
 ) -> Result<Result<AdmissionEvidence, ScheduleStoreRowFault>, StoreError> {
     if occurrence.attempt_count == 0 {
         return Ok(Ok(AdmissionEvidence::None));
     }
-    let mut stmt = tx.prepare(
+    let mut stmt = conn.prepare(
         "SELECT receipt_json FROM schedule_receipts WHERE occurrence_id = ?1 ORDER BY recorded_at_ms ASC, receipt_id ASC",
     )?;
     let rows = stmt.query_map(params![occurrence.occurrence_id.to_string()], |row| {
@@ -3372,6 +3397,17 @@ fn read_admission_evidence_in_txn(
 #[derive(serde::Deserialize)]
 struct StoredReceiptStage {
     stage: meerkat_schedule::DeliveryReceiptStage,
+}
+
+fn write_raw_occurrence_in_txn(
+    tx: &rusqlite::Transaction<'_>,
+    write: &AuthorizedOccurrenceWrite,
+) -> Result<(), StoreError> {
+    write_occurrence_in_txn(tx, write.occurrence())?;
+    for receipt in write.dispatch_receipts() {
+        write_receipt_in_txn(tx, receipt)?;
+    }
+    Ok(())
 }
 
 fn write_receipt_in_txn(
@@ -3890,7 +3926,7 @@ mod tests {
 
         let plan = explain_query_plan(
             &conn,
-            OCCURRENCE_OF_REVISION_AND_DUE_TIME_SQL,
+            OCCURRENCES_AT_DUE_TIME_SQL,
             params!["schedule", 1_000_i64, 1_i64],
         );
         let rendered = plan.join("\n");

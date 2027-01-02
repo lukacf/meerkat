@@ -226,6 +226,24 @@ fn newest_planned_due_utc(
     }
 }
 
+/// Look ahead from this revision's planning cursor using the same exclusions
+/// as the horizon walk. A due time fired under an older revision consumes no
+/// new ordinal and cannot keep the trigger alive. Stop at the first gap even
+/// when a later due time also fired.
+fn next_due_to_plan(
+    schedule: &Schedule,
+    mut cursor: chrono::DateTime<Utc>,
+    fired_earlier: &BTreeSet<chrono::DateTime<Utc>>,
+) -> Result<Option<chrono::DateTime<Utc>>, ScheduleDomainError> {
+    while let Some(due) = next_due_after(&schedule.trigger, Some(cursor))? {
+        if !fired_earlier.contains(&due) {
+            return Ok(Some(due));
+        }
+        cursor = due;
+    }
+    Ok(None)
+}
+
 /// Whether a write names the newest only beside a misfire policy that does
 /// not catch up. The schedule authority refuses that definition; this is
 /// read only to word its refusal.
@@ -405,8 +423,8 @@ impl LatestOnlyPlanning {
         }
     }
 
-    /// When a full horizon is planned again: at the first due time after
-    /// the newest planned one. A full horizon otherwise waits for one of
+    /// When a full horizon is planned again: at the first unfired due time
+    /// after the newest planned one. A full horizon otherwise waits for one of
     /// its occurrences to leave. If nothing ticks for longer than the
     /// horizon, that due time passes unplanned and every planned occurrence
     /// is stale; the store then offers the schedule for planning at the
@@ -417,11 +435,12 @@ impl LatestOnlyPlanning {
         &self,
         schedule: &Schedule,
         newest_planned_utc: chrono::DateTime<Utc>,
+        fired_earlier: &BTreeSet<chrono::DateTime<Utc>>,
     ) -> Result<Option<chrono::DateTime<Utc>>, ScheduleDomainError> {
         if !self.active {
             return Ok(None);
         }
-        next_due_after(&schedule.trigger, Some(newest_planned_utc))
+        next_due_to_plan(schedule, newest_planned_utc, fired_earlier)
     }
 
     /// Whether an occurrence due at `due_at_utc` already has a later due
@@ -541,9 +560,10 @@ enum AttemptReads {
     /// The schedule: a pause, a delete, a pause for the target. They plan
     /// nothing.
     TheSchedule,
-    /// The schedule and its pending occurrences: a resume, a resume for the
-    /// target, an update. They plan from both.
+    /// A resume plans from the schedule and its pending occurrences.
     TheScheduleAndItsPendingOccurrences,
+    /// A revise can also plan a due time held by an earlier claim.
+    ForUpdate,
 }
 
 /// What one attempt read, and what is read again after a refused commit to
@@ -554,6 +574,9 @@ struct ReadForAnAttempt {
     /// The schedule's pending occurrences, in the store's order, for an
     /// attempt that plans; empty, and not read, for one that does not.
     pending: Vec<Occurrence>,
+    /// Detect a dispatch overtaking an update even when a claim was
+    /// already out of Pending. Lease renewals alone do not change this.
+    in_flight: Vec<(OccurrenceId, u32, bool)>,
 }
 
 /// How many more times an operation that acts on the schedule as it is (a
@@ -1616,28 +1639,23 @@ impl ScheduleService {
             self.refuse_undeliverable_identity_target(target).await?;
         }
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(
-            selected,
-            "update",
-            AttemptReads::TheScheduleAndItsPendingOccurrences,
-            |read| {
-                // At a caller's door the host's own schedule answers as an
-                // id that names nothing does, on every read an attempt is
-                // applied to.
-                let hidden = callers_door && self.is_host_owned(&read.schedule);
-                let request = request.clone();
-                async move {
-                    if hidden {
-                        return Err(ScheduleStoreError::ScheduleNotFound {
-                            schedule_id: schedule_id.clone(),
-                        }
-                        .into());
+        self.act_on_the_schedule_as_it_is(selected, "update", AttemptReads::ForUpdate, |read| {
+            // At a caller's door the host's own schedule answers as an
+            // id that names nothing does, on every read an attempt is
+            // applied to.
+            let hidden = callers_door && self.is_host_owned(&read.schedule);
+            let request = request.clone();
+            async move {
+                if hidden {
+                    return Err(ScheduleStoreError::ScheduleNotFound {
+                        schedule_id: schedule_id.clone(),
                     }
-                    self.update_once(read.schedule, read.pending, request, options)
-                        .await
+                    .into());
                 }
-            },
-        )
+                self.update_once(read.schedule, read.pending, request, options)
+                    .await
+            }
+        })
         .await
     }
 
@@ -1722,7 +1740,7 @@ impl ScheduleService {
         self.act_on_the_schedule_as_it_is(
             selected,
             "update and resume",
-            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            AttemptReads::ForUpdate,
             |read| self.update_and_resume_once(read.schedule, read.pending, request.clone()),
         )
         .await
@@ -1817,9 +1835,9 @@ impl ScheduleService {
     /// to is read before it and read again after a refusal
     /// ([`ReadForAnAttempt`]): the schedule, and for an operation that plans
     /// (a resume, an update) the schedule's pending occurrences, which the
-    /// planner plans from. Where either differs, another writer changed it,
-    /// and the operation is applied again to what that writer left. Where
-    /// both are as the attempt read them, nobody overtook it: the store
+    /// planner plans from. An update also observes in-flight attempts.
+    /// Where these differ, the operation is applied again to what the
+    /// other writer left. Where they are unchanged, the store
     /// refused the write for a reason of its own (its rule of one
     /// occurrence for one due time is one: a revision that already holds an
     /// occurrence, no longer pending, for a due time the planner plans),
@@ -1829,32 +1847,17 @@ impl ScheduleService {
     /// store's concurrency class, which tells a caller that another writer
     /// was faster and that the call can be made again.
     ///
-    /// Why those two reads are enough (read from the three commits these
-    /// operations make and from every writer of the store in this
-    /// repository). `commit_schedule_write` (a pause) and
-    /// `commit_schedule_mutation` (a delete) refuse only on the schedule's
-    /// own stored record. `commit_schedule_refill` (a resume, an update)
-    /// refuses on that record and on the occurrences it is to write new: an
-    /// occurrence id that is held, or a due time the revision holds. An
-    /// occurrence that is new to a revision is written only by a planner,
-    /// in one commit with the planning cursor on the schedule, so a planner
-    /// that takes the due time first changes the schedule. The driver and a
-    /// delivery change occurrences that exist (a claim, a dispatch, a
-    /// completion) and write no new one: a pending occurrence the driver
-    /// claims between the read and the commit was read as pending, so its
-    /// due time was not planned, and the commit is not refused for it. A
-    /// writer outside this repository that writes a pending occurrence
-    /// straight through the store, without the schedule, is seen in the
-    /// pending occurrences. What is left unseen is an occurrence written
-    /// and taken out of pending between the read and the commit with the
-    /// schedule untouched: the planner cannot see that one on a repeat
-    /// either, so the internal error is the true answer for it too. One
-    /// case is answered wrongly and accepted: when other writers change the
-    /// schedule and change it back so that it reads equal in every field,
-    /// its update time included (a pause and a resume inside one
-    /// millisecond of the store's clock, or a store clock that steps
-    /// back), the caller reads the internal error for a refusal that a
-    /// repeat of the call would cure.
+    /// A planner that takes a due time first writes the schedule with
+    /// its planning cursor. A driver can take the due time without writing
+    /// the schedule. A claim already out of Pending at the read can start
+    /// dispatch before a revise commits, and may even have ended when the
+    /// service reads again. Both changes are visible in the in-flight set.
+    /// A claim alone does not prevent replanning under a new revision.
+    ///
+    /// As before, an intervening change that leaves an identical read
+    /// cannot be detected this way. For example, a pause and resume within
+    /// one millisecond could restore the same update time. A refusal then
+    /// returns the internal error even if another attempt could succeed.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
         &self,
         selected: ScheduleSelection<'_>,
@@ -1878,7 +1881,7 @@ impl ScheduleService {
             let left_by_others = self.read_for_an_attempt(selected, reads).await?;
             if left_by_others == read {
                 return Err(ScheduleDomainError::Internal(format!(
-                    "the schedule store refused the write of this {operation} although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: {refusal}"
+                    "the schedule store refused the write of this {operation} although no other writer changed the schedule or the observed occurrences after they were read, so applying it again cannot succeed: {refusal}"
                 )));
             }
             if overtaken == AS_IT_IS_FURTHER_ATTEMPTS {
@@ -1907,13 +1910,35 @@ impl ScheduleService {
         // A changed row can invalidate the selection itself. Return the
         // precondition failure directly, outside the commit retry loop.
         selected.check(&schedule)?;
+        let mut in_flight = Vec::new();
         let pending = match reads {
             AttemptReads::TheSchedule => Vec::new(),
             AttemptReads::TheScheduleAndItsPendingOccurrences => {
                 self.pending_occurrences(schedule_id).await?
             }
+            AttemptReads::ForUpdate => {
+                let mut live = self
+                    .list_occurrences_matching(schedule_id, OccurrenceFilter::default())
+                    .await?;
+                live.retain(|row| {
+                    if row.phase == OccurrencePhase::Pending {
+                        return true;
+                    }
+                    in_flight.push((
+                        row.occurrence_id.clone(),
+                        row.attempt_count,
+                        row.dispatched_at_utc.is_some(),
+                    ));
+                    false
+                });
+                live
+            }
         };
-        Ok(ReadForAnAttempt { schedule, pending })
+        Ok(ReadForAnAttempt {
+            schedule,
+            pending,
+            in_flight,
+        })
     }
 
     /// Pause the schedule as it is. A pause whose commit another writer
@@ -2900,13 +2925,14 @@ impl ScheduleService {
     /// The due times a plan of `schedule` must leave out because an earlier
     /// revision already fired them: the due times, from the start of the
     /// plan's walk on, at which an occurrence of an earlier revision of the
-    /// schedule had a delivery started (`dispatched_at_utc` is set).
+    /// schedule had a delivery started. A lease lapse can clear the
+    /// occurrence's dispatch timestamp, so consult the receipt history
+    /// for earlier attempts too, including those on superseded rows.
     ///
     /// A revise clears the planning cursor, so the new revision's walks start
-    /// behind due times the old revision held. One the old revision already
-    /// delivered is not planned again; one whose old occurrence was never
-    /// delivered (pending at the revise, or claimed with no dispatch started)
-    /// is not in this set, and the new revision plans it.
+    /// behind due times the old revision held. Any recorded dispatch start
+    /// excludes a due time, even if admission was never confirmed. A claim
+    /// with no dispatch on any attempt still permits a replacement.
     ///
     /// The store is read in two situations, for an active schedule:
     ///
@@ -2963,14 +2989,18 @@ impl ScheduleService {
                 },
             )
             .await?;
-        Ok(from_the_walk_start
-            .into_iter()
-            .filter(|occurrence| {
-                occurrence.schedule_revision < schedule.revision
-                    && occurrence.dispatched_at_utc.is_some()
-            })
-            .map(|occurrence| occurrence.due_at_utc)
-            .collect())
+        let mut fired = BTreeSet::new();
+        for occurrence in from_the_walk_start {
+            let evidence = if occurrence.needs_dispatch_history(schedule.revision) {
+                self.store.admission_evidence(&occurrence).await?
+            } else {
+                crate::AdmissionEvidence::None
+            };
+            if occurrence.fired_before_revision(schedule.revision, evidence) {
+                fired.insert(occurrence.due_at_utc);
+            }
+        }
+        Ok(fired)
     }
 
     /// The plan from a snapshot alone, with no due time of an earlier
@@ -3036,7 +3066,7 @@ impl ScheduleService {
         }
         // The expiry has passed. The schedule ends once no due time at or
         // before the expiry is left to plan: nothing was planned now and
-        // the trigger's next due time after the newest planned one lies
+        // the next unfired due time after the newest planned one lies
         // past the expiry, or there is none. The newest planned one is the
         // later of the newest pending occurrence and the planning cursor,
         // as for the walk: counted from an older pending occurrence, the
@@ -3044,7 +3074,7 @@ impl ScheduleService {
         if planned.occurrences.is_empty() {
             let more_to_plan = match newest_planned_due_utc(schedule, existing) {
                 Some(planned_through_utc) => {
-                    next_due_after(&schedule.trigger, Some(planned_through_utc))?
+                    next_due_to_plan(schedule, planned_through_utc, fired_earlier)?
                         .is_some_and(|next_due| next_due <= expires_at_utc)
                 }
                 None => false,
@@ -3127,7 +3157,11 @@ impl ScheduleService {
         }
         if future_pending_count >= desired_count {
             return Ok(PlannedScheduleOccurrences {
-                next_refill_at_utc: latest_only.refill_when_full(schedule, planned_through_utc)?,
+                next_refill_at_utc: latest_only.refill_when_full(
+                    schedule,
+                    planned_through_utc,
+                    fired_earlier,
+                )?,
                 ..PlannedScheduleOccurrences::default()
             });
         }
@@ -3173,13 +3207,13 @@ impl ScheduleService {
                 .last()
                 .map(|write| write.occurrence().due_at_utc)
                 .unwrap_or(planned_through_utc);
-            latest_only.refill_when_full(schedule, newest_planned_utc)?
+            latest_only.refill_when_full(schedule, newest_planned_utc, fired_earlier)?
         } else {
             let next_cursor = planned
                 .last()
                 .map(|write| write.occurrence().due_at_utc)
                 .unwrap_or(cursor);
-            match next_due_after(&schedule.trigger, Some(next_cursor))? {
+            match next_due_to_plan(schedule, next_cursor, fired_earlier)? {
                 // The next due time lies past the expiry: it is never
                 // planned, so nothing asks to come back for it. The caller
                 // comes back at the expiry.
@@ -4517,6 +4551,57 @@ mod tests {
             1,
             "a refused create stores no schedule"
         );
+        Ok(())
+    }
+
+    /// A refill after an outage sees two consecutive due times already
+    /// delivered under an older revision. Both refill deadlines must look
+    /// past them, but an unfired gap before either is still real work.
+    #[tokio::test]
+    async fn revised_fired_tail_deadlines_follow_the_first_unfired_due_time()
+    -> Result<(), ScheduleDomainError> {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let first = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::minutes(1)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let second = first + Duration::days(2);
+        let third = first + Duration::days(4);
+        let fourth = first + Duration::days(6);
+        let now = third + Duration::minutes(2);
+        let fired = BTreeSet::from([second, third]);
+        let schedule = service
+            .create(interval_request("refill", first, 2 * 86_400, 1))
+            .await?;
+        let plan = service.plan_schedule_occurrences_from_snapshot_skipping(
+            &schedule,
+            now,
+            &[],
+            &fired,
+        )?;
+        assert!(plan.occurrences.is_empty());
+        assert_eq!(plan.next_refill_at_utc, Some(fourth - Duration::days(1)));
+        let gap = service.plan_schedule_occurrences_from_snapshot_skipping(
+            &schedule,
+            now,
+            &[],
+            &BTreeSet::from([third]),
+        )?;
+        assert_eq!(gap.occurrences[0].occurrence().due_at_utc, second);
+
+        // A full latest-only horizon wakes at the next due time itself.
+        let latest = service
+            .create_with_options(
+                interval_request("latest-refill", first, 2 * 86_400, 1),
+                &crate::ScheduleDefinitionOptions::default()
+                    .with_overdue(crate::OverdueCatchUp::LatestOnly),
+            )
+            .await?;
+        let pending = service.list_occurrences(&latest.schedule_id).await?;
+        let full = service
+            .plan_schedule_occurrences_from_snapshot_skipping(&latest, now, &pending, &fired)?;
+        assert!(full.occurrences.is_empty());
+        assert_eq!(full.next_refill_at_utc, Some(fourth));
         Ok(())
     }
 

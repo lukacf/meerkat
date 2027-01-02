@@ -228,6 +228,8 @@ enum OtherWriter {
     /// It is the driver: it claims the schedule's earliest pending
     /// occurrence. The schedule is not written.
     ClaimsAPendingOccurrence,
+    /// Start an already claimed delivery after the revise has planned.
+    StartsDispatch { complete: bool },
     /// It writes a pending occurrence for the due time after the planning
     /// cursor straight through the store. The schedule is not written.
     WritesTheNextDueTime,
@@ -362,6 +364,43 @@ impl OvertakenCommits {
                     .min_by_key(|occurrence| occurrence.due_at_utc)
                     .expect("a pending occurrence");
                 claim(&self.inner, earliest).await;
+            }
+            OtherWriter::StartsDispatch { complete } => {
+                let schedule = stored(&self.inner, &self.schedule_id).await;
+                let claimed = outstanding_occurrences(&self.inner, &schedule)
+                    .await
+                    .into_iter()
+                    .find(|row| row.phase == OccurrencePhase::Claimed)
+                    .expect("claimed before the update read its pending occurrences");
+                self.inner
+                    .transition_occurrence_with_receipt_if_current(
+                        &claimed.occurrence_id,
+                        claimed.attempt_count,
+                        claimed.claim_token(),
+                        OccurrenceLifecycleInput::DispatchStarted {
+                            correlation_id: Some(claimed.occurrence_id.to_string()),
+                            at_utc: claimed.due_at_utc,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("start dispatch")
+                    .expect("current claim");
+                if complete {
+                    self.inner
+                        .transition_occurrence_with_receipt_if_current(
+                            &claimed.occurrence_id,
+                            claimed.attempt_count,
+                            claimed.claim_token(),
+                            OccurrenceLifecycleInput::Complete {
+                                at_utc: claimed.due_at_utc,
+                            },
+                            None,
+                        )
+                        .await
+                        .expect("complete dispatch")
+                        .expect("current dispatch");
+                }
             }
             OtherWriter::WritesTheNextDueTime => {
                 let _pending =
@@ -1681,4 +1720,84 @@ async fn the_operations_that_act_on_the_schedule_as_it_is_run_in_a_spawned_task(
         .expect("the task ran to its end")
         .expect("each of the operations answered the schedule");
     assert_eq!(deleted.phase, SchedulePhase::Deleted);
+}
+
+/// The old claim is absent from both reads of the pending set. The start
+/// changes only that claim, after the update has planned its replacement.
+async fn revise_during_dispatch(inner: Store) {
+    for (dispatch, complete) in [(false, false), (true, false), (true, true)] {
+        let due = Utc::now() - Duration::seconds(1);
+        let created = ScheduleService::new(inner.clone())
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Once { due_at_utc: due },
+                ..every_ten_minutes()
+            })
+            .await
+            .expect("one-off");
+        let id = &created.schedule_id;
+        let pending = pending_occurrences(&inner, &created)
+            .await
+            .pop()
+            .expect("one due");
+        let due = pending.due_at_utc;
+        claim(&inner, pending).await;
+        let store = OvertakenCommits::new(
+            inner.clone(),
+            id.clone(),
+            OtherWriter::StartsDispatch { complete },
+            usize::from(dispatch),
+        );
+        let revised = ScheduleService::new(store.clone())
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    expected_revision: Some(created.revision),
+                    misfire_policy: Some(MisfirePolicy::CatchUpWithin { window_seconds: 60 }),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("revise the policy");
+        assert!(revised.revision > created.revision);
+        let rows = inner
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(id.clone()),
+                include_terminal: true,
+                ..OccurrenceFilter::default()
+            })
+            .await
+            .expect("history");
+        let old = rows
+            .iter()
+            .find(|row| row.schedule_revision == created.revision)
+            .expect("old claim");
+        assert_eq!(
+            old.phase,
+            if complete {
+                OccurrencePhase::Completed
+            } else {
+                OccurrencePhase::Superseded
+            }
+        );
+        assert_eq!(old.dispatched_at_utc.is_some(), dispatch);
+        let expected = if dispatch { vec![] } else { vec![due] };
+        assert_eq!(
+            pending_due_times(&inner, &revised).await,
+            expected,
+            "only the claim without a dispatch may be replanned"
+        );
+        assert_eq!(store.commits(), if dispatch { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn memory_revise_during_dispatch() {
+    let (store, _dir) = memory_store();
+    revise_during_dispatch(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_revise_during_dispatch() {
+    let (store, _dir) = sqlite_store();
+    revise_during_dispatch(store).await;
 }

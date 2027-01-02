@@ -161,7 +161,12 @@ impl OccurrenceStoreTransition {
             }
         }
         let result = match self {
-            Self::Apply(input) => (current.apply(input)?.into_authorized_write(), None),
+            Self::Apply(input) => {
+                let write = current.apply(input)?.into_authorized_write();
+                // One input can start or accept a dispatch, never both.
+                let receipt = write.dispatch_receipts().first().cloned();
+                (write, receipt)
+            }
             Self::WithReceipt(input, outcome) => current.apply_for_receipt_write(input, outcome)?,
             Self::ConditionNotMet { detail, at_utc } => {
                 let write = current
@@ -841,6 +846,19 @@ impl NewestDueIndex {
     }
 }
 
+fn memory_append_dispatch_receipts(
+    state: &mut MemoryScheduleState,
+    write: &AuthorizedOccurrenceWrite,
+) {
+    if !write.dispatch_receipts().is_empty() {
+        state
+            .receipts
+            .entry(write.occurrence_id().clone())
+            .or_default()
+            .extend_from_slice(write.dispatch_receipts());
+    }
+}
+
 /// What `occurrence`'s receipt history in the memory store proves about its
 /// earlier attempts' admission. A never-claimed occurrence has no dispatch
 /// receipt, so only a reclaimed one is read.
@@ -927,10 +945,13 @@ impl std::fmt::Display for ScheduleStoreKind {
 /// own transaction, and nothing of that call is written. The claim scan
 /// takes each occurrence alone and a delivery is keyed by its occurrence,
 /// so without this rule two such occurrences are two runs for one due time.
-/// Occurrences of different revisions may share a due time: a revise plans
-/// the new revision's occurrences while the old revision's still stand. A
-/// write that changes an occurrence the store holds is not refused, so a
-/// store that already holds such a pair keeps serving it.
+/// For earlier revisions the same check must refuse an insert if a
+/// delivery already started for that due time, even if the occurrence
+/// ended between planning and commit. Use
+/// [`AuthorizedOccurrenceWrite::due_time_taken_by`] against the held rows
+/// and their receipt evidence before superseding them. A claim alone
+/// leaves the due time available to the new revision. A write that
+/// changes an existing row is unaffected.
 #[async_trait]
 pub trait ScheduleStore: Send + Sync {
     fn kind(&self) -> ScheduleStoreKind;
@@ -1038,7 +1059,9 @@ pub trait ScheduleStore: Send + Sync {
 
     /// Verify both the occurrence CAS and
     /// [`crate::OccurrenceWritePrecondition::check_dispatch_schedule`] under
-    /// the write lock, including every entry of a batch.
+    /// the write lock, including every entry of a batch. Append
+    /// [`AuthorizedOccurrenceWrite::dispatch_receipts`] in that same transaction
+    /// so a later lease lapse cannot erase a committed dispatch.
     async fn commit_occurrence_write(
         &self,
         write: AuthorizedOccurrenceWrite,
@@ -1123,6 +1146,18 @@ pub trait ScheduleStore: Send + Sync {
         occurrence_id: &OccurrenceId,
     ) -> Result<Vec<DeliveryReceipt>, ScheduleStoreError>;
 
+    /// The same receipt history the claim scan consults. Backends that
+    /// can read just the stages need not decode unrelated receipt fields.
+    async fn admission_evidence(
+        &self,
+        occurrence: &Occurrence,
+    ) -> Result<AdmissionEvidence, ScheduleStoreError> {
+        let receipts = self.list_receipts(&occurrence.occurrence_id).await?;
+        Ok(AdmissionEvidence::from_receipt_stages(
+            receipts.into_iter().map(|receipt| receipt.stage),
+        ))
+    }
+
     /// Claim due work under the exact executor lease in the same store
     /// transaction that screens and writes occurrence claims. There is no
     /// unfenced compatibility method: a caller without store-issued firing
@@ -1149,7 +1184,8 @@ pub trait ScheduleStore: Send + Sync {
     /// read in the same transaction. Use [`OccurrenceStoreTransition::authorize`]
     /// to return the committed lease release (including its receipt) if a
     /// pause won, or `None` if a supersession sweep already won. This also
-    /// applies to the receipt and condition-skip methods below.
+    /// applies to the receipt and condition-skip methods below. Persist
+    /// any returned receipt, including those for dispatch starts and admissions.
     async fn transition_occurrence_if_current(
         &self,
         occurrence_id: &OccurrenceId,
@@ -1456,9 +1492,9 @@ fn occurrence_due_key(occurrence: &Occurrence) -> OccurrenceDueKey {
 
 /// The store's rule on new occurrences (see [`ScheduleStore`]): a schedule
 /// revision holds one occurrence for one due time. `write` is refused when
-/// it brings a new occurrence (no row has its id) and the store holds an
-/// occurrence of the same schedule, revision and due time, or an earlier
-/// new occurrence of the same batch (`new_in_batch`) has them. A write that
+/// it brings a new occurrence (no row has its id) and the store holds a
+/// conflicting occurrence at the same due time, or an earlier new
+/// occurrence of the same batch (`new_in_batch`) has the same key. A write that
 /// changes an occurrence the store holds is never refused here, so the
 /// occurrences a store already holds stay as they are.
 fn memory_refuse_second_occurrence_for_due_time(
@@ -1474,7 +1510,17 @@ fn memory_refuse_second_occurrence_for_due_time(
     let held = state
         .occurrences
         .values()
-        .find(|held| occurrence_due_key(held) == key)
+        .find(|held| {
+            let evidence = if held.schedule_id == occurrence.schedule_id
+                && held.due_at_utc.timestamp_millis() == occurrence.due_at_utc.timestamp_millis()
+                && held.needs_dispatch_history(occurrence.schedule_revision)
+            {
+                memory_admission_evidence(state, held)
+            } else {
+                AdmissionEvidence::None
+            };
+            write.due_time_taken_by(held, evidence)
+        })
         .map(|held| held.occurrence_id.to_string());
     let held = match held {
         Some(held) => Some(held),
@@ -1483,12 +1529,12 @@ fn memory_refuse_second_occurrence_for_due_time(
     };
     if let Some(held) = held {
         return Err(ScheduleStoreError::Concurrency(format!(
-            "schedule {} revision {} already has an occurrence due at {} ({held}); \
-             a second one ({}) is refused",
+            "schedule {} already has an occurrence due at {} ({held}), \
+             refusing another ({}) under revision {}",
             occurrence.schedule_id,
-            occurrence.schedule_revision.0,
             occurrence.due_at_utc.to_rfc3339(),
-            occurrence.occurrence_id
+            occurrence.occurrence_id,
+            occurrence.schedule_revision.0
         )));
     }
     new_in_batch.insert(key);
@@ -2131,6 +2177,7 @@ impl ScheduleStore for MemoryScheduleStore {
         state
             .occurrences
             .insert(occurrence.occurrence_id.clone(), occurrence);
+        memory_append_dispatch_receipts(&mut state, &write);
         Ok(write.into_transition_commit_after_store_commit())
     }
 
@@ -2168,6 +2215,7 @@ impl ScheduleStore for MemoryScheduleStore {
             state
                 .occurrences
                 .insert(occurrence.occurrence_id.clone(), occurrence);
+            memory_append_dispatch_receipts(&mut state, &write);
             commits.push(write.into_transition_commit_after_store_commit());
         }
         Ok(commits)

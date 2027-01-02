@@ -948,6 +948,7 @@ pub struct OccurrenceLifecycleMutator {
     pub(crate) occurrence: Occurrence,
     pub(crate) effects: Vec<OccurrenceLifecycleEffect>,
     write_precondition: OccurrenceWritePrecondition,
+    dispatch_receipts: Vec<DeliveryReceipt>,
     supersession_acks: Vec<OccurrenceSupersessionAck>,
 }
 
@@ -986,6 +987,7 @@ impl OccurrenceLifecycleMutator {
             occurrence,
             effects,
             write_precondition,
+            dispatch_receipts,
             supersession_acks,
         } = followup;
         write_precondition
@@ -997,6 +999,7 @@ impl OccurrenceLifecycleMutator {
             self.write_precondition.dispatch_claim = write_precondition.dispatch_claim;
         }
         self.occurrence = occurrence;
+        self.dispatch_receipts.extend(dispatch_receipts);
         self.effects.extend(effects);
         self.supersession_acks.extend(supersession_acks);
         Ok(())
@@ -1007,6 +1010,7 @@ impl OccurrenceLifecycleMutator {
             occurrence: self.occurrence,
             precondition: self.write_precondition,
             effects: self.effects,
+            dispatch_receipts: self.dispatch_receipts,
             supersession_acks: self.supersession_acks,
         }
     }
@@ -1041,6 +1045,7 @@ impl OccurrenceLifecycleMutator {
 pub struct AuthorizedOccurrenceWrite {
     occurrence: Occurrence,
     precondition: OccurrenceWritePrecondition,
+    dispatch_receipts: Vec<DeliveryReceipt>,
     effects: Vec<OccurrenceLifecycleEffect>,
     supersession_acks: Vec<OccurrenceSupersessionAck>,
 }
@@ -1056,6 +1061,26 @@ impl AuthorizedOccurrenceWrite {
 
     pub fn precondition(&self) -> &OccurrenceWritePrecondition {
         &self.precondition
+    }
+
+    /// Dispatch history to append atomically on raw occurrence commits.
+    /// A folded transition can replace the pending receipt before commit.
+    /// The explicit receipt path already carries its own canonical receipt.
+    pub fn dispatch_receipts(&self) -> &[DeliveryReceipt] {
+        &self.dispatch_receipts
+    }
+
+    /// Compare a proposed insert with a row the store holds, inside the
+    /// write transaction. The planner can have read the earlier revision
+    /// before its dispatch started, even though the schedule still matches.
+    /// Supply the same receipt evidence used for reclaim when
+    /// [`Occurrence::needs_dispatch_history`] holds for the earlier row.
+    pub fn due_time_taken_by(&self, held: &Occurrence, evidence: AdmissionEvidence) -> bool {
+        let planned = &self.occurrence;
+        held.schedule_id == planned.schedule_id
+            && held.due_at_utc.timestamp_millis() == planned.due_at_utc.timestamp_millis()
+            && (held.schedule_revision == planned.schedule_revision
+                || held.fired_before_revision(planned.schedule_revision, evidence))
     }
 
     /// Whether this write has generated outputs that require a postcommit
@@ -1429,6 +1454,26 @@ pub enum OccurrenceLifecycleError {
 // ===========================================================================
 
 impl Occurrence {
+    /// A lease lapse clears the dispatch timestamp. Only a previously
+    /// claimed occurrence without that timestamp needs its receipts read
+    /// to tell whether an earlier revision started delivery.
+    pub fn needs_dispatch_history(&self, revision: ScheduleRevision) -> bool {
+        self.schedule_revision < revision
+            && self.attempt_count > 0
+            && self.dispatched_at_utc.is_none()
+    }
+
+    /// The planner and the commit check use the same evidence. The latest
+    /// receipt alone may describe a lease loss or supersession.
+    pub(crate) fn fired_before_revision(
+        &self,
+        revision: ScheduleRevision,
+        evidence: AdmissionEvidence,
+    ) -> bool {
+        self.schedule_revision < revision
+            && (self.dispatched_at_utc.is_some() || evidence != AdmissionEvidence::None)
+    }
+
     pub fn planned_from_schedule(
         schedule: &Schedule,
         occurrence_ordinal: OccurrenceOrdinal,
@@ -1506,6 +1551,7 @@ impl Occurrence {
             Self::planned_standing_for(schedule, occurrence_ordinal, due_at_utc, missed_due_times)?;
         Ok(AuthorizedOccurrenceWrite {
             precondition: OccurrenceWritePrecondition::absent(occurrence.occurrence_id.clone()),
+            dispatch_receipts: Vec::new(),
             occurrence,
             effects: Vec::new(),
             supersession_acks: Vec::new(),
@@ -1756,8 +1802,33 @@ impl Occurrence {
             })
             .collect();
 
+        // Preserve the receipt when the authority emits the effect, before
+        // a folded follow-up can replace its stage or clear the timestamp.
+        let mut dispatch_receipts = Vec::new();
+        if effects.iter().any(|effect| {
+            matches!(
+                effect,
+                OccurrenceLifecycleEffect::DispatchStarted
+                    | OccurrenceLifecycleEffect::DispatchAccepted
+            )
+        }) {
+            let outcome = match input {
+                Some(OccurrenceLifecycleInput::DispatchAccepted {
+                    admission_outcome, ..
+                }) => Some(match admission_outcome {
+                    DeliveryAdmissionOutcome::Accepted => RuntimeDeliveryOutcome::AdmissionAccepted,
+                    DeliveryAdmissionOutcome::Deduplicated => {
+                        RuntimeDeliveryOutcome::AdmissionDeduplicated
+                    }
+                }),
+                _ => None,
+            };
+            dispatch_receipts.push(receipt_from_pending_authority(dsl_auth.state(), outcome)?);
+        }
+
         Ok(OccurrenceLifecycleMutator {
             occurrence: self,
+            dispatch_receipts,
             effects,
             write_precondition,
             supersession_acks,

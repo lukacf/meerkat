@@ -7252,6 +7252,101 @@ mod tests {
         }
     }
 
+    /// The new interval has two due times. Only the earlier one needs a
+    /// delivery because the final one already fired under the old revision.
+    async fn check_revised_fired_tail(expires: bool) -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store.clone());
+        let (host, _attached) = RowExpiryHost::attached(&service, true);
+        let delivery = Arc::new(CompletingDelivery::default());
+        let driver = condition_row_driver(&service, store.clone(), &delivery);
+        let due_at_utc = DateTime::<Utc>::from_timestamp_millis(
+            (store.get_store_time_utc().await? - Duration::seconds(1)).timestamp_millis(),
+        )
+        .expect("a millisecond timestamp");
+        let created = service
+            .create(CreateScheduleRequest {
+                trigger: TriggerSpec::Once { due_at_utc },
+                ..every_ten_seconds_request()
+            })
+            .await?;
+        let id = &created.schedule_id;
+        assert_eq!(driver.tick_once().await?.claimed_occurrences, 1);
+        wait_for_occurrence_phase(&service, id, OccurrencePhase::Completed).await?;
+
+        let earlier = due_at_utc - Duration::seconds(10);
+        let mut options = crate::ScheduleDefinitionOptions::default();
+        if expires {
+            options = options.with_expiry(crate::ScheduleExpiryChange::Set(due_at_utc));
+        }
+        let revised = service
+            .update_with_options(
+                id,
+                UpdateScheduleRequest {
+                    trigger: Some(TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc: earlier,
+                        every_seconds: 10,
+                        end_at_utc: Some(due_at_utc),
+                    })),
+                    ..UpdateScheduleRequest::default()
+                },
+                &options,
+            )
+            .await?;
+        assert_eq!(revised.planning_cursor_utc, Some(earlier));
+        let tick = driver.tick_once().await?;
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        // Wait for the new occurrence itself. The old one is already terminal.
+        tokio::time::timeout(FACT_WAIT, async {
+            while first_due_occurrence(&service, id).await?.phase != OccurrencePhase::Completed {
+                sleep(FACT_POLL).await;
+            }
+            Ok::<_, ScheduleDomainError>(())
+        })
+        .await
+        .expect("the earlier occurrence completes")?;
+
+        // A refill can record the end, a second can tell the host, and
+        // another visit must neither dispatch again nor repeat the telling.
+        for _ in 0..3 {
+            let tick = driver.tick_once().await?;
+            assert!(tick.refill_faults.is_empty(), "{tick:?}");
+            assert_eq!(tick.claimed_occurrences, 0, "{tick:?}");
+        }
+        let schedule = service.get(id).await?;
+        let end = schedule.ended().expect("no more due times need planning");
+        if expires {
+            assert_eq!(end.reason, crate::ScheduleEndReason::Expired);
+            assert_eq!(host.asked(), [id.clone()]);
+            assert!(schedule.expiry_told());
+        } else {
+            assert_eq!(end.reason, crate::ScheduleEndReason::Spent);
+            assert!(host.asked().is_empty());
+        }
+        for due in [earlier, due_at_utc] {
+            assert_eq!(
+                occurrences_and_deliveries_of(&service, id, due, &delivery.dispatched_occurrences)
+                    .await,
+                (1, 1)
+            );
+        }
+        assert_eq!(store.next_action_time_utc().await?.next_action_at_utc, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revised_fired_tail_is_spent_after_the_earlier_delivery()
+    -> Result<(), ScheduleDomainError> {
+        check_revised_fired_tail(false).await
+    }
+
+    #[tokio::test]
+    async fn revised_fired_tail_expires_and_tells_its_host_once() -> Result<(), ScheduleDomainError>
+    {
+        check_revised_fired_tail(true).await
+    }
+
     /// A watch: an hourly schedule whose first due time is an hour away and
     /// whose expiry is a moment away, so it expires with nothing fired.
     async fn expiring_watch(

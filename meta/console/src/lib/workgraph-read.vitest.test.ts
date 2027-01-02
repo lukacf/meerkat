@@ -1281,6 +1281,69 @@ describe("read-only History while the cursor is pending", () => {
       { ...options, onHistoryPreview: value => seen.push(!!value) })).rejects.toThrow("denied");
     expect(seen).toEqual([true, false]);
   });
+  const first = { ...page, total_items: 5 };
+  const second = {
+    ...first, captured_at: "2026-11-18T09:00:01Z", next_cursor: "older",
+    items: [{ ...item("c", "failed"), ...scope }, { ...item("d"), ...scope }],
+  };
+  it("expands finished rows before reading live work and remembers the full cursor prefix", async () => {
+    const live = { ...second, items: [first.items[0], second.items[1]], total_items: 2,
+      truncated: false, next_cursor: undefined, finished_counts: { total: 3, failed: 1 } };
+    const gateway = reader([first, second, live]);
+    const order: string[] = [];
+    const result = await readWorkGraphPanel(async params => {
+      order.push(params.include_terminal ? params.cursor ?? "start" : "live");
+      return gateway.read(params);
+    }, { ...options, onHistoryPreview: value => order.push(value ? value.items.map(row => row.id).join(",") : "clear") });
+    expect(order.filter(event => event !== "clear")).toEqual(["start", "b", "next", "b,c", "live"]);
+    expect(order.at(-1)).toBe("clear");
+    expect(result.memory.prefix?.result.items).toEqual([...first.items, ...second.items]);
+  });
+  it("shows the first finished rows on page two and withdraws them on a live read refusal", async () => {
+    const open = { ...first, items: [first.items[0], { ...item("b"), ...scope }] };
+    const seen: Array<string | null> = [];
+    await expect(readWorkGraphPanel(reader([open, second, new Error("denied")]).read, {
+      ...options, onHistoryPreview: value => seen.push(value ? value.items.map(row => row.id).join(",") : null),
+    })).rejects.toThrow("denied");
+    expect(seen.filter(value => value !== null)).toEqual(["c"]);
+    expect(seen.at(-1)).toBeNull();
+  });
+  it("retires the preview before requesting a replacement window at a time boundary", async () => {
+    const gated = { ...first, items: [{ ...first.items[0], not_before: second.captured_at }, first.items[1]] };
+    const gateway = reader([gated, second, new Error("stop")]);
+    const order: string[] = [];
+    await expect(readWorkGraphPanel(async params => {
+      order.push(params.cursor ?? "start");
+      return gateway.read(params);
+    }, { ...options, onHistoryPreview: value => order.push(value ? "show" : "clear") })).rejects.toThrow("stop");
+    expect(order).toEqual(["start", "show", "next", "clear", "start"]);
+  });
+  it("does not project an expanded visit's entire page budget into the preview", async () => {
+    const three = { ...second, items: [{ ...item("e", "completed"), ...scope }], next_cursor: "again" };
+    const seen: string[] = [];
+    const gateway = reader([{ ...first, total_items: 6 }, { ...second, total_items: 6 },
+      { ...three, total_items: 6 }, new Error("stop")]);
+    await expect(readWorkGraphPanel(gateway.read, {
+      ...options, maxPages: 3,
+      onHistoryPreview: value => seen.push(value ? value.items.map(row => row.id).join(",") : "clear"),
+    })).rejects.toThrow("stop");
+    expect(seen).toEqual(["b", "clear"]);
+  });
+  it.each<[string, WorkGraphSnapshotResult]>([
+    ["namespace mismatch", { ...second, namespace: "other" }],
+    ["item scope mismatch", { ...second, items: [second.items[0], { ...second.items[1], realm_id: "other" }] }],
+    ["duplicate id", { ...second, items: [second.items[0], first.items[0]] }],
+    ["moved anchor", { ...second, anchor_event_seq: 8, event_high_water_mark: 8 }],
+    ["crossed readiness gate", { ...second, captured_at: "2026-11-18T09:00:02Z" }],
+    ["no new finished rows", { ...second, items: [{ ...item("c"), ...scope }, second.items[1]] }],
+  ])("does not expand on a second page with %s", async (_, continuation) => {
+    const gated = { ...first, items: [{ ...first.items[0], not_before: "2026-11-18T09:00:02Z" }, first.items[1]] };
+    const seen: string[] = [];
+    await expect(readWorkGraphPanel(reader([gated, continuation, new Error("stop")]).read, {
+      ...options, onHistoryPreview: value => { if (value) seen.push(value.items.map(row => row.id).join(",")); },
+    })).rejects.toThrow("stop");
+    expect(seen).toEqual(["b"]);
+  });
   it.each(["namespace", "item", "changed", "duplicate", "anchor", "all", "empty"])(
     "withholds a preview on %s", async reason => {
       const seen: boolean[] = [];

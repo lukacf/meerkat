@@ -2279,6 +2279,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   React.useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibilityChange = () => {
+      // A frame requested while visible can stay suspended for the whole
+      // hidden interval. Move that batch onto the same timer as new work.
+      if (document.visibilityState === "hidden" && renderScheduledRef.current?.kind === "raf") {
+        cancelScheduledRender();
+        forceRender();
+        return;
+      }
       if (document.visibilityState !== "visible") return;
       if (renderScheduledRef.current?.kind !== "timeout") return;
       cancelScheduledRender();
@@ -2289,7 +2296,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       document.removeEventListener("visibilitychange", onVisibilityChange);
       cancelScheduledRender();
     };
-  }, [cancelScheduledRender, flushScheduledRender]);
+  }, [cancelScheduledRender, flushScheduledRender, forceRender]);
   const stagedAttachmentsRef = React.useRef(stagedAttachmentsByIdentity);
   React.useEffect(() => {
     stagedAttachmentsRef.current = stagedAttachmentsByIdentity;

@@ -815,6 +815,72 @@ describe("console typing lag benchmark", () => {
     }
   }, 30_000);
 
+  it("moves a pending visible render to the hidden timer and cancels it on return or unmount", async () => {
+    const transport = fakeTransport(transcript(CHAT_IDENTITY, 5));
+    seedDockedChat(1);
+    const counts = installRenderCounts();
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const request = vi.spyOn(window, "requestAnimationFrame");
+    const cancel = vi.spyOn(window, "cancelAnimationFrame");
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const change = (state: "visible" | "hidden") => act(async () => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const token = (seq: number) => act(async () => {
+      transport.live?.({
+        id: `hide:${seq}`, event: "text_delta", identity: CHAT_IDENTITY,
+        interactionId: "hide-turn", timestampMs: 1_900_000_000_000 + seq,
+        cursor: `console:${900000 + seq}`, data: `token-${seq} `,
+      });
+    });
+    const flushes = () => counts["LiveRenderFlush"] ?? 0;
+    try {
+      await advance(500);
+      // React commits the transcript at the end of the first act. Drain its mount frames.
+      await advance(100);
+      expect(view.container.querySelectorAll(".conv-turn")).toHaveLength(5);
+      resetRenderCounts();
+      // Hold the first frame indefinitely, like a browser that suspended it.
+      request.mockImplementationOnce(() => -1);
+      await token(1);
+      await change("hidden");
+      await advance(100);
+      await token(2);
+      await advance(149);
+      expect(flushes()).toBe(0);
+      await advance(1);
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("token-1 token-2");
+      expect(cancel).toHaveBeenCalledWith(-1);
+
+      await change("visible");
+      // This time hide partway through the three-frame cadence.
+      await token(3);
+      await advance(16);
+      await change("hidden");
+      await change("visible");
+      expect(flushes()).toBe(2);
+      expect(view.container.textContent).toContain("token-3");
+      await advance(300);
+      expect(flushes()).toBe(2);
+
+      await token(4);
+      await change("hidden");
+      view.unmount();
+      await advance(300);
+      expect(flushes()).toBe(2);
+    } finally {
+      view.unmount();
+      request.mockRestore();
+      cancel.mockRestore();
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
   it("flushes coalesced frames on a bounded timer while the tab is hidden", async () => {
     const frames = transcript(CHAT_IDENTITY, 5);
     const transport = fakeTransport(frames);
@@ -835,6 +901,7 @@ describe("console typing lag benchmark", () => {
       };
       resetRenderCounts();
       await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
         transport.live?.({
           id: "hidden:1",
           event: "text_delta",

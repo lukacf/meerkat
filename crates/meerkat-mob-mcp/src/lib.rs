@@ -208,7 +208,7 @@ impl MobStateStandDown {
 
 /// A create parked after its native mob started and before the mob is
 /// inserted into the managed set (test seam).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct InsertHold {
     reached: std::sync::atomic::AtomicBool,
@@ -583,8 +583,8 @@ pub struct BridgeSessionOwnedMobs {
     /// The mobs whose owner record names the session, each with that
     /// record. In mob id order.
     pub owned: Vec<OwnedMob>,
-    /// The mobs the state knows whose owner record could not be read, each
-    /// with the cause. In mob id order.
+    /// Mobs whose owner record could not be read, including a creation in
+    /// progress for this session. In mob id order.
     pub not_known: Vec<OwnerNotKnown>,
 }
 
@@ -629,8 +629,8 @@ impl OwnedMob {
     }
 }
 
-/// One mob whose owner record [`MobMcpState::mobs_owned_by_bridge_session`]
-/// could not read: whose it is is not known.
+/// One mob for which [`MobMcpState::mobs_owned_by_bridge_session`] could
+/// not read a settled owner record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OwnerNotKnown {
@@ -640,11 +640,16 @@ pub struct OwnerNotKnown {
     pub cause: OwnerNotKnownCause,
 }
 
-/// Why the owner record of a mob that is not loaded could not be read from
-/// its store.
+/// Why a settled owner record could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OwnerNotKnownCause {
+    /// A create for the requested session holds the id. These are the
+    /// terms of its binding if it succeeds. It cannot be managed yet.
+    Creating {
+        destroys_at_owner_archive: bool,
+        implicit_delegation_mob: bool,
+    },
     /// The mob's store is quarantined, and its owner record could not be
     /// read from it either. `class` is the quarantine's
     /// ([`QuarantinedMob::class`]). It stays so until the quarantine is
@@ -3925,7 +3930,7 @@ pub struct MobMcpState {
     unserved_session_waker: std::sync::OnceLock<Arc<UnservedMemberSessionWaker>>,
     /// Test seam: when set, a create parks after its native mob started and
     /// before the managed-set insertion.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     create_insert_hold: std::sync::Mutex<Option<Arc<InsertHold>>>,
     /// Test seam: when set, a persisted resume parks after its native resume
     /// and before the managed-set registration.
@@ -4125,6 +4130,37 @@ pub struct MobMcpState {
     console_principal: MobControlPrincipal,
 }
 
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+impl MobMcpState {
+    /// Park a created mob between the durable owner record and publication.
+    #[doc(hidden)]
+    pub fn hold_create_insertion_for_test(&self) -> impl std::future::Future<Output = ()> {
+        let hold = Arc::new(InsertHold::default());
+        *self
+            .create_insert_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hold));
+        async move {
+            while !hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// Let the state publish the parked mob even if its creator is gone.
+    #[doc(hidden)]
+    pub fn release_create_insertion_for_test(&self) {
+        if let Some(hold) = self
+            .create_insert_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hold.release.notify_one();
+        }
+    }
+}
+
 impl MobMcpState {
     /// `console_principal` is REQUIRED (no default): the caller states which
     /// principal this console serves. Local single-user surfaces mint
@@ -4208,7 +4244,7 @@ impl MobMcpState {
             self_weak: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
             unserved_session_waker: std::sync::OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             create_insert_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             resume_insert_hold: std::sync::Mutex::new(None),
@@ -12284,7 +12320,7 @@ impl MobMcpState {
                     "duplicate mobpack create for mob id '{mob_id}' does not match existing verified pack identity"
                 )));
             }
-            match self.reserve_create(&mob_id, false).await {
+            match self.reserve_create(&mob_id, false, None).await {
                 Ok(Some(attempt)) => break attempt,
                 Ok(None) => {
                     if changes.changed().await.is_err() {
@@ -12612,7 +12648,23 @@ impl MobMcpState {
         // step until the create is resolved below the id is this
         // create's: a second create under it is answered that the id is
         // taken, at once, and so is a host's handle.
-        let Some(attempt) = self.reserve_create(&mob_id, launch).await? else {
+        // Reserve with the exact binding passed to the builder below. The
+        // owner census sees it even if the journal commits before the mob
+        // is published.
+        let create_owner =
+            owner_bridge_session_authority
+                .as_ref()
+                .map(|(session, destroy, implicit, _)| {
+                    meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
+                        bridge_session_id: session.clone(),
+                        destroy_on_owner_archive: *destroy,
+                        implicit_delegation_mob: *implicit,
+                    }
+                });
+        let Some(attempt) = self
+            .reserve_create(&mob_id, launch, create_owner.clone())
+            .await?
+        else {
             return Err(MobError::MobAlreadyExists(mob_id.clone()));
         };
         // A failed attention ledger start step refuses the create, through
@@ -12720,17 +12772,11 @@ impl MobMcpState {
                     on_managed,
                 )
             };
-            if let Some((
-                owner_bridge_session_id,
-                destroy_on_owner_archive,
-                implicit_delegation_mob,
-                _,
-            )) = owner_bridge_session_authority
-            {
+            if let Some(owner) = create_owner {
                 builder = builder.with_owner_bridge_session_create_authority(
-                    owner_bridge_session_id,
-                    destroy_on_owner_archive,
-                    implicit_delegation_mob,
+                    owner.bridge_session_id,
+                    owner.destroy_on_owner_archive,
+                    owner.implicit_delegation_mob,
                 );
             }
             if let Some(claim_verifier) = claim_verifier {
@@ -12770,7 +12816,7 @@ impl MobMcpState {
             }
         };
         let incarnation = handle.live_incarnation();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let hold = self
                 .create_insert_hold
@@ -13760,12 +13806,17 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
         launch: bool,
+        owner: Option<meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority>,
     ) -> Result<Option<Arc<hosted_set::AttemptToken>>, MobError> {
         #[cfg(not(target_arch = "wasm32"))]
         if !launch {
             self.list_store_the_census_missed(mob_id).await;
         }
-        let reservation = self.hosted.write().await.reserve_create(mob_id, launch);
+        let reservation = self
+            .hosted
+            .write()
+            .await
+            .reserve_create(mob_id, launch, owner);
         match reservation {
             hosted_set::CreateReservation::Reserved(attempt) => Ok(Some(attempt)),
             hosted_set::CreateReservation::InFlight => Ok(None),
@@ -17980,8 +18031,9 @@ impl MobMcpState {
     /// loaded, no unload is waited for, no quarantined store is
     /// re-attempted, and no store is opened for writing. Each read of a
     /// store file reads its whole journal, every time this is asked;
-    /// nothing is kept of it. The answer is of the moment it is read: a mob
-    /// whose create is in flight is not seen.
+    /// nothing is kept of it. A create that holds an id for this session
+    /// when the set is read appears in [`BridgeSessionOwnedMobs::not_known`]
+    /// until publication or failure. A create admitted later is not seen.
     ///
     /// Fails, rather than answer an empty list, when the restore of the
     /// persisted mobs fails ([`Self::held_child_mobs`]).
@@ -18017,6 +18069,22 @@ impl MobMcpState {
             // for by its id.
             let may_be_selected = !owners.is_empty() || mobs.contains(&mob_id);
             match source {
+                hosted_set::OwnerSource::Creating(owner) => {
+                    if owners.contains(&owner.bridge_session_id) {
+                        // No host can clear cleanup before publication.
+                        let lifecycle =
+                            meerkat_mob::runtime::OwnerBridgeSessionLifecycle::new(owner, false);
+                        read.not_known.push(OwnerNotKnown {
+                            mob_id,
+                            cause: OwnerNotKnownCause::Creating {
+                                destroys_at_owner_archive: lifecycle.destroys_at_owner_archive(),
+                                implicit_delegation_mob: lifecycle
+                                    .authority
+                                    .implicit_delegation_mob,
+                            },
+                        });
+                    }
+                }
                 hosted_set::OwnerSource::Actor(handle) => {
                     if handle.status_observation_snapshot() == MobState::Destroyed {
                         continue;
@@ -30200,6 +30268,57 @@ mod tests {
             .await
             .expect("a later create under the id is admitted");
         assert_eq!(created, MobId::from("held-once"));
+        assert_eq!(
+            state.stand_down(far_deadline()).await,
+            MobStateStandDown::Clean
+        );
+    }
+
+    /// An in-flight create concerns only the session bound at admission.
+    /// Neither a failed attempt nor an abandoned one leaves an owner behind.
+    #[tokio::test]
+    async fn owner_census_tracks_only_the_bound_sessions_live_create_attempt() {
+        let state = standing_state();
+        let mob = MobId::from("reserved-for-owner");
+        let session = SessionId::new();
+        let other = SessionId::new();
+        let owner = meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority {
+            bridge_session_id: session.clone(),
+            destroy_on_owner_archive: true,
+            implicit_delegation_mob: false,
+        };
+        for fail in [true, false] {
+            let attempt = state
+                .reserve_create(&mob, false, Some(owner.clone()))
+                .await
+                .unwrap()
+                .unwrap();
+            let read = state.mobs_owned_by_bridge_session(&session).await.unwrap();
+            assert!(read.owned.is_empty());
+            assert_eq!(
+                read.not_known,
+                vec![OwnerNotKnown {
+                    mob_id: mob.clone(),
+                    cause: OwnerNotKnownCause::Creating {
+                        destroys_at_owner_archive: true,
+                        implicit_delegation_mob: false,
+                    },
+                }]
+            );
+            let unrelated = state.mobs_owned_by_bridge_session(&other).await.unwrap();
+            assert!(unrelated.owned.is_empty() && unrelated.not_known.is_empty());
+            if fail {
+                state
+                    .hosted
+                    .write()
+                    .await
+                    .resolve_create_failed(&mob, &attempt);
+            } else {
+                drop(attempt);
+            }
+            let settled = state.mobs_owned_by_bridge_session(&session).await.unwrap();
+            assert!(settled.owned.is_empty() && settled.not_known.is_empty());
+        }
         assert_eq!(
             state.stand_down(far_deadline()).await,
             MobStateStandDown::Clean

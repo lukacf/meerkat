@@ -41,6 +41,8 @@ jsonschema = { workspace = true }
 
 [features]
 default = []
+# Lets integration tests pause a native create after its durable commit.
+test-support = []
 openai-live = [
     "meerkat/openai-live",
     "meerkat-mob/openai-live",

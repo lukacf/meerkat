@@ -100,6 +100,7 @@ use std::sync::{Arc, Weak};
 
 use meerkat_mob::machines::mob_hosted_set_lifecycle as set_dsl;
 use meerkat_mob::machines::mob_store_restore_lifecycle as dsl;
+use meerkat_mob::runtime::OwnerBridgeSessionLifecycleAuthority;
 use meerkat_mob::{MobError, MobHandle, MobId, MobState};
 
 #[cfg(target_arch = "wasm32")]
@@ -159,12 +160,16 @@ fn apply_to_set(set: &std::sync::Mutex<SetFacts>, input: SetInput) -> Vec<SetEff
 }
 type Refusal = dsl::MobStoreRestoreRefusal;
 
-/// The token of one admitted load, re-attempt or unload: alive while that
+/// The token of one admitted create, load, re-attempt or unload: alive while that
 /// attempt runs. A record left Loading, Retrying or Unloading whose token is
 /// gone was left by an attempt that ended without resolving it (its future
 /// was dropped, or it panicked). Dropping the token wakes everything that
 /// waits on the set, so a waiter never sleeps past an abandoned attempt.
 pub(crate) struct AttemptToken {
+    /// The binding a create will write. Only the Creating record reads it,
+    /// while this attempt runs. Publication replaces it with the actor's
+    /// own record in the same step that makes the mob visible.
+    create_owner: Option<OwnerBridgeSessionLifecycleAuthority>,
     changes: tokio::sync::watch::Sender<u64>,
     /// Set by a load that is left to run behind the pass that started it
     /// ([`Self::leave_to_run`]).
@@ -174,7 +179,15 @@ pub(crate) struct AttemptToken {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl AttemptToken {
     fn new(changes: tokio::sync::watch::Sender<u64>) -> Arc<Self> {
+        Self::with_create_owner(changes, None)
+    }
+
+    fn with_create_owner(
+        changes: tokio::sync::watch::Sender<u64>,
+        create_owner: Option<OwnerBridgeSessionLifecycleAuthority>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            create_owner,
             changes,
             left_to_run: tokio::sync::watch::Sender::new(false),
         })
@@ -625,6 +638,9 @@ pub(crate) enum CreationSource<'a> {
 /// ([`HostedStores::owner_sources`]).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum OwnerSource {
+    /// This session's create holds the id. Its owner record may already
+    /// be durable, but the create has yet to publish or fail.
+    Creating(OwnerBridgeSessionLifecycleAuthority),
     /// An actor of the mob runs: the mob is managed, or its admitted idle
     /// unload is not answered yet. The machine state behind its handle says
     /// whose the mob is. The handle is read by the set and handed to no
@@ -894,10 +910,10 @@ impl HostedStores {
     /// Where the owner of each mob this set knows is read without loading
     /// the mob, one source per mob id, in id order: the set the id is in
     /// ([`Self::hosted`]) decides, so a mob id two stores name is answered
-    /// from the same record a lookup is. An id that no live record serves,
-    /// holds or stores has none: a create in flight, a destroyed mob, a
-    /// declared store that holds no mob. Only a record's phase, handle,
-    /// hold, class and path are read; no input is applied.
+    /// from the same record a lookup is. An owner-bound create also
+    /// supplies its binding while its attempt holds the id. A destroyed
+    /// mob or a declared store that holds no mob has none. No input is
+    /// applied.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn owner_sources(&self) -> Vec<(MobId, OwnerSource)> {
         let stored_in = |mob_id: &MobId, phase: Phase| {
@@ -947,7 +963,12 @@ impl HostedStores {
                     }
                     Hosted::Loading => stored_in(mob_id, Phase::Loading),
                     Hosted::Dormant => stored_in(mob_id, Phase::Dormant),
-                    Hosted::Absent => return None,
+                    Hosted::Absent => {
+                        let store = self
+                            .stores_of(mob_id)
+                            .find(|store| store.phase() == Phase::Creating)?;
+                        OwnerSource::Creating(store.attempt.upgrade()?.create_owner.clone()?)
+                    }
                 };
                 Some((mob_id.clone(), source))
             })
@@ -2182,7 +2203,12 @@ impl HostedStores {
     /// refused by the record ([`Self::register_host_handle`]). A create that ended
     /// without resolving its record (its future was dropped, or it
     /// panicked) no longer holds the id: its record is released first.
-    pub(crate) fn reserve_create(&mut self, mob_id: &MobId, launch: bool) -> CreateReservation {
+    pub(crate) fn reserve_create(
+        &mut self,
+        mob_id: &MobId,
+        launch: bool,
+        owner: Option<OwnerBridgeSessionLifecycleAuthority>,
+    ) -> CreateReservation {
         self.release_abandoned_creates(mob_id);
         let changes = self.changes.clone();
         // The number of this create: written by the record that admits it.
@@ -2203,7 +2229,7 @@ impl HostedStores {
                 .iter()
                 .any(|effect| matches!(effect, Effect::CreateAdmitted))
             {
-                let attempt = AttemptToken::new(changes);
+                let attempt = AttemptToken::with_create_owner(changes, owner);
                 store.attempt = Arc::downgrade(&attempt);
                 self.note_changed();
                 return CreateReservation::Reserved(attempt);
@@ -2247,7 +2273,7 @@ impl HostedStores {
             .iter()
             .any(|effect| matches!(effect, Effect::CreateAdmitted))
         {
-            let attempt = AttemptToken::new(changes);
+            let attempt = AttemptToken::with_create_owner(changes, owner);
             store.attempt = Arc::downgrade(&attempt);
             self.note_changed();
             return CreateReservation::Reserved(attempt);

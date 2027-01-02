@@ -11118,7 +11118,14 @@ async fn mob_for_owner(
     owner: &meerkat_core::types::SessionId,
     child: &str,
 ) {
-    let definition = MobDefinition::from_toml(&format!(
+    let definition = owner_mob_definition(child);
+    mobs.mob_create_definition_with_owner_bridge_session(definition, owner.clone(), true, false)
+        .await
+        .unwrap_or_else(|error| panic!("the mob {child} is created for its owner: {error}"));
+}
+
+fn owner_mob_definition(child: &str) -> MobDefinition {
+    MobDefinition::from_toml(&format!(
         r#"
 [mob]
 id = "{child}"
@@ -11131,10 +11138,7 @@ runtime_mode = "turn_driven"
 comms = true
 "#
     ))
-    .expect("parse the child definition");
-    mobs.mob_create_definition_with_owner_bridge_session(definition, owner.clone(), true, false)
-        .await
-        .unwrap_or_else(|error| panic!("the mob {child} is created for its owner: {error}"));
+    .expect("parse the child definition")
 }
 
 /// The state of `requester`'s operation `request_id`, as the host reads it.
@@ -11158,6 +11162,180 @@ async fn operation_state(
         Ok(IdentityReadAnswer::Operation(state)) => state,
         other => panic!("an operation read answers its state: {other:?}"),
     }
+}
+
+/// The child has committed its owner in SQLite. The hosted set still
+/// holds the creation attempt when the host requests the identity change.
+async fn change_during_owned_mob_publication(remove: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let mob_id = fresh_mob_id();
+    let child = format!("{mob_id}-child");
+    let child_id = meerkat_mob::MobId::from(child.as_str());
+    let model = OwnToolsModel::default();
+    let host = ChangeRequester::host("ops");
+    let (store, incarnation) = {
+        let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
+        host_creates(&runtime, MAKER, "planner").await;
+        let answers = own_tools_turn(
+            &runtime,
+            &model,
+            MAKER,
+            "start-owner",
+            vec![("mob_list", json!({}))],
+        )
+        .await;
+        assert!(!answers[0].0, "{answers:?}");
+        let seat = seat_of(&runtime, MAKER).await;
+        assert_eq!(session_observed(&runtime, &seat.0).await, "committed");
+        let record = family_agent(&runtime, MAKER).await;
+        let target = agent_ref(MAKER, &record.agent.spec_digest);
+        let change = if remove {
+            IdentityChangeSpec::Remove(target)
+        } else {
+            IdentityChangeSpec::Archive(target)
+        };
+        let mobs = runtime.mob_runtime().agent_mob_mcp_state().unwrap();
+        let store = mobs.persistent_mob_store_path(&child_id).unwrap();
+        let reached = mobs.hold_create_insertion_for_test();
+        let caller = tokio::spawn({
+            let creating = Arc::clone(&mobs);
+            let owner = seat.0.clone();
+            let child = child.clone();
+            async move { mob_for_owner(&creating, &owner, &child).await }
+        });
+        tokio::time::timeout(TURN_BOUND, reached)
+            .await
+            .expect("the child reaches insertion");
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let durable = meerkat_mob::MobStorage::read_stored_owner_bridge_binding(&store)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(durable.mob_id, child_id);
+        assert!(durable.destroys_at_owner_archive());
+        let owner = durable.owner.unwrap();
+        assert_eq!(owner.bridge_session_id, seat.0);
+        assert!(!owner.implicit_delegation_mob);
+
+        let result = tokio::time::timeout(
+            TURN_BOUND,
+            family_change(&runtime, &host, "during-publication", change.clone()),
+        )
+        .await;
+        mobs.release_create_insertion_for_test();
+        let outcome = result.expect("admission answers without waiting for the parked create");
+        let data = refused_data(&outcome);
+        assert_eq!(data["kind"], json!("admission_unsettled"), "{data:#}");
+        assert_eq!(data["retryable"], json!(true), "{data:#}");
+        assert_eq!(data["correlation"], json!("owned_mobs"), "{data:#}");
+        assert!(
+            data["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(&child)
+                    && detail.contains("creation is still in progress")),
+            "{data:#}"
+        );
+        assert!(matches!(
+            operation_state(&runtime, &host, "during-publication").await,
+            OperationState::Unknown
+        ));
+        assert_eq!(family_agent(&runtime, MAKER).await, record);
+        assert_eq!(seat_of(&runtime, MAKER).await, seat);
+        assert_eq!(session_observed(&runtime, &seat.0).await, "committed");
+
+        let incarnation = tokio::time::timeout(TURN_BOUND, async {
+            loop {
+                match mobs.handle_for(&child_id).await {
+                    Ok(handle) => break handle.incarnation(),
+                    Err(meerkat_mob::MobError::MobNotFound(_)) => tokio::task::yield_now().await,
+                    Err(error) => panic!("the child must publish: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the state publishes the child after cancellation");
+        let retry = family_change(&runtime, &host, "during-publication", change).await;
+        let data = refused_data(&retry);
+        assert_eq!(data["kind"], json!("owns_mobs"), "{data:#}");
+        assert_eq!(data["mobs"], json!([child]), "{data:#}");
+        drop(mobs);
+        let shutdown = runtime.shutdown().await;
+        custody_wait::teardown_settled(&shutdown);
+        (store, incarnation)
+    };
+
+    custody_wait::predecessor_custody_released(temp.path()).await;
+    let restarted = launch_owning(temp.path(), &mob_id, model).await;
+    let mobs = restarted.mob_runtime().agent_mob_mcp_state().unwrap();
+    assert_eq!(
+        mobs.handle_for(&child_id)
+            .await
+            .expect("child survived restart")
+            .incarnation(),
+        incarnation
+    );
+    assert!(store.is_file());
+    let _ = restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_during_owned_mob_publication_refuses_without_writing() {
+    change_during_owned_mob_publication(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_during_owned_mob_publication_refuses_without_writing() {
+    change_during_owned_mob_publication(true).await;
+}
+
+/// Neither a helper mob nor one created to outlive its owner blocks
+/// archive, even between the durable write and publication.
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_during_owned_mob_publication_keeps_the_exemptions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mob_id = fresh_mob_id();
+    let runtime = launch_owning(temp.path(), &mob_id, OwnToolsModel::default()).await;
+    let host = ChangeRequester::host("ops");
+    let mobs = runtime.mob_runtime().agent_mob_mcp_state().unwrap();
+    for (name, implicit) in [("helper-owner", true), ("kept-owner", false)] {
+        host_creates(&runtime, name, "worker").await;
+        let session = seat_of(&runtime, name).await.0;
+        let archive = archive_of(&runtime, name).await;
+        let reached = mobs.hold_create_insertion_for_test();
+        let creating = Arc::clone(&mobs);
+        let child = format!("{mob_id}-kept");
+        let caller = tokio::spawn(async move {
+            if implicit {
+                creating
+                    .get_or_create_implicit_mob_for_bridge_session(&session.to_string(), "gpt-5.5")
+                    .await
+            } else {
+                creating
+                    .mob_create_definition_with_owner_bridge_session(
+                        owner_mob_definition(&child),
+                        session,
+                        false,
+                        false,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(TURN_BOUND, reached)
+            .await
+            .expect("the create reaches insertion");
+        let result = tokio::time::timeout(
+            TURN_BOUND,
+            family_change(&runtime, &host, &format!("archive-{name}"), archive),
+        )
+        .await;
+        mobs.release_create_insertion_for_test();
+        let archived = result.expect("the exempt create does not hold the archive");
+        assert_eq!(archived.token(), "done", "{archived:?}");
+        caller.await.unwrap().expect("the create publishes");
+    }
+    drop(mobs);
+    let _ = runtime.shutdown().await;
 }
 
 /// An agent created at run time creates a mob with its own tool and seats a

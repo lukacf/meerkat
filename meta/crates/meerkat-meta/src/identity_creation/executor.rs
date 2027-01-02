@@ -626,6 +626,8 @@ impl OwnedMobNotKnown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OwnedMobNotKnownCause {
+    /// This session's create has yet to publish its mob or fail.
+    Creating,
     /// The mob's store is quarantined and its owner could not be read from
     /// it. `class` is the quarantine's. A store that could not serve a read
     /// (`store_unavailable`) is tried again by the launch; any other class
@@ -665,6 +667,9 @@ impl InTheWay {
             Self::NotKnown(OwnedMobNotKnownCause::ForeignSchema) => {
                 "its store is not one this build reads".to_owned()
             }
+            Self::NotKnown(OwnedMobNotKnownCause::Creating) => {
+                "its creation is still in progress".to_owned()
+            }
             Self::NotKnown(OwnedMobNotKnownCause::ReadFailed) => {
                 "its store could not be read".to_owned()
             }
@@ -686,7 +691,9 @@ impl InTheWay {
         match self {
             Self::NotKnown(OwnedMobNotKnownCause::Quarantined { class }) => !class.is_retryable(),
             Self::NotKnown(OwnedMobNotKnownCause::ForeignSchema) | Self::OwnQuarantined(_) => true,
-            Self::NotKnown(OwnedMobNotKnownCause::ReadFailed) => false,
+            Self::NotKnown(OwnedMobNotKnownCause::Creating | OwnedMobNotKnownCause::ReadFailed) => {
+                false
+            }
         }
     }
 }
@@ -707,9 +714,11 @@ const NOT_KNOWN_MOBS_NAMED: usize = 5;
 /// (an archived one, one that waits for its host) and for one whose session
 /// owns no such mob: the change is Core's to answer.
 ///
-/// The answer is of the moment it is read. A mob the agent creates after
-/// it, in a run still going when the change commits, is not seen, and ends
-/// as the mobs of any archived session do.
+/// The answer is of the moment it is read. A create for this session
+/// already holding its id can leave the answer unsettled until publication
+/// or failure. A create admitted after the read, in a run still going when
+/// the change commits, is not seen and ends as the mobs of any archived
+/// session do.
 ///
 /// A launch may know mobs that stand in the way of the change and that a
 /// destroy by the agent does not settle: mobs whose owner it could not

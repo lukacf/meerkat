@@ -21,6 +21,8 @@ fi
 
 echo "Bumping SDK versions to $VERSION"
 
+PYTHON="$("$ROOT/scripts/require-python" 3.10 "SDK version bump")"
+
 # ── Python SDK ──────────────────────────────────────────────────────────────
 
 PYPROJECT="$ROOT/sdks/python/pyproject.toml"
@@ -110,5 +112,10 @@ if [ -f "$WEB_RUNTIME_TS" ]; then
     fi
     echo "  Updated: $WEB_RUNTIME_TS (EXPECTED_VERSION)"
 fi
+
+# Project the same release onto Connect and Forge before the in-repo pin
+# writer reads their manifests. The docs manifest records Connect's version.
+"$PYTHON" "$ROOT/scripts/sync_connect_forge_versions.py" --write "$VERSION"
+"$PYTHON" "$ROOT/connect/scripts/render-docs-mirror.py"
 
 echo "Done. Run 'make verify-version-parity' to confirm."

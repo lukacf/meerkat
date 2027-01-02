@@ -125,6 +125,9 @@ done
 # move stays listed for CI's version parity check, and for the release hook,
 # which runs the check again and stops on it; only an error stops the bump.
 TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$TOPLEVEL" ] && [ -f "$TOPLEVEL/scripts/sync_connect_forge_versions.py" ]; then
+    python3 "$TOPLEVEL/scripts/sync_connect_forge_versions.py" --sync-links
+fi
 if [ -n "$TOPLEVEL" ] && [ -f "$TOPLEVEL/scripts/check_inrepo_version_pins.py" ]; then
     set +e
     python3 "$TOPLEVEL/scripts/check_inrepo_version_pins.py" --root "$TOPLEVEL" --write

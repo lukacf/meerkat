@@ -80,6 +80,105 @@ impl Occurrence {
     }
 }
 
+/// The three claim-screened writes a schedule store can be asked to make.
+/// Backends apply them to the occurrence and its owner under one write lock.
+/// In-flight arrivals use only the occurrence, including late completions.
+#[doc(hidden)]
+pub enum OccurrenceStoreTransition {
+    Apply(OccurrenceLifecycleInput),
+    WithReceipt(OccurrenceLifecycleInput, Option<RuntimeDeliveryOutcome>),
+    ConditionNotMet {
+        detail: Option<String>,
+        at_utc: DateTime<Utc>,
+    },
+}
+
+impl OccurrenceStoreTransition {
+    fn before_dispatch(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::ConditionNotMet { at_utc, .. } => Some(*at_utc),
+            Self::Apply(input) | Self::WithReceipt(input, _) => match input {
+                OccurrenceLifecycleInput::ResolveTargetProbe { at_utc, .. }
+                | OccurrenceLifecycleInput::DispatchStarted { at_utc, .. } => Some(*at_utc),
+                _ => None,
+            },
+        }
+    }
+
+    /// Read the owner only for a pre-dispatch decision.
+    pub fn needs_schedule(&self) -> bool {
+        self.before_dispatch().is_some()
+    }
+
+    /// A probe or condition check can outlive the schedule the driver saw.
+    /// Classify against the parent in the same transaction as this write.
+    /// A supersession sweep retains the token for late completions, but has
+    /// already consumed the claim and recorded the only terminal receipt.
+    pub fn authorize(
+        self,
+        current: Occurrence,
+        schedule: Option<&Schedule>,
+    ) -> Result<
+        Option<(AuthorizedOccurrenceWrite, Option<DeliveryReceipt>)>,
+        OccurrenceLifecycleError,
+    > {
+        use crate::ClaimedDispatchDisposition;
+        if let Some(at_utc) = self.before_dispatch() {
+            if current.phase == OccurrencePhase::Superseded {
+                return Ok(None);
+            }
+            let owner = schedule
+                .filter(|owner| owner.schedule_id == current.schedule_id)
+                .ok_or_else(|| OccurrenceLifecycleError::ProjectionMismatch {
+                    reason: format!("missing owning schedule {}", current.schedule_id),
+                })?;
+            let verdict =
+                current.classify_claimed_dispatch_disposition(owner.phase, owner.revision)?;
+            match verdict.disposition {
+                ClaimedDispatchDisposition::Ready => {}
+                ClaimedDispatchDisposition::Frozen => {
+                    return current
+                        .apply_for_receipt_write(
+                            OccurrenceLifecycleInput::ReleaseLeaseForPausedSchedule { at_utc },
+                            None,
+                        )
+                        .map(Some);
+                }
+                // A delete or revise must already have swept this claim.
+                ClaimedDispatchDisposition::Supersede
+                | ClaimedDispatchDisposition::FutureRevision => {
+                    return Err(OccurrenceLifecycleError::ProjectionMismatch {
+                        reason: format!(
+                            "claimed occurrence {} at revision {} disagrees with schedule {} at revision {} ({:?})",
+                            current.occurrence_id,
+                            current.schedule_revision.0,
+                            owner.schedule_id,
+                            owner.revision.0,
+                            owner.phase
+                        ),
+                    });
+                }
+            }
+        }
+        let result = match self {
+            Self::Apply(input) => (current.apply(input)?.into_authorized_write(), None),
+            Self::WithReceipt(input, outcome) => current.apply_for_receipt_write(input, outcome)?,
+            Self::ConditionNotMet { detail, at_utc } => {
+                let write = current
+                    .skip_for_condition(detail, at_utc)?
+                    .into_authorized_write();
+                let receipt = write
+                    .occurrence()
+                    .last_receipt
+                    .clone()
+                    .ok_or(OccurrenceLifecycleError::MissingReceiptAuthority)?;
+                (write, Some(receipt))
+            }
+        };
+        Ok(Some(result))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimDueRequest {
     pub owner_id: String,
@@ -937,6 +1036,9 @@ pub trait ScheduleStore: Send + Sync {
         Ok((self.list_schedules(filter).await?, Vec::new()))
     }
 
+    /// Verify both the occurrence CAS and
+    /// [`crate::OccurrenceWritePrecondition::check_dispatch_schedule`] under
+    /// the write lock, including every entry of a batch.
     async fn commit_occurrence_write(
         &self,
         write: AuthorizedOccurrenceWrite,
@@ -1042,6 +1144,12 @@ pub trait ScheduleStore: Send + Sync {
     /// so callers can feed a `ClassifyStaleCompletionArrival` input. Returns
     /// one postcommit carrier containing the exact prior CAS, committed
     /// successor, generated effects, and supersession acknowledgements.
+    ///
+    /// For a target probe or dispatch start, the current schedule must be
+    /// read in the same transaction. Use [`OccurrenceStoreTransition::authorize`]
+    /// to return the committed lease release (including its receipt) if a
+    /// pause won, or `None` if a supersession sweep already won. This also
+    /// applies to the receipt and condition-skip methods below.
     async fn transition_occurrence_if_current(
         &self,
         occurrence_id: &OccurrenceId,
@@ -1051,8 +1159,8 @@ pub trait ScheduleStore: Send + Sync {
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError>;
 
     /// Apply against the claim-screened durable row and append its generated
-    /// receipt atomically. Use [`Occurrence::apply_for_receipt_write`] so a
-    /// late completion or an effectless transition on a superseded row
+    /// receipt atomically through [`OccurrenceStoreTransition::authorize`].
+    /// A late completion or an effectless transition on a superseded row
     /// keeps the sweep's receipt.
     async fn transition_occurrence_with_receipt_if_current(
         &self,
@@ -1068,7 +1176,8 @@ pub trait ScheduleStore: Send + Sync {
     /// authority's skip ([`Occurrence::skip_for_condition`]) and its skip
     /// receipt in one write, gated on the claim evidence matching the
     /// durable row as [`Self::transition_occurrence_with_receipt_if_current`]
-    /// is. Returns `None` when the claim evidence is stale.
+    /// is. A pause that won releases the claim with its receipt. Returns
+    /// `None` when the claim evidence is stale or the claim was superseded.
     ///
     /// The default answers that the backend does not support it. A driver
     /// over such a store never fires an occurrence of a schedule that
@@ -1516,6 +1625,43 @@ fn memory_commit_terminal_resolution(
 impl MemoryScheduleStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    async fn commit_claimed_transition(
+        &self,
+        occurrence_id: &OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<Uuid>,
+        transition: OccurrenceStoreTransition,
+    ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
+        let mut state = self.inner.write().await;
+        let Some(current) = state.occurrences.get(occurrence_id).cloned() else {
+            return Ok(None);
+        };
+        if current.attempt_count != expected_attempt
+            || current.claim_token() != expected_claim_token
+        {
+            return Ok(None);
+        }
+        let Some((write, receipt)) = transition
+            .authorize(current.clone(), state.schedules.get(&current.schedule_id))
+            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let updated = write.occurrence().clone();
+        if let Some(receipt) = receipt {
+            state
+                .receipts
+                .entry(updated.occurrence_id.clone())
+                .or_default()
+                .push(receipt);
+        }
+        memory_note_pending_departure(&mut state, &current, Some(&updated), Utc::now());
+        state
+            .occurrences
+            .insert(updated.occurrence_id.clone(), updated);
+        Ok(Some(write.into_transition_commit_after_store_commit()))
     }
 
     async fn commit_schedule_mutation_with_refill(
@@ -1967,6 +2113,11 @@ impl ScheduleStore for MemoryScheduleStore {
         write
             .precondition()
             .check_current(state.occurrences.get(write.occurrence_id()))
+            .and_then(|()| {
+                write
+                    .precondition()
+                    .check_dispatch_schedule(state.schedules.get(&write.occurrence().schedule_id))
+            })
             .map_err(ScheduleStoreError::Concurrency)?;
         memory_refuse_second_occurrence_for_due_time(&state, &write, &mut BTreeSet::new())?;
         let previous = state.occurrences.get(write.occurrence_id()).cloned();
@@ -1995,6 +2146,11 @@ impl ScheduleStore for MemoryScheduleStore {
             write
                 .precondition()
                 .check_current(state.occurrences.get(write.occurrence_id()))
+                .and_then(|()| {
+                    write.precondition().check_dispatch_schedule(
+                        state.schedules.get(&write.occurrence().schedule_id),
+                    )
+                })
                 .map_err(ScheduleStoreError::Concurrency)?;
             write
                 .occurrence()
@@ -2514,26 +2670,13 @@ impl ScheduleStore for MemoryScheduleStore {
         expected_claim_token: Option<Uuid>,
         transition: OccurrenceLifecycleInput,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let mut state = self.inner.write().await;
-        let Some(current) = state.occurrences.get(occurrence_id).cloned() else {
-            return Ok(None);
-        };
-        if current.attempt_count != expected_attempt
-            || current.claim_token() != expected_claim_token
-        {
-            return Ok(None);
-        }
-        let write = current
-            .clone()
-            .apply(transition)
-            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?
-            .into_authorized_write();
-        let updated = write.occurrence().clone();
-        memory_note_pending_departure(&mut state, &current, Some(&updated), Utc::now());
-        state
-            .occurrences
-            .insert(updated.occurrence_id.clone(), updated);
-        Ok(Some(write.into_transition_commit_after_store_commit()))
+        self.commit_claimed_transition(
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            OccurrenceStoreTransition::Apply(transition),
+        )
+        .await
     }
 
     async fn transition_occurrence_with_receipt_if_current(
@@ -2544,32 +2687,13 @@ impl ScheduleStore for MemoryScheduleStore {
         transition: OccurrenceLifecycleInput,
         runtime_outcome: Option<RuntimeDeliveryOutcome>,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let mut state = self.inner.write().await;
-        let Some(current) = state.occurrences.get(occurrence_id).cloned() else {
-            return Ok(None);
-        };
-        if current.attempt_count != expected_attempt
-            || current.claim_token() != expected_claim_token
-        {
-            return Ok(None);
-        }
-        let (write, receipt) = current
-            .clone()
-            .apply_for_receipt_write(transition, runtime_outcome)
-            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?;
-        let updated = write.occurrence().clone();
-        if let Some(receipt) = receipt {
-            state
-                .receipts
-                .entry(updated.occurrence_id.clone())
-                .or_default()
-                .push(receipt);
-        }
-        memory_note_pending_departure(&mut state, &current, Some(&updated), Utc::now());
-        state
-            .occurrences
-            .insert(updated.occurrence_id.clone(), updated);
-        Ok(Some(write.into_transition_commit_after_store_commit()))
+        self.commit_claimed_transition(
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            OccurrenceStoreTransition::WithReceipt(transition, runtime_outcome),
+        )
+        .await
     }
 
     async fn skip_occurrence_for_condition_if_current(
@@ -2580,36 +2704,13 @@ impl ScheduleStore for MemoryScheduleStore {
         detail: Option<String>,
         at_utc: DateTime<Utc>,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let mut state = self.inner.write().await;
-        let Some(current) = state.occurrences.get(occurrence_id).cloned() else {
-            return Ok(None);
-        };
-        if current.attempt_count != expected_attempt
-            || current.claim_token() != expected_claim_token
-        {
-            return Ok(None);
-        }
-        let write = current
-            .clone()
-            .skip_for_condition(detail, at_utc)
-            .map_err(|error| ScheduleStoreError::Concurrency(error.to_string()))?
-            .into_authorized_write();
-        let updated = write.occurrence().clone();
-        let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
-            ScheduleStoreError::Concurrency(
-                "generated occurrence authority did not produce a receipt".to_string(),
-            )
-        })?;
-        state
-            .receipts
-            .entry(updated.occurrence_id.clone())
-            .or_default()
-            .push(canonical_receipt);
-        memory_note_pending_departure(&mut state, &current, Some(&updated), Utc::now());
-        state
-            .occurrences
-            .insert(updated.occurrence_id.clone(), updated);
-        Ok(Some(write.into_transition_commit_after_store_commit()))
+        self.commit_claimed_transition(
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            OccurrenceStoreTransition::ConditionNotMet { detail, at_utc },
+        )
+        .await
     }
 }
 

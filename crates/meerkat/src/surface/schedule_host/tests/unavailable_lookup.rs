@@ -347,7 +347,16 @@ async fn resident_replacement_recovers_only_the_original_admission() {
         role: "worker".into(),
         member: "scout".into(),
     });
-    let schedule = meerkat_schedule::Schedule::new(identity_create_request(&member)).unwrap();
+    let create = meerkat_schedule::Schedule::apply(
+        None,
+        meerkat_schedule::ScheduleLifecycleInput::Create(identity_create_request(&member)),
+    )
+    .unwrap();
+    let schedule = create.schedule().clone();
+    let _created = store
+        .commit_schedule_write(create.into_authorized_write())
+        .await
+        .unwrap();
     let due = store.get_store_time_utc().await.unwrap();
     let plan = Occurrence::planned_write_from_schedule(
         &schedule,

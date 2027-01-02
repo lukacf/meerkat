@@ -1155,6 +1155,11 @@ impl ScheduleDriver {
                 terminalized: false,
             });
         };
+        if released_before_dispatch(&dispatch_commit) {
+            return Ok(ClaimedDispatchStart::Ended {
+                terminalized: false,
+            });
+        }
         Ok(ClaimedDispatchStart::Started {
             dispatch_commit,
             delivery_identity,
@@ -1884,6 +1889,9 @@ impl ScheduleDriver {
         let Some(commit) = commit else {
             return Ok(TargetProbeResolution::StaleClaim);
         };
+        if released_before_dispatch(&commit) {
+            return Ok(TargetProbeResolution::StaleClaim);
+        }
         let effect_is_valid = match commit.successor().phase {
             OccurrencePhase::Claimed => {
                 matches!(
@@ -2034,6 +2042,9 @@ impl ScheduleDriver {
                 else {
                     return Ok(TargetProbeResolution::StaleClaim);
                 };
+                if released_before_dispatch(&commit) {
+                    return Ok(TargetProbeResolution::StaleClaim);
+                }
                 if commit.successor().phase != OccurrencePhase::Skipped
                     || !commit
                         .effects()
@@ -2109,6 +2120,16 @@ fn claim_scan_contract_violation(
         );
     }
     ScheduleDomainError::Internal(detail)
+}
+
+/// A pause can win while a target or condition host is answering. The
+/// transaction that would have used the answer released the claim instead.
+fn released_before_dispatch(commit: &crate::OccurrenceTransitionCommit) -> bool {
+    commit.successor().phase == OccurrencePhase::Pending
+        && commit
+            .effects()
+            .contains(&OccurrenceLifecycleEffect::LeaseExpired)
+        && commit.supersession_acks().is_empty()
 }
 
 /// Validate a committed result at a handoff where the occurrence machine

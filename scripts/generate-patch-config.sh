@@ -25,36 +25,35 @@ ROOT="${1:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 EXCLUDE="${2:-}"
 CRATE_LIST="${MEERKAT_RELEASE_CRATE_LIST:-${SCRIPT_DIR}/release-rust-crates.sh}"
 
-# name<TAB>directory for every workspace member manifest (crates/*, tests/*,
-# and the products' meta/crates/* and connect/crates/*). Only the [package]
-# section counts: several crates declare [[bin]] targets whose names collide
-# with other crates' package names.
-crate_table="$(
-  for manifest in "${ROOT}"/*/Cargo.toml "${ROOT}"/crates/*/Cargo.toml "${ROOT}"/tests/integration/Cargo.toml "${ROOT}"/tests/fixtures/*/Cargo.toml \
-      "${ROOT}"/meta/crates/*/Cargo.toml "${ROOT}"/connect/crates/*/Cargo.toml; do
-    [[ -f "${manifest}" ]] || continue
-    awk -v dir="$(dirname "${manifest}")" '
-      /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
-      in_package && /^[[:space:]]*name[[:space:]]*=/ {
-        if (match($0, /"[^"]*"/)) {
-          printf "%s\t%s\n", substr($0, RSTART + 1, RLENGTH - 2), dir
-          exit
-        }
-      }
-    ' "${manifest}"
-  done
-)"
+# The publisher requests a config per crate. Read the manifests in one awk
+# process, then read the canonical list on stdin in the product's own order.
+# Keep the first package match in glob order, ignoring bin target names.
+manifests=()
+for manifest in "${ROOT}"/*/Cargo.toml "${ROOT}"/crates/*/Cargo.toml "${ROOT}"/tests/integration/Cargo.toml "${ROOT}"/tests/fixtures/*/Cargo.toml \
+    "${ROOT}"/meta/crates/*/Cargo.toml "${ROOT}"/connect/crates/*/Cargo.toml; do
+  [[ -f "$manifest" ]] && manifests+=("$manifest")
+done
+manifests+=(-)
 
-echo "[patch.crates-io]"
-while IFS= read -r crate; do
-  [[ -n "${crate}" ]] || continue
-  crate_dir="$(awk -F '\t' -v want="${crate}" '$1 == want { print $2; exit }' <<<"${crate_table}")"
-  if [[ -z "${crate_dir}" ]]; then
-    echo "generate-patch-config.sh: no workspace directory under ${ROOT} declares package '${crate}'" >&2
-    echo "Release crate list and workspace members disagree; run: make check-rust-release-config" >&2
-    exit 1
-  fi
-  if [[ "${crate}" != "${EXCLUDE}" ]]; then
-    echo "${crate} = { path = \"${crate_dir}\" }"
-  fi
-done < <("${CRATE_LIST}")
+"$CRATE_LIST" | awk -v root="$ROOT" -v exclude="$EXCLUDE" '
+  BEGIN { print "[patch.crates-io]" }
+  FILENAME == "-" {
+    if ($0 == "") next
+    if (!($0 in dirs)) {
+      printf "generate-patch-config.sh: no workspace directory under %s declares package \047%s\047\n", root, $0 > "/dev/stderr"
+      print "Release crate list and workspace members disagree; run: make check-rust-release-config" > "/dev/stderr"
+      exit 1
+    }
+    if ($0 != exclude) printf "%s = { path = \"%s\" }\n", $0, dirs[$0]
+    next
+  }
+  FNR == 1 { in_package = found = 0 }
+  /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
+  in_package && !found && /^[[:space:]]*name[[:space:]]*=/ && match($0, /"[^"]*"/) {
+    name = substr($0, RSTART + 1, RLENGTH - 2)
+    dir = FILENAME
+    sub(/\/+Cargo[.]toml$/, "", dir)
+    if (!(name in dirs)) dirs[name] = dir
+    found = 1
+  }
+' "${manifests[@]}"

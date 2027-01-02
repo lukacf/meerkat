@@ -739,8 +739,28 @@ jobs:
       - name: Test-feature canary trips test code generation only
         run: make test-feature-canary-selftest
 
-      - name: Release doctor workflow assertions still bind
-        run: scripts/test-release-doctor-workflow-contract.sh
+      # Both tests make private fixtures and PATH stubs. The publisher uses
+      # a file:// index. Keep both statuses and drain both before returning.
+      - name: Release doctor workflow and level-parallel crate publisher contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          contract() {
+            local start=$SECONDS rc=0
+            "$1" || rc=$?
+            echo "$1 finished in $((SECONDS - start))s (exit $rc)"
+            return "$rc"
+          }
+          trap 'trap "" HUP INT TERM; wait; exit 1' HUP INT TERM
+          contract scripts/test-release-doctor-workflow-contract.sh &
+          doctor=$!
+          contract scripts/test-release-publish-rust-crates.sh &
+          publisher=$!
+          doctor_status=0 publisher_status=0
+          wait "$doctor" || doctor_status=$?
+          wait "$publisher" || publisher_status=$?
+          if ((doctor_status != 0)); then exit "$doctor_status"; fi
+          exit "$publisher_status"
 
       - name: Release prebuild lookup selects only usable prebuilds that serve the commit
         run: scripts/test-release-find-prebuild.sh
@@ -763,11 +783,6 @@ jobs:
 
       - name: Release SQLite lock profile check refuses each defect
         run: scripts/test-check-release-binary-sqlite-profile.sh
-
-      # Stubbed cargo and a file:// index: levels in order, bounded overlap,
-      # skip of a published version, and stop at the first failing crate.
-      - name: Level-parallel crate publisher keeps its order and failure semantics
-        run: scripts/test-release-publish-rust-crates.sh
 
       # The tombstone scans (retired public names, session-control routes,
       # the deprecated backend) are ripgrep text scans. The hosted image

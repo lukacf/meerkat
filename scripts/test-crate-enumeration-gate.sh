@@ -208,6 +208,35 @@ if [[ "$status" -ne 0 ]]; then
   fail "a consistent scratch workspace was rejected" "$(cat "${TEST_ROOT}/consistent.log")"
 fi
 
+# Patch generation reads several manifests at once. Neither an unfinished
+# package section nor a bin name may supply the next member's package name.
+generator="${FIXTURE}/scripts/generate-patch-config.sh"
+mkdir -p "${FIXTURE}/aa" "${FIXTURE}/ab"
+printf '[package]\n' > "${FIXTURE}/aa/Cargo.toml"
+printf 'name = "rkat"\n[[bin]]\nname = "meerkat-rpc"\n' > "${FIXTURE}/ab/Cargo.toml"
+write_release_list meerkat-rpc meerkat-rest rkat
+actual="$("$generator" "$FIXTURE" meerkat-rest)"
+expected="$(cat <<EOF_PATCH
+[patch.crates-io]
+meerkat-rpc = { path = "${FIXTURE}/crates/meerkat-rpc" }
+rkat = { path = "${FIXTURE}/crates/meerkat-cli" }
+EOF_PATCH
+)"
+[[ "$actual" == "$expected" ]] || fail "patch order, package name or exclusion changed" "$actual"
+write_release_list missing
+if "$generator" "$FIXTURE" missing >"${TEST_ROOT}/missing.log" 2>&1; then
+  fail "a missing package went unnoticed because it was excluded"
+fi
+grep -Fq "declares package 'missing'" "${TEST_ROOT}/missing.log" || fail "missing package not named"
+
+# A list producer that dies after printing one valid crate cannot leave
+# the caller with a successful, partial patch.
+write_release_list rkat
+echo 'exit 19' >> "${FIXTURE}/scripts/release-rust-crates.sh"
+status=0
+"$generator" "$FIXTURE" >"${TEST_ROOT}/partial.log" || status=$?
+[[ "$status" -eq 19 ]] || fail "crate list failure returned $status instead of 19"
+
 # 2. The new member is absent from the documented order and count.
 build_fixture "${ALL_CRATES[@]}"
 write_claude_md 4 "${FIXTURE_PATH_DEPS}" rkat meerkat-rpc meerkat-rest meerkat-mcp-server

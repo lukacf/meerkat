@@ -29,6 +29,7 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The one render version of an operator-instruction entry. A stored row is
 /// never re-rendered; a future format is a new version.
@@ -1593,8 +1594,20 @@ impl Session {
         &self,
         lowering: InstructionLowering,
     ) -> Result<Vec<Message>, ModelBoundaryProjectionError> {
-        self.messages_for_model_request_reading_boundary(lowering, |_| ())
-            .map(|(messages, ())| messages)
+        let rows = self.messages_for_model_boundary()?;
+        Ok(self.place_model_request_rows(rows, lowering))
+    }
+
+    fn place_model_request_rows(
+        &self,
+        mut rows: Vec<Message>,
+        lowering: InstructionLowering,
+    ) -> Vec<Message> {
+        retain_lowerable_inherited_entry_rows(self.id(), &mut rows, lowering);
+        if lowering == InstructionLowering::LeadingPrefixOnly {
+            place_own_entry_rows_in_leading_prefix(self.id(), &mut rows);
+        }
+        rows
     }
 
     /// [`Self::messages_for_model_request`], which also hands `read` the
@@ -1609,14 +1622,29 @@ impl Session {
         &self,
         lowering: InstructionLowering,
         read: impl FnOnce(&[Message]) -> R,
-    ) -> Result<(Vec<Message>, R), ModelBoundaryProjectionError> {
-        let mut messages = self.messages_for_model_boundary()?;
-        let reading = read(&messages);
-        retain_lowerable_inherited_entry_rows(self.id(), &mut messages, lowering);
-        if lowering == InstructionLowering::LeadingPrefixOnly {
-            place_own_entry_rows_in_leading_prefix(self.id(), &mut messages);
+    ) -> Result<(Arc<Vec<Message>>, R), ModelBoundaryProjectionError> {
+        let rows = self.messages();
+        let fork_rows = self.checked_model_fork_rows(rows)?;
+        // After verification and fork redaction, only System rows and
+        // host-only tool metadata can still change. Keep the allowlist
+        // narrow so new message kinds take the ordinary projection.
+        if fork_rows.is_none()
+            && rows.iter().all(|row| match row {
+                Message::User(_) | Message::BlockAssistant(_) => true,
+                Message::ToolResults { results, .. } => {
+                    results.iter().all(|result| result.host_metadata.is_empty())
+                }
+                _ => false,
+            })
+        {
+            return Ok((Arc::clone(self.messages.arc()), read(rows)));
         }
-        Ok((messages, reading))
+        let projected = self.finish_model_projection(rows, fork_rows)?;
+        let reading = read(&projected);
+        Ok((
+            Arc::new(self.place_model_request_rows(projected, lowering)),
+            reading,
+        ))
     }
 
     /// Where the operator-instruction entry rows this session wrote itself

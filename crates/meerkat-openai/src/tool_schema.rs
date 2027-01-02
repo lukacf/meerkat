@@ -95,11 +95,21 @@ pub fn normalize_openai_tool_parameters_schema<'a>(
     let Value::Object(root) = schema else {
         return Err(non_object_root_error(tool_name, schema));
     };
-    if !needs_rewrite(root, schema) {
+    // A derived schema often needs only its root annotations removed. In
+    // the absence of references, cloning preserves the nested schema without
+    // rebuilding every object and reinserting every key in the inliner.
+    // Definitions commonly carry references, so go straight to the inliner
+    // for those roots and avoid an extra scan before expanding them.
+    let mut normalized = if root.contains_key("$defs")
+        || root.contains_key("definitions")
+        || contains_schema_ref(schema)
+    {
+        inline_local_schema_refs(schema, schema, &mut Vec::new(), 0)
+    } else if root_needs_rewrite(root) {
+        schema.clone()
+    } else {
         return Ok(Cow::Borrowed(schema));
-    }
-
-    let mut normalized = inline_local_schema_refs(schema, schema, &mut Vec::new(), 0);
+    };
     if let Value::Object(root) = &mut normalized {
         for keyword in ROOT_ANNOTATION_KEYWORDS {
             root.remove(*keyword);
@@ -111,7 +121,8 @@ pub fn normalize_openai_tool_parameters_schema<'a>(
         fold_root_combinator(root, "anyOf", RequiredMerge::Intersection);
         declare_object_root(tool_name, root)?;
     }
-    if !contains_schema_ref(&normalized)
+    if (normalized.get("$defs").is_some() || normalized.get("definitions").is_some())
+        && !contains_schema_ref(&normalized)
         && let Value::Object(root) = &mut normalized
     {
         root.remove("$defs");
@@ -272,21 +283,13 @@ fn is_null_schema(schema: &Value) -> bool {
     })
 }
 
-/// Whether any rule of the normalizer would change `schema`. Read-only, so a
-/// schema that is already in emission shape costs no allocation.
-fn needs_rewrite(root: &Map<String, Value>, schema: &Value) -> bool {
-    if ROOT_REJECTED_KEYWORDS
+/// Root changes for schemas without references or definitions.
+fn root_needs_rewrite(root: &Map<String, Value>) -> bool {
+    ROOT_REJECTED_KEYWORDS
         .iter()
         .chain(ROOT_ANNOTATION_KEYWORDS.iter())
-        .chain(["$defs", "definitions"].iter())
         .any(|keyword| root.contains_key(*keyword))
-    {
-        return true;
-    }
-    if !matches!(root.get("type"), Some(Value::String(kind)) if kind == "object") {
-        return true;
-    }
-    contains_schema_ref(schema)
+        || !matches!(root.get("type"), Some(Value::String(kind)) if kind == "object")
 }
 
 /// Guarantee `"type": "object"` at the root, or refuse the tool.
@@ -540,8 +543,12 @@ fn resolve_local_schema_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a 
 
     let mut cursor = root;
     for segment in reference.trim_start_matches("#/").split('/') {
-        let key = segment.replace("~1", "/").replace("~0", "~");
-        cursor = cursor.get(&key)?;
+        cursor = if segment.contains('~') {
+            let key = segment.replace("~1", "/").replace("~0", "~");
+            cursor.get(&key)?
+        } else {
+            cursor.get(segment)?
+        };
     }
 
     Some(cursor)
@@ -655,6 +662,36 @@ mod tests {
         normalize_openai_tool_parameters_schema("test_tool", schema)
             .expect("object-root schema normalizes")
             .into_owned()
+    }
+
+    #[test]
+    fn annotated_schema_keeps_literal_refs_but_resolves_nested_schema_refs() {
+        let mut schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Lookup",
+            "type": "object",
+            "properties": {
+                "$ref": {"type": "string", "title": "Link"},
+                "query": {"default": {"$ref": "#/properties/$ref"}}
+            }
+        });
+        let normalized = normalize(&schema);
+        assert_eq!(
+            normalized,
+            json!({"type": "object", "properties": schema["properties"]})
+        );
+        assert_eq!(schema["title"], "Lookup");
+
+        schema["properties"]["query"]["items"] = json!({"$ref": "#/properties/$ref"});
+        let normalized = normalize(&schema);
+        assert_eq!(
+            normalized["properties"]["query"]["items"],
+            schema["properties"]["$ref"]
+        );
+        assert_eq!(
+            normalized["properties"]["query"]["default"]["$ref"],
+            "#/properties/$ref"
+        );
     }
 
     #[test]

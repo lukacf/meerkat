@@ -25,6 +25,42 @@ fn schema_for<T: schemars::JsonSchema>() -> Value {
 }
 
 #[test]
+fn prompt_projection_keeps_the_rows_between_superseded_versions() {
+    let prompt = |key: &str, version| {
+        let mut system = SystemMessage::new(format!("{key} {version}"));
+        system.prompt_version = Some(SystemPromptVersionIdentity {
+            key: SystemPromptKey::new(key).unwrap(),
+            version: SystemPromptVersion::new(version).unwrap(),
+        });
+        Message::System(system)
+    };
+    let rows = vec![
+        prompt("a", 1),
+        prompt("b", 1),
+        Message::System(SystemMessage::new("unkeyed")),
+        prompt("a", 2),
+        Message::User(UserMessage::text("request")),
+        prompt("b", 2),
+        prompt("a", 3),
+    ];
+    for end in 0..=rows.len() {
+        let prefix = &rows[..end];
+        let mut expected = prefix.to_vec();
+        retain_latest_system_prompt_versions(&mut expected);
+        assert_eq!(materialize_latest_system_prompt_versions(prefix), expected);
+    }
+    assert_eq!(
+        materialize_latest_system_prompt_versions(&rows),
+        vec![
+            rows[2].clone(),
+            rows[4].clone(),
+            rows[5].clone(),
+            rows[6].clone()
+        ]
+    );
+}
+
+#[test]
 fn persisted_background_job_record_is_durable_and_sent_once() {
     let record = SystemNoticeMessage::persisted_background_job(
         "fork_off",
@@ -857,6 +893,64 @@ fn runtime_notice_lead_text_leaves_its_content_to_ordered_lowering() {
         plain.model_projection_lead_text(),
         plain.model_projection_text()
     );
+}
+
+#[test]
+fn canonical_raw_json_sorts_nested_objects_and_checks_reserved_keys_after_sorting() {
+    let raw = RawValue::from_string(
+        r#"{"z":[{"z":1,"a":"line\nα"},null],"a":{"z":false,"a":-0.0}}"#.into(),
+    )
+    .unwrap();
+    assert_eq!(
+        canonicalize_raw_json(&raw).unwrap().get(),
+        r#"{"a":{"a":-0.0,"z":false},"z":[{"a":"line\nα","z":1},null]}"#
+    );
+
+    // Valid on input, but the reserved key moves into first position.
+    let reserved = RawValue::from_string(
+        r#"{"rows":[{"id":1,"$serde_json::private::RawValue":"[]"}]}"#.into(),
+    )
+    .unwrap();
+    assert!(canonicalize_raw_json(&reserved).is_err());
+}
+
+#[test]
+fn canonical_raw_json_borrows_only_byte_stable_payloads() {
+    let wrap =
+        |item: &str| RawValue::from_string(format!(r#"["{}",{}]"#, "α".repeat(130), item)).unwrap();
+    let sorted = wrap(
+        r#"{"a":[0,-1,-9223372036854775808,18446744073709551615,true,false,null],"b":{"α":"🦊"}}"#,
+    );
+    assert!(matches!(
+        canonical_raw_value(&sorted).unwrap(),
+        Cow::Borrowed(_)
+    ));
+    assert_eq!(canonicalize_raw_json(&sorted).unwrap().get(), sorted.get());
+
+    for item in [
+        r#"{"a":0, "b":2}"#,
+        r#"{"b":1,"a":2}"#,
+        r#"{"a":{"x":1,"x":2}}"#,
+        r#"{"a":"\u0061"}"#,
+        r#"{"a":1,"b":-0}"#,
+        r#"{"a":1,"b":1.0}"#,
+        r#"{"a":1,"b":-1.4182625540591977e+106}"#,
+        r#"{"a":18446744073709551616}"#,
+        r#"{"a":1,"b":{"z":0,"$serde_json::private::RawValue":"[]"}}"#,
+    ] {
+        let raw = wrap(item);
+        assert!(!is_compact_json(&raw), "{item}");
+        let mut value: Value = serde_json::from_str(raw.get()).unwrap();
+        value.sort_all_objects();
+        let expected = serde_json::value::to_raw_value(&value);
+        let observed = canonicalize_raw_json(&raw);
+        let bytes = |result: Result<Box<RawValue>, serde_json::Error>| {
+            result
+                .map(|v| v.get().to_owned())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(bytes(observed), bytes(expected), "{item}");
+    }
 }
 
 /// A tool's structured result is built from a value, whose keys are written

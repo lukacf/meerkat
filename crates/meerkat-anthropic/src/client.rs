@@ -932,8 +932,8 @@ fn project_anthropic_assistant_blocks(
         .collect()
 }
 
-fn project_anthropic_replay_messages(messages: &[Message]) -> Result<Vec<Message>, LlmError> {
-    let replay_plan = meerkat_core::ReplayPlan::build(
+fn anthropic_replay_plan(messages: &[Message]) -> Result<meerkat_core::ReplayPlan, LlmError> {
+    meerkat_core::ReplayPlan::build(
         messages,
         meerkat_core::ReplayTarget::new(
             meerkat_core::ReplayWireFamily::Anthropic,
@@ -944,7 +944,90 @@ fn project_anthropic_replay_messages(messages: &[Message]) -> Result<Vec<Message
             meerkat_core::ReplayReasoningProjection::ProviderNative,
         ),
     )
-    .map_err(|error| invalid_replay(error.to_string()))?;
+    .map_err(|error| invalid_replay(error.to_string()))
+}
+
+// Pressure and dispatch each validate the current request. A prepared request
+// may have replacement messages. Borrow only if the complete replay plan
+// validates in place, otherwise let ordinary projection change or reject it.
+fn validate_plain_anthropic_replay(
+    plan: &meerkat_core::ReplayPlan,
+    messages: &[Message],
+) -> Result<bool, meerkat_core::ReplayPlanError> {
+    use meerkat_core::{
+        ReplayAssistantBlockIndex, ReplayMessageIndex, ReplaySubject, ReplayUserContentIndex,
+    };
+    // A late tool result would otherwise replay the whole prefix twice.
+    if messages.iter().any(|message| {
+        matches!(
+            message,
+            Message::ToolResults { .. } | Message::SystemNotice(_)
+        )
+    }) {
+        return Ok(false);
+    }
+    let mut application = plan.application();
+    for (index, source) in messages.iter().enumerate() {
+        let message = ReplayMessageIndex(index);
+        application.record_message(
+            ReplaySubject::Message(message),
+            source,
+            matches!(source, Message::System(_)).then_some(source),
+        )?;
+        match source {
+            Message::System(_) => {}
+            Message::User(user) => {
+                for (index, block) in user.content.iter().enumerate() {
+                    if !matches!(block, ContentBlock::Text { .. }) {
+                        return Ok(false);
+                    }
+                    application.record_content(
+                        ReplaySubject::UserContent {
+                            message,
+                            block: ReplayUserContentIndex(index),
+                        },
+                        block,
+                        block,
+                    )?;
+                }
+            }
+            Message::BlockAssistant(assistant) if !assistant.blocks.is_empty() => {
+                for (index, block) in assistant.blocks.iter().enumerate() {
+                    if !matches!(block, AssistantBlock::Text { text, meta: None } if !text.is_empty())
+                    {
+                        return Ok(false);
+                    }
+                    application.record_assistant(
+                        ReplaySubject::AssistantBlock {
+                            message,
+                            block: ReplayAssistantBlockIndex(index),
+                        },
+                        block,
+                        Some(block),
+                    )?;
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    plan.validate_projected(messages, messages, application)?;
+    Ok(true)
+}
+
+fn anthropic_replay_request(request: &LlmRequest) -> Result<Cow<'_, LlmRequest>, LlmError> {
+    let messages = &request.messages;
+    let plan = anthropic_replay_plan(messages)?;
+    if matches!(validate_plain_anthropic_replay(&plan, messages), Ok(true)) {
+        return Ok(Cow::Borrowed(request));
+    }
+    let projected = project_anthropic_replay_messages(messages, &plan)?;
+    Ok(Cow::Owned(request.clone_with_messages(projected)))
+}
+
+fn project_anthropic_replay_messages(
+    messages: &[Message],
+    replay_plan: &meerkat_core::ReplayPlan,
+) -> Result<Vec<Message>, LlmError> {
     let mut replay_application = replay_plan.application();
     let mut projected = Vec::with_capacity(messages.len());
 
@@ -1442,12 +1525,14 @@ impl AnthropicClient {
                                                     .into(),
                                         })?
                                         .into_value();
-                                content.push(serde_json::json!({
-                                    "type": "tool_use",
-                                    "id": id,
-                                    "name": name,
-                                    "input": args_value
-                                }));
+                                // Move the parsed object into the block. Interpolating it
+                                // in json! would rebuild every nested argument on replay.
+                                content.push(Value::Object(Map::from_iter([
+                                    ("type".into(), Value::from("tool_use")),
+                                    ("id".into(), Value::from(id.as_str())),
+                                    ("name".into(), Value::from(name.as_str())),
+                                    ("input".into(), args_value),
+                                ])));
                             }
                             meerkat_core::AssistantBlock::ServerToolContent {
                                 id,
@@ -1630,11 +1715,11 @@ impl AnthropicClient {
                 .map(|t| -> Result<Value, LlmError> {
                     let input_schema =
                         normalize_anthropic_tool_input_schema(&t.name, &t.input_schema)?;
-                    Ok(serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": input_schema
-                    }))
+                    Ok(Value::Object(Map::from_iter([
+                        ("name".into(), Value::from(t.name.as_str())),
+                        ("description".into(), Value::from(t.description.as_str())),
+                        ("input_schema".into(), input_schema.into_owned()),
+                    ])))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             body["tools"] = Value::Array(tools);
@@ -2069,6 +2154,44 @@ impl AnthropicClient {
         Ok(boundaries)
     }
 
+    /// Encode the fixed fields around the messages array once, in the same
+    /// map order as a complete JSON prefix (including with preserve_order).
+    /// The full request is already encoded, so its tools and system blocks
+    /// can move into the prefix without rebuilding their trees.
+    fn cache_prefix_envelope(body: &mut Value) -> Result<(Vec<u8>, Vec<u8>), serde_json::Error> {
+        let mut take = |key: &str| body.get_mut(key).map(Value::take).unwrap_or_default();
+        let fields = Map::from_iter([
+            (
+                "renderer_mode".into(),
+                Value::from("anthropic_messages_cache_prefix_v1"),
+            ),
+            ("model".into(), take("model")),
+            ("tools".into(), take("tools")),
+            ("tool_choice".into(), take("tool_choice")),
+            ("cache_control".into(), take("cache_control")),
+            ("system".into(), take("system")),
+            ("messages".into(), Value::Null),
+        ]);
+        let mut head = vec![b'{'];
+        let mut tail = vec![b']'];
+        let mut out = &mut head;
+        for (index, (key, value)) in fields.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut *out, key)?;
+            out.push(b':');
+            if key == "messages" {
+                out.push(b'[');
+                out = &mut tail;
+            } else {
+                serde_json::to_writer(&mut *out, value)?;
+            }
+        }
+        tail.push(b'}');
+        Ok((head, tail))
+    }
+
     fn ensure_claude_ai_oauth_system_marker(body: &mut Value) {
         match body.get_mut("system") {
             Some(Value::String(system)) => {
@@ -2493,10 +2616,8 @@ impl AnthropicClient {
         prepared: Option<&'a meerkat_llm_core::PreparedLlmRequest>,
     ) -> LlmStream<'a> {
         let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
-            let projected_request = request.clone_with_messages(
-                self.project_replay_messages(&request.messages)?,
-            );
-            let request = &projected_request;
+            let projected_request = anthropic_replay_request(request)?;
+            let request = projected_request.as_ref();
             let mut body = self.build_request_body(request)?;
             if self.authorizer_needs_claude_ai_oauth_system_marker() {
                 Self::ensure_claude_ai_oauth_system_marker(&mut body);
@@ -3278,15 +3399,14 @@ impl LlmClient for AnthropicClient {
     }
 
     fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
-        project_anthropic_replay_messages(messages)
+        project_anthropic_replay_messages(messages, &anthropic_replay_plan(messages)?)
     }
 
     fn request_pressure(
         &self,
         request: &LlmRequest,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let projected_request =
-            request.clone_with_messages(self.project_replay_messages(&request.messages)?);
+        let projected_request = anthropic_replay_request(request)?;
         let mut body = self.build_request_body(&projected_request)?;
         if self.authorizer_needs_claude_ai_oauth_system_marker() {
             Self::ensure_claude_ai_oauth_system_marker(&mut body);
@@ -3346,47 +3466,49 @@ impl LlmClient for AnthropicClient {
             AnthropicCacheTtl::FiveMinutes => meerkat_core::ProviderCacheTtl::FiveMinutes,
             AnthropicCacheTtl::OneHour => meerkat_core::ProviderCacheTtl::OneHour,
         };
-        Self::anthropic_authored_breakpoint_boundaries(request, policy, &body)?
+        let boundaries = Self::anthropic_authored_breakpoint_boundaries(request, policy, &body)?;
+        if boundaries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let invalid_prefix = |error| LlmError::InvalidRequest {
+            message: format!("failed to serialize Anthropic rendered cache prefix: {error}"),
+        };
+        let (mut additional, suffix) =
+            Self::cache_prefix_envelope(&mut body).map_err(invalid_prefix)?;
+        let messages = body.get("messages").and_then(Value::as_array);
+        let mut claims = meerkat_core::provider_evidence::ProviderCacheBreakpointClaims::new(
+            Provider::Anthropic,
+            &request.model,
+            canonical_messages,
+            meerkat_core::LoweredRequestEncoding::AnthropicMessagesJson,
+            &encoded_body,
+        );
+        // Boundaries follow render order. Each successive claim extends
+        // the previous one with only the newly covered messages.
+        let mut covered = 0;
+        boundaries
             .into_iter()
-            .map(|(boundary, lowered_message_count)| {
-                let lowered_messages = body
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .and_then(|messages| messages.get(..lowered_message_count))
+            .map(|(boundary, end)| {
+                let next = messages
+                    .and_then(|messages| messages.get(covered..end))
                     .ok_or_else(|| LlmError::InvalidRequest {
                         message: "Anthropic cache breakpoint did not map to lowered messages"
                             .to_string(),
                     })?;
-                let rendered_prefix = serde_json::to_vec(&serde_json::json!({
-                    "renderer_mode": "anthropic_messages_cache_prefix_v1",
-                    "model": body.get("model"),
-                    "tools": body.get("tools"),
-                    "tool_choice": body.get("tool_choice"),
-                    "cache_control": body.get("cache_control"),
-                    "system": body.get("system"),
-                    "messages": lowered_messages,
-                }))
-                .map_err(|error| LlmError::InvalidRequest {
-                    message: format!(
-                        "failed to serialize Anthropic rendered cache prefix: {error}"
-                    ),
-                })?;
-                meerkat_core::provider_cache_breakpoint_claim(
-                    meerkat_core::ProviderCacheBreakpointClaimRequest {
-                        provider: Provider::Anthropic,
-                        model: &request.model,
-                        messages: canonical_messages,
-                        boundary,
-                        ttl,
-                        rendered_prefix: &rendered_prefix,
-                        lowered_request_encoding:
-                            meerkat_core::LoweredRequestEncoding::AnthropicMessagesJson,
-                        lowered_request_body: &encoded_body,
-                    },
-                )
-                .map_err(|error| LlmError::InvalidRequest {
-                    message: format!("invalid Anthropic cache-breakpoint evidence: {error}"),
-                })
+                for message in next {
+                    if covered > 0 {
+                        additional.push(b',');
+                    }
+                    serde_json::to_writer(&mut additional, message).map_err(invalid_prefix)?;
+                    covered += 1;
+                }
+                let claim = claims
+                    .claim(boundary, ttl, &additional, &suffix)
+                    .map_err(|error| LlmError::InvalidRequest {
+                        message: format!("invalid Anthropic cache-breakpoint evidence: {error}"),
+                    })?;
+                additional.clear();
+                Ok(claim)
             })
             .collect()
     }
@@ -3468,8 +3590,20 @@ fn normalize_anthropic_tool_input_schema<'a>(
             ),
         ));
     };
-    if !root_needs_projection(root) && !contains_stripped_tool_schema_keyword(schema) {
-        return Ok(Cow::Borrowed(schema));
+    // Schemars normally adds only a root $schema. If there is no
+    // reference or nested keyword to rewrite, skip the recursive rebuild.
+    if !root_needs_projection(root)
+        && !root.contains_key("$ref")
+        && !meerkat_core::schema::any_schema_object(schema, |obj| {
+            !std::ptr::eq(obj, root) && has_definition_keyword(obj)
+        })
+    {
+        if !has_definition_keyword(root) {
+            return Ok(Cow::Borrowed(schema));
+        }
+        let mut normalized = root.clone();
+        remove_definition_keywords(&mut normalized);
+        return Ok(Cow::Owned(Value::Object(normalized)));
     }
 
     let mut unresolved_refs = Vec::new();
@@ -3502,13 +3636,15 @@ fn normalize_anthropic_tool_input_schema<'a>(
     Ok(Cow::Owned(normalized))
 }
 
-/// A genuine `$ref` also needs this pass: it is one of the stripped keys.
-fn contains_stripped_tool_schema_keyword(value: &Value) -> bool {
-    meerkat_core::schema::any_schema_object(value, |obj| {
-        STRIPPED_TOOL_SCHEMA_KEYWORDS
-            .iter()
-            .any(|keyword| obj.contains_key(*keyword))
-    })
+fn has_definition_keyword(obj: &Map<String, Value>) -> bool {
+    obj.keys()
+        .any(|key| STRIPPED_TOOL_SCHEMA_KEYWORDS.contains(&key.as_str()))
+}
+
+fn remove_definition_keywords(obj: &mut Map<String, Value>) {
+    for keyword in STRIPPED_TOOL_SCHEMA_KEYWORDS {
+        obj.remove(*keyword);
+    }
 }
 
 fn inline_local_schema_refs(
@@ -3607,8 +3743,8 @@ fn resolve_local_schema_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a 
 
 fn strip_anthropic_tool_schema_definition_keywords(value: &mut Value) {
     meerkat_core::schema::visit_schema_objects_mut(value, |obj| {
-        for keyword in STRIPPED_TOOL_SCHEMA_KEYWORDS {
-            obj.remove(*keyword);
+        if has_definition_keyword(obj) {
+            remove_definition_keywords(obj);
         }
     });
 }
@@ -4609,6 +4745,105 @@ mod tests {
     }
 
     #[test]
+    fn pressure_borrows_validated_text_and_reprojects_changed_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = AnthropicClient::new(String::new())?;
+        let text = |s: &str| AssistantBlock::Text {
+            text: s.into(),
+            meta: None,
+        };
+        let mut request = LlmRequest::new(
+            "claude-sonnet-4-6",
+            vec![
+                Message::System(SystemMessage::new("system")),
+                Message::User(UserMessage::text("quote \" and 🦀\n")),
+                Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![text("one"), text("two")],
+                    StopReason::EndTurn,
+                )),
+                Message::User(UserMessage::text("continue")),
+            ],
+        )
+        .with_anthropic_tag_merge(|tag| {
+            tag.cache_control = Some(AnthropicCacheControlPolicy::SystemAndConversation);
+        });
+        for plain in [true, false] {
+            if !plain {
+                request.messages.insert(
+                    2,
+                    Message::BlockAssistant(BlockAssistantMessage::new(
+                        vec![text("")],
+                        StopReason::EndTurn,
+                    )),
+                );
+            }
+            assert_eq!(
+                matches!(anthropic_replay_request(&request)?, Cow::Borrowed(_)),
+                plain
+            );
+            let projected =
+                request.clone_with_messages(client.project_replay_messages(&request.messages)?);
+            let bytes = serde_json::to_vec(&client.build_request_body(&projected)?)?;
+            let pressure = client
+                .request_pressure(&request)?
+                .expect("Anthropic pressure");
+            assert_eq!(pressure.encoded_bytes, bytes.len() as u64);
+            assert_eq!(
+                pressure.lowered_request_provenance,
+                Some(meerkat_core::LoweredRequestProvenance::from_body(
+                    Provider::Anthropic,
+                    meerkat_core::LoweredRequestEncoding::AnthropicMessagesJson,
+                    &bytes,
+                ))
+            );
+        }
+        request
+            .messages
+            .push(Message::tool_results(vec![ToolResult::new(
+                "missing".into(),
+                "orphan".into(),
+                false,
+            )]));
+        assert!(matches!(
+            client.request_pressure(&request),
+            Err(LlmError::InvalidRequest { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_dispatch_validates_replaced_history_before_sending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = AnthropicClient::new(String::new())?;
+        let request = LlmRequest::new(
+            "claude-sonnet-4-6",
+            vec![Message::User(UserMessage::text("original"))],
+        );
+        let prepared = meerkat_llm_core::PreparedLlmRequest::from_projection(
+            request.clone(),
+            client.project_replay_request(&request.messages)?,
+        );
+        let replacement =
+            request.clone_with_messages(vec![Message::tool_results(vec![ToolResult::new(
+                "orphan".into(),
+                "unexpected".into(),
+                false,
+            )])]);
+        let replaced = prepared.with_lowered_request(replacement);
+        let mut stream = client.stream_prepared(&replaced);
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(LlmEvent::Done {
+                outcome: LlmDoneOutcome::Error {
+                    error: LlmError::InvalidRequest { .. }
+                },
+            }))
+        ));
+        assert!(stream.next().await.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn replay_projection_rejects_anthropic_orphan_tool_results() {
         let client = AnthropicClient::new("test-key".to_string()).expect("client");
         let err = client
@@ -5417,6 +5652,52 @@ mod tests {
             body["cache_control"],
             serde_json::json!({"type": "ephemeral", "ttl": "1h"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_prefix_envelope_matches_complete_prefixes() -> Result<(), Box<dyn std::error::Error>> {
+        for mut body in [
+            serde_json::json!({"model":"fixture","messages":[]}),
+            serde_json::json!({"model":"fixture","messages":[{"content":"hello"}],"tools":[]}),
+            serde_json::json!({
+                "model":"fixture",
+                "tools":[{"name":"lookup","input_schema":{"properties":{"messages":{}}}}],
+                "tool_choice":{"type":"auto"},
+                "system":[{"type":"text","text":"λ\n\"messages\":[]"}],
+                "messages":[
+                    {"role":"user","content":[{"type":"text","text":"雪🧭\n"}]},
+                    {"role":"assistant","content":[{"type":"text","text":"answer"}]}
+                ]
+            }),
+        ] {
+            let original = body.clone();
+            let (head, tail) = AnthropicClient::cache_prefix_envelope(&mut body)?;
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages, original["messages"].as_array().unwrap());
+            let mut prefix = head;
+            for count in 0..=messages.len() {
+                if count > 0 {
+                    if count > 1 {
+                        prefix.push(b',');
+                    }
+                    serde_json::to_writer(&mut prefix, &messages[count - 1])?;
+                }
+                let expected = serde_json::json!({
+                    "renderer_mode": "anthropic_messages_cache_prefix_v1",
+                    "model": original.get("model"),
+                    "tools": original.get("tools"),
+                    "tool_choice": original.get("tool_choice"),
+                    "cache_control": original.get("cache_control"),
+                    "system": original.get("system"),
+                    "messages": &messages[..count],
+                });
+                assert_eq!(
+                    [&prefix[..], &tail].concat(),
+                    serde_json::to_vec(&expected)?
+                );
+            }
+        }
         Ok(())
     }
 
@@ -9371,6 +9652,63 @@ mod tests {
     // =========================================================================
 
     #[test]
+    fn tool_schema_root_annotations_preserve_literal_data_and_check_nested_refs() {
+        let mut schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "urn:lookup",
+            "type": "object",
+            "properties": {
+                "$id": {"type": "string"},
+                "query": {"default": {"$ref": "urn:literal"}}
+            }
+        });
+        let normalized = normalize_anthropic_tool_input_schema("lookup", &schema)
+            .expect("root annotations can be stripped");
+        assert_eq!(
+            normalized.as_ref(),
+            &serde_json::json!({"type": "object", "properties": schema["properties"]})
+        );
+        assert_eq!(schema["$id"], "urn:lookup");
+
+        schema["properties"]["query"]["$ref"] = serde_json::json!("#/$defs/missing");
+        assert!(matches!(
+            normalize_anthropic_tool_input_schema("lookup", &schema),
+            Err(LlmError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn tool_declarations_keep_wire_order_for_borrowed_and_rewritten_schemas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = AnthropicClient::new("test-key".into())?;
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"z": {"enum": ["é", "a"]}, "a": {"type": "integer"}}
+        });
+        let mut annotated = schema.clone();
+        annotated["$schema"] = "https://json-schema.org/draft/2020-12/schema".into();
+        let request = LlmRequest::new(
+            "claude-sonnet-4-6",
+            vec![Message::User(UserMessage::text("hi"))],
+        )
+        .with_tools(vec![
+            std::sync::Arc::new(meerkat_core::ToolDef::new("first", "Read", schema.clone())),
+            std::sync::Arc::new(meerkat_core::ToolDef::new("second", "Write", annotated)),
+        ]);
+        let body = client.build_request_body(&request)?;
+        let expected = serde_json::json!([
+            {"name": "first", "description": "Read", "input_schema": schema},
+            {"name": "second", "description": "Write", "input_schema": schema}
+        ]);
+        assert_eq!(
+            serde_json::to_vec(&body["tools"])?,
+            serde_json::to_vec(&expected)?
+        );
+        assert!(request.tools[1].input_schema.get("$schema").is_some());
+        Ok(())
+    }
+
+    #[test]
     fn tool_input_schema_needing_no_rewrite_is_borrowed() {
         let in_shape = serde_json::json!({
             "type": "object",
@@ -9610,10 +9948,16 @@ mod tests {
             );
             client.build_request_body(&request)
         };
-        for text in ["{}", r#"{"limit":3,"data":[true,null]}"#] {
+        for text in ["{}", r#"{"limit":3,"data":[true,null,{"z":"☃","a":-0.5}]}"#] {
+            let expected = serde_json::json!({
+                "type": "tool_use",
+                "id": "call-1",
+                "name": "lookup",
+                "input": serde_json::from_str::<Value>(text)?
+            });
             assert_eq!(
-                build(text)?["messages"][1]["content"][0]["input"],
-                serde_json::from_str::<Value>(text)?
+                serde_json::to_vec(&build(text)?["messages"][1]["content"][0])?,
+                serde_json::to_vec(&expected)?
             );
         }
         // The large exponent is valid raw JSON but cannot be lowered

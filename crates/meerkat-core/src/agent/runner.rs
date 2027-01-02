@@ -2090,7 +2090,7 @@ where
         include_turn_request_context: bool,
     ) -> Result<
         (
-            Vec<Message>,
+            Arc<Vec<Message>>,
             Option<Box<super::compact::ComposedBoundaryMeasures>>,
         ),
         AgentError,
@@ -2118,13 +2118,13 @@ where
             )?;
         if let Some(instructions) = self.output_schema_request_instructions() {
             crate::structured_output::project_output_schema_instructions(
-                &mut messages,
+                Arc::make_mut(&mut messages),
                 &instructions,
             );
         }
         if !self.active_turn_request_contexts.is_empty() {
             project_turn_request_context(
-                &mut messages,
+                Arc::make_mut(&mut messages),
                 &self.active_turn_request_contexts,
                 include_turn_request_context,
             );

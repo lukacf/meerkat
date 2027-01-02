@@ -3,6 +3,8 @@
 //! Implements the LlmClient trait for OpenAI's Responses API.
 //! This client uses the /v1/responses endpoint which supports reasoning items.
 
+mod opening;
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use meerkat_core::ToolChoice;
@@ -265,6 +267,104 @@ enum SystemMessageMode {
     ExtractToInstructions,
 }
 
+/// The renderer records each authored boundary with the number of input
+/// items in its prefix. A single message can produce several items.
+struct LoweredResponsesRequest {
+    body: Value,
+    system_mode: SystemMessageMode,
+    boundaries: Vec<(meerkat_core::CacheBreakpointBoundary, usize)>,
+}
+
+/// Dispatch keeps the full JSON array. For sizing we can instead emit
+/// completed items incrementally, retaining only the current message's
+/// mutable items (e.g. a batch awaiting its last eligible breakpoint).
+struct ResponsesInput<'a> {
+    items: Vec<Value>,
+    encoded: Option<&'a mut Vec<u8>>,
+    emitted: usize,
+    sorted: bool,
+}
+
+impl<'a> ResponsesInput<'a> {
+    fn new(capacity: usize, encoded: Option<&'a mut Vec<u8>>) -> Self {
+        let Some(bytes) = encoded else {
+            return Self {
+                items: Vec::with_capacity(capacity),
+                encoded: None,
+                emitted: 0,
+                sorted: false,
+            };
+        };
+        // Reserve a rough allowance for each item's keys and short text.
+        let _ = bytes.try_reserve_exact(capacity.saturating_mul(128));
+        // Match serde_json::Map even when a downstream dependency
+        // enables preserve_order through feature unification.
+        let mut order = serde_json::Map::new();
+        order.insert("z".into(), Value::Null);
+        order.insert("a".into(), Value::Null);
+        let sorted = order.keys().next().is_some_and(|key| key == "a");
+        Self {
+            items: Vec::new(),
+            encoded: Some(bytes),
+            emitted: 0,
+            sorted,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.emitted + self.items.len()
+    }
+
+    #[inline]
+    fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+        let mut item = serde_json::Map::with_capacity(N);
+        for (key, value) in fields {
+            item.insert(key.to_owned(), value);
+        }
+        Value::Object(item)
+    }
+
+    #[inline]
+    fn push_object<const N: usize>(
+        &mut self,
+        mut fields: [(&str, Value); N],
+    ) -> Result<(), LlmError> {
+        // Keep the order of mixed assistant blocks. A preceding mutable
+        // item and its successors are emitted together at message end.
+        if let Some(bytes) = self.encoded.as_deref_mut()
+            && self.items.is_empty()
+        {
+            if self.sorted {
+                fields.sort_unstable_by_key(|(key, _)| *key);
+            }
+            if self.emitted > 0 {
+                bytes.push(b',');
+            }
+            OpenAiClient::write_input_fields(bytes, fields.iter().map(|(k, v)| (*k, v)), true)
+                .map_err(OpenAiClient::request_encoding_error)?;
+            self.emitted += 1;
+        } else {
+            self.items.push(Self::object(fields));
+        }
+        Ok(())
+    }
+
+    fn finish_message(&mut self) -> Result<(), LlmError> {
+        if let Some(bytes) = self.encoded.as_deref_mut()
+            && !self.items.is_empty()
+        {
+            if self.emitted > 0 {
+                bytes.push(b',');
+            }
+            OpenAiClient::write_input_items(bytes, &self.items, true)
+                .map_err(OpenAiClient::request_encoding_error)?;
+            self.emitted += self.items.len();
+            self.items.clear();
+        }
+        Ok(())
+    }
+}
+
 /// Which lowered input items carry an explicit `prompt_cache_breakpoint`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponsesCacheBreakpoints {
@@ -523,6 +623,10 @@ impl<'m> ResponsesCallIds<'m> {
     }
 }
 
+fn is_url_citation(annotation: &Value) -> bool {
+    annotation.get("type").and_then(Value::as_str) == Some("url_citation")
+}
+
 /// Return only message annotations that prove OpenAI web-search provenance.
 ///
 /// The Responses API includes `annotations: []` on ordinary output text and
@@ -532,7 +636,7 @@ pub(crate) fn web_search_message_annotations(value: &Value) -> Option<Vec<Value>
     let annotations = value.as_array()?;
     let web_citations = annotations
         .iter()
-        .filter(|annotation| annotation.get("type").and_then(Value::as_str) == Some("url_citation"))
+        .filter(|annotation| is_url_citation(annotation))
         .cloned()
         .collect::<Vec<_>>();
     (!web_citations.is_empty()).then_some(web_citations)
@@ -574,8 +678,8 @@ fn is_web_search_citations(content: &Value) -> bool {
     content.get("type").and_then(Value::as_str) == Some("message_annotations")
         && content
             .get("annotations")
-            .and_then(web_search_message_annotations)
-            .is_some()
+            .and_then(Value::as_array)
+            .is_some_and(|annotations| annotations.iter().any(is_url_citation))
 }
 
 /// A replayed `web_search_call` as a wire not proven to accept its sources
@@ -644,10 +748,7 @@ impl<'a> WebSearchCitations<'a> {
         let chars = text.chars().count();
         annotations
             .iter()
-            .filter(|annotation| {
-                annotation.get("type").and_then(Value::as_str) == Some("url_citation")
-                    && citation_fits(annotation, chars)
-            })
+            .filter(|annotation| is_url_citation(annotation) && citation_fits(annotation, chars))
             .cloned()
             .collect()
     }
@@ -1156,7 +1257,17 @@ pub(crate) fn project_openai_replay_messages_for_target(
     web_search_evidence: bool,
     continuity: Option<&meerkat_core::OpenAiContinuityTarget>,
 ) -> Result<Vec<Message>, LlmError> {
-    let mut projected = Vec::with_capacity(messages.len());
+    let plan = openai_replay_plan(messages, mode, image_input, image_tool_results, continuity)?;
+    project_openai_replay_with_plan(messages, mode, web_search_evidence, &plan)
+}
+
+fn openai_replay_plan(
+    messages: &[Message],
+    mode: OpenAiReplayProjectionMode,
+    image_input: bool,
+    image_tool_results: bool,
+    continuity: Option<&meerkat_core::OpenAiContinuityTarget>,
+) -> Result<meerkat_core::ReplayPlan, LlmError> {
     // Responses can now accept image parts in `function_call_output.output`.
     // This projection intentionally preserves inline tool-result images across
     // the replayed history for capable models, matching Anthropic semantics.
@@ -1164,7 +1275,7 @@ pub(crate) fn project_openai_replay_messages_for_target(
     // fresh-vs-historical projection policy instead of changing this default.
     let image_tool_results =
         matches!(mode, OpenAiReplayProjectionMode::Responses) && image_tool_results;
-    let replay_plan = meerkat_core::ReplayPlan::build_with_openai_continuity(
+    meerkat_core::ReplayPlan::build_with_openai_continuity(
         messages,
         meerkat_core::ReplayTarget::new(
             meerkat_core::ReplayWireFamily::OpenAi,
@@ -1187,7 +1298,109 @@ pub(crate) fn project_openai_replay_messages_for_target(
         ),
         continuity,
     )
-    .map_err(|error| invalid_replay(error.to_string()))?;
+    .map_err(|error| invalid_replay(error.to_string()))
+}
+
+// Pressure and dispatch each validate the current request. A prepared request
+// may have replacement messages. Borrow only if the complete replay plan
+// validates in place, otherwise let ordinary projection change or reject it.
+fn validate_borrowed_openai_replay(
+    plan: &meerkat_core::ReplayPlan,
+    messages: &[Message],
+) -> Result<bool, meerkat_core::ReplayPlanError> {
+    use meerkat_core::{
+        ReplayAssistantBlockIndex, ReplayMessageIndex, ReplaySubject, ReplayUserContentIndex,
+    };
+    // Check the shape first so a late unsupported block does not
+    // require applying the plan to the same prefix twice.
+    if !messages.iter().all(|message| match message {
+        Message::System(_) => true,
+        Message::User(user) => user
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text { .. })),
+        Message::BlockAssistant(assistant) => {
+            !assistant.blocks.is_empty()
+                && assistant.blocks.iter().all(|block| match block {
+                    AssistantBlock::Text { text, meta: None } => !text.is_empty(),
+                    AssistantBlock::ToolUse { meta: None, .. } => true,
+                    _ => false,
+                })
+        }
+        Message::ToolResults { results, .. } => results.iter().all(|result| {
+            result.host_metadata.is_empty()
+                && result.settlement_failures.is_empty()
+                && result
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::Text { .. }))
+        }),
+        _ => false,
+    }) {
+        return Ok(false);
+    }
+    let mut application = plan.application();
+    for (index, source) in messages.iter().enumerate() {
+        let message = ReplayMessageIndex(index);
+        application.record_message(
+            ReplaySubject::Message(message),
+            source,
+            matches!(source, Message::System(_)).then_some(source),
+        )?;
+        match source {
+            Message::System(_) => {}
+            Message::User(user) => {
+                for (index, block) in user.content.iter().enumerate() {
+                    application.record_content(
+                        ReplaySubject::UserContent {
+                            message,
+                            block: ReplayUserContentIndex(index),
+                        },
+                        block,
+                        block,
+                    )?;
+                }
+            }
+            Message::BlockAssistant(assistant) => {
+                for (index, block) in assistant.blocks.iter().enumerate() {
+                    application.record_assistant(
+                        ReplaySubject::AssistantBlock {
+                            message,
+                            block: ReplayAssistantBlockIndex(index),
+                        },
+                        block,
+                        Some(block),
+                    )?;
+                }
+            }
+            Message::ToolResults { results, .. } => {
+                // The replay application still projects and records every
+                // result. Keep no second transcript if all of them match.
+                for (index, result) in results.iter().enumerate() {
+                    let projected = application.project_tool_result(
+                        message,
+                        meerkat_core::ReplayToolResultIndex(index),
+                        result,
+                    )?;
+                    if projected != *result {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    plan.validate_projected(messages, messages, application)?;
+    Ok(true)
+}
+
+fn project_openai_replay_with_plan(
+    messages: &[Message],
+    mode: OpenAiReplayProjectionMode,
+    web_search_evidence: bool,
+    replay_plan: &meerkat_core::ReplayPlan,
+) -> Result<Vec<Message>, LlmError> {
+    let mut projected = Vec::with_capacity(messages.len());
     let mut replay_application = replay_plan.application();
 
     for (message_index, message) in messages.iter().enumerate() {
@@ -1444,6 +1657,32 @@ impl OpenAiClient {
             self.backend_wire.carries_web_search_evidence(),
             Some(continuity),
         )
+    }
+
+    fn responses_replay_request<'r>(
+        &self,
+        request: &'r LlmRequest,
+        continuity: &meerkat_core::OpenAiContinuityTarget,
+    ) -> Result<Cow<'r, LlmRequest>, LlmError> {
+        let mode = OpenAiReplayProjectionMode::Responses;
+        let messages = &request.messages;
+        let plan = openai_replay_plan(
+            messages,
+            mode,
+            self.supports_image_input,
+            true,
+            Some(continuity),
+        )?;
+        if matches!(validate_borrowed_openai_replay(&plan, messages), Ok(true)) {
+            return Ok(Cow::Borrowed(request));
+        }
+        let projected = project_openai_replay_with_plan(
+            messages,
+            mode,
+            self.backend_wire.carries_web_search_evidence(),
+            &plan,
+        )?;
+        Ok(Cow::Owned(request.clone_with_messages(projected)))
     }
 
     /// The response path's one write to the continuity ledger. When a
@@ -1770,42 +2009,41 @@ impl OpenAiClient {
         request: &LlmRequest,
         continuity: Option<&meerkat_core::OpenAiContinuityTarget>,
     ) -> Result<Value, LlmError> {
-        self.lower_request_body_as(request, continuity, ResponsesCallIdMode::FullReplay)
+        self.lower_request_body_as(request, continuity, ResponsesCallIdMode::FullReplay, None)
+            .map(|lowered| lowered.body)
     }
 
     /// [`Self::lower_request_body`] for a request that is what
     /// `call_id_mode` says: one that carries its history, or the suffix of
-    /// a continuation.
+    /// a continuation. With a sizing buffer, a nonempty buffer on return
+    /// holds the serialized input items (without brackets) and the body
+    /// holds an empty input array for [`Self::input_envelope`].
     fn lower_request_body_as(
         &self,
         request: &LlmRequest,
         continuity: Option<&meerkat_core::OpenAiContinuityTarget>,
         call_id_mode: ResponsesCallIdMode,
-    ) -> Result<Value, LlmError> {
+        sizing: Option<&mut Vec<u8>>,
+    ) -> Result<LoweredResponsesRequest, LlmError> {
         let wire_tag = self.wire_openai_tag(request);
         let cache_breakpoints =
             ResponsesCacheBreakpoints::for_request(request, wire_tag.as_deref());
         let web_search_evidence = self.backend_wire.carries_web_search_evidence();
-        let (input, instructions, _) = if self.is_chatgpt_backend_wire() {
+        let system_mode = if self.is_chatgpt_backend_wire() {
             Self::validate_chatgpt_system_messages(&request.messages)?;
-            Self::convert_to_responses_input_with_system_mode(
-                &request.messages,
-                SystemMessageMode::ExtractToInstructions,
-                cache_breakpoints,
-                web_search_evidence,
-                continuity,
-                call_id_mode,
-            )?
+            SystemMessageMode::ExtractToInstructions
         } else {
-            Self::convert_to_responses_input_with_system_mode(
-                &request.messages,
-                SystemMessageMode::IncludeInInput,
-                cache_breakpoints,
-                web_search_evidence,
-                continuity,
-                call_id_mode,
-            )?
+            SystemMessageMode::IncludeInInput
         };
+        let (input, instructions, boundaries) = Self::convert_to_responses_input_with_system_mode(
+            &request.messages,
+            system_mode,
+            cache_breakpoints,
+            web_search_evidence,
+            continuity,
+            call_id_mode,
+            sizing,
+        )?;
         let reasoning_enabled = Self::request_supports_reasoning_payload(request);
 
         if let Some(tag) = wire_tag.as_deref() {
@@ -2128,7 +2366,11 @@ impl OpenAiClient {
             }
         }
 
-        Ok(body)
+        Ok(LoweredResponsesRequest {
+            body,
+            system_mode,
+            boundaries,
+        })
     }
 
     fn validate_chatgpt_system_messages(messages: &[Message]) -> Result<(), LlmError> {
@@ -2183,7 +2425,7 @@ impl OpenAiClient {
         &self,
         request: &LlmRequest,
     ) -> Result<(Value, Option<OpenAiContinuationPlan>), LlmError> {
-        self.build_request_body_with_continuation_for(request, &self.continuity_target())
+        self.build_request_body_with_continuation_for(request, &self.continuity_target(), None)
     }
 
     /// The continuation this client asks for `request`, if any: the plan of
@@ -2220,11 +2462,17 @@ impl OpenAiClient {
         &self,
         request: &LlmRequest,
         continuity: &meerkat_core::OpenAiContinuityTarget,
+        sizing: Option<&mut Vec<u8>>,
     ) -> Result<(Value, Option<OpenAiContinuationPlan>), LlmError> {
         let Some(plan) = self.continuation_plan(request, continuity) else {
             return self
-                .lower_request_body(request, Some(continuity))
-                .map(|body| (body, None));
+                .lower_request_body_as(
+                    request,
+                    Some(continuity),
+                    ResponsesCallIdMode::FullReplay,
+                    sizing,
+                )
+                .map(|lowered| (lowered.body, None));
         };
 
         let continuation_request = request
@@ -2233,15 +2481,21 @@ impl OpenAiClient {
         // names, which the service holds under the ids it issued: they are
         // written as stored. The full replay below, and the one a refused
         // continuation falls back to, carry each call with its result.
-        let mut body = self.lower_request_body_as(
-            &continuation_request,
-            Some(continuity),
-            ResponsesCallIdMode::ContinuationSuffix,
-        )?;
+        let mut body = self
+            .lower_request_body_as(
+                &continuation_request,
+                Some(continuity),
+                ResponsesCallIdMode::ContinuationSuffix,
+                None,
+            )?
+            .body;
         if self.is_chatgpt_backend_wire() {
-            let full_body = self.lower_request_body(request, Some(continuity))?;
-            if let Some(instructions) = full_body.get("instructions").cloned() {
-                body["instructions"] = instructions;
+            // The suffix already carries the default instructions. The only
+            // override is the full history's single leading System row. Both
+            // pressure and dispatch separately lower the full fallback.
+            Self::validate_chatgpt_system_messages(&request.messages)?;
+            if let Some(Message::System(system)) = request.messages.first() {
+                body["instructions"] = Value::String(system.content.clone());
             }
         }
         body["previous_response_id"] = Value::String(plan.previous_response_id.clone());
@@ -2303,12 +2557,25 @@ impl OpenAiClient {
         let (request_builder, receipt) = self
             .apply_request_headers_with_receipt(request_builder, endpoint, &[])
             .await?;
-        let request = request_builder
-            .json(body)
-            .build()
-            .map_err(|error| LlmError::Unknown {
-                message: error.to_string(),
-            })?;
+        // Browser reqwest's json() replaces Content-Type after all extra
+        // and authorization headers have been appended. A raw body would
+        // leave duplicate values for fetch to combine.
+        #[cfg(target_arch = "wasm32")]
+        let request_builder = request_builder.json(body);
+
+        // Native reqwest keeps the existing Content-Type. On an encoding
+        // error let json() produce its usual builder error.
+        #[cfg(not(target_arch = "wasm32"))]
+        let request_builder = if Self::has_long_compact_input(body)
+            && let Ok(bytes) = Self::encode_responses_body(body)
+        {
+            request_builder.body(bytes)
+        } else {
+            request_builder.json(body)
+        };
+        let request = request_builder.build().map_err(|error| LlmError::Unknown {
+            message: error.to_string(),
+        })?;
         // All credential awaits and request construction precede the warm check.
         let response = http::execute_with_authorization_counted(
             http,
@@ -2427,8 +2694,35 @@ impl OpenAiClient {
             // service it lowers no continuity material at all.
             None,
             ResponsesCallIdMode::FullReplay,
+            None,
         )
         .map(|(input, _, _)| input)
+    }
+
+    // Move already rendered content into the wire item. Interpolating it in
+    // json! would serialize every text and image part into another JSON tree.
+    fn push_responses_user_item(
+        input: &mut ResponsesInput<'_>,
+        mut content: Value,
+        cache_breakpoints: ResponsesCacheBreakpoints,
+        message_index: usize,
+    ) -> Result<bool, LlmError> {
+        // Finish the content before inserting it. Mutable JSON indexing
+        // would allocate a key even for an existing field.
+        let authored = if cache_breakpoints.authors(message_index) {
+            Self::author_responses_content_breakpoint(&mut content)
+        } else {
+            if cache_breakpoints.lowers_inputs_as_parts() {
+                Self::lower_responses_content_as_parts(&mut content);
+            }
+            false
+        };
+        input.push_object([
+            ("type", "message".into()),
+            ("role", "user".into()),
+            ("content", content),
+        ])?;
+        Ok(authored)
     }
 
     fn content_block_to_responses_part(block: &ContentBlock) -> Value {
@@ -2462,16 +2756,16 @@ impl OpenAiClient {
     /// Lower a non-empty bare-string input as one `input_text` part, the
     /// form a breakpoint marker is authored on.
     fn lower_responses_content_as_parts(content: &mut Value) {
-        if let Some(text) = content
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-        {
-            *content = serde_json::json!([{"type": "input_text", "text": text}]);
+        if content.as_str().is_some_and(|text| !text.is_empty()) {
+            let mut part = serde_json::Map::with_capacity(2);
+            part.insert("type".into(), "input_text".into());
+            part.insert("text".into(), content.take());
+            *content = Value::Array(vec![Value::Object(part)]);
         }
     }
 
     fn author_responses_content_breakpoint(content: &mut Value) -> bool {
+        Self::lower_responses_content_as_parts(content);
         if let Some(parts) = content.as_array_mut() {
             for part in parts.iter_mut().rev() {
                 if matches!(
@@ -2482,19 +2776,6 @@ impl OpenAiClient {
                     return true;
                 }
             }
-            return false;
-        }
-        if let Some(text) = content
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-        {
-            *content = serde_json::json!([{
-                "type": "input_text",
-                "text": text,
-                "prompt_cache_breakpoint": {"mode": "explicit"}
-            }]);
-            return true;
         }
         false
     }
@@ -2617,6 +2898,7 @@ impl OpenAiClient {
         web_search_evidence: bool,
         continuity: Option<&meerkat_core::OpenAiContinuityTarget>,
         call_id_mode: ResponsesCallIdMode,
+        sizing: Option<&mut Vec<u8>>,
     ) -> Result<
         (
             Vec<Value>,
@@ -2625,7 +2907,17 @@ impl OpenAiClient {
         ),
         LlmError,
     > {
-        let mut items = Vec::new();
+        // A step or tool-result batch can emit more than one input item.
+        // This is only a capacity hint. Replay still decides what to omit.
+        let capacity = messages
+            .iter()
+            .map(|message| match message {
+                Message::BlockAssistant(step) => step.blocks.len(),
+                Message::ToolResults { results, .. } => results.len(),
+                _ => 1,
+            })
+            .sum();
+        let mut input = ResponsesInput::new(capacity, sizing);
         let mut instructions = None;
         let mut authored_boundaries = Vec::new();
         // A call item and its output item take their `call_id` from here,
@@ -2640,15 +2932,15 @@ impl OpenAiClient {
             match msg {
                 Message::System(s) => match system_mode {
                     SystemMessageMode::IncludeInInput => {
-                        items.push(serde_json::json!({
+                        input.items.push(serde_json::json!({
                             "type": "message",
                             "role": "system",
                             "content": s.content
                         }));
-                        let lowered_item_count = items.len();
+                        let lowered_item_count = input.len();
                         if cache_breakpoints.authors(message_index)
                             && message_index + 1 == leading_system_count
-                            && let Some(item) = items.last_mut()
+                            && let Some(item) = input.items.last_mut()
                             && Self::author_responses_content_breakpoint(&mut item["content"])
                         {
                             authored_boundaries.push((
@@ -2670,21 +2962,14 @@ impl OpenAiClient {
                     }
                 },
                 Message::SystemNotice(notice) => {
-                    items.push(serde_json::json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": Self::system_notice_responses_content(notice)
-                    }));
-                    if cache_breakpoints.lowers_inputs_as_parts()
-                        && let Some(item) = items.last_mut()
-                    {
-                        Self::lower_responses_content_as_parts(&mut item["content"]);
-                    }
-                    let lowered_item_count = items.len();
-                    if cache_breakpoints.authors(message_index)
-                        && let Some(item) = items.last_mut()
-                        && Self::author_responses_content_breakpoint(&mut item["content"])
-                    {
+                    let authored = Self::push_responses_user_item(
+                        &mut input,
+                        Self::system_notice_responses_content(notice),
+                        cache_breakpoints,
+                        message_index,
+                    )?;
+                    if authored {
+                        let lowered_item_count = input.len();
                         authored_boundaries.push((
                             meerkat_core::CacheBreakpointBoundary::TranscriptAfter {
                                 message_count: (message_index + 1) as u64,
@@ -2694,34 +2979,24 @@ impl OpenAiClient {
                     }
                 }
                 Message::User(u) => {
-                    if meerkat_core::has_non_text_content(&u.content) {
-                        let content_array: Vec<Value> = u
-                            .content
-                            .iter()
-                            .map(Self::content_block_to_responses_part)
-                            .collect();
-                        items.push(serde_json::json!({
-                            "type": "message",
-                            "role": "user",
-                            "content": content_array
-                        }));
+                    let content = if meerkat_core::has_non_text_content(&u.content) {
+                        Value::Array(
+                            u.content
+                                .iter()
+                                .map(Self::content_block_to_responses_part)
+                                .collect(),
+                        )
                     } else {
-                        items.push(serde_json::json!({
-                            "type": "message",
-                            "role": "user",
-                            "content": u.text_content()
-                        }));
-                    }
-                    if cache_breakpoints.lowers_inputs_as_parts()
-                        && let Some(item) = items.last_mut()
-                    {
-                        Self::lower_responses_content_as_parts(&mut item["content"]);
-                    }
-                    let lowered_item_count = items.len();
-                    if cache_breakpoints.authors(message_index)
-                        && let Some(item) = items.last_mut()
-                        && Self::author_responses_content_breakpoint(&mut item["content"])
-                    {
+                        Value::String(u.text_content())
+                    };
+                    let authored = Self::push_responses_user_item(
+                        &mut input,
+                        content,
+                        cache_breakpoints,
+                        message_index,
+                    )?;
+                    if authored {
+                        let lowered_item_count = input.len();
                         authored_boundaries.push((
                             meerkat_core::CacheBreakpointBoundary::TranscriptAfter {
                                 message_count: (message_index + 1) as u64,
@@ -2764,17 +3039,18 @@ impl OpenAiClient {
                                         Some(ProviderMeta::OpenAiAssistantMessage { .. })
                                     )
                                 {
-                                    let mut item = serde_json::json!({
-                                        "type": "message",
-                                        "role": "assistant",
-                                        "content": text
-                                    });
+                                    let fields = [
+                                        ("type", "message".into()),
+                                        ("role", "assistant".into()),
+                                        ("content", Value::String(text.clone())),
+                                    ];
                                     if let Some(ProviderMeta::OpenAiAssistantMessage {
                                         id,
                                         phase,
                                         ..
                                     }) = meta
                                     {
+                                        let mut item = ResponsesInput::object(fields);
                                         item["id"] = Value::String(id.clone());
                                         item["status"] = Value::String("completed".into());
                                         let annotations = citations.for_message(id, text);
@@ -2785,24 +3061,26 @@ impl OpenAiClient {
                                                     invalid_replay(error.to_string())
                                                 })?;
                                         }
+                                        input.items.push(item);
+                                    } else {
+                                        input.push_object(fields)?;
                                     }
-                                    items.push(item);
                                 }
                             }
                             AssistantBlock::ToolUse { id, name, args, .. } => {
                                 let call_id = call_ids.lower(id)?;
-                                items.push(serde_json::json!({
-                                    "type": "function_call",
-                                    "call_id": call_id,
-                                    "name": name,
-                                    "arguments": args.get()  // Already JSON string
-                                }));
+                                input.push_object([
+                                    ("type", "function_call".into()),
+                                    ("call_id", Value::String(call_id.into_owned())),
+                                    ("name", Value::String(name.clone())),
+                                    ("arguments", Value::String(args.get().to_owned())),
+                                ])?;
                             }
                             AssistantBlock::Reasoning { text, meta } => {
                                 if let Some(item) = admitted(&admission, meta)
                                     .and_then(|meta| Self::openai_reasoning_input_item(text, meta))
                                 {
-                                    items.push(item);
+                                    input.items.push(item);
                                 }
                             }
                             AssistantBlock::ServerToolContent { .. }
@@ -2813,9 +3091,9 @@ impl OpenAiClient {
                                     // text (the `Text` arm above).
                                     Some("message_annotations") => {}
                                     Some("web_search_call") if !web_search_evidence => {
-                                        items.push(without_web_search_sources(content));
+                                        input.items.push(without_web_search_sources(content));
                                     }
-                                    _ => items.push(content.clone()),
+                                    _ => input.items.push(content.clone()),
                                 }
                             }
                             // Unknown future variants are omitted unless the
@@ -2825,25 +3103,31 @@ impl OpenAiClient {
                     }
                 }
                 Message::ToolResults { results, .. } => {
-                    let first_result_item = items.len();
+                    let first_result_item = input.items.len();
                     for r in results {
-                        let output = Self::tool_result_responses_output(r)?;
+                        let mut output = Self::tool_result_responses_output(r)?;
+                        if cache_breakpoints.lowers_inputs_as_parts() {
+                            Self::lower_responses_content_as_parts(&mut output);
+                        }
                         let call_id = call_ids.lower(&r.tool_use_id)?;
-                        items.push(serde_json::json!({
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": output
-                        }));
-                    }
-                    let lowered_item_count = items.len();
-                    if cache_breakpoints.lowers_inputs_as_parts() {
-                        for item in &mut items[first_result_item..] {
-                            Self::lower_responses_content_as_parts(&mut item["output"]);
+                        let fields = [
+                            ("type", "function_call_output".into()),
+                            ("call_id", Value::String(call_id.into_owned())),
+                            ("output", output),
+                        ];
+                        if cache_breakpoints.authors(message_index) {
+                            input.items.push(ResponsesInput::object(fields));
+                        } else {
+                            input.push_object(fields)?;
                         }
                     }
+                    let lowered_item_count = input.len();
                     if cache_breakpoints.authors(message_index) {
-                        for item in items[first_result_item..].iter_mut().rev() {
-                            if Self::author_responses_content_breakpoint(&mut item["output"]) {
+                        for item in input.items[first_result_item..].iter_mut().rev() {
+                            if item
+                                .get_mut("output")
+                                .is_some_and(Self::author_responses_content_breakpoint)
+                            {
                                 authored_boundaries.push((
                                     meerkat_core::CacheBreakpointBoundary::TranscriptAfter {
                                         message_count: (message_index + 1) as u64,
@@ -2856,9 +3140,10 @@ impl OpenAiClient {
                     }
                 }
             }
+            input.finish_message()?;
         }
 
-        Ok((items, instructions, authored_boundaries))
+        Ok((input.items, instructions, authored_boundaries))
     }
 
     /// Parse an SSE event from the Responses API stream.
@@ -3552,9 +3837,7 @@ impl OpenAiClient {
     ) -> LlmStream<'a> {
         let inner: LlmStream<'a> = Box::pin(async_stream::try_stream! {
             let continuity = self.decided_continuity(prepared);
-            let projected = request.clone_with_messages(
-                self.project_replay_messages_for(&request.messages, &continuity)?,
-            );
+            let projected = self.responses_replay_request(request, &continuity)?;
             let events = self.stream_projected_request(&projected, prepared, &continuity);
             let mut received = self.record_received_continuity(events, &projected.messages);
             while let Some(event) = received.next().await {
@@ -3574,7 +3857,7 @@ impl OpenAiClient {
     ) -> LlmStream<'a> {
         Box::pin(async_stream::try_stream! {
             let (body, continuation_plan) =
-                self.build_request_body_with_continuation_for(request, continuity)?;
+                self.build_request_body_with_continuation_for(request, continuity, None)?;
             let fallback_body = if continuation_plan.is_some() {
                 Some(self.lower_request_body(request, Some(continuity))?)
             } else {
@@ -3737,6 +4020,14 @@ impl OpenAiClient {
                                 };
                             }
                         }
+                        continue;
+                    }
+                    // Ordinary opening events carry no output. Keep the normal
+                    // path for Copilot slots and the bounded wait for a cause.
+                    if !copilot_item_identity && !failed_without_cause
+                        && let Some(id) = opening::response_id(&data)
+                    {
+                        active_response_id = Some(id);
                         continue;
                     }
                     // At the end of the body every complete event was read in
@@ -4501,6 +4792,239 @@ impl LlmClient for OpenAiClient {
 }
 
 impl OpenAiClient {
+    // Splitting the envelope buffers fields following the input, including
+    // tools. Use the first long field to avoid this work on short exchanges
+    // and on short escaped strings. The encoder still checks every
+    // field independently.
+    fn has_long_compact_input(body: &Value) -> bool {
+        let Some(items) = body.get("input").and_then(Value::as_array) else {
+            return false;
+        };
+        let mut long_part = None;
+        for field in items
+            .iter()
+            .filter_map(Value::as_object)
+            .flat_map(|fields| fields.values())
+        {
+            match field {
+                // Keep the first long item field decisive. Otherwise a
+                // short escaped part could preempt a long plain item.
+                Value::String(text) if text.len() >= 1024 => {
+                    return Self::use_word_scan(text) || Self::plain_input_line(text).is_some();
+                }
+                // Mixed media and cache breakpoints put the payload in
+                // the fields of content or output parts.
+                Value::Array(parts) if long_part.is_none() => {
+                    long_part = parts
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .flat_map(|part| part.values())
+                        .filter_map(Value::as_str)
+                        .find(|text| text.len() >= 1024);
+                }
+                _ => {}
+            }
+        }
+        long_part
+            .is_some_and(|text| Self::use_word_scan(text) || Self::plain_input_line(text).is_some())
+    }
+
+    // A tool may end a long line with LF or CRLF. Copy its body only
+    // after checking every byte and encode the line ending separately.
+    // Other escapes need the full string writer.
+    fn plain_input_line(text: &str) -> Option<(&str, &'static [u8])> {
+        let (line, ending): (_, &[u8]) = if let Some(line) = text.strip_suffix("\r\n") {
+            (line, br"\r\n")
+        } else if let Some(line) = text.strip_suffix('\n') {
+            (line, br"\n")
+        } else {
+            (text, b"")
+        };
+        (!Self::needs_escape(line)).then_some((line, ending))
+    }
+
+    // Test chunks together so a clean string needs no per-byte escape
+    // table lookup, and stop at the first dirty chunk.
+    fn needs_escape(text: &str) -> bool {
+        let check = |chunk: &[u8]| {
+            chunk.iter().fold(0_u8, |found, &byte| {
+                found | u8::from(matches!(byte, 0..=0x1f | b'"' | b'\\'))
+            }) != 0
+        };
+        // Check for a trailing newline before scanning the whole message.
+        let mut chunks = text.as_bytes().chunks(128);
+        chunks.next_back().is_some_and(check) || chunks.any(check)
+    }
+
+    // The word scan pays off on large source files and logs, but not
+    // on a stream of control bytes. Sampling only selects a writer.
+    // Also check for runs of controls after a plain header. Those
+    // expand to six bytes each, unlike tabs, newlines and quotes.
+    // Both writers still inspect the entire string.
+    fn use_word_scan(text: &str) -> bool {
+        let data = text.as_bytes();
+        let long_controls =
+            |sample: &[u8]| sample.iter().all(|&b| matches!(b, 0..=7 | 11 | 14..=31));
+        data.len() >= 4096
+            && !long_controls(&data[data.len() / 2..][..64])
+            && !long_controls(&data[data.len() - 64..])
+            && text.as_bytes()[..64]
+                .iter()
+                .filter(|&&b| matches!(b, 0..=0x1f | b'"' | b'\\'))
+                .count()
+                <= 16
+    }
+
+    // Mark the high bit of each byte needing a JSON escape. Clearing
+    // the high bits before adding keeps the eight lanes independent:
+    // 127 + 127 still fits in one byte. Adding 96 sets the high bit
+    // for printable ASCII, and adding 127 to an XOR sets it for a
+    // mismatch. All non-ASCII bytes in a Rust string pass through.
+    fn escape_mask(chunk: &[u8; 8]) -> u64 {
+        const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+        let word = u64::from_le_bytes(*chunk);
+        let low = word & !HIGH;
+        let printable = low + u64::from_le_bytes([0x60; 8]);
+        let unquoted = (low ^ u64::from_le_bytes([b'"'; 8])) + !HIGH;
+        let unescaped = (low ^ u64::from_le_bytes([b'\\'; 8])) + !HIGH;
+        !(word | (printable & unquoted & unescaped)) & HIGH
+    }
+
+    // Copy runs between escapes. Only ASCII bytes split the text.
+    fn write_escaped_string(bytes: &mut Vec<u8>, text: &str) {
+        let data = text.as_bytes();
+        bytes.push(b'"');
+        let mut start = 0;
+        let (chunks, tail) = data.as_chunks::<8>();
+        for (block, chunk) in chunks.iter().enumerate() {
+            let mut mask = Self::escape_mask(chunk);
+            while mask != 0 {
+                let i = block * 8 + mask.trailing_zeros() as usize / 8;
+                if i > start {
+                    bytes.extend_from_slice(&data[start..i]);
+                }
+                Self::write_escape(bytes, data[i]);
+                start = i + 1;
+                mask &= mask - 1;
+            }
+        }
+        for i in (data.len() - tail.len())..data.len() {
+            if matches!(data[i], 0..=0x1f | b'"' | b'\\') {
+                bytes.extend_from_slice(&data[start..i]);
+                Self::write_escape(bytes, data[i]);
+                start = i + 1;
+            }
+        }
+        bytes.extend_from_slice(&data[start..]);
+        bytes.push(b'"');
+    }
+
+    #[inline]
+    fn write_escape(bytes: &mut Vec<u8>, byte: u8) {
+        const SHORT: [u8; 256] = {
+            let mut table = [0u8; 256];
+            table[b'"' as usize] = b'"';
+            table[b'\\' as usize] = b'\\';
+            table[b'\n' as usize] = b'n';
+            table[b'\r' as usize] = b'r';
+            table[b'\t' as usize] = b't';
+            table[8] = b'b';
+            table[12] = b'f';
+            table
+        };
+        let escaped = SHORT[usize::from(byte)];
+        if escaped == 0 {
+            let hex = b"0123456789abcdef";
+            bytes.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                hex[usize::from(byte >> 4)],
+                hex[usize::from(byte & 15)],
+            ]);
+        } else {
+            bytes.extend_from_slice(&[b'\\', escaped]);
+        }
+    }
+
+    /// Encode the request exactly as compact serde_json does.
+    fn encode_responses_body(body: &Value) -> Result<Vec<u8>, serde_json::Error> {
+        let Some(items) = body.get("input").and_then(Value::as_array) else {
+            return serde_json::to_vec(body);
+        };
+        let (mut bytes, tail) = Self::input_envelope(body)?;
+        Self::write_input_items(&mut bytes, items, true)?;
+        bytes.extend_from_slice(&tail);
+        Ok(bytes)
+    }
+
+    // Input items can contain arrays of parts. Only descend once and leave
+    // nested metadata (annotations, cache markers, etc.) to serde_json.
+    fn write_input_items(
+        bytes: &mut Vec<u8>,
+        items: &[Value],
+        allow_parts: bool,
+    ) -> Result<(), serde_json::Error> {
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            let Some(fields) = item.as_object() else {
+                serde_json::to_writer(&mut *bytes, item)?;
+                continue;
+            };
+            Self::write_input_fields(
+                bytes,
+                fields.iter().map(|(key, value)| (key.as_str(), value)),
+                allow_parts,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_input_fields<'a>(
+        bytes: &mut Vec<u8>,
+        fields: impl Iterator<Item = (&'a str, &'a Value)>,
+        allow_parts: bool,
+    ) -> Result<(), serde_json::Error> {
+        bytes.push(b'{');
+        for (index, (key, value)) in fields.enumerate() {
+            if index > 0 {
+                bytes.push(b',');
+            }
+            serde_json::to_writer(&mut *bytes, key)?;
+            bytes.push(b':');
+            if let Value::String(text) = value
+                && text.len() >= 256
+                && let Some((line, ending)) = Self::plain_input_line(text)
+            {
+                bytes.push(b'"');
+                bytes.extend_from_slice(line.as_bytes());
+                bytes.extend_from_slice(ending);
+                bytes.push(b'"');
+            } else if let Value::String(text) = value
+                && Self::use_word_scan(text)
+            {
+                Self::write_escaped_string(bytes, text);
+            } else if allow_parts && let Value::Array(parts) = value {
+                bytes.push(b'[');
+                Self::write_input_items(bytes, parts, false)?;
+                bytes.push(b']');
+            } else {
+                serde_json::to_writer(&mut *bytes, value)?;
+            }
+        }
+        bytes.push(b'}');
+        Ok(())
+    }
+
+    fn request_encoding_error(error: serde_json::Error) -> LlmError {
+        LlmError::InvalidRequest {
+            message: format!("failed to serialize OpenAI request body: {error}"),
+        }
+    }
+
     /// The pressure of `body`, the lowering of `projected_request`; with a
     /// continuation, of the larger of it and the full replay it may fall
     /// back to.
@@ -4510,19 +5034,37 @@ impl OpenAiClient {
         body: Value,
         has_continuation: bool,
         continuity: &meerkat_core::OpenAiContinuityTarget,
+        mut encoded_input: Vec<u8>,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let mut encoded_body =
-            serde_json::to_vec(&body).map_err(|error| LlmError::InvalidRequest {
-                message: format!("failed to serialize OpenAI request body: {error}"),
-            })?;
+        let mut encoded_body = if !encoded_input.is_empty() {
+            let (head, tail) = Self::input_envelope(&body).map_err(Self::request_encoding_error)?;
+            // Keep the sizing buffer even for a large image or tool result.
+            encoded_input.reserve_exact(head.len() + tail.len());
+            encoded_input.splice(..0, head);
+            encoded_input.extend_from_slice(&tail);
+            Ok(encoded_input)
+        } else if Self::has_long_compact_input(&body) {
+            Self::encode_responses_body(&body)
+        } else {
+            serde_json::to_vec(&body)
+        }
+        .map_err(Self::request_encoding_error)?;
         // A rejected continuation is retried as a full replay. The pressure
         // witness must cover the largest body this one invocation may send.
         if has_continuation {
             let fallback_body = self.lower_request_body(projected_request, Some(continuity))?;
-            let fallback_encoded =
-                serde_json::to_vec(&fallback_body).map_err(|error| LlmError::InvalidRequest {
-                    message: format!("failed to serialize OpenAI fallback request body: {error}"),
-                })?;
+            let fallback_encoded = if fallback_body
+                .get("input")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.len() >= 4)
+            {
+                Self::encode_responses_body(&fallback_body)
+            } else {
+                serde_json::to_vec(&fallback_body)
+            }
+            .map_err(|error| LlmError::InvalidRequest {
+                message: format!("failed to serialize OpenAI fallback request body: {error}"),
+            })?;
             if fallback_encoded.len() > encoded_body.len() {
                 encoded_body = fallback_encoded;
             }
@@ -4547,15 +5089,19 @@ impl OpenAiClient {
         request: &LlmRequest,
         continuity: &meerkat_core::OpenAiContinuityTarget,
     ) -> Result<Option<meerkat_core::ProviderRequestPressure>, LlmError> {
-        let projected_request = request
-            .clone_with_messages(self.project_replay_messages_for(&request.messages, continuity)?);
+        let projected_request = self.responses_replay_request(request, continuity)?;
+        // Amortize the incremental encoder setup over a longer history.
+        // A continuation always uses the ordinary suffix and fallback path.
+        let mut encoded_input = Vec::new();
+        let sizing = (projected_request.messages.len() >= 16).then_some(&mut encoded_input);
         let (body, continuation_plan) =
-            self.build_request_body_with_continuation_for(&projected_request, continuity)?;
+            self.build_request_body_with_continuation_for(&projected_request, continuity, sizing)?;
         self.request_pressure_of(
             &projected_request,
             body,
             continuation_plan.is_some(),
             continuity,
+            encoded_input,
         )
     }
 
@@ -4585,28 +5131,22 @@ impl OpenAiClient {
             return Ok(Vec::new());
         }
 
-        // Validate the exact full lowering first. Boundary evidence is minted
-        // only if the same renderer successfully authored the body.
-        let body = self.lower_request_body(request, Some(continuity))?;
+        // Use the boundaries from the validated full replay itself. Rebuilding
+        // the input just to locate its markers would repeat the entire replay.
+        let LoweredResponsesRequest {
+            body,
+            system_mode,
+            boundaries,
+        } = self.lower_request_body_as(
+            request,
+            Some(continuity),
+            ResponsesCallIdMode::FullReplay,
+            None,
+        )?;
         let (encoded_body, offsets) =
             Self::encode_cache_body(&body).map_err(|error| LlmError::InvalidRequest {
                 message: format!("failed to serialize OpenAI cache evidence body: {error}"),
             })?;
-        let system_mode = if self.is_chatgpt_backend_wire() {
-            Self::validate_chatgpt_system_messages(&request.messages)?;
-            SystemMessageMode::ExtractToInstructions
-        } else {
-            SystemMessageMode::IncludeInInput
-        };
-        let (_, _, boundaries) = Self::convert_to_responses_input_with_system_mode(
-            &request.messages,
-            system_mode,
-            ResponsesCacheBreakpoints::EveryInput,
-            self.backend_wire.carries_web_search_evidence(),
-            Some(continuity),
-            // No continuation reaches this point (it returned above).
-            ResponsesCallIdMode::FullReplay,
-        )?;
         // Every authored breakpoint is `{"mode": "explicit"}` without its own
         // `ttl`, so it takes the request-level `prompt_cache_options.ttl`.
         let ttl = {
@@ -4632,7 +5172,7 @@ impl OpenAiClient {
             message: format!("failed to serialize OpenAI rendered cache prefix: {error}"),
         };
         let (mut head, suffix) =
-            Self::cache_prefix_envelope(&body, system_mode).map_err(invalid_prefix)?;
+            Self::cache_prefix_envelope(body, system_mode).map_err(invalid_prefix)?;
         let mut claims = meerkat_core::provider_evidence::ProviderCacheBreakpointClaims::new(
             Provider::OpenAI,
             &request.model,
@@ -4676,17 +5216,17 @@ impl OpenAiClient {
     /// Use the JSON map's iteration order, including with `preserve_order`,
     /// so each completed prefix matches serializing the whole object.
     fn cache_prefix_envelope(
-        body: &Value,
+        mut body: Value,
         system_mode: SystemMessageMode,
     ) -> Result<(Vec<u8>, Vec<u8>), serde_json::Error> {
-        let fields = serde_json::json!({
+        let mut fields = serde_json::json!({
             "renderer_mode": match system_mode {
                 SystemMessageMode::IncludeInInput => "responses_full_replay_input_system_v1",
                 SystemMessageMode::ExtractToInstructions => "responses_full_replay_instructions_v1",
             },
             "model": body.get("model"),
             "instructions": body.get("instructions"),
-            "tools": body.get("tools"),
+            "tools": null,
             "tool_choice": body.get("tool_choice"),
             "parallel_tool_calls": body.get("parallel_tool_calls"),
             "prompt_cache_key": body.get("prompt_cache_key"),
@@ -4694,6 +5234,11 @@ impl OpenAiClient {
             "prompt_cache_options": body.get("prompt_cache_options"),
             "input": [],
         });
+        // The full body has already been encoded. Move the tools into their
+        // original slot without rebuilding every schema through json!.
+        if let Some(tools) = body.get_mut("tools") {
+            fields["tools"] = tools.take();
+        }
         Self::input_envelope(&fields)
     }
 
@@ -4705,17 +5250,40 @@ impl OpenAiClient {
             <serde_json::Error as serde::ser::Error>::custom("expected cache input array")
         })?;
         let (mut bytes, tail) = Self::input_envelope(body)?;
+        let fast = Self::has_long_compact_input(body);
         let mut offsets = Vec::with_capacity(items.len() + 1);
         offsets.push(bytes.len());
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 bytes.push(b',');
             }
-            serde_json::to_writer(&mut bytes, item)?;
+            if fast {
+                Self::write_input_items(&mut bytes, std::slice::from_ref(item), true)?;
+            } else {
+                serde_json::to_writer(&mut bytes, item)?;
+            }
             offsets.push(bytes.len());
         }
         bytes.extend_from_slice(&tail);
         Ok((bytes, offsets))
+    }
+
+    // Follow the same two levels as write_input_items. Read the lengths
+    // of the strings without scanning their contents.
+    fn input_text_bytes(items: &[Value], allow_parts: bool) -> usize {
+        let mut bytes = 0;
+        for value in items
+            .iter()
+            .filter_map(Value::as_object)
+            .flat_map(|item| item.values())
+        {
+            match value {
+                Value::String(text) => bytes += text.len(),
+                Value::Array(parts) if allow_parts => bytes += Self::input_text_bytes(parts, false),
+                _ => {}
+            }
+        }
+        bytes
     }
 
     fn input_envelope(fields: &Value) -> Result<(Vec<u8>, Vec<u8>), serde_json::Error> {
@@ -4739,13 +5307,22 @@ impl OpenAiClient {
             }
         }
         tail.push(b'}');
+        if let Some(items) = fields.get("input").and_then(Value::as_array) {
+            let text_bytes = Self::input_text_bytes(items, true);
+            if text_bytes >= 4096 {
+                // Allow for common escapes and enclosing item fields. This
+                // is a hint only. Longer encodings grow in the usual way.
+                let hint = text_bytes + text_bytes / 4 + items.len() * 64 + tail.len();
+                let _ = head.try_reserve_exact(hint);
+            }
+        }
         Ok((head, tail))
     }
 }
 
 /// SSE event from OpenAI Responses API streaming
 #[derive(Debug, Deserialize)]
-struct ResponsesStreamEvent {
+struct ResponsesStreamEvent<Response = Value> {
     /// Event type (e.g., "response.output_text.delta", "response.done")
     #[serde(rename = "type")]
     event_type: String,
@@ -4763,7 +5340,7 @@ struct ResponsesStreamEvent {
     /// Item object for reasoning/function done events
     item: Option<Value>,
     /// Full response object for response.done and response.completed
-    response: Option<Value>,
+    response: Option<Response>,
     /// Error object for streaming error events
     error: Option<Value>,
     /// Official Responses `error` events carry these at the top level;
@@ -5751,6 +6328,98 @@ mod tests {
             user.content.as_slice(),
             [ContentBlock::Text { .. }]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_tool_replay_borrows_only_unchanged_results() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let client = OpenAiClient::new("test-key".to_string());
+        let mut rows = durable_in_turn_transcript_with(durable_in_turn_user_row());
+        let Message::BlockAssistant(step) = &mut rows[1] else {
+            return Err("expected tool use".into());
+        };
+        step.blocks.insert(
+            0,
+            AssistantBlock::Text {
+                text: "Looking up.".into(),
+                meta: None,
+            },
+        );
+        let request = LlmRequest::new("gpt-5.2", rows);
+        let prepared = PreparedLlmRequest::from_projection(
+            request.clone(),
+            client.project_replay_request(&request.messages)?,
+        );
+        let continuity = client.decided_continuity(Some(&prepared));
+        assert!(matches!(
+            client.responses_replay_request(prepared.request(), &continuity)?,
+            Cow::Borrowed(_)
+        ));
+        let mut replacement = request;
+        let Message::ToolResults { results, .. } = &mut replacement.messages[2] else {
+            return Err("expected tool results".into());
+        };
+        results[0]
+            .host_metadata
+            .insert("internal".into(), Value::String("private".into()));
+        let replaced = prepared.with_lowered_request(replacement);
+        let projected = client.responses_replay_request(replaced.request(), &continuity)?;
+        assert!(matches!(projected, Cow::Owned(_)));
+        let Message::ToolResults { results, .. } = &projected.messages[2] else {
+            return Err("expected projected tool results".into());
+        };
+        assert!(results[0].host_metadata.is_empty());
+        assert_eq!(
+            client.prepared_request_pressure(&prepared)?,
+            client.prepared_request_pressure(&replaced)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plain_responses_replay_validates_the_current_request() -> Result<(), LlmError> {
+        let client = OpenAiClient::new("test-key".to_string());
+        let continuity = client.continuity_target();
+        let request = LlmRequest::new(
+            "gpt-5.2",
+            vec![
+                Message::User(UserMessage::text("Check this.")),
+                Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::Text {
+                        text: "Done.".into(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                )),
+            ],
+        );
+        let prepared = PreparedLlmRequest::from_projection(
+            request.clone(),
+            client.project_replay_request(&request.messages)?,
+        );
+        assert!(matches!(
+            client.responses_replay_request(prepared.request(), &continuity)?,
+            Cow::Borrowed(_)
+        ));
+        let changed = prepared.with_lowered_request(request.clone_with_messages(vec![
+            Message::tool_results(vec![ToolResult::new("orphan".into(), "bad".into(), false)]),
+        ]));
+        assert!(matches!(
+            client.prepared_request_pressure(&changed),
+            Err(LlmError::InvalidRequest { .. })
+        ));
+        let empty =
+            request.clone_with_messages(vec![Message::BlockAssistant(BlockAssistantMessage::new(
+                vec![AssistantBlock::Text {
+                    text: String::new(),
+                    meta: None,
+                }],
+                StopReason::EndTurn,
+            ))]);
+        let projected = client.responses_replay_request(&empty, &continuity)?;
+        assert!(matches!(projected, Cow::Owned(_)));
+        assert!(projected.messages.is_empty());
         Ok(())
     }
 
@@ -8818,6 +9487,21 @@ mod tests {
     }
 
     #[test]
+    fn rendered_cache_prefix_keeps_missing_tools_null_and_empty_tools_distinct() {
+        for tools in [None, Some(Value::Null), Some(serde_json::json!([]))] {
+            let mut body = serde_json::json!({"input": [], "model": "fixture"});
+            if let Some(value) = &tools {
+                body["tools"] = value.clone();
+            }
+            let (head, tail) =
+                OpenAiClient::cache_prefix_envelope(body, SystemMessageMode::IncludeInInput)
+                    .unwrap();
+            let prefix: Value = serde_json::from_slice(&[head, tail].concat()).unwrap();
+            assert_eq!(prefix.get("tools"), Some(&tools.unwrap_or(Value::Null)));
+        }
+    }
+
+    #[test]
     fn rendered_cache_prefix_encloses_exact_input_bytes_in_both_system_modes() {
         let body = serde_json::json!({
             "model": "fixture",
@@ -8841,7 +9525,7 @@ mod tests {
                 "responses_full_replay_instructions_v1",
             ),
         ] {
-            let (head, tail) = OpenAiClient::cache_prefix_envelope(&body, mode).unwrap();
+            let (head, tail) = OpenAiClient::cache_prefix_envelope(body.clone(), mode).unwrap();
             for count in 0..=inputs.len() {
                 let prefix = &inputs[..count];
                 let expected = serde_json::json!({
@@ -8905,6 +9589,172 @@ mod tests {
         assert_eq!(
             second_body["input"][1]["content"][0]["prompt_cache_breakpoint"],
             serde_json::json!({"mode": "explicit"})
+        );
+    }
+
+    #[test]
+    fn implicit_anchor_keeps_unmarked_parts_and_skips_empty_tool_outputs() {
+        use meerkat_core::CacheBreakpointBoundary::TranscriptAfter;
+        let messages = [
+            Message::User(UserMessage::text("start")),
+            Message::SystemNotice(SystemNoticeMessage::new(
+                meerkat_core::SystemNoticeKind::Generic,
+                "completed",
+            )),
+            Message::tool_results(vec![
+                ToolResult::new("a".into(), "first".into(), false),
+                ToolResult::new("b".into(), "second".into(), false),
+                ToolResult::new("c".into(), String::new(), false),
+            ]),
+        ];
+        for anchor_message in [None, Some(0), Some(1), Some(2)] {
+            let (items, _, boundaries) = OpenAiClient::convert_to_responses_input_with_system_mode(
+                &messages,
+                SystemMessageMode::IncludeInInput,
+                ResponsesCacheBreakpoints::ImplicitWithTurnAnchor { anchor_message },
+                false,
+                None,
+                ResponsesCallIdMode::FullReplay,
+                None,
+            )
+            .unwrap();
+            assert_eq!(items[4]["output"], "");
+            for (index, row) in items[..4].iter().enumerate() {
+                let part = &row[if index < 2 { "content" } else { "output" }][0];
+                assert_eq!(part["type"], "input_text");
+                assert_eq!(
+                    part.get("prompt_cache_breakpoint").is_some(),
+                    anchor_message.is_some_and(|anchor| index == [0, 1, 3][anchor])
+                );
+            }
+            let expected = anchor_message.map(|anchor| {
+                (
+                    TranscriptAfter {
+                        message_count: (anchor + 1) as u64,
+                    },
+                    [1, 2, 5][anchor],
+                )
+            });
+            assert_eq!(boundaries, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn implicit_sizing_matches_dispatch_with_a_late_marked_batch() {
+        let client = OpenAiClient::new("test-key".into());
+        let mut history = vec![Message::User(UserMessage::text("check\n🌍")); 16];
+        let ids = ["x".repeat(80), "call_b".to_owned()];
+        let calls = ids.each_ref().map(|id| AssistantBlock::ToolUse {
+            id: id.clone(),
+            name: "inspect".into(),
+            args: RawValue::from_string(r#"{ "key": "value" }"#.into()).unwrap(),
+            meta: None,
+        });
+        history.extend([
+            Message::BlockAssistant(BlockAssistantMessage::new(
+                calls.into(),
+                StopReason::ToolUse,
+            )),
+            Message::tool_results(vec![
+                ToolResult::new(ids[0].clone(), "quoted \"line\"\r\n".repeat(512), false),
+                ToolResult::new(ids[1].clone(), String::new(), false),
+            ]),
+            Message::BlockAssistant(BlockAssistantMessage::new(
+                vec![AssistantBlock::Text {
+                    text: "done".into(),
+                    meta: None,
+                }],
+                StopReason::EndTurn,
+            )),
+            Message::User(UserMessage::text("continue")),
+        ]);
+        let mut request = LlmRequest::new("gpt-6-astra", history).with_openai_tag_merge(|tag| {
+            tag.prompt_cache_options = Some(OpenAiPromptCacheOptions {
+                mode: Some(OpenAiPromptCacheMode::Implicit),
+                ttl: None,
+            });
+        });
+        let continuity = client.continuity_target();
+        let lower = |sizing: Option<&mut Vec<u8>>| {
+            client
+                .lower_request_body_as(
+                    &request,
+                    Some(&continuity),
+                    ResponsesCallIdMode::FullReplay,
+                    sizing,
+                )
+                .unwrap()
+        };
+        let dispatch = lower(None);
+        let mut items = Vec::new();
+        let sized = lower(Some(&mut items));
+        let input = serde_json::to_vec(&dispatch.body["input"]).unwrap();
+        assert_eq!(items, &input[1..input.len() - 1]);
+        assert_eq!(sized.boundaries, dispatch.boundaries);
+        assert!(dispatch.body["input"][18]["output"][0]["prompt_cache_breakpoint"].is_object());
+        assert_eq!(dispatch.body["input"][19]["output"], "");
+        let bytes = serde_json::to_vec(&dispatch.body).unwrap();
+        let pressure = client.request_pressure(&request).unwrap().unwrap();
+        assert_eq!(pressure.encoded_bytes, bytes.len() as u64);
+        assert_eq!(
+            pressure.lowered_request_provenance,
+            Some(meerkat_core::LoweredRequestProvenance::from_body(
+                Provider::OpenAI,
+                meerkat_core::LoweredRequestEncoding::OpenAiResponsesJson,
+                &bytes,
+            ))
+        );
+
+        // Validation after input lowering must still reject the request.
+        request.tool_choice = ToolChoice::Required;
+        assert!(client.request_pressure(&request).is_err());
+        assert!(client.build_request_body(&request).is_err());
+    }
+
+    #[test]
+    fn explicit_cache_boundaries_count_rendered_items_in_a_tool_batch() {
+        use meerkat_core::CacheBreakpointBoundary::{SystemProfilePrefix, TranscriptAfter};
+        let client = OpenAiClient::new("test-key".to_string());
+        let request = LlmRequest::new(
+            "gpt-5.6-sol",
+            vec![
+                Message::System(meerkat_core::SystemMessage::new("Instructions")),
+                Message::tool_results(vec![
+                    ToolResult::new("call_a".into(), "first".into(), false),
+                    ToolResult::new("call_b".into(), "second".into(), false),
+                ]),
+                Message::User(UserMessage::text("Continue")),
+            ],
+        )
+        .with_openai_tag_merge(|tag| {
+            tag.prompt_cache_options = Some(OpenAiPromptCacheOptions {
+                mode: Some(OpenAiPromptCacheMode::Explicit),
+                ttl: None,
+            });
+        });
+        let lowered = client
+            .lower_request_body_as(
+                &request,
+                Some(&client.continuity_target()),
+                ResponsesCallIdMode::FullReplay,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            lowered.boundaries,
+            [
+                (SystemProfilePrefix { message_count: 1 }, 1),
+                (TranscriptAfter { message_count: 2 }, 3),
+                (TranscriptAfter { message_count: 3 }, 4),
+            ]
+        );
+        assert!(lowered.body["input"][2]["output"][0]["prompt_cache_breakpoint"].is_object());
+        assert_eq!(
+            client
+                .authored_cache_breakpoints(&request, &request.messages)
+                .unwrap()
+                .len(),
+            3
         );
     }
 
@@ -9796,6 +10646,181 @@ mod tests {
         assert!(rendered.contains("an instruction after the step"));
         assert!(!rendered.contains("an instruction among the conversation rows"));
         assert_eq!(body["input"].as_array().expect("input array").len(), 2);
+    }
+
+    #[test]
+    fn primary_pressure_matches_the_long_request_bytes() {
+        let client = OpenAiClient::new("test-key".to_owned());
+        for text in [
+            "a".repeat(1023),
+            "a".repeat(1024),
+            "世界🚲".repeat(1024),
+            format!("{}\"\\\u{0000}\n{}", "b".repeat(2047), "c".repeat(1024)),
+        ] {
+            let plain = text.len() >= 1024 && !text.contains('\n');
+            let request = LlmRequest::new("gpt-5.5", vec![Message::User(UserMessage::text(text))]);
+            let body = client.build_request_body(&request).unwrap();
+            assert_eq!(OpenAiClient::has_long_compact_input(&body), plain);
+            let bytes = serde_json::to_vec(&body).unwrap();
+            assert_eq!(OpenAiClient::encode_responses_body(&body).unwrap(), bytes);
+            let pressure = client.request_pressure(&request).unwrap().unwrap();
+            assert_eq!(pressure.encoded_bytes, bytes.len() as u64);
+            assert_eq!(
+                pressure.lowered_request_provenance,
+                Some(meerkat_core::LoweredRequestProvenance::from_body(
+                    Provider::OpenAI,
+                    meerkat_core::LoweredRequestEncoding::OpenAiResponsesJson,
+                    &bytes,
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn long_input_parts_match_compact_json_and_cache_offsets() {
+        let mixed = serde_json::json!({"input": [
+            {"output": [{"text":"x\n".repeat(600)}]},
+            {"content":"a".repeat(1024)}
+        ]});
+        assert!(OpenAiClient::has_long_compact_input(&mixed));
+        for key in ["output", "content"] {
+            for text in ["a".repeat(1023), "漢字🌍".repeat(120), "x\n".repeat(600)] {
+                let body = serde_json::json!({"input": [
+                    {(key): [{"type":"input_text","text":text}]},
+                    {"content":[
+                        {"image_url":"data:image/png;base64,".to_owned() + &"A".repeat(2048)},
+                        {"text":"\"\\\u{0}".repeat(400),"annotations":[{"note":"\n"}]}
+                    ]}
+                ]});
+                assert_eq!(
+                    OpenAiClient::has_long_compact_input(&body),
+                    !text.contains('\n')
+                );
+                let expected = serde_json::to_vec(&body).unwrap();
+                assert_eq!(
+                    OpenAiClient::encode_responses_body(&body).unwrap(),
+                    expected
+                );
+                let (encoded, offsets) = OpenAiClient::encode_cache_body(&body).unwrap();
+                assert_eq!(encoded, expected);
+                assert_eq!(
+                    &encoded[offsets[0]..offsets[1]],
+                    serde_json::to_vec(&body["input"][0]).unwrap()
+                );
+                assert_eq!(
+                    &encoded[offsets[1] + 1..offsets[2]],
+                    serde_json::to_vec(&body["input"][1]).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_terminated_tool_outputs_match_compact_json_and_cache_offsets() {
+        for (ending, direct) in [
+            ("\n", true),
+            ("\r\n", true),
+            ("\n\n", false),
+            ("\r", false),
+            ("\\\n", false),
+            ("\"\r\n", false),
+            ("\u{0}\n", false),
+        ] {
+            let text = "作業".repeat(200) + ending;
+            for output in [serde_json::json!(text), serde_json::json!([{"text":text}])] {
+                let body = serde_json::json!({"input":[{"output":output},{"content":"next"}]});
+                assert_eq!(OpenAiClient::has_long_compact_input(&body), direct);
+                let expected = serde_json::to_vec(&body).unwrap();
+                assert_eq!(
+                    OpenAiClient::encode_responses_body(&body).unwrap(),
+                    expected
+                );
+                let (encoded, offsets) = OpenAiClient::encode_cache_body(&body).unwrap();
+                assert_eq!(encoded, expected);
+                assert_eq!(
+                    &encoded[offsets[0]..offsets[1]],
+                    serde_json::to_vec(&body["input"][0]).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_escaped_input_matches_compact_json_at_every_byte_position() {
+        for byte in 0u8..=127 {
+            for offset in 0..8 {
+                let text = format!(
+                    "{}{}🦜\n{}{}",
+                    "x".repeat(4096 + offset),
+                    char::from(byte),
+                    "x".repeat(7),
+                    char::from(byte)
+                );
+                assert!(OpenAiClient::use_word_scan(&text));
+                let body =
+                    serde_json::json!({"input":[{"output":text},{"content":[{"text":text}]}]});
+                assert!(OpenAiClient::has_long_compact_input(&body));
+                let expected = serde_json::to_vec(&body).unwrap();
+                assert_eq!(
+                    OpenAiClient::encode_responses_body(&body).unwrap(),
+                    expected
+                );
+                let (bytes, offsets) = OpenAiClient::encode_cache_body(&body).unwrap();
+                assert_eq!(bytes, expected);
+                assert_eq!(
+                    &bytes[offsets[0]..offsets[1]],
+                    serde_json::to_vec(&body["input"][0]).unwrap()
+                );
+            }
+        }
+        assert!(!OpenAiClient::use_word_scan(&"\n".repeat(4096)));
+        assert!(!OpenAiClient::use_word_scan(
+            &("x".repeat(80) + &"\0".repeat(4096))
+        ));
+    }
+
+    #[test]
+    fn fallback_pressure_matches_compact_json_bytes() {
+        let mut items = vec![
+            serde_json::json!({"content": "漢字🌍".repeat(100)}),
+            serde_json::json!({"output": [{"text": "nested\\\"\n".repeat(50)}]}),
+            serde_json::json!({"arguments": r#"{"field": 1}"#}),
+            serde_json::json!({"ab\ncd": "x".repeat(255)}),
+        ];
+        for byte in 0u8..=127 {
+            items.push(serde_json::json!({
+                "content": format!("{}{}{}", "a".repeat(127), char::from(byte), "b".repeat(128)),
+            }));
+        }
+        let body = serde_json::json!({"model": "fixture", "input": items, "store": true});
+        assert_eq!(
+            OpenAiClient::encode_responses_body(&body).unwrap(),
+            serde_json::to_vec(&body).unwrap()
+        );
+    }
+
+    #[test]
+    fn chatgpt_continuation_preserves_absent_empty_and_whitespace_instructions() {
+        for (system, expected) in [
+            (None, "You are a helpful assistant."),
+            (Some(""), ""),
+            (Some(" \t "), " \t "),
+        ] {
+            let mut messages = Vec::new();
+            if let Some(text) = system {
+                messages.push(system_row_at(text, 20));
+            }
+            messages.push(Message::User(UserMessage::text("old question")));
+            messages.push(stored_step_at("old answer", "resp_previous", 10));
+            messages.push(Message::User(UserMessage::text("new question")));
+            let (body, plan) = stored_continuation(
+                OpenAiClient::new("test-key".to_string()).with_chatgpt_backend_wire(),
+                messages,
+            );
+            assert!(plan.is_some());
+            assert_eq!(body["instructions"], expected);
+            assert_eq!(body["input"].as_array().expect("input array").len(), 1);
+        }
     }
 
     #[test]
@@ -14252,8 +15277,9 @@ mod tests {
             mode: ResponsesCallIdMode,
         ) -> Vec<u8> {
             let body = client
-                .lower_request_body_as(request, Some(&client.continuity_target()), mode)
-                .unwrap();
+                .lower_request_body_as(request, Some(&client.continuity_target()), mode, None)
+                .unwrap()
+                .body;
             serde_json::to_vec(&body).unwrap()
         }
 

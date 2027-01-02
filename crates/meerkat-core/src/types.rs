@@ -432,6 +432,87 @@ pub enum ContentBlock {
     },
 }
 
+// Recognize a subset of already canonical JSON without constructing a Value.
+// Serde still parses every token. Strings and keys must borrow their unescaped
+// input, integers must fit, and object keys must increase strictly. Each token
+// then occupies at least its canonical width. Equal total width rules out
+// extra whitespace and alternate spellings such as negative integer zero.
+// Anything else takes the normal path, including floats and reserved keys.
+struct CompactWidth(usize);
+
+impl<'de> Deserialize<'de> for CompactWidth {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Width;
+        impl<'de> serde::de::Visitor<'de> for Width {
+            type Value = CompactWidth;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("compact JSON with sorted keys")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(CompactWidth(4))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(CompactWidth(if value { 4 } else { 5 }))
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(CompactWidth(value.len() + 2))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(CompactWidth(value.max(1).ilog10() as usize + 1))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                let CompactWidth(digits) = self.visit_u64(value.unsigned_abs())?;
+                Ok(CompactWidth(digits + usize::from(value < 0)))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut width = 2;
+                while let Some(CompactWidth(len)) = seq.next_element()? {
+                    width += usize::from(width > 2) + len;
+                }
+                Ok(CompactWidth(width))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut width = 2;
+                let mut previous = None;
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    if previous.is_some_and(|prior| prior >= key)
+                        || key.starts_with(crate::RESERVED_JSON_KEY_NAMESPACE)
+                    {
+                        return Err(serde::de::Error::custom("key requires canonicalization"));
+                    }
+                    let CompactWidth(len) = map.next_value()?;
+                    width += usize::from(previous.is_some()) + key.len() + 3 + len;
+                    previous = Some(key);
+                }
+                Ok(CompactWidth(width))
+            }
+        }
+        deserializer.deserialize_any(Width)
+    }
+}
+
+fn is_compact_json(data: &RawValue) -> bool {
+    let text = data.get();
+    // Avoid a speculative parse for small arguments and escaped strings.
+    text.len() >= 256
+        && !text.contains('\\')
+        && matches!(serde_json::from_str(text), Ok(CompactWidth(n)) if n == text.len())
+}
+
 /// Canonicalize opaque JSON without laundering it through a string field.
 ///
 /// Message deserialization must buffer internally tagged variants through
@@ -439,10 +520,19 @@ pub enum ContentBlock {
 /// Persisting the recursively key-sorted value makes direct serialization and
 /// buffered round trips byte-identical.
 pub(crate) fn canonicalize_raw_json(data: &RawValue) -> Result<Box<RawValue>, serde_json::Error> {
-    let value: Value = serde_json::from_str(data.get())?;
-    let mut canonical = Vec::new();
-    crate::digest_observability::write_canonical_json(&value, &mut canonical)?;
-    serde_json::from_slice(&canonical)
+    canonical_raw_value(data).map(Cow::into_owned)
+}
+
+fn canonical_raw_value(data: &RawValue) -> Result<Cow<'_, RawValue>, serde_json::Error> {
+    if is_compact_json(data) {
+        return Ok(Cow::Borrowed(data));
+    }
+    let mut value: Value = serde_json::from_str(data.get())?;
+    // This is a no-op for the default ordered map. With preserve_order,
+    // sort nested objects as well, including objects in arrays.
+    value.sort_all_objects();
+    // Keep RawValue validation after sorting, including reserved first keys.
+    serde_json::value::to_raw_value(&value).map(Cow::Owned)
 }
 
 /// Serializes a `Box<RawValue>` structured payload as canonical inline JSON
@@ -451,7 +541,7 @@ fn serialize_canonical_raw_json<S>(data: &RawValue, serializer: S) -> Result<S::
 where
     S: serde::Serializer,
 {
-    canonicalize_raw_json(data)
+    canonical_raw_value(data)
         .map_err(serde::ser::Error::custom)?
         .serialize(serializer)
 }
@@ -2101,6 +2191,9 @@ pub fn superseded_system_prompt_offsets(messages: &[Message]) -> std::collection
         }
     }
 
+    if latest.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
     messages
         .iter()
         .enumerate()
@@ -2150,12 +2243,16 @@ pub(crate) fn newest_prompt_row_is(messages: &[Message], prompt: &str) -> bool {
 #[must_use]
 pub fn materialize_latest_system_prompt_versions(messages: &[Message]) -> Vec<Message> {
     let superseded = superseded_system_prompt_offsets(messages);
-    messages
-        .iter()
-        .enumerate()
-        .filter(|(offset, _)| !superseded.contains(offset))
-        .map(|(_, message)| message.clone())
-        .collect()
+    // The ordered offsets give both the final length and the runs of
+    // rows to copy. A filtered iterator loses the slice's size hint.
+    let mut projected = Vec::with_capacity(messages.len() - superseded.len());
+    let mut start = 0;
+    for offset in superseded {
+        projected.extend_from_slice(&messages[start..offset]);
+        start = offset + 1;
+    }
+    projected.extend_from_slice(&messages[start..]);
+    projected
 }
 
 /// Apply the same prompt selection to an owned projection without

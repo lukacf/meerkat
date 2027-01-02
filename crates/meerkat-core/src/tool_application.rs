@@ -36,45 +36,63 @@ impl ToolApplicationObservation {
             crate::digest_observability::TranscriptPass::ObservationWalk,
             messages.len(),
         );
-        let mut calls = BTreeMap::<&str, Vec<(usize, &str)>>::new();
-        let mut results = BTreeMap::<&str, Vec<(usize, &crate::ToolResult)>>::new();
+        // Only results with host data can produce observations. Keep their
+        // transcript order separately from the index used to check uniqueness.
+        #[derive(Default)]
+        struct Pair<'a> {
+            call: Option<(usize, &'a str)>,
+            duplicate_call: bool,
+            results: usize,
+        }
+
+        let mut candidates = Vec::new();
+        let mut pairs = BTreeMap::<&str, Pair<'_>>::new();
+        for (index, message) in messages.iter().enumerate() {
+            if let Message::ToolResults { results, .. } = message {
+                for result in results {
+                    if !result.host_metadata.is_empty() {
+                        pairs.entry(&result.tool_use_id).or_default();
+                        candidates.push((index, result));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Every occurrence counts, including a result without host data
+        // before or after the candidate and calls after its result.
         for (index, message) in messages.iter().enumerate() {
             match message {
                 Message::BlockAssistant(assistant) => {
                     for call in assistant.tool_calls() {
-                        calls.entry(call.id).or_default().push((index, call.name));
+                        if let Some(pair) = pairs.get_mut(call.id) {
+                            pair.duplicate_call |= pair.call.replace((index, call.name)).is_some();
+                        }
                     }
                 }
-                Message::ToolResults { results: batch, .. } => {
-                    for result in batch {
-                        results
-                            .entry(&result.tool_use_id)
-                            .or_default()
-                            .push((index, result));
+                Message::ToolResults { results, .. } => {
+                    for result in results {
+                        if let Some(pair) = pairs.get_mut(result.tool_use_id.as_str()) {
+                            pair.results += 1;
+                        }
                     }
                 }
                 _ => {}
             }
         }
         let mut observations = Vec::new();
-        for (index, message) in messages.iter().enumerate() {
-            let Message::ToolResults { results: batch, .. } = message else {
-                continue;
-            };
-            for result in batch {
-                let id = result.tool_use_id.as_str();
-                let Some([(call_index, name)]) = calls.get(id).map(Vec::as_slice) else {
-                    continue;
-                };
-                if *call_index >= index
-                    || results.get(id).is_none_or(|matches| matches.len() != 1)
-                    || result.host_metadata.is_empty()
-                {
-                    continue;
-                }
+        for (index, result) in candidates {
+            let pair = &pairs[result.tool_use_id.as_str()];
+            if !pair.duplicate_call
+                && pair.results == 1
+                && let Some((call_index, name)) = pair.call
+                && call_index < index
+            {
                 observations.push(Self {
-                    tool_call_id: id.to_string(),
-                    tool_name: (*name).to_string(),
+                    tool_call_id: result.tool_use_id.clone(),
+                    tool_name: name.to_string(),
                     host_metadata: result.host_metadata.clone(),
                 });
             }
@@ -862,6 +880,32 @@ mod tests {
             ambiguous.push(duplicate.clone());
             assert!(ToolApplicationObservation::from_messages(&ambiguous).is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn application_observation_counts_results_without_host_data_for_uniqueness()
+    -> Result<(), serde_json::Error> {
+        let messages = observed_messages()?;
+        let plain = Message::tool_results(vec![crate::ToolResult::new(
+            "result-id".into(),
+            "plain".into(),
+            false,
+        )]);
+        for at in [1, 2] {
+            let mut ambiguous = messages.clone();
+            ambiguous.insert(at, plain.clone());
+            assert!(ToolApplicationObservation::from_messages(&ambiguous).is_empty());
+        }
+        let unrelated = Message::tool_results(vec![crate::ToolResult::new(
+            "other-id".into(),
+            "plain".into(),
+            false,
+        )]);
+        let expected = ToolApplicationObservation::from_messages(&messages);
+        let mut mixed = messages;
+        mixed.insert(1, unrelated);
+        assert_eq!(ToolApplicationObservation::from_messages(&mixed), expected);
         Ok(())
     }
 

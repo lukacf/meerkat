@@ -100,13 +100,26 @@ pub fn ensure_terminal_done(mut stream: LlmStream<'_>) -> LlmStream<'_> {
 /// until a line is complete, and only whole lines are decoded. A complete
 /// line that is not valid UTF-8 is a [`LlmError::StreamParseError`];
 /// nothing is ever replaced with U+FFFD.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Utf8LineBuffer {
     bytes: Vec<u8>,
-    /// How many leading bytes are known to hold no `\n`. The next search
+    /// The first unread byte. Skip consumed lines until the next push
+    /// instead of shifting the rest of the chunk for each newline.
+    start: usize,
+    /// Bytes in `start..scanned` contain no `\n`. The next search
     /// starts there, so a long line that arrives in many chunks has each of
     /// its bytes searched once.
     scanned: usize,
+}
+
+// Only expose unread bytes, as before the buffer retained a consumed prefix.
+impl std::fmt::Debug for Utf8LineBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Utf8LineBuffer")
+            .field("bytes", &&self.bytes[self.start..])
+            .field("scanned", &(self.scanned - self.start))
+            .finish()
+    }
 }
 
 impl Utf8LineBuffer {
@@ -115,18 +128,34 @@ impl Utf8LineBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(capacity),
+            start: 0,
             scanned: 0,
         }
     }
 
     /// Append one network chunk.
     pub fn push(&mut self, chunk: &[u8]) {
+        self.compact();
         self.bytes.extend_from_slice(chunk);
+    }
+
+    fn compact(&mut self) {
+        if self.start != 0 {
+            self.bytes.drain(..self.start);
+            self.scanned -= self.start;
+            self.start = 0;
+        }
     }
 
     /// The next complete line, without its `\n`, or `None` while no
     /// complete line is buffered.
     pub fn next_line(&mut self) -> Option<Result<String, LlmError>> {
+        self.next_line_str().map(|line| line.map(str::to_owned))
+    }
+
+    // SSE fields can be inspected in place. Only event data needs to outlive
+    // the next read.
+    fn next_line_str(&mut self) -> Option<Result<&str, LlmError>> {
         let Some(offset) = self.bytes[self.scanned..]
             .iter()
             .position(|byte| *byte == b'\n')
@@ -135,10 +164,10 @@ impl Utf8LineBuffer {
             return None;
         };
         let end = self.scanned + offset;
-        self.scanned = 0;
-        let mut line: Vec<u8> = self.bytes.drain(..=end).collect();
-        line.pop();
-        Some(decode_stream_line(line))
+        let line = &self.bytes[self.start..end];
+        self.start = end + 1;
+        self.scanned = self.start;
+        Some(std::str::from_utf8(line).map_err(invalid_line))
     }
 
     /// At the end of the stream: the bytes after the last `\n`, decoded
@@ -158,18 +187,23 @@ impl Utf8LineBuffer {
     /// empty. [`Self::finish`] is the strict form that decodes them as one
     /// final line.
     pub fn take_partial_line(&mut self) -> Vec<u8> {
+        self.compact();
         self.scanned = 0;
         std::mem::take(&mut self.bytes)
     }
 }
 
 fn decode_stream_line(line: Vec<u8>) -> Result<String, LlmError> {
-    String::from_utf8(line).map_err(|error| LlmError::StreamParseError {
+    String::from_utf8(line).map_err(|error| invalid_line(error.utf8_error()))
+}
+
+fn invalid_line(error: std::str::Utf8Error) -> LlmError {
+    LlmError::StreamParseError {
         message: format!(
             "stream line is not valid UTF-8 at byte {}",
-            error.utf8_error().valid_up_to()
+            error.valid_up_to()
         ),
-    })
+    }
 }
 
 /// One step of an [`SseEventReader`]: a complete line that ended no event,
@@ -230,24 +264,24 @@ impl SseEventReader {
     /// [`Self::end`]: once everything is read). A line that is not valid
     /// UTF-8 is a [`LlmError::StreamParseError`].
     pub fn next_step(&mut self) -> Option<Result<SseStep, LlmError>> {
-        if let Some(line) = self.lines.next_line() {
-            return Some(line.map(|line| self.read_line(&line)));
+        if let Some(line) = self.lines.next_line_str() {
+            return Some(line.map(|line| Self::read_line(&mut self.data, line)));
         }
         if !self.ended {
             return None;
         }
         match self.lines.finish() {
             Err(error) => return Some(Err(error)),
-            Ok(Some(line)) => return Some(Ok(self.read_line(&line))),
+            Ok(Some(line)) => return Some(Ok(Self::read_line(&mut self.data, &line))),
             Ok(None) => {}
         }
         self.data.take().map(|data| Ok(SseStep::Event(data)))
     }
 
-    fn read_line(&mut self, line: &str) -> SseStep {
+    fn read_line(pending: &mut Option<String>, line: &str) -> SseStep {
         let line = line.trim();
         if line.is_empty() {
-            return self.data.take().map_or(SseStep::Line, SseStep::Event);
+            return pending.take().map_or(SseStep::Line, SseStep::Event);
         }
         if line.starts_with(':') {
             return SseStep::Line;
@@ -256,12 +290,12 @@ impl SseEventReader {
             (field, value.strip_prefix(' ').unwrap_or(value))
         });
         if field == "data" {
-            match &mut self.data {
+            match pending {
                 Some(data) => {
                     data.push('\n');
                     data.push_str(value);
                 }
-                None => self.data = Some(value.to_owned()),
+                None => *pending = Some(value.to_owned()),
             }
         }
         SseStep::Line
@@ -411,8 +445,34 @@ mod utf8_line_tests {
         assert_eq!(tail.finish().expect("nothing left"), None);
     }
 
+    #[test]
+    fn pushing_between_reads_preserves_complete_lines_and_partial_utf8() {
+        let mut lines = Utf8LineBuffer::default();
+        lines.push(b"one\n\ntwo\n\xE2");
+        assert_eq!(lines.next_line().unwrap().unwrap(), "one");
+        lines.push(b"\x82");
+        assert_eq!(lines.next_line().unwrap().unwrap(), "");
+        assert_eq!(lines.next_line().unwrap().unwrap(), "two");
+        assert!(lines.next_line().is_none());
+        lines.push(b"\xAC\nend");
+        assert_eq!(lines.next_line().unwrap().unwrap(), "€");
+        assert_eq!(lines.take_partial_line(), b"end");
+    }
+
     /// The bytes after the last line break come back undecoded for a reader
     /// that only reports them; the buffer is empty after, and reads on.
+    #[test]
+    fn debug_only_shows_unread_bytes_and_their_scan_position() {
+        let mut lines = Utf8LineBuffer::default();
+        lines.push(b"consumed\nnext");
+        assert_eq!(lines.next_line().unwrap().unwrap(), "consumed");
+        assert!(lines.next_line().is_none());
+        let mut fresh = Utf8LineBuffer::default();
+        fresh.push(b"next");
+        assert!(fresh.next_line().is_none());
+        assert_eq!(format!("{lines:?}"), format!("{fresh:?}"));
+    }
+
     #[test]
     fn a_partial_line_is_taken_undecoded() {
         let mut lines = Utf8LineBuffer::default();

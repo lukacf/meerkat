@@ -1,11 +1,69 @@
 ---
-title: "Standalone applications"
-sidebarTitle: "Older ZIP packages"
-description: "Use a ZIP that contains start.sh to build an application or install a packaged team."
+title: "Deploy a team with Docker or use a standalone ZIP"
+sidebarTitle: "Docker and older ZIPs"
+description: "Run a new team on a Linux Docker host, or install an application from an older Forge package."
 icon: "file-zipper"
 ---
 
-Starting a new colony? [Use the desktop quickstart](/meta/forge/quickstart).
+For a team on your own computer, follow the [desktop quickstart](/meta/forge/quickstart).
+If your ZIP contains `start.sh`, skip to [standalone packages](#choose-a-standalone-zip).
+
+## Deploy a team to a Docker host
+
+Use Docker to run several teams on one server. They can share a Linux
+image while keeping their settings, state, data and workspaces separate.
+
+**Check your Forge version.** The 0.9.31 desktop download does not include
+Docker export. These steps apply to [Forge built from source](https://github.com/lukacf/meerkat/blob/d8f3cc1e86d5c14a24693c4bee958263b9712990/meta/installer/COLONY.md#start-a-colony-with-forge)
+with **Download Docker deployment** on the server setup screen.
+
+Choose the native installation instead if your team uses managed host
+credentials, local knowledge or a local MCP command. The Docker export
+includes the team, not custom application code.
+
+### Start a new team
+
+1. Choose **Download Docker deployment**. This saves a ZIP without
+   changing the server. Extract it in a fresh private directory with POSIX
+   permissions on a trusted Linux host (x86-64 or ARM64) or Docker Desktop
+   in Linux container mode. Use Docker Engine 28 or later and Compose
+   2.20.2 or later.
+2. Review the agents, instructions, tool grants and connections in `team/`
+   and the ports in `compose.yaml`. Make sure the container can reach each
+   service. Inside the container, `localhost` means the container itself.
+3. From the directory containing `deploy.sh`, run:
+
+   ```sh
+   sh deploy.sh
+   ```
+
+   Enter provider settings and choose a Console password when prompted.
+   The script builds the image if needed, checks the configuration and
+   waits for the agents. Once running, agents can make billable model calls.
+4. Sign in as `forge-operator` at the printed loopback URL. For a remote
+   server, forward the Console port over SSH to the same port on your
+   computer. Keep the extracted directory, including `.forge-inputs/`,
+   for restarts.
+
+### Reuse the image, not the state
+
+Run `sh deploy.sh --prepare` to build the image without starting a team.
+Another export with the same runtime can reuse that image on the same
+Docker host. Give each installation a distinct `COMPOSE_PROJECT_NAME` and
+an unused Console port. Different directories alone do not isolate named
+volumes. See the exported README to move an image between hosts of the
+same architecture or supply private settings through standard input.
+
+### Upgrade a stopped team
+
+For a forward Meta patch update, keep the old export and image. Prepare
+the new export for the same team with `sh deploy.sh --prepare`. Keep the
+same Compose project name. Run `docker compose down` in the old directory
+**without `-v`** so the volumes survive. From the new directory, run
+`sh deploy.sh --upgrade`. Record the private backup volume name it prints.
+
+If startup fails, check the logs and follow the recovery steps in the
+exported README. Never attach the old runtime to upgraded volumes.
 
 ## Choose a standalone ZIP
 

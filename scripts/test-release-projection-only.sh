@@ -552,7 +552,7 @@ def package(path, data):
     put(path, json.dumps(data, indent=2) + "\n")
 
 def write_pair(v):
-    members = [f"connect/crates/{name}" for name in crates]
+    members = ["connect/crates/*"]
     put("Cargo.toml", f'[workspace]\nmembers = {json.dumps(members)}\n[workspace.package]\nversion = "{v}"\n')
     put("Cargo.lock", "version = 4\n" + "".join(
         f'\n[[package]]\nname = "{name}"\nversion = "{v}"\n' for name in crates))
@@ -583,10 +583,10 @@ def commit(label):
     git("commit", "-qm", label)
     return git("rev-parse", "HEAD")
 
-def check(label, start, end, expected=1):
+def check(label, start, end, expected=1, reason=""):
     result = subprocess.run([repo / "scripts/release-projection-only.mjs", "--base", start, "--head", end,
                              "--verbose"], cwd=root, capture_output=True, text=True)
-    if result.returncode != expected:
+    if result.returncode != expected or reason not in result.stderr:
         raise SystemExit(f"{label}: expected {expected}, got {result.returncode}: {result.stderr}")
 
 git("init", "-q")
@@ -608,18 +608,24 @@ put("CHANGELOG.md", f"""# Changelog
 [Unreleased]: https://github.com/example/meerkat/compare/v{old}...HEAD
 [{old}]: https://github.com/example/meerkat/compare/v0.9.50...v{old}
 """)
+def bump():
+    write_pair(new)
+    subprocess.run(["python3", "scripts/stamp-changelog-release.py", "CHANGELOG.md", new], cwd=root, check=True)
+    return commit("pair")
+
 write_pair(old)
 untrusted = commit("without writer")
+check("no trusted writer", untrusted, bump(), reason=sync + " is missing at the base")
 if (repo / sync).is_file():
+    git("checkout", "-q", "--detach", untrusted)
     put(sync, (repo / sync).read_text())
     aligned = commit("aligned")
-write_pair(new)
-subprocess.run(["python3", "scripts/stamp-changelog-release.py", "CHANGELOG.md", new], cwd=root, check=True)
-candidate = commit("pair")
-check("no trusted writer", untrusted, candidate)
-if (repo / sync).is_file():
+    candidate = bump()
     check("complete pair", aligned, candidate, 0)
     for path, token, replacement in [
+        ("connect/crates/toolkit-store/Cargo.toml", 'name = "toolkit-store"', 'name = "changed"'),
+        ("meta/sdk/typescript/package.json", '"@rkat/meta-sdk"', '"@rkat/other"'),
+        (lock, '"version": "' + new, '"version": "' + old),
         (source, "sample", "changed"), (forge, "mcp==1", "mcp==2"), (forge, "meerkat-meta==", "meerkat-meta>="),
         (lock, '"resolved": "../../../sdks', '"resolved": "../other'), (manifest, ">=" + new, ">" + new),
         (manifest, "file:../../../meta", "file:../meta"), ("docs/connect/_source.json", "preserve", "changed"),

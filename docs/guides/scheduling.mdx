@@ -1290,7 +1290,35 @@ looks the same as one that was never admitted: a late redelivery with only a
 recorded dispatch start then ends `misfired`, and one with a recorded
 admission ends `delivery_failed` with `runtime_rejected`.
 
-A redelivery follows `missing_target_policy` like any claim. When the target
+After a direct mob `member` send records its admission, a restart looks up
+the original delivery in the mob's records even if the member has retired.
+The occurrence takes the recorded success or failure. If the mob has only
+the start of the delivery, a host with persistent sessions can retry with
+the same delivery key at the original member incarnation and session. A
+replacement session cannot receive that retry. Older records without an
+exact session can still supply an outcome. If they have none, recovery
+waits under the usual retry limits. Until admission is recorded, a missing
+member still follows
+`missing_target_policy`. A resident identity with an earlier dispatch also
+keeps its original delivery for recovery when the current lookup is missing.
+
+For a direct member send, an ordinary retry inside the catch-up window
+rebuilds the wake context using the session recorded at reservation.
+Recovery of a recorded admission or a dispatch past the deadline carries
+no wake context. If the host stopped after reserving the send but before
+submitting it, that recovery can deliver the authored message without the
+scheduled wake line or the `read_at_wake` results.
+
+Before upgrading a Meta host, let in-flight direct member sends finish.
+Older hosts could deliver before recording a Mob reservation. An occurrence
+that has never been claimed or is still on its first claim before dispatch
+can start normally after the upgrade. For other previously attempted
+occurrences, including those already returned to pending by the older host,
+recovery leaves the send unresolved under the retry limits above if it
+finds no reservation. Check the original member's history before sending
+a replacement.
+
+For other targets, a redelivery follows `missing_target_policy`. When the
 probe finds the target missing, the occurrence ends `skipped` (`skip`) or
 `misfired` (`mark_misfired`) with failure class `target_missing`, before the
 target is asked about the earlier admission. For a redelivery with a

@@ -15,7 +15,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `occurrence_claim_dispatch_completion` — plan occurrence from pending, sync target snapshot from pending or claimed materialized bindings, record receipt from pending, claimed, dispatching, awaiting completion, completed, skipped, misfired, superseded, or delivery failed result projection, claim pending occurrence, persist dispatch intent from claimed, record target admission without rewriting its correlation, await completion, complete from dispatching or awaiting, resolve runtime completion outcome, and record claimed/dispatch/accept/await/completed effects
 - `occurrence_terminal_classification` — skip/skipped, misfire/misfired, supersede/superseded, delivery failed, occurrences superseded, records revision and explicit failure class for terminal occurrence outcomes
 - `occurrence_superseded_target_reply` — A sweep commits before a target answers. A late acceptance or deduplication preserves the sweep receipt. A negative reply on a started but unproven reclaim past its deadline also preserves the supersession.
-- `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
+- `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running or an admitted direct Mob member send now has no member, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
 - `occurrence_resident_session` — bind the first resident dispatch to one session and permit only observation there when its resident has moved
 - `occurrence_deferred_redrive` — a deferred delivery may repeat under its live dispatch claim through the deadline millisecond, checked again at renewal time, while an unproven late lookup never repeats under that claim
 - `occurrence_lease_recovery` — classify due no action, due claim eligible, due misfire required, due lease expired, lease renewal by the live claim-token holder from dispatching or awaiting completion, and lease expired from claimed, dispatching, or awaiting completion returns live claimed work to owner-aware recovery
@@ -603,6 +603,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `TargetProbeMissingBoundResident`
   - anchors: (unclaimed)
   - scenarios: `occurrence_resident_session`
+- `TargetProbeMissingAdmittedMember`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_recorded_dispatch_reclaim`
 - `TargetProbeMissingSkipByPolicy`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

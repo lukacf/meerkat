@@ -57,16 +57,17 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `resident_binding_open`: `Bool`
 - `unproven_in_window`: `Bool`
 - `busy_lookup_only`: `Bool`
+- `member_begin_permitted`: `Bool`
 
 ## Inputs
-- `PlanOccurrence`(occurrence_id: OccurrenceId, schedule_id: ScheduleId, schedule_revision: u64, occurrence_ordinal: u64, trigger_key: TriggerKey, target_binding_key: TargetBindingId, misfire_policy: MisfirePolicy, misfire_policy_key: String, overlap_policy: OverlapPolicy, overlap_policy_key: String, missing_target_policy: MissingTargetPolicy, missing_target_policy_key: String, target_materialized_session_id: Option<SessionId>, due_at_utc_ms: u64, misfire_deadline_utc_ms: u64)
+- `PlanOccurrence`(occurrence_id: OccurrenceId, schedule_id: ScheduleId, schedule_revision: u64, occurrence_ordinal: u64, trigger_key: TriggerKey, target_binding_key: TargetBindingId, misfire_policy: MisfirePolicy, misfire_policy_key: String, overlap_policy: OverlapPolicy, overlap_policy_key: String, missing_target_policy: MissingTargetPolicy, missing_target_policy_key: String, target_materialized_session_id: Option<SessionId>, due_at_utc_ms: u64, misfire_deadline_utc_ms: u64, direct_mob_member: Bool)
 - `SyncTargetSnapshot`(target_binding_key: TargetBindingId, target_materialized_session_id: Option<SessionId>)
 - `RecordReceipt`(correlation_id: Option<CorrelationId>, detail: Option<String>, materialized_session_id: Option<SessionId>, runtime_outcome_key: Option<RuntimeOutcomeKey>)
 - `ClassifyDue`(now_utc_ms: u64, admission_evidence: AdmissionEvidence)
 - `ClassifyOccurrenceTerminality`
 - `ClassifyClaimedDispatchDisposition`(schedule_phase: ClaimedDispatchSchedulePhase, current_schedule_revision: u64)
 - `ClassifyCompletionSupersession`(schedule_phase: ClaimedDispatchSchedulePhase, current_schedule_revision: u64)
-- `Claim`(owner_id: ClaimOwner, at_utc_ms: u64, lease_expires_at_utc_ms: u64, claim_token: ClaimToken, admission_evidence: AdmissionEvidence)
+- `Claim`(owner_id: ClaimOwner, at_utc_ms: u64, lease_expires_at_utc_ms: u64, claim_token: ClaimToken, direct_mob_member: Bool, admission_evidence: AdmissionEvidence)
 - `DispatchStarted`(correlation_id: Option<CorrelationId>, at_utc_ms: u64)
 - `DispatchAccepted`(admission_outcome: DeliveryAdmissionOutcome, at_utc_ms: u64)
 - `AwaitCompletion`(at_utc_ms: u64)
@@ -74,17 +75,17 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolveRuntimeCompletion`(outcome: RuntimeCompletionOutcome, detail: Option<String>, at_utc_ms: u64)
 - `ResolveDeliveryCompletionFailure`(reason: DeliveryCompletionFailureReason, detail: Option<String>, at_utc_ms: u64)
 - `ResolveDeliveryFailure`(reason: DeliveryFailureReason, detail: Option<String>, at_utc_ms: u64)
-- `ResolveTargetProbe`(outcome: OccurrenceTargetProbeOutcome, redelivery: ClaimRedelivery, detail: Option<String>, at_utc_ms: u64, resident_identity: Bool)
+- `ResolveTargetProbe`(outcome: OccurrenceTargetProbeOutcome, redelivery: ClaimRedelivery, detail: Option<String>, at_utc_ms: u64, resident_identity: Bool, direct_mob_member: Bool)
 - `ResolveDueMisfire`(detail: Option<String>, at_utc_ms: u64)
 - `Supersede`(superseded_by_revision: u64, at_utc_ms: u64)
 - `RenewLease`(claim_token: ClaimToken, lease_expires_at_utc_ms: u64, at_utc_ms: u64)
-- `LeaseExpired`(at_utc_ms: u64)
-- `ReleaseLeaseForPausedSchedule`(at_utc_ms: u64)
+- `LeaseExpired`(direct_mob_member: Bool, at_utc_ms: u64)
+- `ReleaseLeaseForPausedSchedule`(direct_mob_member: Bool, at_utc_ms: u64)
 - `ClassifyTransitionFailure`(refusal_kind: OccurrenceTransitionFailureRefusalKind, trigger: OccurrenceLifecycleInputVariant)
 - `ClassifyStaleCompletionArrival`(trigger: OccurrenceLifecycleInputVariant)
 - `ResolveReclaimExhausted`(admission_evidence: AdmissionEvidence, detail: Option<String>, at_utc_ms: u64)
 - `ResolveUnprovenLateNotAdmitted`(admission_evidence: AdmissionEvidence, detail: Option<String>, at_utc_ms: u64)
-- `ReleaseClaimBeforeDispatch`(admission_evidence: AdmissionEvidence, at_utc_ms: u64)
+- `ReleaseClaimBeforeDispatch`(direct_mob_member: Bool, admission_evidence: AdmissionEvidence, at_utc_ms: u64)
 - `SupersedeByLaterDue`(later_occurrence_id: OccurrenceId, later_schedule_id: ScheduleId, later_schedule_revision: u64, later_due_at_utc_ms: u64, at_utc_ms: u64)
 - `PlanStandsFor`(overdue_latest_only: Bool, missed_due_times: Option<u64>)
 - `RecordReplacedDueTimes`(replaced_due_times: u64)
@@ -1087,7 +1088,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `PlanOccurrenceFromPending`
 - From: `Pending`
-- On: `PlanOccurrence`(occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, target_materialized_session_id, due_at_utc_ms, misfire_deadline_utc_ms)
+- On: `PlanOccurrence`(occurrence_id, schedule_id, schedule_revision, occurrence_ordinal, trigger_key, target_binding_key, misfire_policy, misfire_policy_key, overlap_policy, overlap_policy_key, missing_target_policy, missing_target_policy_key, target_materialized_session_id, due_at_utc_ms, misfire_deadline_utc_ms, direct_mob_member)
 - Guards:
   - ``
 - To: `Pending`
@@ -1413,7 +1414,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `ClaimPending`
 - From: `Pending`
-- On: `Claim`(owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, admission_evidence)
+- On: `Claim`(owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, direct_mob_member, admission_evidence)
 - Guards:
   - ``
 - Emits: `Claimed`
@@ -1421,7 +1422,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `ClaimPendingAfterAdmission`
 - From: `Pending`
-- On: `Claim`(owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, admission_evidence)
+- On: `Claim`(owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, direct_mob_member, admission_evidence)
 - Guards:
   - ``
 - Emits: `Claimed`, `ReclaimedAfterAdmission`
@@ -1429,7 +1430,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `ClaimPendingAfterUnprovenDispatch`
 - From: `Pending`
-- On: `Claim`(owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, admission_evidence)
+- On: `Claim`(owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, direct_mob_member, admission_evidence)
 - Guards:
   - ``
 - Emits: `Claimed`, `ReclaimedAfterUnprovenDispatch`
@@ -1595,14 +1596,14 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeReadyClaimed`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `ready`
 - To: `Claimed`
 
 ### `TargetProbeBusyAllowedByPolicy`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `busy`
   - `allow_concurrent`
@@ -1610,7 +1611,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeBusyExistingRedelivery`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `busy`
   - `skip_if_running`
@@ -1619,7 +1620,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeBusyCheckAdmission`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `busy`
   - `skip_if_running`
@@ -1629,7 +1630,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeBusySkipByPolicy`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `busy`
   - `skip_if_running`
@@ -1639,17 +1640,27 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeMissingBoundResident`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `missing`
   - `resident_recovery`
 - To: `Claimed`
 
-### `TargetProbeMissingSkipByPolicy`
+### `TargetProbeMissingAdmittedMember`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `missing`
+  - `no_resident_recovery`
+  - `admitted_member_send`
+- To: `Claimed`
+
+### `TargetProbeMissingSkipByPolicy`
+- From: `Claimed`
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
+- Guards:
+  - `missing`
+  - `no_admitted_member_send`
   - `no_resident_recovery`
   - `skip_missing_target`
 - Emits: `Skipped`
@@ -1657,9 +1668,10 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `TargetProbeMissingMisfireByPolicy`
 - From: `Claimed`
-- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity)
+- On: `ResolveTargetProbe`(outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member)
 - Guards:
   - `missing`
+  - `no_admitted_member_send`
   - `no_resident_recovery`
   - `mark_misfired_missing_target`
 - Emits: `Misfired`
@@ -1840,48 +1852,48 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `LeaseExpiredFromClaimed`
 - From: `Claimed`
-- On: `LeaseExpired`(at_utc_ms)
+- On: `LeaseExpired`(direct_mob_member, at_utc_ms)
 - Emits: `LeaseExpired`
 - To: `Pending`
 
 ### `LeaseExpiredFromDispatching`
 - From: `Dispatching`
-- On: `LeaseExpired`(at_utc_ms)
+- On: `LeaseExpired`(direct_mob_member, at_utc_ms)
 - Emits: `LeaseExpired`
 - To: `Pending`
 
 ### `LeaseExpiredFromAwaitingCompletion`
 - From: `AwaitingCompletion`
-- On: `LeaseExpired`(at_utc_ms)
+- On: `LeaseExpired`(direct_mob_member, at_utc_ms)
 - Emits: `LeaseExpired`
 - To: `Pending`
 
 ### `ReleaseLeaseForPausedScheduleFromClaimed`
 - From: `Claimed`
-- On: `ReleaseLeaseForPausedSchedule`(at_utc_ms)
+- On: `ReleaseLeaseForPausedSchedule`(direct_mob_member, at_utc_ms)
 - Emits: `LeaseExpired`
 - To: `Pending`
 
 ### `ReleaseLeaseForPausedScheduleFromDispatching`
 - From: `Dispatching`
-- On: `ReleaseLeaseForPausedSchedule`(at_utc_ms)
+- On: `ReleaseLeaseForPausedSchedule`(direct_mob_member, at_utc_ms)
 - Emits: `LeaseExpired`
 - To: `Pending`
 
 ### `ReleaseLeaseForPausedScheduleFromAwaitingCompletion`
 - From: `AwaitingCompletion`
-- On: `ReleaseLeaseForPausedSchedule`(at_utc_ms)
+- On: `ReleaseLeaseForPausedSchedule`(direct_mob_member, at_utc_ms)
 - Emits: `LeaseExpired`
 - To: `Pending`
 
 ### `ReleaseLeaseForPausedScheduleAfterSupersession`
 - From: `Superseded`
-- On: `ReleaseLeaseForPausedSchedule`(at_utc_ms)
+- On: `ReleaseLeaseForPausedSchedule`(direct_mob_member, at_utc_ms)
 - To: `Superseded`
 
 ### `ReleaseClaimBeforeDispatchFromClaimed`
 - From: `Claimed`
-- On: `ReleaseClaimBeforeDispatch`(admission_evidence, at_utc_ms)
+- On: `ReleaseClaimBeforeDispatch`(direct_mob_member, admission_evidence, at_utc_ms)
 - Guards:
   - ``
 - Emits: `LeaseExpired`
@@ -1889,7 +1901,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 
 ### `ReleaseClaimBeforeDispatchAfterSupersession`
 - From: `Superseded`
-- On: `ReleaseClaimBeforeDispatch`(admission_evidence, at_utc_ms)
+- On: `ReleaseClaimBeforeDispatch`(direct_mob_member, admission_evidence, at_utc_ms)
 - To: `Superseded`
 
 ### `SupersedeByLaterDueFromPending`
@@ -1940,7 +1952,7 @@ The CI profile samples `SupersedeByLaterDue`.`later_occurrence_id` as `{"occurre
 - `occurrence_claim_dispatch_completion` — plan occurrence from pending, sync target snapshot from pending or claimed materialized bindings, record receipt from pending, claimed, dispatching, awaiting completion, completed, skipped, misfired, superseded, or delivery failed result projection, claim pending occurrence, persist dispatch intent from claimed, record target admission without rewriting its correlation, await completion, complete from dispatching or awaiting, resolve runtime completion outcome, and record claimed/dispatch/accept/await/completed effects
 - `occurrence_terminal_classification` — skip/skipped, misfire/misfired, supersede/superseded, delivery failed, occurrences superseded, records revision and explicit failure class for terminal occurrence outcomes
 - `occurrence_superseded_target_reply` — A sweep commits before a target answers. A late acceptance or deduplication preserves the sweep receipt. A negative reply on a started but unproven reclaim past its deadline also preserves the supersession.
-- `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
+- `occurrence_recorded_dispatch_reclaim` — classify a pending occurrence whose earlier attempt recorded its dispatch as claim eligible past its misfire deadline up to five attempts and as reclaim exhausted after them, reclaim it after a recorded admission or an unproven dispatch start, keep such a redelivery claimed when its target is busy under skip if running or an admitted direct Mob member send now has no member, end an exhausted admitted occurrence delivery failed lease lost and an exhausted or never-admitted unproven one misfired
 - `occurrence_resident_session` — bind the first resident dispatch to one session and permit only observation there when its resident has moved
 - `occurrence_deferred_redrive` — a deferred delivery may repeat under its live dispatch claim through the deadline millisecond, checked again at renewal time, while an unproven late lookup never repeats under that claim
 - `occurrence_lease_recovery` — classify due no action, due claim eligible, due misfire required, due lease expired, lease renewal by the live claim-token holder from dispatching or awaiting completion, and lease expired from claimed, dispatching, or awaiting completion returns live claimed work to owner-aware recovery

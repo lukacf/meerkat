@@ -572,6 +572,10 @@ pub struct WorkSpec {
     /// accepted from a wire.
     #[serde(skip)]
     pub(crate) scheduled_send: bool,
+    /// Host-only reservation for an internal scheduled member send. It
+    /// travels to the actor with the work, never over a wire.
+    #[serde(skip)]
+    pub(crate) internal_member_intent: Option<Box<crate::store::MobExternalDeliveryIntent>>,
 }
 
 /// The label a host gives the member's model for the person who sent host
@@ -617,7 +621,19 @@ impl WorkSpec {
             sender_label: None,
             operator_notice: None,
             scheduled_send: false,
+            internal_member_intent: None,
         }
+    }
+
+    /// Reserve this direct internal member send at the actor's ingress
+    /// boundary. The submit must carry the same stable delivery identity.
+    #[must_use]
+    pub fn with_internal_member_intent(
+        mut self,
+        intent: crate::store::MobExternalDeliveryIntent,
+    ) -> Self {
+        self.internal_member_intent = Some(Box::new(intent));
+        self
     }
 
     /// State that this host human input is a scheduled send (see the

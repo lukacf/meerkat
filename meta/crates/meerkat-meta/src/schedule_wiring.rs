@@ -46,6 +46,10 @@ use meerkat::{
 use meerkat_core::AgentToolDispatcher as _;
 use meerkat_core::service::SessionBuildOptions;
 use meerkat_mob::runtime::MobHandle;
+use meerkat_mob::{
+    MobExternalDeliveryIntent, MobExternalDeliveryPhase, MobExternalDeliveryTargetKind,
+    MobExternalDeliveryTerminal,
+};
 use meerkat_mob_mcp::{MobMcpScheduleHost, MobMcpState};
 use meerkat_runtime::MeerkatMachine;
 use serde_json::{Map, Value};
@@ -3848,7 +3852,10 @@ impl ConsoleFire {
 /// lifecycle lock; it reads the fire against that member and keeps what it
 /// read.
 struct InHandReader {
-    read: LaneFires,
+    read: Option<LaneFires>,
+    /// The direct member reservation travels through to Core, after
+    /// any private holder check under the identity lifecycle lock.
+    intent: Option<MobExternalDeliveryIntent>,
     attempt: FireAttempt,
     schedule_id: meerkat::ScheduleId,
     occurrence_id: Option<meerkat::OccurrenceId>,
@@ -3877,6 +3884,10 @@ impl InHandReader {
 }
 
 impl crate::identity_first::runtime::DeliveryReader for InHandReader {
+    fn internal_member_intent(&self) -> Option<&MobExternalDeliveryIntent> {
+        self.intent.as_ref()
+    }
+
     fn lets_through<'life0, 'async_trait>(
         &'life0 self,
         generation: Option<meerkat_mob::Generation>,
@@ -3909,9 +3920,10 @@ impl InHandReader {
                 schedule_id: &self.schedule_id,
                 occurrence_id: self.occurrence_id.as_ref(),
             };
-            let read = match generation {
-                Some(generation) => {
-                    self.read
+            let read = match (&self.read, generation) {
+                (None, _) => FireRead::Deliver,
+                (Some(guard), Some(generation)) => {
+                    guard
                         .fires
                         .read_in_hand(
                             InHand {
@@ -3920,7 +3932,7 @@ impl InHandReader {
                                 admitted_before: self.admitted_before.clone(),
                             },
                             &fire,
-                            &self.read.schedules,
+                            &guard.schedules,
                             &self.mob_id,
                             &self.member,
                         )
@@ -3929,12 +3941,12 @@ impl InHandReader {
                 // Core binds the member to no session scope and tells no
                 // generation: the fire is read against the member the roster
                 // holds under the name.
-                None => {
-                    self.read
+                (Some(guard), None) => {
+                    guard
                         .fires
                         .read(
                             self.attempt,
-                            &self.read.schedules,
+                            &guard.schedules,
                             &self.schedule_id,
                             self.occurrence_id.as_ref(),
                             &self.mob_id,
@@ -3945,13 +3957,11 @@ impl InHandReader {
             };
             let through = matches!(read, FireRead::Deliver);
             #[cfg(test)]
-            {
-                if through {
-                    self.read
-                        .fires
-                        .read_in_hand_in_tests(&self.correlation_id)
-                        .await;
-                }
+            if through && let Some(guard) = &self.read {
+                guard
+                    .fires
+                    .read_in_hand_in_tests(&self.correlation_id)
+                    .await;
             }
             *self
                 .read_as
@@ -4483,11 +4493,11 @@ impl SurfaceScheduleMobHost for EndedHolderGuardedMobHost {
     /// not on the kind alone. The lanes ([`InternalDeliveryScheduleMobHost`],
     /// [`HostMobsInternalDelivery`]) keep every member message and every
     /// plain prompt of the launch mob and of a mob the host serves, and
-    /// answer a late one themselves as never admitted, loading and
-    /// delivering nothing; what they hand on for those mobs is refused by
+    /// never submit a late one. A direct send can read its mob's receipt
+    /// even if that loads the mob. What they hand on for those mobs is refused by
     /// the host they wrap before any delivery, or is a form no redelivery
     /// drives. So no later holder of a name this guard reads is reached,
-    /// and the guard, whose read can load the mob, reads nothing. A form
+    /// and the guard itself reads nothing. A form
     /// of member send that a lane came to hand on would reach the wrapped
     /// host late and unread: such a form needs the read here.
     fn deliver_existing_mob_target<'life0, 'life1, 'life2, 'life3, 'async_trait>(
@@ -5985,9 +5995,9 @@ pub(crate) fn agent_schedule_tools_over_registry_for_test(
 /// earlier attempt recorded its dispatch is split by what this lane itself
 /// delivers ([`LaneFire`]), so that the host that delivers a fire is the
 /// one asked about it: for a member's message and a plain prompt of the mob
-/// this lane serves the trait's provided answer stands (an admitted fire is
-/// delivered again through this host's own delivery, and a late fire
-/// nothing proves was admitted is never delivered fresh). Every other
+/// this lane serves, a late unproven fire is never delivered fresh. A
+/// direct member send recovers its admission from the mob's ledger. An
+/// identity prompt takes the identity's deduplicating path. Every other
 /// redelivery goes to the wrapped host, whose own record can prove a late
 /// admission: another mob's fire, and a fire of this mob that the delivery
 /// hands to the wrapped host (a flow, a helper, a prompt with a system
@@ -6026,6 +6036,8 @@ struct MobInternalLane {
 /// so a redelivery never keeps a fire its delivery hands on, and no wrapper
 /// resolves a mob for a fire of a form its lane does not deliver.
 struct LaneFire<'a> {
+    /// Only a direct member send uses the mob's durable member receipt.
+    direct: Option<&'a MobTargetBinding>,
     mob_id: std::borrow::Cow<'a, str>,
     member_id: std::borrow::Cow<'a, str>,
     content: &'a meerkat_core::ContentInput,
@@ -6043,6 +6055,7 @@ fn lane_fire_of_mob_target(binding: &MobTargetBinding) -> Option<LaneFire<'_>> {
         return None;
     };
     Some(LaneFire {
+        direct: Some(binding),
         mob_id: std::borrow::Cow::Borrowed(mob_id.as_str()),
         member_id: std::borrow::Cow::Borrowed(member_id.as_str()),
         content,
@@ -6069,6 +6082,7 @@ fn lane_fire_of_identity_target(binding: &meerkat::IdentityTargetBinding) -> Opt
         return None;
     }
     Some(LaneFire {
+        direct: None,
         mob_id: std::borrow::Cow::Owned(named.mob_id),
         member_id: std::borrow::Cow::Owned(named.member),
         content: prompt,
@@ -6222,6 +6236,93 @@ async fn member_keyed_among_holders_of_work(
     member_named_among_holders_of_work(handle, member_id).await
 }
 
+/// The internal lane completes a direct send at Core ingress. Its work
+/// reference deduplicates within a member session only. Keep the completed
+/// ingress in the mob's delivery ledger before publishing DispatchAccepted,
+/// so recovery has no reason to resolve (or wake) the current name holder.
+fn internal_member_intent(
+    handle: &MobHandle,
+    identity: &meerkat::ScheduleDeliveryIdentity,
+    binding: &MobTargetBinding,
+) -> Result<MobExternalDeliveryIntent, meerkat::ScheduleDomainError> {
+    let identity = meerkat_mob::MobDeliveryIdentity::new(
+        identity.idempotency_key.clone(),
+        identity.correlation_id.clone(),
+    )
+    .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+    MobExternalDeliveryIntent::new(
+        handle.definition().id.clone(),
+        identity,
+        MobExternalDeliveryTargetKind::InternalMemberSend,
+        binding
+            .stable_key()
+            .map_err(meerkat::ScheduleDomainError::InvalidSchedule)?
+            .as_bytes(),
+    )
+    .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))
+}
+
+fn member_receipt_deferred(error: impl std::fmt::Display) -> meerkat::ScheduleDomainError {
+    meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+        detail: format!("scheduled member admission could not be confirmed: {error}"),
+    }
+}
+
+/// Which host, if any, already owns this send. A crash between submitting
+/// and recording acceptance leaves Begin ambiguous. Neither a new member
+/// under the name nor the wrapped host may accept it again.
+enum MemberReceipt {
+    Absent,
+    Completed,
+    Wrapped,
+}
+
+async fn member_receipt(
+    handle: &MobHandle,
+    expected: &MobExternalDeliveryIntent,
+) -> Result<MemberReceipt, meerkat::ScheduleDomainError> {
+    let Some(record) = handle
+        .load_external_delivery(&expected.identity.idempotency_key)
+        .await
+        .map_err(member_receipt_deferred)?
+    else {
+        return Ok(MemberReceipt::Absent);
+    };
+    if record.intent.target_kind == MobExternalDeliveryTargetKind::MemberSend {
+        // The stock host validates and enforces its own original member scope.
+        let mut wrapped = expected.clone();
+        wrapped.target_kind = MobExternalDeliveryTargetKind::MemberSend;
+        wrapped.member_scope = record.intent.member_scope.clone();
+        if wrapped == record.intent {
+            return Ok(MemberReceipt::Wrapped);
+        }
+    }
+    if record.intent == *expected
+        && matches!(
+            record.phase,
+            MobExternalDeliveryPhase::Terminal {
+                terminal: MobExternalDeliveryTerminal::Completed,
+            }
+        )
+    {
+        return Ok(MemberReceipt::Completed);
+    }
+    Err(member_receipt_deferred(
+        "no matching completed member receipt",
+    ))
+}
+
+fn recovered_member_dispatch(
+    occurrence: &Occurrence,
+    identity: &meerkat::ScheduleDeliveryIdentity,
+) -> meerkat::DeliveryDispatch {
+    meerkat::surface::immediate_completed_dispatch_with_admission_outcome(
+        occurrence,
+        Some(identity.correlation_id.clone()),
+        meerkat::surface::ScheduleAdmissionOutcome::Deduplicated,
+    )
+}
+
 impl InternalDeliveryScheduleMobHost {
     /// The internal lane a fire addressed to a member of `mob_id` takes:
     /// this host's, when `mob_id` names the mob it serves.
@@ -6244,9 +6345,12 @@ impl InternalDeliveryScheduleMobHost {
         self.deliver_internal_member_wake(
             occurrence,
             delivery_identity,
-            mob_id,
-            member_id,
-            content,
+            LaneFire {
+                direct: None,
+                mob_id: mob_id.into(),
+                member_id: member_id.into(),
+                content,
+            },
             None,
         )
         .await
@@ -6262,21 +6366,50 @@ impl InternalDeliveryScheduleMobHost {
         &self,
         occurrence: &meerkat::Occurrence,
         delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        mob_id: &str,
-        member_id: &str,
-        content: &meerkat_core::ContentInput,
+        target: LaneFire<'_>,
         wake: Option<&meerkat::surface::ScheduledWake<'_>>,
     ) -> Option<Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError>> {
+        let lane = self.lane_of(&target.mob_id)?;
+        let intent = match target.direct {
+            Some(binding) => match internal_member_intent(&lane.handle, delivery_identity, binding)
+            {
+                Ok(intent) => Some(intent),
+                Err(error) => return Some(Err(error)),
+            },
+            None => None,
+        };
+        if let Some(intent) = &intent {
+            match member_receipt(&lane.handle, intent).await {
+                Ok(MemberReceipt::Absent) => {
+                    if let Err(error) = occurrence.require_member_begin() {
+                        return Some(Err(error));
+                    }
+                }
+                Ok(MemberReceipt::Completed) => {
+                    return Some(Ok(recovered_member_dispatch(occurrence, delivery_identity)));
+                }
+                Ok(MemberReceipt::Wrapped) => return None,
+                Err(error) => return Some(Err(error)),
+            }
+        }
         let delivered = self
             .deliver_on_internal_lane(
                 &FireOfALane::of(occurrence),
                 delivery_identity,
-                mob_id,
-                member_id,
-                content,
+                target,
+                intent.as_ref(),
                 wake,
             )
             .await?;
+        if let Some(intent) = intent
+            && matches!(delivered, Ok(LaneDelivery::Delivered { .. }))
+            && let Err(error) = lane
+                .handle
+                .complete_external_delivery(&intent, &MobExternalDeliveryTerminal::Completed)
+                .await
+        {
+            return Some(Err(member_receipt_deferred(error)));
+        }
         Some(delivered.and_then(|delivery| delivery.into_dispatch(occurrence, delivery_identity)))
     }
 
@@ -6309,11 +6442,13 @@ impl InternalDeliveryScheduleMobHost {
         &self,
         fire: &FireOfALane<'_>,
         delivery_identity: &meerkat::ScheduleDeliveryIdentity,
-        mob_id: &str,
-        member_id: &str,
-        content: &meerkat_core::ContentInput,
+        target: LaneFire<'_>,
+        intent: Option<&MobExternalDeliveryIntent>,
         wake: Option<&meerkat::surface::ScheduledWake<'_>>,
     ) -> Option<Result<LaneDelivery, meerkat::ScheduleDomainError>> {
+        let mob_id = target.mob_id.as_ref();
+        let member_id = target.member_id.as_ref();
+        let content = target.content;
         let lane = self.lane_of(mob_id)?;
         // Before any member is read for the delivery
         // ([`EndedHolderFires::before_a_member_is_read`]).
@@ -6435,9 +6570,10 @@ impl InternalDeliveryScheduleMobHost {
             // the member Core holds for the identity once the dispatch knows
             // it, under the identity's lifecycle lock, and the dispatch is
             // made to that member ([`InHandReader`]).
-            let reader = lane.fires.as_ref().map(|read| {
+            let reader = (lane.fires.is_some() || intent.is_some()).then(|| {
                 Arc::new(InHandReader {
-                    read: read.clone(),
+                    read: lane.fires.clone(),
+                    intent: intent.cloned(),
                     attempt: fire.attempt,
                     schedule_id: fire.schedule_id.clone(),
                     occurrence_id: fire.occurrence_id.cloned(),
@@ -6645,7 +6781,11 @@ impl InternalDeliveryScheduleMobHost {
                     .await;
             }
         }
-        let spec = meerkat_mob::WorkSpec::new(content.clone(), meerkat_mob::WorkOrigin::Internal);
+        let mut spec =
+            meerkat_mob::WorkSpec::new(content.clone(), meerkat_mob::WorkOrigin::Internal);
+        if let Some(intent) = intent {
+            spec = spec.with_internal_member_intent(intent.clone());
+        }
         // meerkat 0.8.15 deduplicating internal work door: the WorkRef
         // derives from mob + member identity + idempotency key, so replaying
         // this occurrence after a crash resolves to the SAME work. The
@@ -6705,6 +6845,11 @@ impl InternalDeliveryScheduleMobHost {
                     .await
             }
         };
+        if intent.is_some()
+            && let Err(error @ meerkat_mob::MobError::StorageError(_)) = &submitted
+        {
+            return Some(Err(member_receipt_deferred(error)));
+        }
         match submitted {
             // The lower admission identity is kept for the schedule receipt.
             // This is both useful diagnostics and a durable-carrier proof:
@@ -6720,6 +6865,18 @@ impl InternalDeliveryScheduleMobHost {
                     receipt.work_ref
                 )))))
             }
+            // Core refused SubmitWork before admission. A stopped mob keeps
+            // the same member and generation, so checking the roster below
+            // cannot detect this race. As for the host's NotNow, leave the
+            // same delivery to the scheduler, even if the mob has resumed.
+            Err(
+                error @ meerkat_mob::MobError::InvalidTransition {
+                    from: meerkat_mob::MobState::Stopped,
+                    to: meerkat_mob::MobState::Running,
+                },
+            ) => Some(Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("{} (member {member_id}): {error}", fire.attempt.kept()),
+            })),
             Err(error) => {
                 // Core refused the submit. Where the fire was read against
                 // the member in hand and that member no longer holds the
@@ -7039,10 +7196,9 @@ impl SurfaceScheduleMobHost for InternalDeliveryScheduleMobHost {
     }
 
     /// The redelivery of a mob target whose earlier attempt recorded its
-    /// dispatch. A member's message for the mob this lane serves keeps the
-    /// provided answer: an admitted fire is delivered again through this
-    /// host's own delivery, whose stable-key admission answers a replay, and
-    /// a late fire nothing proves was admitted is never delivered fresh.
+    /// dispatch. For a direct member send, only the original receipt can
+    /// answer an admitted replay. A receipt owned by the wrapped host is
+    /// handed to its existing-only path. No member is resolved by name.
     /// Every other mob target is the wrapped host's, whose own record can
     /// prove a late admission: a target of any other mob, and a flow or a
     /// helper of this one, which that host delivers.
@@ -7122,13 +7278,7 @@ impl InternalDeliveryScheduleMobHost {
         Box::pin(async move {
             if let Some(fire) = lane_fire_of_mob_target(binding)
                 && let Some(dispatch) = self
-                    .deliver_internal_member_prompt(
-                        occurrence,
-                        identity,
-                        &fire.mob_id,
-                        &fire.member_id,
-                        fire.content,
-                    )
+                    .deliver_internal_member_wake(occurrence, identity, fire, None)
                     .await
             {
                 return dispatch;
@@ -7189,9 +7339,8 @@ impl InternalDeliveryScheduleMobHost {
                     .deliver_on_internal_lane(
                         &FireOfALane::expiry_wake(schedule_id),
                         delivery_identity,
-                        &fire.mob_id,
-                        &fire.member_id,
-                        fire.content,
+                        fire,
+                        None,
                         None,
                     )
                     .await
@@ -7216,14 +7365,7 @@ impl InternalDeliveryScheduleMobHost {
         Box::pin(async move {
             if let Some(fire) = lane_fire_of_target(&occurrence.target_snapshot)
                 && let Some(dispatch) = self
-                    .deliver_internal_member_wake(
-                        occurrence,
-                        delivery_identity,
-                        &fire.mob_id,
-                        &fire.member_id,
-                        fire.content,
-                        Some(wake),
-                    )
+                    .deliver_internal_member_wake(occurrence, delivery_identity, fire, Some(wake))
                     .await
             {
                 return dispatch.map(Some);
@@ -7297,15 +7439,34 @@ impl InternalDeliveryScheduleMobHost {
     ) -> BoxedSend<'a, Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>> {
         Box::pin(async move {
             if let Some(fire) = lane_fire_of_mob_target(binding)
-                && self.lane_of(&fire.mob_id).is_some()
+                && let Some(lane) = self.lane_of(&fire.mob_id)
             {
-                return match existing {
-                    meerkat::ExistingDelivery::Admitted => self
-                        .deliver_mob_target(occurrence, identity, binding)
-                        .await
-                        .map(meerkat::ExistingDeliveryAnswer::Dispatch),
-                    _ => Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline),
-                };
+                // Core can commit the receipt before the driver persists
+                // DispatchAccepted. A late lookup must still observe it.
+                let late = existing == meerkat::ExistingDelivery::UnprovenLate;
+                if !late && existing != meerkat::ExistingDelivery::Admitted {
+                    return Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+                }
+                let intent = internal_member_intent(&lane.handle, identity, binding)?;
+                match member_receipt(&lane.handle, &intent).await? {
+                    MemberReceipt::Completed => {
+                        return Ok(meerkat::ExistingDeliveryAnswer::Dispatch(
+                            recovered_member_dispatch(occurrence, identity),
+                        ));
+                    }
+                    MemberReceipt::Absent if late => {
+                        return Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+                    }
+                    MemberReceipt::Absent => {
+                        return Err(member_receipt_deferred("no original member receipt"));
+                    }
+                    // The private holder guard hands late lookups through
+                    // unread. A wrapped Begin may still drive a submission.
+                    MemberReceipt::Wrapped if late => {
+                        return Err(member_receipt_deferred("wrapped member receipt"));
+                    }
+                    MemberReceipt::Wrapped => {}
+                }
             }
             self.inner
                 .deliver_existing_mob_target(occurrence, identity, binding, existing)
@@ -7364,10 +7525,10 @@ impl InternalDeliveryScheduleMobHost {
 /// host does not serve is the wrapped host's to resolve. The redelivery of a
 /// fire whose earlier attempt recorded its dispatch is split by what a lane
 /// itself delivers ([`LaneFire`]) and by the mob ([`RedeliveryOwner`]). A
-/// member's message and a plain prompt of a mob the set serves keep the
-/// trait's provided answer: an admitted fire is delivered again through
-/// this host's own delivery, and a late fire nothing proves was admitted is
-/// never delivered fresh and loads no mob. Where the set cannot be read,
+/// member's message and a plain prompt of a mob the set serves take the
+/// lane's own recovery path. A late fire nothing proves was admitted is
+/// never delivered fresh. A direct message can load its mob to read a
+/// receipt. Where the set cannot be read,
 /// such a fire is deferred, late and unproven or admitted (an admitted one
 /// is still delivered through its lane where the mob resolves): nothing
 /// final is said, the wrapped host, which holds no record of an admission
@@ -7479,18 +7640,25 @@ impl HostMobsInternalDelivery {
         let Some(fire) = fire else {
             return RedeliveryOwner::WrappedHost;
         };
-        match self
-            .mobs
-            .serves_without_a_load(&meerkat_mob::MobId::from(&*fire.mob_id))
-            .await
+        let mob_id = meerkat_mob::MobId::from(fire.mob_id.as_ref());
+        // The launch lane already checked its own ledger. A direct send it
+        // hands through here belongs to the wrapped host.
+        if fire.direct.is_some()
+            && self
+                .mobs
+                .resolve_if_loaded(&mob_id)
+                .is_some_and(|mob| mob.is_default())
         {
+            return RedeliveryOwner::WrappedHost;
+        }
+        match self.mobs.serves_without_a_load(&mob_id).await {
             Some(true) => RedeliveryOwner::Lane,
             Some(false) => RedeliveryOwner::WrappedHost,
             None => RedeliveryOwner::CannotSay,
         }
     }
 
-    /// The lane an admitted fire is delivered again through: the lane of
+    /// The lane that checks the original admission: the lane of
     /// the fire's mob, where the mob resolves (a resolve loads a mob the
     /// set has not loaded, as a fire does). `None` where it does not
     /// resolve now: the set could not be read and the mob resolves no lane
@@ -7499,7 +7667,7 @@ impl HostMobsInternalDelivery {
     /// and its store did not load. The redelivery is deferred then: the
     /// stable-key admission that answers a replay is the lane's, so the
     /// fire is not handed to the wrapped host, which holds no record of it.
-    async fn lane_of_an_admitted_fire(
+    async fn lane_for_recovery(
         &self,
         fire: Option<&LaneFire<'_>>,
     ) -> Option<InternalDeliveryScheduleMobHost> {
@@ -7698,11 +7866,10 @@ impl SurfaceScheduleMobHost for HostMobsInternalDelivery {
     }
 
     /// The redelivery of a mob target whose earlier attempt recorded its
-    /// dispatch. A member's message for a mob the host serves keeps the
-    /// provided answer: an admitted fire is delivered again through the
-    /// mob's lane, which this host resolves as a fire does, and a late fire
-    /// nothing proves was admitted is never delivered fresh and loads no
-    /// mob. Where the mob set cannot be read, such a fire is deferred, late
+    /// dispatch. A member's message for a mob the host serves is recovered
+    /// from the original receipt through that mob's lane. A late fire
+    /// nothing proves was admitted can load the mob to read that receipt,
+    /// without submitting work. Where the mob set cannot be read, it is deferred, late
     /// or admitted: the occurrence stays owed, nothing final is said about
     /// a mob this host cannot tell is its own, and the wrapped host, which
     /// holds no record of a lane's admission, is not handed an admitted
@@ -7968,27 +8135,29 @@ impl HostMobsInternalDelivery {
     ) -> BoxedSend<'a, Result<meerkat::ExistingDeliveryAnswer, meerkat::ScheduleDomainError>> {
         Box::pin(async move {
             let fire = lane_fire_of_mob_target(binding);
-            match (self.redelivery_owner(fire.as_ref()).await, existing) {
-                (RedeliveryOwner::WrappedHost, existing) => {
-                    self.inner
-                        .deliver_existing_mob_target(occurrence, identity, binding, existing)
-                        .await
-                }
-                (
-                    RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
-                    meerkat::ExistingDelivery::Admitted,
-                ) => match self.lane_of_an_admitted_fire(fire.as_ref()).await {
-                    Some(lane) => lane
-                        .deliver_mob_target(occurrence, identity, binding)
-                        .await
-                        .map(meerkat::ExistingDeliveryAnswer::Dispatch),
-                    None => Err(redelivery_deferred()),
-                },
-                (RedeliveryOwner::Lane, _) => {
-                    Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline)
-                }
-                (RedeliveryOwner::CannotSay, _) => Err(redelivery_deferred()),
-            }
+            let lane;
+            let owner: &dyn SurfaceScheduleMobHost =
+                match (self.redelivery_owner(fire.as_ref()).await, existing) {
+                    (RedeliveryOwner::WrappedHost, _) => self.inner.as_ref(),
+                    (
+                        RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
+                        meerkat::ExistingDelivery::Admitted,
+                    )
+                    | (RedeliveryOwner::Lane, meerkat::ExistingDelivery::UnprovenLate) => {
+                        lane = self
+                            .lane_for_recovery(fire.as_ref())
+                            .await
+                            .ok_or_else(redelivery_deferred)?;
+                        &lane
+                    }
+                    (RedeliveryOwner::Lane, _) => {
+                        return Ok(meerkat::ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+                    }
+                    (RedeliveryOwner::CannotSay, _) => return Err(redelivery_deferred()),
+                };
+            owner
+                .deliver_existing_mob_target(occurrence, identity, binding, existing)
+                .await
         })
     }
 
@@ -8011,7 +8180,7 @@ impl HostMobsInternalDelivery {
                 (
                     RedeliveryOwner::Lane | RedeliveryOwner::CannotSay,
                     meerkat::ExistingDelivery::Admitted,
-                ) => match self.lane_of_an_admitted_fire(fire.as_ref()).await {
+                ) => match self.lane_for_recovery(fire.as_ref()).await {
                     Some(lane) => Ok(lane
                         .deliver_identity_target(occurrence, identity, binding)
                         .await?

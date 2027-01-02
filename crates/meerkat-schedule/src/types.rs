@@ -3358,7 +3358,8 @@ struct OccurrenceSerdeWire {
     schedule_revision: ScheduleRevision,
     occurrence_ordinal: OccurrenceOrdinal,
     phase: OccurrencePhase,
-    machine_state: OccurrenceMachineStateWire,
+    #[serde(serialize_with = "serialize_occurrence_state")]
+    machine_state: OccurrenceStateEnvelope,
     due_at_utc: DateTime<Utc>,
     trigger_snapshot: TriggerSpec,
     target_snapshot: TargetBinding,
@@ -3400,8 +3401,8 @@ struct OccurrenceWire {
     schedule_revision: ScheduleRevision,
     occurrence_ordinal: OccurrenceOrdinal,
     phase: OccurrencePhase,
-    #[serde(default)]
-    machine_state: Option<OccurrenceMachineStateWire>,
+    #[serde(default, deserialize_with = "deserialize_occurrence_state")]
+    machine_state: Option<OccurrenceStateEnvelope>,
     due_at_utc: DateTime<Utc>,
     trigger_snapshot: TriggerSpec,
     target_snapshot: TargetBinding,
@@ -3435,6 +3436,46 @@ struct OccurrenceWire {
     completed_at_utc: Option<DateTime<Utc>>,
     #[serde(default)]
     superseded_by_revision: Option<ScheduleRevision>,
+}
+
+// The schedule stores use a named map. Older rows have no proof that
+// direct sends reserved a Mob receipt. Leave the released positional
+// representation intact. A format without the extension recovers without
+// the permission, so an old attempt never gains it from a round trip.
+#[derive(Serialize, Deserialize)]
+struct OccurrenceStateEnvelope {
+    #[serde(flatten)]
+    state: OccurrenceMachineStateWire,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    member_begin_permitted: bool,
+}
+
+fn serialize_occurrence_state<S: serde::Serializer>(
+    wire: &OccurrenceStateEnvelope,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+        wire.serialize(serializer)
+    } else {
+        wire.state.serialize(serializer)
+    }
+}
+
+fn deserialize_occurrence_state<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OccurrenceStateEnvelope>, D::Error> {
+    if deserializer.is_human_readable() {
+        Option::<OccurrenceStateEnvelope>::deserialize(deserializer)
+    } else {
+        Ok(
+            Option::<OccurrenceMachineStateWire>::deserialize(deserializer)?.map(|state| {
+                OccurrenceStateEnvelope {
+                    state,
+                    member_begin_permitted: false,
+                }
+            }),
+        )
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -3597,10 +3638,11 @@ impl From<&occ_dsl::OccurrenceLifecycleMachineState> for OccurrenceMachineStateW
     }
 }
 
-impl TryFrom<OccurrenceMachineStateWire> for occ_dsl::OccurrenceLifecycleMachineState {
+impl TryFrom<OccurrenceStateEnvelope> for occ_dsl::OccurrenceLifecycleMachineState {
     type Error = String;
 
-    fn try_from(wire: OccurrenceMachineStateWire) -> Result<Self, Self::Error> {
+    fn try_from(envelope: OccurrenceStateEnvelope) -> Result<Self, Self::Error> {
+        let wire = envelope.state;
         validate_occurrence_machine_wire_header(&wire.machine, wire.schema_version)?;
         Ok(Self {
             lifecycle_phase: occurrence_lifecycle_state_from_wire(&wire.lifecycle_phase)?,
@@ -3686,6 +3728,7 @@ impl TryFrom<OccurrenceMachineStateWire> for occ_dsl::OccurrenceLifecycleMachine
             resident_binding_open: wire.resident_binding_open,
             unproven_in_window: wire.unproven_in_window,
             busy_lookup_only: wire.busy_lookup_only,
+            member_begin_permitted: envelope.member_begin_permitted,
         })
     }
 }
@@ -3698,7 +3741,10 @@ impl From<&Occurrence> for OccurrenceSerdeWire {
             schedule_revision: occurrence.schedule_revision,
             occurrence_ordinal: occurrence.occurrence_ordinal,
             phase: occurrence.phase,
-            machine_state: OccurrenceMachineStateWire::from(&occurrence.machine_state),
+            machine_state: OccurrenceStateEnvelope {
+                state: OccurrenceMachineStateWire::from(&occurrence.machine_state),
+                member_begin_permitted: occurrence.machine_state.member_begin_permitted,
+            },
             due_at_utc: occurrence.due_at_utc,
             trigger_snapshot: occurrence.trigger_snapshot.clone(),
             target_snapshot: occurrence.target_snapshot.clone(),

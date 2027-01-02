@@ -4525,6 +4525,9 @@ pub(crate) struct DispatchOutcome {
 /// the member the delivery reaches, or Core refuses the delivery.
 #[async_trait::async_trait]
 pub(crate) trait DeliveryReader: Send + Sync {
+    /// A direct internal schedule reserves its key at Core ingress.
+    fn internal_member_intent(&self) -> Option<&meerkat_mob::MobExternalDeliveryIntent>;
+
     /// Whether the delivery goes on to the member seated at `generation`.
     /// `None`: Core binds the member to no session scope, so its
     /// generation is not told here. A reader that answers `false` keeps
@@ -15413,6 +15416,9 @@ impl IdentityRuntime {
             delivery.interaction_id = delivery_identity
                 .as_ref()
                 .map(|carrier| carrier.correlation_id.clone());
+            delivery.internal_member_intent = reader
+                .and_then(|reader| reader.internal_member_intent())
+                .cloned();
             delivery.delivery_identity = delivery_identity.clone();
             // meerkat's typed pre-admission refusal of the tracked admission
             // (the member's ACTUAL runtime mode) sends the dispatch down the

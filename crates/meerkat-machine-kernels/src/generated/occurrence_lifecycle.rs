@@ -1727,6 +1727,7 @@ pub struct State {
     pub resident_binding_open: bool,
     pub unproven_in_window: bool,
     pub busy_lookup_only: bool,
+    pub member_begin_permitted: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1754,6 +1755,7 @@ pub mod inputs {
         pub target_materialized_session_id: Option<SessionId>,
         pub due_at_utc_ms: u64,
         pub misfire_deadline_utc_ms: u64,
+        pub direct_mob_member: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct SyncTargetSnapshot {
@@ -1790,6 +1792,7 @@ pub mod inputs {
         pub at_utc_ms: u64,
         pub lease_expires_at_utc_ms: u64,
         pub claim_token: ClaimToken,
+        pub direct_mob_member: bool,
         pub admission_evidence: AdmissionEvidence,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1835,6 +1838,7 @@ pub mod inputs {
         pub detail: Option<String>,
         pub at_utc_ms: u64,
         pub resident_identity: bool,
+        pub direct_mob_member: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ResolveDueMisfire {
@@ -1854,10 +1858,12 @@ pub mod inputs {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct LeaseExpired {
+        pub direct_mob_member: bool,
         pub at_utc_ms: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReleaseLeaseForPausedSchedule {
+        pub direct_mob_member: bool,
         pub at_utc_ms: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1883,6 +1889,7 @@ pub mod inputs {
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReleaseClaimBeforeDispatch {
+        pub direct_mob_member: bool,
         pub admission_evidence: AdmissionEvidence,
         pub at_utc_ms: u64,
     }
@@ -2429,6 +2436,7 @@ pub enum TransitionId {
     TargetProbeBusyCheckAdmission,
     BusyNotAdmittedFromDispatching,
     BusyNotAdmittedAfterSupersession,
+    TargetProbeMissingAdmittedMember,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2551,5 +2559,6 @@ pub fn initial_state() -> State {
         resident_binding_open: false,
         unproven_in_window: false,
         busy_lookup_only: false,
+        member_begin_permitted: false,
     }
 }

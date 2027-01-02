@@ -835,6 +835,8 @@ pub enum MobExternalDeliveryTargetKind {
     Flow,
     SpawnHelper,
     ForkHelper,
+    /// A host's scheduled send on the internal member lane.
+    InternalMemberSend,
 }
 
 /// Stable caller-owned identity of one mob delivery.
@@ -901,6 +903,10 @@ pub struct MobExternalDeliveryIntent {
     pub target_kind: MobExternalDeliveryTargetKind,
     /// SHA-256 of the schedule target's canonical semantic key.
     pub action_digest: String,
+    /// A member send's exact destination, fixed by the first durable Begin.
+    /// Older records and targets without a member have no delivery scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_scope: Option<crate::MemberDeliveryScope>,
 }
 
 impl MobExternalDeliveryIntent {
@@ -915,6 +921,7 @@ impl MobExternalDeliveryIntent {
             mob_id,
             identity,
             target_kind,
+            member_scope: None,
             action_digest: format!("sha256:{:x}", Sha256::digest(canonical_action)),
         };
         intent.validate()?;
@@ -937,6 +944,17 @@ impl MobExternalDeliveryIntent {
             return Err(MobStoreError::Serialization(format!(
                 "mob external-delivery mob_id must be canonical nonempty text no longer than {MOB_EXTERNAL_DELIVERY_KEY_MAX_BYTES} bytes"
             )));
+        }
+        if let Some(scope) = &self.member_scope
+            && (!matches!(
+                self.target_kind,
+                MobExternalDeliveryTargetKind::MemberSend
+                    | MobExternalDeliveryTargetKind::InternalMemberSend
+            ) || !matches!(scope.mob_incarnation(), crate::ScopeIncarnation::Bound(_)))
+        {
+            return Err(MobStoreError::Serialization(
+                "a scoped member send must name its mob incarnation".to_string(),
+            ));
         }
         self.identity.validate()?;
         let valid_digest = self.action_digest.len() == "sha256:".len() + 64

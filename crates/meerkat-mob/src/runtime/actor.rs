@@ -67488,6 +67488,7 @@ impl MobActor {
             bounded_result_spec,
             llm_identity_applied_tx,
             admission_tx,
+            internal_member_intent,
             turn_context_refusal_tx,
             mut ack_mode,
             content_attribution,
@@ -67500,6 +67501,20 @@ impl MobActor {
         let dsl_expected_session_id = expected_session_id
             .as_ref()
             .map(mob_dsl::SessionId::from_domain);
+        if let Some(intent) = internal_member_intent.as_ref() {
+            use crate::store::MobExternalDeliveryTargetKind;
+            if origin != WorkOrigin::Internal
+                || ack_mode != crate::mob_machine::SubmitWorkAckMode::IngressAccepted
+                || intent.mob_id != self.definition.id
+                || intent.target_kind != MobExternalDeliveryTargetKind::InternalMemberSend
+                || intent.member_scope.is_some()
+                || external_delivery_identity.as_ref() != Some(&intent.identity)
+            {
+                return Err(MobError::Internal(
+                    "internal schedule intent does not match its submit".into(),
+                ));
+            }
+        }
         if content_attribution
             == crate::mob_machine::WorkContentAttribution::InjectedExecutionContext
             && (origin != WorkOrigin::Internal
@@ -67641,6 +67656,7 @@ impl MobActor {
                             bounded_result_spec,
                             llm_identity_applied_tx,
                             admission_tx,
+                            internal_member_intent,
                             turn_context_refusal_tx,
                             ack_mode,
                             content_attribution,
@@ -68121,6 +68137,25 @@ impl MobActor {
                     .await?,
             );
             effective_interaction_id = Some(completion_id);
+        }
+
+        // Only a fresh Begin may cross ingress. The exact SubmitWork
+        // probe above already checked the running phase, member and fence.
+        // The actor cannot interleave a stop or replacement between that
+        // probe, this reservation and the real input. A refused wake
+        // context also returned before Begin, so the plain retry is safe.
+        if let Some(intent) = internal_member_intent {
+            use crate::store::MobExternalDeliveryBeginOutcome;
+            if self.events.begin_external_delivery(&intent).await?
+                != MobExternalDeliveryBeginOutcome::Begun
+            {
+                return Err(crate::store::MobStoreError::ExternalDeliveryConflict {
+                    mob_id: intent.mob_id,
+                    idempotency_key: intent.identity.idempotency_key,
+                    detail: "the scheduled member send was already reserved".into(),
+                }
+                .into());
+            }
         }
 
         // Apply the DSL SubmitWork input. The MobMachine owns work-origin and
@@ -75171,6 +75206,7 @@ mod routed_effect_containment_tests {
                 bounded_result_spec: None,
                 llm_identity_applied_tx: None,
                 admission_tx: None,
+                internal_member_intent: None,
                 turn_context_refusal_tx: None,
                 ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
                 content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,

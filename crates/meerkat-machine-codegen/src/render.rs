@@ -1420,6 +1420,7 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             "TargetProbeBusyCheckAdmission",
             "BusyNotAdmittedFromDispatching",
             "BusyNotAdmittedAfterSupersession",
+            "TargetProbeMissingAdmittedMember",
         ],
     ),
     // The member residency twins (archive-only retirements, a Dormant

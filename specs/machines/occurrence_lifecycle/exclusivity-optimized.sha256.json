@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "934c1b48c94656eb134e2118d3e7036ce509e3d6112302ff563cc6dabf999435",
+    "model_sha256": "d29cca2cf99574382c742f53f9c0bae00714eee460097125f16c191dcc9a62a7",
     "config_sha256": "f9782b63843ba2c1b01876dc3342d69f0902d1df1bea7c3cdaab5f2d661db53e",
-    "incoming_companion_sha256": "83143e8c9b3109975bf43130803356d8b3eb80b0e256d0cfcd1ee24a1eecca94",
-    "output_companion_sha256": "5e5681945bb340323d080091b72e65516e64f4ae6f0277a5712bef15f502bcde",
+    "incoming_companion_sha256": "71139de89aa0a59d81cc78071808723e682904e8f74c3c9300db188761228721",
+    "output_companion_sha256": "c26f498d8c25490eb052a82cc1b0b569a88bd57d68d90c93fa69e461fa512c01",
     "admitted_transitions": {
       "AwaitCompletionAfterSupersession": [
         "0..2"
@@ -25,6 +25,7 @@
         "0..2",
         "0..2",
         "ClaimTokenValues",
+        "BOOLEAN",
         "AdmissionEvidenceValues"
       ],
       "ClaimPendingAfterAdmission": [
@@ -32,6 +33,7 @@
         "0..2",
         "0..2",
         "ClaimTokenValues",
+        "BOOLEAN",
         "AdmissionEvidenceValues"
       ],
       "ClaimPendingAfterUnprovenDispatch": [
@@ -39,6 +41,7 @@
         "0..2",
         "0..2",
         "ClaimTokenValues",
+        "BOOLEAN",
         "AdmissionEvidenceValues"
       ],
       "ClassifyClaimedDispatchDispositionFutureRevision": [
@@ -207,6 +210,14 @@
         "OptionStringValues",
         "0..2"
       ],
+      "LeaseExpiredFromAwaitingCompletion": [
+        "BOOLEAN",
+        "0..2"
+      ],
+      "LeaseExpiredFromDispatching": [
+        "BOOLEAN",
+        "0..2"
+      ],
       "PlanOccurrenceFromPending": [
         "OccurrenceIdValues",
         "ScheduleIdValues",
@@ -222,7 +233,8 @@
         "StringValues",
         "OptionSessionIdValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN"
       ],
       "ReclaimExhaustedAfterAdmission": [
         "AdmissionEvidenceValues",
@@ -289,14 +301,25 @@
         "OptionRuntimeOutcomeKeyValues"
       ],
       "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "BOOLEAN",
         "AdmissionEvidenceValues",
         "0..2"
       ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
+        "BOOLEAN",
         "AdmissionEvidenceValues",
         "0..2"
       ],
       "ReleaseLeaseForPausedScheduleAfterSupersession": [
+        "BOOLEAN",
+        "0..2"
+      ],
+      "ReleaseLeaseForPausedScheduleFromAwaitingCompletion": [
+        "BOOLEAN",
+        "0..2"
+      ],
+      "ReleaseLeaseForPausedScheduleFromDispatching": [
+        "BOOLEAN",
         "0..2"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -348,6 +371,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeBusyCheckAdmission": [
@@ -355,6 +379,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeBusyExistingRedelivery": [
@@ -362,6 +387,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeBusySkipByPolicy": [
@@ -369,6 +395,15 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "TargetProbeMissingAdmittedMember": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeMissingBoundResident": [
@@ -376,6 +411,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeMissingMisfireByPolicy": [
@@ -383,6 +419,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeMissingSkipByPolicy": [
@@ -390,6 +427,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeReadyClaimed": [
@@ -397,6 +435,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "UnprovenLateNotAdmittedAfterSupersession": [
@@ -465,21 +504,24 @@
         "admission_evidence",
         "owner_id",
         "lease_expires_at_utc_ms",
-        "claim_token"
+        "claim_token",
+        "direct_mob_member"
       ],
       "ClaimPendingAfterAdmission": [
         "at_utc_ms",
         "admission_evidence",
         "owner_id",
         "lease_expires_at_utc_ms",
-        "claim_token"
+        "claim_token",
+        "direct_mob_member"
       ],
       "ClaimPendingAfterUnprovenDispatch": [
         "at_utc_ms",
         "admission_evidence",
         "owner_id",
         "lease_expires_at_utc_ms",
-        "claim_token"
+        "claim_token",
+        "direct_mob_member"
       ],
       "ClassifyClaimedDispatchDispositionFutureRevision": [
         "current_schedule_revision",
@@ -645,6 +687,14 @@
         "detail",
         "at_utc_ms"
       ],
+      "LeaseExpiredFromAwaitingCompletion": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
+      "LeaseExpiredFromDispatching": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
       "PlanOccurrenceFromPending": [
         "due_at_utc_ms",
         "misfire_deadline_utc_ms",
@@ -660,7 +710,8 @@
         "overlap_policy_key",
         "missing_target_policy",
         "missing_target_policy_key",
-        "target_materialized_session_id"
+        "target_materialized_session_id",
+        "direct_mob_member"
       ],
       "ReclaimExhaustedAfterAdmission": [
         "admission_evidence",
@@ -727,14 +778,25 @@
         "runtime_outcome_key"
       ],
       "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "direct_mob_member",
         "admission_evidence",
         "at_utc_ms"
       ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
         "admission_evidence",
+        "direct_mob_member",
         "at_utc_ms"
       ],
       "ReleaseLeaseForPausedScheduleAfterSupersession": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleFromAwaitingCompletion": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleFromDispatching": [
+        "direct_mob_member",
         "at_utc_ms"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -786,26 +848,37 @@
         "redelivery",
         "detail",
         "at_utc_ms",
-        "resident_identity"
+        "resident_identity",
+        "direct_mob_member"
       ],
       "TargetProbeBusyCheckAdmission": [
         "outcome",
         "redelivery",
         "detail",
         "at_utc_ms",
-        "resident_identity"
+        "resident_identity",
+        "direct_mob_member"
       ],
       "TargetProbeBusyExistingRedelivery": [
         "outcome",
         "redelivery",
         "resident_identity",
         "detail",
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
       ],
       "TargetProbeBusySkipByPolicy": [
         "outcome",
         "redelivery",
         "resident_identity",
+        "detail",
+        "at_utc_ms",
+        "direct_mob_member"
+      ],
+      "TargetProbeMissingAdmittedMember": [
+        "outcome",
+        "resident_identity",
+        "redelivery",
         "detail",
         "at_utc_ms"
       ],
@@ -814,19 +887,22 @@
         "resident_identity",
         "redelivery",
         "detail",
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
       ],
       "TargetProbeMissingMisfireByPolicy": [
         "outcome",
-        "resident_identity",
         "redelivery",
+        "direct_mob_member",
+        "resident_identity",
         "detail",
         "at_utc_ms"
       ],
       "TargetProbeMissingSkipByPolicy": [
         "outcome",
-        "resident_identity",
         "redelivery",
+        "direct_mob_member",
+        "resident_identity",
         "detail",
         "at_utc_ms"
       ],
@@ -835,7 +911,8 @@
         "redelivery",
         "detail",
         "at_utc_ms",
-        "resident_identity"
+        "resident_identity",
+        "direct_mob_member"
       ],
       "UnprovenLateNotAdmittedAfterSupersession": [
         "admission_evidence",
@@ -859,6 +936,12 @@
       ],
       "BusyNotAdmittedAfterSupersession": [
         "at_utc_ms"
+      ],
+      "ClaimPendingAfterAdmission": [
+        "direct_mob_member"
+      ],
+      "ClaimPendingAfterUnprovenDispatch": [
+        "direct_mob_member"
       ],
       "ClassifyCompletionSupersessionAlreadySuperseded": [
         "current_schedule_revision",
@@ -916,12 +999,26 @@
       "LateDeliveryFailureAfterSupersession": [
         "reason"
       ],
+      "LeaseExpiredFromAwaitingCompletion": [
+        "direct_mob_member"
+      ],
+      "LeaseExpiredFromDispatching": [
+        "direct_mob_member"
+      ],
       "ReleaseClaimBeforeDispatchAfterSupersession": [
         "admission_evidence",
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
       ],
       "ReleaseLeaseForPausedScheduleAfterSupersession": [
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
+      ],
+      "ReleaseLeaseForPausedScheduleFromAwaitingCompletion": [
+        "direct_mob_member"
+      ],
+      "ReleaseLeaseForPausedScheduleFromDispatching": [
+        "direct_mob_member"
       ],
       "RenewLeaseFromAwaitingCompletion": [
         "at_utc_ms"
@@ -948,6 +1045,10 @@
         "at_utc_ms",
         "detail"
       ],
+      "TargetProbeMissingAdmittedMember": [
+        "at_utc_ms",
+        "detail"
+      ],
       "TargetProbeMissingBoundResident": [
         "at_utc_ms",
         "detail"
@@ -965,10 +1066,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "934c1b48c94656eb134e2118d3e7036ce509e3d6112302ff563cc6dabf999435",
+    "model_sha256": "d29cca2cf99574382c742f53f9c0bae00714eee460097125f16c191dcc9a62a7",
     "config_sha256": "8c1c84a120386dbd6b5f6cd97affca606fb9f8d8966ab079e5b0440ccbbb60cf",
-    "incoming_companion_sha256": "83143e8c9b3109975bf43130803356d8b3eb80b0e256d0cfcd1ee24a1eecca94",
-    "output_companion_sha256": "5e5681945bb340323d080091b72e65516e64f4ae6f0277a5712bef15f502bcde",
+    "incoming_companion_sha256": "71139de89aa0a59d81cc78071808723e682904e8f74c3c9300db188761228721",
+    "output_companion_sha256": "c26f498d8c25490eb052a82cc1b0b569a88bd57d68d90c93fa69e461fa512c01",
     "admitted_transitions": {
       "AwaitCompletionAfterSupersession": [
         "0..2"
@@ -984,6 +1085,7 @@
         "0..2",
         "0..2",
         "ClaimTokenValues",
+        "BOOLEAN",
         "AdmissionEvidenceValues"
       ],
       "ClaimPendingAfterAdmission": [
@@ -991,6 +1093,7 @@
         "0..2",
         "0..2",
         "ClaimTokenValues",
+        "BOOLEAN",
         "AdmissionEvidenceValues"
       ],
       "ClaimPendingAfterUnprovenDispatch": [
@@ -998,6 +1101,7 @@
         "0..2",
         "0..2",
         "ClaimTokenValues",
+        "BOOLEAN",
         "AdmissionEvidenceValues"
       ],
       "ClassifyClaimedDispatchDispositionFutureRevision": [
@@ -1166,6 +1270,14 @@
         "OptionStringValues",
         "0..2"
       ],
+      "LeaseExpiredFromAwaitingCompletion": [
+        "BOOLEAN",
+        "0..2"
+      ],
+      "LeaseExpiredFromDispatching": [
+        "BOOLEAN",
+        "0..2"
+      ],
       "PlanOccurrenceFromPending": [
         "OccurrenceIdValues",
         "ScheduleIdValues",
@@ -1181,7 +1293,8 @@
         "StringValues",
         "OptionSessionIdValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN"
       ],
       "ReclaimExhaustedAfterAdmission": [
         "AdmissionEvidenceValues",
@@ -1248,14 +1361,25 @@
         "OptionRuntimeOutcomeKeyValues"
       ],
       "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "BOOLEAN",
         "AdmissionEvidenceValues",
         "0..2"
       ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
+        "BOOLEAN",
         "AdmissionEvidenceValues",
         "0..2"
       ],
       "ReleaseLeaseForPausedScheduleAfterSupersession": [
+        "BOOLEAN",
+        "0..2"
+      ],
+      "ReleaseLeaseForPausedScheduleFromAwaitingCompletion": [
+        "BOOLEAN",
+        "0..2"
+      ],
+      "ReleaseLeaseForPausedScheduleFromDispatching": [
+        "BOOLEAN",
         "0..2"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -1307,6 +1431,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeBusyCheckAdmission": [
@@ -1314,6 +1439,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeBusyExistingRedelivery": [
@@ -1321,6 +1447,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeBusySkipByPolicy": [
@@ -1328,6 +1455,15 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "TargetProbeMissingAdmittedMember": [
+        "OccurrenceTargetProbeOutcomeValues",
+        "ClaimRedeliveryValues",
+        "OptionStringValues",
+        "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeMissingBoundResident": [
@@ -1335,6 +1471,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeMissingMisfireByPolicy": [
@@ -1342,6 +1479,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeMissingSkipByPolicy": [
@@ -1349,6 +1487,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "TargetProbeReadyClaimed": [
@@ -1356,6 +1495,7 @@
         "ClaimRedeliveryValues",
         "OptionStringValues",
         "0..2",
+        "BOOLEAN",
         "BOOLEAN"
       ],
       "UnprovenLateNotAdmittedAfterSupersession": [
@@ -1424,21 +1564,24 @@
         "admission_evidence",
         "owner_id",
         "lease_expires_at_utc_ms",
-        "claim_token"
+        "claim_token",
+        "direct_mob_member"
       ],
       "ClaimPendingAfterAdmission": [
         "at_utc_ms",
         "admission_evidence",
         "owner_id",
         "lease_expires_at_utc_ms",
-        "claim_token"
+        "claim_token",
+        "direct_mob_member"
       ],
       "ClaimPendingAfterUnprovenDispatch": [
         "at_utc_ms",
         "admission_evidence",
         "owner_id",
         "lease_expires_at_utc_ms",
-        "claim_token"
+        "claim_token",
+        "direct_mob_member"
       ],
       "ClassifyClaimedDispatchDispositionFutureRevision": [
         "current_schedule_revision",
@@ -1604,6 +1747,14 @@
         "detail",
         "at_utc_ms"
       ],
+      "LeaseExpiredFromAwaitingCompletion": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
+      "LeaseExpiredFromDispatching": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
       "PlanOccurrenceFromPending": [
         "due_at_utc_ms",
         "misfire_deadline_utc_ms",
@@ -1619,7 +1770,8 @@
         "overlap_policy_key",
         "missing_target_policy",
         "missing_target_policy_key",
-        "target_materialized_session_id"
+        "target_materialized_session_id",
+        "direct_mob_member"
       ],
       "ReclaimExhaustedAfterAdmission": [
         "admission_evidence",
@@ -1686,14 +1838,25 @@
         "runtime_outcome_key"
       ],
       "ReleaseClaimBeforeDispatchAfterSupersession": [
+        "direct_mob_member",
         "admission_evidence",
         "at_utc_ms"
       ],
       "ReleaseClaimBeforeDispatchFromClaimed": [
         "admission_evidence",
+        "direct_mob_member",
         "at_utc_ms"
       ],
       "ReleaseLeaseForPausedScheduleAfterSupersession": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleFromAwaitingCompletion": [
+        "direct_mob_member",
+        "at_utc_ms"
+      ],
+      "ReleaseLeaseForPausedScheduleFromDispatching": [
+        "direct_mob_member",
         "at_utc_ms"
       ],
       "RenewLeaseFromAwaitingCompletion": [
@@ -1745,26 +1908,37 @@
         "redelivery",
         "detail",
         "at_utc_ms",
-        "resident_identity"
+        "resident_identity",
+        "direct_mob_member"
       ],
       "TargetProbeBusyCheckAdmission": [
         "outcome",
         "redelivery",
         "detail",
         "at_utc_ms",
-        "resident_identity"
+        "resident_identity",
+        "direct_mob_member"
       ],
       "TargetProbeBusyExistingRedelivery": [
         "outcome",
         "redelivery",
         "resident_identity",
         "detail",
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
       ],
       "TargetProbeBusySkipByPolicy": [
         "outcome",
         "redelivery",
         "resident_identity",
+        "detail",
+        "at_utc_ms",
+        "direct_mob_member"
+      ],
+      "TargetProbeMissingAdmittedMember": [
+        "outcome",
+        "resident_identity",
+        "redelivery",
         "detail",
         "at_utc_ms"
       ],
@@ -1773,19 +1947,22 @@
         "resident_identity",
         "redelivery",
         "detail",
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
       ],
       "TargetProbeMissingMisfireByPolicy": [
         "outcome",
-        "resident_identity",
         "redelivery",
+        "direct_mob_member",
+        "resident_identity",
         "detail",
         "at_utc_ms"
       ],
       "TargetProbeMissingSkipByPolicy": [
         "outcome",
-        "resident_identity",
         "redelivery",
+        "direct_mob_member",
+        "resident_identity",
         "detail",
         "at_utc_ms"
       ],
@@ -1794,7 +1971,8 @@
         "redelivery",
         "detail",
         "at_utc_ms",
-        "resident_identity"
+        "resident_identity",
+        "direct_mob_member"
       ],
       "UnprovenLateNotAdmittedAfterSupersession": [
         "admission_evidence",
@@ -1818,6 +1996,12 @@
       ],
       "BusyNotAdmittedAfterSupersession": [
         "at_utc_ms"
+      ],
+      "ClaimPendingAfterAdmission": [
+        "direct_mob_member"
+      ],
+      "ClaimPendingAfterUnprovenDispatch": [
+        "direct_mob_member"
       ],
       "ClassifyCompletionSupersessionAlreadySuperseded": [
         "current_schedule_revision",
@@ -1875,12 +2059,26 @@
       "LateDeliveryFailureAfterSupersession": [
         "reason"
       ],
+      "LeaseExpiredFromAwaitingCompletion": [
+        "direct_mob_member"
+      ],
+      "LeaseExpiredFromDispatching": [
+        "direct_mob_member"
+      ],
       "ReleaseClaimBeforeDispatchAfterSupersession": [
         "admission_evidence",
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
       ],
       "ReleaseLeaseForPausedScheduleAfterSupersession": [
-        "at_utc_ms"
+        "at_utc_ms",
+        "direct_mob_member"
+      ],
+      "ReleaseLeaseForPausedScheduleFromAwaitingCompletion": [
+        "direct_mob_member"
+      ],
+      "ReleaseLeaseForPausedScheduleFromDispatching": [
+        "direct_mob_member"
       ],
       "RenewLeaseFromAwaitingCompletion": [
         "at_utc_ms"
@@ -1904,6 +2102,10 @@
         "detail"
       ],
       "TargetProbeBusyExistingRedelivery": [
+        "at_utc_ms",
+        "detail"
+      ],
+      "TargetProbeMissingAdmittedMember": [
         "at_utc_ms",
         "detail"
       ],

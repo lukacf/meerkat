@@ -129,6 +129,8 @@ make buildbuddy-lock-update
 
 # 3. Verify everything is in sync
 echo "==> Verifying version parity..."
+"$PYTHON" "$ROOT/scripts/sync_connect_forge_versions.py" --check "$VERSION"
+"$PYTHON" "$ROOT/connect/scripts/render-docs-mirror.py" --check
 "$ROOT/scripts/verify-version-parity.sh"
 
 echo "==> Verifying RPC surface alignment..."
@@ -139,6 +141,12 @@ echo "==> Verifying SDK wrapper freshness..."
 
 # 4. Stage SDK and artifact files for the release commit
 git add \
+    "$ROOT/Cargo.lock" \
+    "$ROOT"/connect/crates/*/Cargo.toml \
+    "$ROOT/connect/sdk/python/pyproject.toml" \
+    "$ROOT/connect/sdk/typescript/package.json" \
+    "$ROOT/connect/sdk/typescript/package-lock.json" \
+    "$ROOT/meta/installer/pyproject.toml" \
     "$ROOT/README.md" \
     "$ROOT/CHANGELOG.md" \
     "$ROOT/.claude/skills/meerkat-platform/SKILL.md" \

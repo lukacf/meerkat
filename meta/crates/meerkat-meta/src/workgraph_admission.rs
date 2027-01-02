@@ -627,13 +627,8 @@ impl WorkGraphAdmission {
         &self,
         session_id: &meerkat::SessionId,
     ) -> Result<Option<meerkat_mob::ids::AgentIdentity>, WorkGraphError> {
-        if let Some(entry) = self
-            .mob_handle
-            .roster()
-            .await
-            .find_by_bridge_session_id(session_id)
-        {
-            return Ok(Some(entry.agent_identity.clone()));
+        if let Some((identity, _)) = self.mob_handle.member_of_session(session_id).await {
+            return Ok(Some(identity));
         }
         if let Some((stamped_at, identity)) = self
             .member_resolution_cache

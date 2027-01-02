@@ -84,6 +84,7 @@ impl SqliteWorkGraphStore {
             built_for_an_opted_in_host: Arc::clone(&self.built_for_an_opted_in_host),
             wait_timer: self.wait_timer.clone(),
             actor: self.actor.clone(),
+            snapshot_decodes: Arc::clone(&self.snapshot_decodes),
             slow_calls: Arc::clone(&self.slow_calls),
         }
     }

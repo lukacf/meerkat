@@ -7051,6 +7051,8 @@ pub struct SqliteWorkGraphStore {
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
     actor: Option<WorkOwnerKey>,
+    // One bounded batch per open store, shared by its blocking workers.
+    snapshot_decodes: Arc<std::sync::Mutex<Option<SnapshotDecodes>>>,
     /// When this store last said in the host's log that a call was slow.
     /// Shared with every view, so that the store and its views write that
     /// line as one.
@@ -7067,6 +7069,7 @@ impl SqliteWorkGraphStore {
             built_for_an_opted_in_host: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             wait_timer: WorkWaitTimerSlot::new(),
             actor: None,
+            snapshot_decodes: Default::default(),
             slow_calls: Arc::new(slow_call::SlowCallNotices::new()),
         };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
@@ -8408,8 +8411,7 @@ impl WorkGraphStore for OnThisThread<'_> {
     > {
         self.with_observation(|conn| {
             let observed_at = Utc::now();
-            let (items, targets) =
-                list_sqlite_items_with_targets(conn, &namespace_items_filter(realm_id, namespace))?;
+            let (items, targets) = snapshot_items_with_targets(conn, realm_id, namespace, None)?;
             let edges = list_sqlite_edges(conn, realm_id, namespace, None)?;
             Ok((observed_at, items, targets, edges))
         })
@@ -8422,9 +8424,13 @@ impl WorkGraphStore for OnThisThread<'_> {
     ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
         self.with_observation(|conn| {
             let captured_at = Utc::now();
-            let (items, targets) =
-                list_sqlite_items_with_targets(conn, &namespace_items_filter(realm_id, namespace))?;
-            let edges = list_sqlite_edges(conn, realm_id, namespace, None)?;
+            let (items, targets) = snapshot_items_with_targets(
+                conn,
+                realm_id,
+                namespace,
+                Some(&self.snapshot_decodes),
+            )?;
+            let edges = list_sqlite_edges_impl(conn, realm_id, namespace, None, true)?;
             let attention = list_sqlite_attention(
                 conn,
                 &AttentionListRequest {
@@ -10013,6 +10019,7 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
             // timer as a write through the handle does.
             wait_timer: self.wait_timer.clone(),
             actor: Some(actor),
+            snapshot_decodes: Arc::clone(&self.snapshot_decodes),
             slow_calls: Arc::clone(&self.slow_calls),
         })
     }
@@ -12078,6 +12085,16 @@ pub(crate) fn insert_event_record_tx(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const SELECT_ITEM_SQL: &str =
+    "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
+    item_read_probe::item_row_decoded();
+    row_json(row, 0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn select_item(
     conn: &Connection,
     realm_id: &str,
@@ -12085,12 +12102,9 @@ pub(crate) fn select_item(
     id: &WorkItemId,
 ) -> Result<Option<WorkItem>, WorkGraphError> {
     conn.query_row(
-        "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
+        SELECT_ITEM_SQL,
         params![realm_id, namespace.as_str(), id.as_str()],
-        |row| {
-            item_read_probe::item_row_decoded();
-            row_json(row, 0)
-        },
+        read_item_row,
     )
     .optional()
     .map_err(|err| WorkGraphError::Store(err.to_string()))
@@ -12334,13 +12348,220 @@ fn namespace_items_filter(realm_id: &str, namespace: &WorkNamespace) -> WorkItem
 #[cfg(not(target_arch = "wasm32"))]
 fn row_item_with_targets(row: &rusqlite::Row<'_>) -> rusqlite::Result<(WorkItem, WorkItemTargets)> {
     item_read_probe::item_row_decoded();
-    let json = row.get::<_, String>(0)?;
+    decode_item_with_targets(&row.get::<_, String>(0)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_item_with_targets(json: &str) -> rusqlite::Result<(WorkItem, WorkItemTargets)> {
     let decode_error = |err: serde_json::Error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
     };
-    let item = serde_json::from_str(&json).map_err(decode_error)?;
-    let targets = serde_json::from_str(&json).map_err(decode_error)?;
+    // Stored rows are objects. Keep the two original decoders as the
+    // authority for error precedence and serde's positional array format.
+    if json.trim_start().starts_with('{')
+        && let Ok(row) = serde_json::from_str::<crate::types::StoredWorkItemWire>(json)
+            .and_then(crate::types::StoredWorkItemWire::into_parts)
+    {
+        return Ok(row);
+    }
+    let item = serde_json::from_str(json).map_err(decode_error)?;
+    let targets = serde_json::from_str(json).map_err(decode_error)?;
     Ok((item, targets))
+}
+
+// Reuse only the result of decoding byte-identical text, never a snapshot,
+// reader decision or page. Every read still advances its own SQLite cursor
+// and applies its own filter. Keep only the first batch (at most 4096 rows
+// and 4 MiB of source text plus at most 64 KiB for the final row).
+#[cfg(not(target_arch = "wasm32"))]
+struct SnapshotDecodes {
+    text: Vec<String>,
+    items: Vec<WorkItem>,
+    targets: Vec<WorkItemTargets>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SnapshotDecodes {
+    // An edit often moves a row to the front, shifting the intervening
+    // rows by one. Position is only a hint. Compare the entire stored
+    // text, including targets, before reusing any decode.
+    fn nearby(&self, rows: &[String]) -> Option<Vec<Option<usize>>> {
+        let mut positions = Vec::with_capacity(rows.len());
+        let mut misses = 0;
+        for (index, text) in rows.iter().enumerate() {
+            let found = [index, index.saturating_sub(1), index + 1]
+                .into_iter()
+                .find(|&i| self.text.get(i) == Some(text));
+            if found.is_none() {
+                misses += 1;
+                // Leave substantial changes to the parallel decoder.
+                if misses > rows.len() / 32 {
+                    return None;
+                }
+            }
+            positions.push(found);
+        }
+        Some(positions)
+    }
+}
+
+/// Read an entire namespace in one observation. Only the reader advances
+/// SQLite. Decode owned text in bounded batches and consume results in the
+/// same order as the ordinary item list, including on corrupt input.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_items_with_targets(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    memo: Option<&std::sync::Mutex<Option<SnapshotDecodes>>>,
+) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+    let filter = namespace_items_filter(realm_id, namespace);
+    let store_error = |err: rusqlite::Error| WorkGraphError::Store(err.to_string());
+    let mut stmt = conn
+        .prepare(
+            "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2
+         ORDER BY updated_at_utc DESC, item_id DESC",
+        )
+        .map_err(store_error)?;
+    let rows = stmt
+        .query_map(params![realm_id, namespace.as_str()], |row| {
+            item_read_probe::item_row_decoded();
+            row.get::<_, String>(0)
+        })
+        .map_err(store_error)?;
+    let mut items = Vec::new();
+    let mut targets = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let mut first = memo;
+    let mut append = |batch: &mut Vec<String>, bytes: usize| {
+        if let Some(slot) = first.take()
+            && batch.len() >= 768
+            && bytes <= 4 * 1024 * 1024 + 64 * 1024
+            && let Ok(mut slot) = slot.try_lock()
+        {
+            if let Some(previous) = slot.as_ref()
+                && previous.text == *batch
+            {
+                items.reserve(batch.len());
+                targets.reserve(batch.len());
+                for (item, target) in previous.items.iter().zip(&previous.targets) {
+                    if item_matches_filter(item, &filter)? {
+                        items.push(item.clone());
+                        targets.push(target.clone());
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(previous) = slot.take()
+                && let Some(positions) = previous.nearby(batch)
+            {
+                items.reserve(positions.len());
+                targets.reserve(positions.len());
+                for (text, prior) in batch.iter().zip(positions) {
+                    let (item, target) = match prior {
+                        Some(i) => (previous.items[i].clone(), previous.targets[i].clone()),
+                        None => decode_item_with_targets(text)
+                            .map_err(|err| WorkGraphError::Store(err.to_string()))?,
+                    };
+                    if item_matches_filter(&item, &filter)? {
+                        items.push(item);
+                        targets.push(target);
+                    }
+                }
+            } else {
+                append_snapshot_items(batch, &filter, &mut items, &mut targets)?;
+            }
+            if items.len() == batch.len() {
+                *slot = Some(SnapshotDecodes {
+                    text: std::mem::take(batch),
+                    items: items.clone(),
+                    targets: targets.clone(),
+                });
+            }
+            return Ok(());
+        }
+        append_snapshot_items(batch, &filter, &mut items, &mut targets)
+    };
+    for row in rows {
+        let text = match row {
+            Ok(text) => text,
+            Err(error) => {
+                // An earlier decode error takes precedence over a later
+                // SQLite cursor or column conversion failure.
+                append(&mut batch, bytes)?;
+                return Err(store_error(error));
+            }
+        };
+        bytes += text.len();
+        batch.push(text);
+        if batch.len() >= 4096 || bytes >= 4 * 1024 * 1024 {
+            append(&mut batch, bytes)?;
+            batch.clear();
+            bytes = 0;
+        }
+    }
+    append(&mut batch, bytes)?;
+    Ok((items, targets))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_snapshot_items(
+    rows: &[String],
+    filter: &WorkItemFilter,
+    items: &mut Vec<WorkItem>,
+    targets: &mut Vec<WorkItemTargets>,
+) -> Result<(), WorkGraphError> {
+    let decode =
+        |part: &[String], items: &mut Vec<WorkItem>, targets: &mut Vec<WorkItemTargets>| {
+            items.reserve(part.len());
+            targets.reserve(part.len());
+            for text in part {
+                let (item, item_targets) = decode_item_with_targets(text)
+                    .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+                if item_matches_filter(&item, filter)? {
+                    items.push(item);
+                    targets.push(item_targets);
+                }
+            }
+            Ok::<_, WorkGraphError>(())
+        };
+    // At most two helpers across all observations. Small reads and
+    // contending readers decode on their own blocking thread.
+    if rows.len() < 768 || !std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3) {
+        return decode(rows, items, targets);
+    }
+    let Ok(_permit) = SNAPSHOT_DECODE.try_lock() else {
+        return decode(rows, items, targets);
+    };
+    let (first, rest) = rows.split_at(rows.len() / 3);
+    let (middle, last) = rest.split_at(rest.len() / 2);
+    std::thread::scope(|scope| {
+        let start = |part| {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut items = Vec::new();
+                let mut targets = Vec::new();
+                decode(part, &mut items, &mut targets)?;
+                Ok::<_, WorkGraphError>((items, targets))
+            })
+        };
+        let center = start(middle);
+        let right = start(last);
+        decode(first, items, targets)?;
+        for (task, part) in [(center, middle), (right, last)] {
+            match task {
+                Ok(task) => {
+                    let (chunk, beside) = task
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                    items.extend(chunk);
+                    targets.extend(beside);
+                }
+                Err(_) => decode(part, items, targets)?,
+            }
+        }
+        Ok(())
+    })
 }
 
 /// [`select_item`] with the item's targets, read from the same row.
@@ -12536,11 +12757,73 @@ fn list_sqlite_attention(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static SNAPSHOT_DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_snapshot_edges(rows: &[String], edges: &mut Vec<WorkEdge>) -> Result<(), WorkGraphError> {
+    let decode = |rows: &[String], out: &mut Vec<WorkEdge>| {
+        out.reserve(rows.len());
+        for text in rows {
+            out.push(serde_json::from_str(text).map_err(|err| {
+                let error = rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                );
+                WorkGraphError::Store(error.to_string())
+            })?);
+        }
+        Ok::<_, WorkGraphError>(())
+    };
+    if rows.len() < 768 || !std::thread::available_parallelism().is_ok_and(|n| n.get() >= 3) {
+        return decode(rows, edges);
+    }
+    let Ok(_permit) = SNAPSHOT_DECODE.try_lock() else {
+        return decode(rows, edges);
+    };
+    let (first, rest) = rows.split_at(rows.len() / 3);
+    let (middle, last) = rest.split_at(rest.len() / 2);
+    std::thread::scope(|scope| {
+        let start = |part| {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut chunk = Vec::new();
+                decode(part, &mut chunk)?;
+                Ok::<_, WorkGraphError>(chunk)
+            })
+        };
+        let center = start(middle);
+        let right = start(last);
+        decode(first, edges)?;
+        for (task, part) in [(center, middle), (right, last)] {
+            match task {
+                Ok(task) => edges.extend(
+                    task.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                ),
+                Err(_) => decode(part, edges)?,
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn list_sqlite_edges(
     conn: &Connection,
     realm_id: &str,
     namespace: &WorkNamespace,
     limit: Option<usize>,
+) -> Result<Vec<WorkEdge>, WorkGraphError> {
+    list_sqlite_edges_impl(conn, realm_id, namespace, limit, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_edges_impl(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    limit: Option<usize>,
+    snapshot: bool,
 ) -> Result<Vec<WorkEdge>, WorkGraphError> {
     if limit == Some(0) {
         return Ok(Vec::new());
@@ -12552,6 +12835,37 @@ pub(crate) fn list_sqlite_edges(
              ORDER BY edge_kind ASC, from_id ASC, to_id ASC",
         )
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    // Keep write transactions streaming and stop bounded reads before
+    // any malformed row beyond the limit.
+    if snapshot && limit.is_none() {
+        let rows = stmt
+            .query_map(params![realm_id, namespace.as_str()], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        let mut edges = Vec::new();
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for row in rows {
+            let text = match row {
+                Ok(text) => text,
+                Err(err) => {
+                    // Earlier JSON errors take precedence over this SQLite error.
+                    append_snapshot_edges(&batch, &mut edges)?;
+                    return Err(WorkGraphError::Store(err.to_string()));
+                }
+            };
+            bytes += text.len();
+            batch.push(text);
+            if batch.len() >= 4096 || bytes >= 1024 * 1024 {
+                append_snapshot_edges(&batch, &mut edges)?;
+                batch.clear();
+                bytes = 0;
+            }
+        }
+        append_snapshot_edges(&batch, &mut edges)?;
+        return Ok(edges);
+    }
     let rows = stmt
         .query_map(params![realm_id, namespace.as_str()], |row| {
             row_json::<WorkEdge>(row, 0)
@@ -12863,15 +13177,27 @@ impl crate::audience::AudienceObservation for SqliteNamespace<'_> {
     type Error = WorkGraphError;
 
     fn own_audience(&self, id: &WorkItemId) -> Result<crate::audience::OwnAudience, Self::Error> {
-        Ok(crate::audience::OwnAudience::of(
-            select_item(self.conn, self.realm_id, self.namespace, id)?.as_ref(),
-        ))
+        // A reader mark can visit many distinct items in one observation.
+        // Reuse the two SQL statements on this connection only. Every lookup
+        // still binds its own keys and decodes the row of this transaction.
+        let item = self
+            .conn
+            .prepare_cached(SELECT_ITEM_SQL)
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    params![self.realm_id, self.namespace.as_str(), id.as_str()],
+                    read_item_row,
+                )
+            })
+            .optional()
+            .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        Ok(crate::audience::OwnAudience::of(item.as_ref()))
     }
 
     fn parents(&self, id: &WorkItemId) -> Result<Vec<WorkItemId>, Self::Error> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT edge_json FROM workgraph_edges
                  WHERE realm_id = ?1 AND namespace = ?2 AND edge_kind = ?3 AND from_id = ?4",
             )
@@ -14362,6 +14688,59 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sqlite_reader_lookups_reuse_statements_but_observe_each_reader_and_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("workgraph.sqlite3");
+        let (public, confidential) = a_store_with_a_confidential_item(&path).await;
+        let store = crate::SqliteWorkGraphStore::open(path).expect("open");
+        let outside = crate::WorkGraphAudienceGrant::outside_every_audience();
+        let member = crate::WorkGraphAudienceGrant::member_of([finance()]);
+        store
+            .with_connection(|conn| {
+                let tx = conn.transaction().expect("transaction");
+                let mark = |reader| {
+                    super::newest_sqlite_event_seq_for_reader(
+                        &tx,
+                        "realm",
+                        &public.namespace,
+                        None,
+                        reader,
+                    )
+                };
+                let first = mark(&outside)?.expect("public mark");
+                let last = mark(&member)?.expect("member mark");
+                assert!(first < last);
+                assert_eq!(mark(&outside)?, Some(first));
+
+                // The public item now inherits the confidential item's audience.
+                super::insert_edge_tx(
+                    &tx,
+                    &WorkEdge {
+                        realm_id: "realm".into(),
+                        namespace: public.namespace.clone(),
+                        kind: WorkEdgeKind::Parent,
+                        from_id: public.id.clone(),
+                        to_id: confidential.id.clone(),
+                        created_at: public.created_at,
+                    },
+                )?;
+                assert_eq!(mark(&outside)?, None);
+                assert_eq!(mark(&member)?, Some(last));
+
+                tx.execute("UPDATE workgraph_edges SET edge_json='{'", [])
+                    .expect("damage edge");
+                assert!(matches!(mark(&outside), Err(WorkGraphError::Store(_))));
+                assert_eq!(mark(&member)?, Some(last));
+                tx.execute("UPDATE workgraph_items SET item_json='{}'", [])
+                    .expect("damage item");
+                assert!(matches!(mark(&member), Err(WorkGraphError::Store(_))));
+                Ok(())
+            })
+            .expect("reader judgments");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn assert_refused_as_from_the_future(
         result: Result<impl std::fmt::Debug, meerkat_sqlite::SqliteStoreError>,
     ) {
@@ -15067,6 +15446,229 @@ mod tests {
                 .expect("sqlite store"),
         ))
         .await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sqlite_edge_rows(count: usize) -> rusqlite::Connection {
+        let mut conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let tx = conn.transaction().expect("transaction");
+        super::initialize_current_workgraph_schema(&tx).expect("schema");
+        let mut edge = test_edge();
+        for index in (0..count).rev() {
+            edge.from_id = WorkItemId::new(format!("work_{index:04}")).expect("from id");
+            super::insert_edge_tx(&tx, &edge).expect("edge");
+        }
+        tx.commit().expect("commit");
+        conn
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sqlite_snapshot_edges_keep_order_across_batches_and_with_held_permit() {
+        let conn = sqlite_edge_rows(4096 + 900);
+        let namespace = WorkNamespace::default();
+        let ordinary = super::list_sqlite_edges(&conn, "realm", &namespace, None).expect("list");
+        let snapshot = || super::list_sqlite_edges_impl(&conn, "realm", &namespace, None, true);
+        assert_eq!(ordinary.len(), 4096 + 900);
+        assert_eq!(snapshot().expect("snapshot"), ordinary);
+        let _held = super::SNAPSHOT_DECODE.lock().expect("permit");
+        assert_eq!(snapshot().expect("contended"), ordinary);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sqlite_snapshot_edges_preserve_first_error_and_bounded_reads_stop_before_damage() {
+        let conn = sqlite_edge_rows(900);
+        let namespace = WorkNamespace::default();
+        let ordinary = |limit| super::list_sqlite_edges(&conn, "realm", &namespace, limit);
+        let snapshot =
+            |limit| super::list_sqlite_edges_impl(&conn, "realm", &namespace, limit, true);
+        let clean = ordinary(None).expect("list");
+        // Introduce distinct errors in each third. A later non-text column
+        // must not mask malformed JSON already buffered for decoding.
+        for sql in [
+            "UPDATE workgraph_edges SET edge_json=x'80' WHERE from_id='work_0899'",
+            "UPDATE workgraph_edges SET edge_json='{' WHERE from_id='work_0750'",
+            "UPDATE workgraph_edges SET edge_json='{}' WHERE from_id='work_0450'",
+            "UPDATE workgraph_edges SET edge_json='false' WHERE from_id='work_0150'",
+        ] {
+            conn.execute(sql, []).expect("damage");
+            assert_eq!(
+                snapshot(None).expect_err("bad snapshot").to_string(),
+                ordinary(None).expect_err("bad list").to_string(),
+            );
+        }
+        for limit in [0, 150] {
+            assert_eq!(ordinary(Some(limit)).expect("bounded"), clean[..limit]);
+            assert_eq!(
+                snapshot(Some(limit)).expect("bounded snapshot"),
+                clean[..limit]
+            );
+        }
+        assert!(ordinary(Some(151)).is_err());
+        assert!(snapshot(Some(151)).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sqlite_snapshot_batches_keep_list_order_targets_and_first_error() {
+        let namespace = WorkNamespace::default();
+        let service = WorkGraphService::with_scope(
+            std::sync::Arc::new(MemoryWorkGraphStore::new()),
+            "realm",
+            namespace.clone(),
+        );
+        let mut item = service
+            .create(CreateWorkItemRequest {
+                title: "before".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("item");
+        let targets = crate::WorkItemTargets {
+            finish_by: Some(item.created_at),
+            wait_note: Some(crate::WorkWaitNote::new("wait", "resume").expect("note")),
+        };
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        conn.execute_batch(
+            "CREATE TABLE workgraph_items(realm_id TEXT, namespace TEXT, item_id INTEGER,
+             updated_at_utc TEXT, item_json TEXT);",
+        )
+        .expect("table");
+        for index in 0..900 {
+            item.title = format!("row {index}");
+            let beside = if index % 3 == 0 {
+                targets.clone()
+            } else {
+                crate::WorkItemTargets::none()
+            };
+            let text = super::stored_item_json(&item, &beside).expect("stored row");
+            conn.execute(
+                "INSERT INTO workgraph_items VALUES ('realm', ?1, ?2, 'now', ?3)",
+                rusqlite::params![namespace.as_str(), index, text],
+            )
+            .expect("insert");
+        }
+        let ordinary = || {
+            super::list_sqlite_items_with_targets(
+                &conn,
+                &super::namespace_items_filter("realm", &namespace),
+            )
+        };
+        let memo = std::sync::Mutex::new(None);
+        let snapshot =
+            || super::snapshot_items_with_targets(&conn, "realm", &namespace, Some(&memo));
+        assert_eq!(snapshot().expect("snapshot"), ordinary().expect("list"));
+        assert!(memo.lock().unwrap().is_some());
+        assert_eq!(snapshot().expect("repeat"), ordinary().expect("list"));
+        // Same key, revision and position. A change to either half of
+        // the text must invalidate the previous decode without an event.
+        for sql in [
+            "UPDATE workgraph_items SET item_json=json_set(item_json, '$.title', 'different') WHERE item_id=200",
+            "UPDATE workgraph_items SET item_json=json_remove(item_json, '$.finish_by') WHERE item_id=300",
+            "UPDATE workgraph_items SET updated_at_utc='later' WHERE item_id=899",
+            "UPDATE workgraph_items SET updated_at_utc='z', item_json=json_set(item_json, '$.title', 'front') WHERE item_id=408",
+            "DELETE FROM workgraph_items WHERE item_id=403",
+            "UPDATE workgraph_items SET item_json=(SELECT item_json FROM workgraph_items WHERE item_id=556) WHERE item_id=555",
+            "UPDATE workgraph_items SET item_json=json_set(item_json, '$.title', 'bulk') WHERE item_id<90",
+        ] {
+            conn.execute(sql, []).expect("change");
+            assert_eq!(snapshot().expect("changed"), ordinary().expect("list"));
+            assert_eq!(snapshot().expect("reused"), ordinary().expect("list"));
+        }
+        {
+            let _held = memo.lock().unwrap();
+            assert_eq!(snapshot().expect("contended"), ordinary().expect("list"));
+        }
+
+        // Descending item_id. Check malformed targets beyond a nominal
+        // page, errors in different chunks, then a later non-text column.
+        for sql in [
+            "UPDATE workgraph_items SET item_json = json_set(item_json, '$.finish_by', 42) WHERE item_id=50",
+            "UPDATE workgraph_items SET item_json = '{}' WHERE item_id=450",
+            "UPDATE workgraph_items SET item_json = x'80' WHERE item_id=0",
+            "UPDATE workgraph_items SET item_json = '{' WHERE item_id=700",
+        ] {
+            conn.execute(sql, []).expect("damage");
+            assert_eq!(
+                snapshot().expect_err("bad snapshot").to_string(),
+                ordinary().expect_err("bad list").to_string(),
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sqlite_item_row_matches_separate_item_and_target_decoders() {
+        let service = WorkGraphService::with_scope(
+            std::sync::Arc::new(MemoryWorkGraphStore::new()),
+            "realm",
+            WorkNamespace::default(),
+        );
+        let item = service
+            .create(CreateWorkItemRequest {
+                title: "row with targets".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("item");
+        let targets = crate::WorkItemTargets {
+            finish_by: Some(item.created_at),
+            wait_note: Some(crate::WorkWaitNote::new("wait", "resume").expect("note")),
+        };
+        let bare = serde_json::to_string(&item).expect("bare item");
+        let full = super::stored_item_json(&item, &targets).expect("stored row");
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let check = |json: &str| {
+            let expected = serde_json::from_str::<crate::WorkItem>(json)
+                .and_then(|item| {
+                    serde_json::from_str::<crate::WorkItemTargets>(json)
+                        .map(|targets| (item, targets))
+                })
+                .map_err(|err| err.to_string());
+            let actual = conn
+                .query_row("SELECT ?1", [json], super::row_item_with_targets)
+                .map_err(|err| match err {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        err,
+                    ) => err.to_string(),
+                    other => format!("unexpected row error: {other}"),
+                });
+            assert_eq!(actual, expected);
+        };
+        check(&bare);
+        check(&full);
+        // Canonical UTC dates and legacy spellings must give the same
+        // values (or conversion errors) as the public readers.
+        let original = serde_json::to_string(&item.created_at).expect("time");
+        for timestamp in [
+            r#""2024-02-29T01:02:03Z""#,
+            r#""2024-02-29T01:02:03.123456789Z""#,
+            r#""2024-02-29T01:02:03.001+05:30""#,
+            r#""2016-12-31T23:59:60.5Z""#,
+            r#""2024-2-9 1:02:03 UTC""#,
+            r#""2024-02-29T01:02:03\u005a""#,
+            r#""+10000-01-01T00:00:00Z""#,
+            r#""2023-02-29T00:00:00Z""#,
+            r#""2024-02-29T25:00:00Z""#,
+            "null",
+            "42",
+        ] {
+            check(&full.replace(&original, timestamp));
+        }
+        check(&full.replace("finish_by", r"finish_\u0062y"));
+        check(&full.replace("machine_state", "missing_state"));
+        check(&full.replace("resume_when", "other_field"));
+        check(&full.replacen('{', r#"{"wait_note":null,"#, 1));
+        check(&bare.replacen('{', r#"{"finish_by":null,"future":{"wait_note":false},"#, 1));
+        let bad_target = bare.replacen('{', r#"{"finish_by":false,"#, 1);
+        assert!(serde_json::from_str::<crate::WorkItem>(&bad_target).is_ok());
+        assert!(serde_json::from_str::<crate::WorkItemTargets>(&bad_target).is_err());
+        check(&bad_target);
+        // Both halves are invalid. The item error still takes precedence.
+        check(r#"{"finish_by":false}"#);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

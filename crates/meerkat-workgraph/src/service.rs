@@ -539,6 +539,14 @@ impl std::ops::Deref for WorkExecutionBridge {
     }
 }
 
+struct SnapshotRead {
+    snapshot: WorkGraphSnapshot,
+    targets: Vec<WorkItemTargets>,
+    finished_counts: Option<operational::WorkFinishedCounts>,
+    // A judged reader's mark was read separately, before the rows.
+    separate_reader_mark: bool,
+}
+
 impl WorkGraphService {
     pub fn new(store: Arc<dyn WorkGraphStore>) -> Self {
         Self::with_scope(store, "default", WorkNamespace::default())
@@ -2807,7 +2815,7 @@ impl WorkGraphService {
     ) -> Result<WorkGraphSnapshot, WorkGraphError> {
         self.read_snapshot(filter, ItemTargetsRead::Unread)
             .await
-            .map(|(snapshot, _)| snapshot)
+            .map(|read| read.snapshot)
     }
 
     /// The body of [`Self::snapshot`]: the snapshot and, when `targets` asks
@@ -2817,7 +2825,7 @@ impl WorkGraphService {
         &self,
         filter: WorkGraphSnapshotFilter,
         targets: ItemTargetsRead,
-    ) -> Result<(WorkGraphSnapshot, Vec<WorkItemTargets>), WorkGraphError> {
+    ) -> Result<SnapshotRead, WorkGraphError> {
         let filter = self.normalize_snapshot_filter(filter)?;
         let cursor = filter
             .cursor
@@ -2847,7 +2855,7 @@ impl WorkGraphService {
         let filter = self.normalize_snapshot_filter(filter)?;
         self.observe_snapshot(&filter, None, usize::MAX, ItemTargetsRead::Unread)
             .await
-            .map(|(snapshot, _)| snapshot)
+            .map(|read| read.snapshot)
     }
 
     /// The snapshot body: one observation of the namespace, the items
@@ -2865,7 +2873,7 @@ impl WorkGraphService {
         cursor: Option<&PageCursor<UpdatedKey>>,
         limit: usize,
         targets: ItemTargetsRead,
-    ) -> Result<(WorkGraphSnapshot, Vec<WorkItemTargets>), WorkGraphError> {
+    ) -> Result<SnapshotRead, WorkGraphError> {
         let unjudged = self
             .read_unjudged_first(|every| async move {
                 every
@@ -2889,7 +2897,7 @@ impl WorkGraphService {
         cursor: Option<&PageCursor<UpdatedKey>>,
         limit: usize,
         targets: ItemTargetsRead,
-    ) -> Result<(WorkGraphSnapshot, Vec<WorkItemTargets>), WorkGraphError> {
+    ) -> Result<SnapshotRead, WorkGraphError> {
         let realm_id = filter
             .realm_id
             .clone()
@@ -2918,7 +2926,13 @@ impl WorkGraphService {
                     .store
                     .read_namespace_snapshot_with_targets(&realm_id, &namespace)
                     .await?;
-                let read_targets = ReadTargets::beside(&read.items, targets);
+                // An empty page still reads and validates every target but
+                // needs no index to pair them with returned items.
+                let read_targets = if limit == 0 {
+                    ReadTargets::default()
+                } else {
+                    ReadTargets::beside(&read.items, targets)
+                };
                 (read, read_targets)
             }
         };
@@ -2941,20 +2955,40 @@ impl WorkGraphService {
             &read.edges,
             later.as_ref(),
         );
+        // Only a plain working-set walk rejects exactly the terminal
+        // items. Count those rejections after the audience judgment and
+        // before the page cut, using the same machine validation as the
+        // rows themselves. Never derive this from the raw store total.
+        let mut finished_counts = (!filter.include_terminal
+            && filter.statuses.is_empty()
+            && filter.labels.is_empty()
+            && limit > 0
+            && high_water_mark == anchor)
+            .then_some(operational::WorkFinishedCounts {
+                total: 0,
+                failed: 0,
+            });
         let mut matching = Vec::new();
         for item in &read.items {
-            if reader.reads(&item.id)
-                && WorkGraphMachine::matches_work_set(
-                    item,
-                    &filter.statuses,
-                    &filter.labels,
-                    filter.include_terminal,
-                )?
-            {
+            if !reader.reads(&item.id) {
+                continue;
+            }
+            if WorkGraphMachine::matches_work_set(
+                item,
+                &filter.statuses,
+                &filter.labels,
+                filter.include_terminal,
+            )? {
                 matching.push(item);
+            } else if let Some(counts) = &mut finished_counts {
+                counts.total += 1;
+                counts.failed += usize::from(item.status == WorkStatus::Failed);
             }
         }
-        matching.sort_by(|left, right| read_page::updated_order(left, right));
+        // Without a cursor, a zero-size page needs only the count.
+        if limit != 0 || cursor.is_some() {
+            matching.sort_by(|left, right| read_page::updated_order(left, right));
+        }
         let bounds = PageBounds::new(
             &matching,
             |item| cursor.is_none_or(|cursor| read_page::after_updated_key(item, &cursor.key)),
@@ -2993,11 +3027,13 @@ impl WorkGraphService {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let graph = NamespaceGraphIndex::new(&read.items, &read.edges);
         let mut ready_item_ids = Vec::new();
-        for item in page {
-            if graph.is_ready(item, read.captured_at)? {
-                ready_item_ids.push(item.id.clone());
+        if !page.is_empty() {
+            let graph = NamespaceGraphIndex::new(&read.items, &read.edges);
+            for item in page {
+                if graph.is_ready(item, read.captured_at)? {
+                    ready_item_ids.push(item.id.clone());
+                }
             }
         }
         let next_cursor = bounds
@@ -3009,8 +3045,8 @@ impl WorkGraphService {
         let items = page.iter().map(|item| (*item).clone()).collect::<Vec<_>>();
         let targets = read_targets.of(&items);
 
-        Ok((
-            WorkGraphSnapshot {
+        Ok(SnapshotRead {
+            snapshot: WorkGraphSnapshot {
                 realm_id,
                 namespace: Some(namespace),
                 all_namespaces: false,
@@ -3027,7 +3063,9 @@ impl WorkGraphService {
                 changed_since_anchor: Some(high_water_mark > anchor),
             },
             targets,
-        ))
+            finished_counts,
+            separate_reader_mark: reader_mark.is_some(),
+        })
     }
 
     pub async fn claim(&self, request: ClaimWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
@@ -8367,6 +8405,7 @@ mod tests {
         AfterTheQuestion,
         BeforeTheLedger,
         BeforeAPageRead,
+        AfterPageMark,
     }
 
     /// A built-in store with two things added: writes of another writer
@@ -8720,7 +8759,12 @@ mod tests {
             } else {
                 "latest_event_seq_for_reader, judged"
             });
-            self.inner.latest_event_seq_for_reader(filter, reader).await
+            let mark = self
+                .inner
+                .latest_event_seq_for_reader(filter, reader)
+                .await?;
+            self.land(Lands::AfterPageMark).await;
+            Ok(mark)
         }
 
         async fn get_attention(
@@ -11545,6 +11589,110 @@ mod tests {
                 .map(|binding| binding.binding_id.clone())
                 .collect::<Vec<_>>(),
             vec![first.attention.binding_id, last.attention.binding_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn judged_finished_counts_require_an_unchanged_reader_mark() {
+        let (host, store, reader) = a_host_and_a_reader_in_ops(&a_memory_store());
+        let (finance, ops) = finance_and_ops();
+        let public = host
+            .create_with_audience(create_req("visible"), ops)
+            .await
+            .expect("visible");
+        let hidden = host
+            .create_with_audience(create_req("hidden"), finance)
+            .await
+            .expect("hidden");
+        let marks = || {
+            store
+                .take_calls()
+                .into_iter()
+                .filter(|call| call.starts_with("latest_event_seq_for_reader"))
+                .count()
+        };
+        let writer = host.clone();
+        store
+            .set(
+                Lands::AfterPageMark,
+                Box::pin(async move {
+                    close_completed(&writer, public).await;
+                }),
+            )
+            .await;
+        let changed = reader
+            .operational_snapshot_with_counts(Default::default(), None)
+            .await
+            .expect("racing page");
+        assert!(store.landed().await);
+        assert!(changed.rows.is_empty());
+        assert_eq!(changed.finished_counts, None);
+        assert_eq!(changed.snapshot.changed_since_anchor, Some(true));
+        assert_eq!(
+            changed.snapshot.event_high_water_mark,
+            changed.snapshot.anchor_event_seq
+        );
+        assert_eq!(marks(), 2);
+
+        // A close the reader cannot see must not move its mark.
+        store
+            .set(
+                Lands::AfterPageMark,
+                Box::pin(async move {
+                    close_completed(&host, hidden).await;
+                }),
+            )
+            .await;
+        let stable = reader
+            .operational_snapshot_with_counts(Default::default(), None)
+            .await
+            .expect("stable page");
+        assert!(store.landed().await);
+        assert_eq!(stable.snapshot.changed_since_anchor, Some(false));
+        let counts = stable.finished_counts.expect("visible total");
+        assert_eq!((counts.total, counts.failed), (1, 0));
+        assert_eq!(marks(), 2);
+
+        reader
+            .operational_snapshot_views(Default::default(), None)
+            .await
+            .expect("no counts requested");
+        assert_eq!(marks(), 1);
+        reader
+            .operational_snapshot_with_counts(
+                crate::WorkGraphSnapshotFilter {
+                    limit: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("zero limit");
+        assert_eq!(marks(), 1);
+        let every = reader.with_audience_grant(crate::WorkGraphAudienceGrant::host());
+        let full = every
+            .operational_snapshot_with_counts(Default::default(), None)
+            .await
+            .expect("unrestricted");
+        assert_eq!(full.finished_counts.expect("host total").total, 2);
+        assert_eq!(marks(), 0);
+    }
+
+    #[tokio::test]
+    async fn audience_free_operational_counts_use_the_snapshot_mark() {
+        let (host, store, reader) = a_host_and_a_reader_in_ops(&a_memory_store());
+        host.create(create_req("public")).await.expect("item");
+        let page = reader
+            .operational_snapshot_with_counts(Default::default(), None)
+            .await
+            .expect("page");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.finished_counts.expect("no finished items").total, 0);
+        assert!(
+            !store
+                .take_calls()
+                .iter()
+                .any(|call| call.starts_with("latest_event_seq_for_reader"))
         );
     }
 

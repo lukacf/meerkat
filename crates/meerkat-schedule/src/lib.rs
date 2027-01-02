@@ -57,6 +57,8 @@ pub use service::{
     ReservedHostRunnable, ScheduleService, SelectedSchedule, WORKGRAPH_WAIT_CARRIER_RUNNABLE,
     WORKGRAPH_WAIT_RUNNABLE,
 };
+#[doc(hidden)]
+pub use store::OccurrenceStoreTransition;
 pub use store::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
     ActiveScheduleExecutor, ClaimDueRequest, ClaimDueResult, DisabledScheduleStore,

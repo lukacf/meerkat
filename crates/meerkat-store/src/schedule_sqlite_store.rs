@@ -8,9 +8,9 @@ use meerkat_schedule::{
     ActiveScheduleExecutor, AdmissionEvidence, AuthorizedOccurrenceWrite, AuthorizedScheduleWrite,
     ClaimDueRequest, ClaimDueResult, DeliveryReceipt, NewestDueIndex, Occurrence,
     OccurrenceDueAction, OccurrenceFilter, OccurrenceId, OccurrenceLifecycleError,
-    OccurrenceLifecycleInput, OccurrenceLifecycleMutator, OccurrenceTransitionCommit,
-    PendingSupersession, RenewOccurrenceLeaseOutcome, RenewOccurrenceLeaseRequest,
-    RenewOccurrenceLeaseResult, RenewScheduleExecutorLeaseOutcome,
+    OccurrenceLifecycleInput, OccurrenceLifecycleMutator, OccurrenceStoreTransition,
+    OccurrenceTransitionCommit, PendingSupersession, RenewOccurrenceLeaseOutcome,
+    RenewOccurrenceLeaseRequest, RenewOccurrenceLeaseResult, RenewScheduleExecutorLeaseOutcome,
     RenewScheduleExecutorLeaseRequest, RuntimeDeliveryOutcome, Schedule, ScheduleExecutorLease,
     ScheduleExecutorLeaseObservation, ScheduleFilter, ScheduleMutationCommit, SchedulePhase,
     ScheduleRefillBatch, ScheduleRefillCandidate, ScheduleStore, ScheduleStoreActionTime,
@@ -1178,6 +1178,50 @@ impl SqliteScheduleStore {
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
         self.worker.run(op).await
+    }
+
+    async fn commit_claimed_transition(
+        &self,
+        occurrence_id: &OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<Uuid>,
+        transition: OccurrenceStoreTransition,
+    ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
+        let occurrence_id = occurrence_id.clone();
+        self.with_conn(move |conn| {
+            let tx = begin_immediate_transaction(conn)?;
+            let Some(current) = read_occurrence(&tx, &occurrence_id)? else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            if current.attempt_count != expected_attempt
+                || current.claim_token() != expected_claim_token
+            {
+                tx.commit()?;
+                return Ok(None);
+            }
+
+            let schedule = if transition.needs_schedule() {
+                read_schedule_in_txn(&tx, &current.schedule_id)?
+            } else {
+                None
+            };
+            let Some((write, receipt)) = transition
+                .authorize(current, schedule.as_ref())
+                .map_err(|error| StoreError::Internal(error.to_string()))?
+            else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            write_occurrence_in_txn(&tx, write.occurrence())?;
+            if let Some(receipt) = receipt {
+                write_receipt_in_txn(&tx, &receipt)?;
+            }
+            tx.commit()?;
+            Ok(Some(write.into_transition_commit_after_store_commit()))
+        })
+        .await
+        .map_err(into_schedule_store_error)
     }
 
     async fn commit_schedule_write_impl(
@@ -2449,31 +2493,13 @@ impl ScheduleStore for SqliteScheduleStore {
         expected_claim_token: Option<Uuid>,
         transition: OccurrenceLifecycleInput,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let occurrence_id = occurrence_id.clone();
-        self.with_conn(move |conn| {
-            let tx = begin_immediate_transaction(conn)?;
-            let current = read_occurrence(&tx, &occurrence_id)?;
-            let Some(current) = current else {
-                tx.commit()?;
-                return Ok(None);
-            };
-            if current.attempt_count != expected_attempt
-                || current.claim_token() != expected_claim_token
-            {
-                tx.commit()?;
-                return Ok(None);
-            }
-
-            let write = current
-                .apply(transition)
-                .map_err(|error: OccurrenceLifecycleError| StoreError::Internal(error.to_string()))?
-                .into_authorized_write();
-            write_occurrence_in_txn(&tx, write.occurrence())?;
-            tx.commit()?;
-            Ok(Some(write.into_transition_commit_after_store_commit()))
-        })
+        self.commit_claimed_transition(
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            OccurrenceStoreTransition::Apply(transition),
+        )
         .await
-        .map_err(into_schedule_store_error)
     }
 
     async fn transition_occurrence_with_receipt_if_current(
@@ -2484,32 +2510,13 @@ impl ScheduleStore for SqliteScheduleStore {
         transition: OccurrenceLifecycleInput,
         runtime_outcome: Option<RuntimeDeliveryOutcome>,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let occurrence_id = occurrence_id.clone();
-        self.with_conn(move |conn| {
-            let tx = begin_immediate_transaction(conn)?;
-            let Some(current) = read_occurrence(&tx, &occurrence_id)? else {
-                tx.commit()?;
-                return Ok(None);
-            };
-            if current.attempt_count != expected_attempt
-                || current.claim_token() != expected_claim_token
-            {
-                tx.commit()?;
-                return Ok(None);
-            }
-
-            let (write, receipt) = current
-                .apply_for_receipt_write(transition, runtime_outcome)
-                .map_err(|error| StoreError::Internal(error.to_string()))?;
-            write_occurrence_in_txn(&tx, write.occurrence())?;
-            if let Some(receipt) = receipt {
-                write_receipt_in_txn(&tx, &receipt)?;
-            }
-            tx.commit()?;
-            Ok(Some(write.into_transition_commit_after_store_commit()))
-        })
+        self.commit_claimed_transition(
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            OccurrenceStoreTransition::WithReceipt(transition, runtime_outcome),
+        )
         .await
-        .map_err(into_schedule_store_error)
     }
 
     async fn skip_occurrence_for_condition_if_current(
@@ -2520,37 +2527,13 @@ impl ScheduleStore for SqliteScheduleStore {
         detail: Option<String>,
         at_utc: DateTime<Utc>,
     ) -> Result<Option<OccurrenceTransitionCommit>, ScheduleStoreError> {
-        let occurrence_id = occurrence_id.clone();
-        self.with_conn(move |conn| {
-            let tx = begin_immediate_transaction(conn)?;
-            let Some(current) = read_occurrence(&tx, &occurrence_id)? else {
-                tx.commit()?;
-                return Ok(None);
-            };
-            if current.attempt_count != expected_attempt
-                || current.claim_token() != expected_claim_token
-            {
-                tx.commit()?;
-                return Ok(None);
-            }
-
-            let write = current
-                .skip_for_condition(detail, at_utc)
-                .map_err(|error: OccurrenceLifecycleError| StoreError::Internal(error.to_string()))?
-                .into_authorized_write();
-            let updated = write.occurrence();
-            let canonical_receipt = updated.last_receipt.clone().ok_or_else(|| {
-                StoreError::Internal(
-                    "generated occurrence authority did not produce a receipt".to_string(),
-                )
-            })?;
-            write_occurrence_in_txn(&tx, updated)?;
-            write_receipt_in_txn(&tx, &canonical_receipt)?;
-            tx.commit()?;
-            Ok(Some(write.into_transition_commit_after_store_commit()))
-        })
+        self.commit_claimed_transition(
+            occurrence_id,
+            expected_attempt,
+            expected_claim_token,
+            OccurrenceStoreTransition::ConditionNotMet { detail, at_utc },
+        )
         .await
-        .map_err(into_schedule_store_error)
     }
 }
 
@@ -2748,6 +2731,12 @@ fn verify_occurrence_write_in_txn(
     let current = read_occurrence(tx, write.occurrence_id())?;
     if let Err(lost_precondition) = write.precondition().check_current(current.as_ref()) {
         return Ok(Some(RefusedWrite(lost_precondition)));
+    }
+    if write.precondition().needs_dispatch_schedule() {
+        let owner = read_schedule_in_txn(tx, &write.occurrence().schedule_id)?;
+        if let Err(reason) = write.precondition().check_dispatch_schedule(owner.as_ref()) {
+            return Ok(Some(RefusedWrite(reason)));
+        }
     }
     if current.is_some() {
         return Ok(None);

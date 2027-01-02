@@ -991,6 +991,11 @@ impl OccurrenceLifecycleMutator {
         write_precondition
             .check_current(Some(&self.occurrence))
             .map_err(|reason| OccurrenceLifecycleError::ProjectionMismatch { reason })?;
+        // A folded claim + dispatch or dispatch + receipt must keep the
+        // pre-dispatch check as well as the original occurrence CAS.
+        if self.write_precondition.dispatch_claim.is_none() {
+            self.write_precondition.dispatch_claim = write_precondition.dispatch_claim;
+        }
         self.occurrence = occurrence;
         self.effects.extend(effects);
         self.supersession_acks.extend(supersession_acks);
@@ -1144,6 +1149,9 @@ impl std::ops::Deref for OccurrenceTransitionCommit {
 #[derive(Debug, Clone)]
 pub struct OccurrenceWritePrecondition {
     kind: OccurrenceWritePreconditionKind,
+    // The exact claim that authorized a prepared dispatch or probe result.
+    // It can be an intermediate state of a folded write.
+    dispatch_claim: Option<Box<Occurrence>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1161,11 +1169,13 @@ impl OccurrenceWritePrecondition {
     fn absent(occurrence_id: crate::types::OccurrenceId) -> Self {
         Self {
             kind: OccurrenceWritePreconditionKind::Absent { occurrence_id },
+            dispatch_claim: None,
         }
     }
 
     fn matches(occurrence: &Occurrence) -> Result<Self, OccurrenceLifecycleError> {
         Ok(Self {
+            dispatch_claim: None,
             kind: OccurrenceWritePreconditionKind::Matches {
                 occurrence_id: occurrence.occurrence_id.clone(),
                 fingerprint: occurrence_write_fingerprint(occurrence)
@@ -1179,6 +1189,34 @@ impl OccurrenceWritePrecondition {
             OccurrenceWritePreconditionKind::Absent { occurrence_id }
             | OccurrenceWritePreconditionKind::Matches { occurrence_id, .. } => occurrence_id,
         }
+    }
+
+    /// A prepared write cannot substitute a paused release for its proposed
+    /// effects. Refuse the whole write if the owning schedule no longer
+    /// permits the claim to proceed, even if its occurrence CAS still holds.
+    #[doc(hidden)]
+    pub fn check_dispatch_schedule(&self, owner: Option<&Schedule>) -> Result<(), String> {
+        let Some(claim) = &self.dispatch_claim else {
+            return Ok(());
+        };
+        let owner = owner
+            .filter(|schedule| schedule.schedule_id == claim.schedule_id)
+            .ok_or_else(|| format!("missing owning schedule {}", claim.schedule_id))?;
+        let verdict = claim
+            .classify_claimed_dispatch_disposition(owner.phase, owner.revision)
+            .map_err(|error| error.to_string())?;
+        if verdict.disposition != ClaimedDispatchDisposition::Ready {
+            return Err(format!(
+                "schedule {} no longer permits dispatch of {} ({:?})",
+                claim.schedule_id, claim.occurrence_id, verdict.disposition
+            ));
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn needs_dispatch_schedule(&self) -> bool {
+        self.dispatch_claim.is_some()
     }
 
     pub fn check_current(&self, current: Option<&Occurrence>) -> Result<(), String> {
@@ -1673,7 +1711,7 @@ impl Occurrence {
         dsl_inputs: Vec<occ_dsl::OccurrenceLifecycleInput>,
         input: Option<&OccurrenceLifecycleInput>,
     ) -> Result<OccurrenceLifecycleMutator, OccurrenceLifecycleError> {
-        let write_precondition = OccurrenceWritePrecondition::matches(&self)?;
+        let mut write_precondition = OccurrenceWritePrecondition::matches(&self)?;
         // 1. Recover generated DSL state after validating compatibility fields.
         let dsl_state = occurrence_machine_state_for_authority(&self)?;
 
@@ -1691,6 +1729,22 @@ impl Occurrence {
             for effect in transition.effects() {
                 effects.push(map_occurrence_effect(effect)?);
             }
+        }
+
+        // Raw store writes can be prepared before a pause commits. Preserve
+        // the claim for the same generated disposition check at commit time.
+        if self.phase == OccurrencePhase::Claimed
+            && effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    OccurrenceLifecycleEffect::DispatchStarted
+                        | OccurrenceLifecycleEffect::CheckBusyAdmission
+                        | OccurrenceLifecycleEffect::Skipped
+                        | OccurrenceLifecycleEffect::Misfired
+                )
+            })
+        {
+            write_precondition.dispatch_claim = Some(Box::new(self.clone()));
         }
 
         // 4. Write DSL state → occurrence

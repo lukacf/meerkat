@@ -645,6 +645,11 @@ pub trait AttentionTurnHandOver {
     /// hands over a turn nor changes the outcome of the offer.
     fn dependency_waiting(&self, _binding: &WorkAttentionBinding) {}
 
+    /// The offered item revision is newer than the outstanding start.
+    /// Check the binding once at resolution. If a dependency also cleared,
+    /// `dependency_waiting` supplies that prompt instead.
+    fn write_waiting(&self, _binding: &WorkAttentionBinding) {}
+
     async fn hand_over(
         &self,
         turn: &StartedAttentionTurn,
@@ -715,6 +720,7 @@ fn told_outside(
         AttentionTurnStartDecision::Started { starts } => Ok(starts),
         AttentionTurnStartDecision::UpToDate => Err(AttentionTurnNotStarted::UpToDate),
         AttentionTurnStartDecision::AlreadyStarted
+        | AttentionTurnStartDecision::AlreadyStartedBehind
         | AttentionTurnStartDecision::AlreadyStartedWithDependency => {
             Err(AttentionTurnNotStarted::AlreadyStarted { outstanding })
         }
@@ -976,6 +982,33 @@ impl<'a> BindingWithItsItem<'a> {
     }
 }
 
+/// The producer needs a prompt even when the executor resolves the start
+/// between the decision and the best available reading of the attempt.
+async fn outstanding_after_decision<L, H>(
+    ledger: &L,
+    binding: &WorkAttentionBinding,
+    decision: &AttentionTurnStartDecision,
+    hand_over: &H,
+) -> Result<Option<StartedAttentionTurn>, AttentionTurnRefusal>
+where
+    L: AttentionWeighingLedger + ?Sized,
+    H: AttentionTurnHandOver + ?Sized,
+{
+    match decision {
+        AttentionTurnStartDecision::AlreadyStartedWithDependency => {
+            hand_over.dependency_waiting(binding);
+        }
+        AttentionTurnStartDecision::AlreadyStartedBehind => hand_over.write_waiting(binding),
+        AttentionTurnStartDecision::AlreadyStarted => {}
+        _ => return Ok(None),
+    }
+    let work_ref = &binding.work_ref;
+    let row = ledger
+        .ledger_row(&work_ref.realm_id, &work_ref.namespace, &binding.binding_id)
+        .await?;
+    Ok(StartedAttentionTurn::outstanding(binding, row.as_ref()))
+}
+
 /// Start the attention turn that is owed for `binding`, if the machine says
 /// one may start.
 ///
@@ -1045,23 +1078,7 @@ where
             read.offer(offered_starts, handover_target, turn_starts_enabled),
         )
         .await?;
-    // The start a record names as outstanding is read only for that verdict.
-    // It is a reading for the caller: nothing here acts on it.
-    if decision == AttentionTurnStartDecision::AlreadyStartedWithDependency {
-        hand_over.dependency_waiting(binding);
-    }
-    let outstanding = if matches!(
-        decision,
-        AttentionTurnStartDecision::AlreadyStarted
-            | AttentionTurnStartDecision::AlreadyStartedWithDependency
-    ) {
-        let row = ledger
-            .ledger_row(&work_ref.realm_id, &work_ref.namespace, &binding.binding_id)
-            .await?;
-        StartedAttentionTurn::outstanding(binding, row.as_ref())
-    } else {
-        None
-    };
+    let outstanding = outstanding_after_decision(ledger, binding, &decision, hand_over).await?;
     let starts = match told_outside(decision, outstanding) {
         Ok(starts) => starts,
         Err(not_started) => return Ok(AttentionTurnStart::NotStarted(not_started)),
@@ -2168,6 +2185,7 @@ mod tests {
         store: Arc<S>,
         then: Then,
         seen: Mutex<Vec<(StartedAttentionTurn, Option<AttentionWeighing>)>>,
+        waiting: Mutex<Vec<crate::WorkAttentionBindingId>>,
     }
 
     impl<S> Runner<S> {
@@ -2176,6 +2194,7 @@ mod tests {
                 store,
                 then,
                 seen: Mutex::new(Vec::new()),
+                waiting: Mutex::default(),
             }
         }
 
@@ -2195,6 +2214,13 @@ mod tests {
         S: AttentionWeighingLedger + Send + Sync,
     {
         type Error = HandOverLost;
+
+        fn write_waiting(&self, binding: &WorkAttentionBinding) {
+            self.waiting
+                .lock()
+                .expect("waiting bindings")
+                .push(binding.binding_id.clone());
+        }
 
         async fn hand_over(
             &self,
@@ -3505,6 +3531,59 @@ mod tests {
         );
     }
 
+    // The executor withdraws the stale start after the verdict but before
+    // the producer reads the attempt. No clock or scheduling assumptions.
+    async fn later_write_survives_withdrawal_before_attempt_read<B: Bench>() {
+        let bench = B::open(true).await;
+        let (item, binding) = goal(bench.service(), "race to first dispatch").await;
+        let item = move_item(bench.service(), &item).await;
+        let store = bench.store();
+        let runner = Runner::new(bench.store(), Then::Runs);
+        let turn = handed_over(start(&bench, &runner, &item, &binding).await);
+
+        // A duplicate hint at the same revision must not arm a retry.
+        assert_eq!(
+            assert_already_started(start(&bench, &runner, &item, &binding).await),
+            Some(turn.clone())
+        );
+        assert!(runner.waiting.lock().expect("waiting bindings").is_empty());
+
+        let moved = move_item(bench.service(), &item).await;
+        let offer = super::BindingWithItsItem::checked(&moved, &binding)
+            .expect("the binding still names the item")
+            .offer(turn.starts(), HANDOVER_TARGET, true);
+        let decision = store
+            .decide_turn_start(
+                &binding.work_ref.realm_id,
+                &binding.work_ref.namespace,
+                &binding.binding_id,
+                offer,
+            )
+            .await
+            .expect("the start decision");
+        bench
+            .service()
+            .withdraw_attention_turn_start(&turn)
+            .await
+            .expect("withdraw the stale start");
+        let outstanding =
+            super::outstanding_after_decision(store.as_ref(), &binding, &decision, &runner)
+                .await
+                .expect("read the resolved attempt");
+        assert_eq!(outstanding, None);
+        assert_eq!(
+            runner.waiting.lock().expect("waiting bindings").as_slice(),
+            std::slice::from_ref(&binding.binding_id)
+        );
+        assert_eq!(runner.count(), 1);
+
+        let next = handed_over(start(&bench, &runner, &moved, &binding).await);
+        assert_eq!((next.item_revision(), next.starts()), (moved.revision, 2));
+        complete(&bench, &next)
+            .await
+            .expect("complete the newer turn");
+    }
+
     /// A START TAKEN BACK THROUGH THE SERVICE. A host that learns, typed,
     /// that a started turn did not run takes its start back: the record is
     /// no longer started, the count is spent, a second withdrawal and the
@@ -3964,6 +4043,7 @@ mod tests {
     on_both_stores!(
         attention_record_is_marked_unweighed_where_a_turn_is_owed,
         attention_turn_is_not_started_on_a_ledger_no_witness_carries,
+        later_write_survives_withdrawal_before_attempt_read,
         attention_turn_start_is_withdrawn_through_the_service_once,
         attention_projection_is_told_current_or_stale_as_a_typed_answer,
         attention_turn_is_answered_opted_out_by_a_store_without_a_ledger,

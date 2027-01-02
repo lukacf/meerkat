@@ -1543,14 +1543,8 @@ async fn ask_the_entry(
             // the member session's runtime holds of it is read, and an
             // end without a completed run is offered to the WorkGraph.
             NotStarted::AlreadyStarted { outstanding } => {
-                // The ledger separately reports external releases that
-                // this attempt did not capture, even at the same revision.
-                if outstanding
-                    .as_ref()
-                    .is_some_and(|turn| item.revision > turn.item_revision())
-                {
-                    weighing.waiting.wait_behind_the_start_of(binding);
-                }
+                // The ledger has already signalled any waiting write or
+                // dependency. The later read can find no start to inspect.
                 if let Some(turn) = outstanding.as_ref() {
                     match asked {
                         Asked::AtTheHostStart => {
@@ -1727,6 +1721,10 @@ impl MemberHandOver<'_> {
 #[async_trait]
 impl meerkat::AttentionTurnHandOver for MemberHandOver<'_> {
     type Error = MobError;
+
+    fn write_waiting(&self, binding: &meerkat::WorkAttentionBinding) {
+        self.weighing.waiting.wait_behind_the_start_of(binding);
+    }
 
     fn dependency_waiting(&self, binding: &meerkat::WorkAttentionBinding) {
         self.weighing.waiting.wait_behind_the_start_of(binding);

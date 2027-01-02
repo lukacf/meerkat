@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import inspect
 import logging
 import time
-from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+from typing import Any, AsyncIterator, Callable, Mapping, Protocol, runtime_checkable
 
 from . import _instruction_origin
 from .jobs import (
@@ -50,8 +51,19 @@ class _ActiveJobAttempt:
     runner_handle: str
     cancellation: asyncio.Event
     task: asyncio.Task[None] | None
+    runner: Any
+    cancel_in_progress: bool = False
+    cancel_delivered: bool = False
+    running_handler: bool = False
     adopted: bool = False
+    awaiting_first_renewal: bool = False
     superseded: bool = False
+
+    def interrupt_handler(self) -> None:
+        # Before the first step the task must still enter its acknowledgement
+        # and cleanup path. Once reporting, let that report finish.
+        if self.running_handler and self.task is not None and not self.task.done():
+            self.task.cancel()
 
 
 @dataclass
@@ -559,23 +571,29 @@ class CallbackDispatcher:
             raise TypeError("job credential resolver must return a mapping")
         return resolved
 
-    async def _start_job(self, params: dict[str, Any]) -> dict[str, Any]:
-        authority_raw = params.get("authority")
-        if not isinstance(authority_raw, Mapping):
-            raise ValueError("callback/job/start requires authority")
-        authority = DetachedJobAuthority.from_dict(authority_raw)
+    @asynccontextmanager
+    async def _job_mutation(self, job_id: str) -> AsyncIterator[None]:
+        """Only one start or adoption may install an attempt for this job."""
         mutation = self._job_mutation_locks.setdefault(
-            authority.job_id,
+            job_id,
             _JobMutationLock(asyncio.Lock()),
         )
         mutation.users += 1
         try:
             async with mutation.lock:
-                return await self._start_job_locked(params, authority)
+                yield
         finally:
             mutation.users -= 1
             if mutation.users == 0:
-                self._job_mutation_locks.pop(authority.job_id, None)
+                self._job_mutation_locks.pop(job_id, None)
+
+    async def _start_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        authority_raw = params.get("authority")
+        if not isinstance(authority_raw, Mapping):
+            raise ValueError("callback/job/start requires authority")
+        authority = DetachedJobAuthority.from_dict(authority_raw)
+        async with self._job_mutation(authority.job_id):
+            return await self._start_job_locked(params, authority)
 
     async def _start_job_locked(
         self,
@@ -598,7 +616,9 @@ class CallbackDispatcher:
             if (
                 active is not None
                 and active.authority == authority
+                and active.runner_key == runner_key
                 and active.runner_handle == runner_handle
+                and not active.awaiting_first_renewal
                 and (active.task is None or not active.task.done())
             ):
                 return {"accepted": True, "runner_handle": runner_handle}
@@ -622,15 +642,6 @@ class CallbackDispatcher:
             # machine can classify the committed attempt as attention-needed.
             return {"accepted": False, "runner_handle": runner_handle}
 
-        # A strictly newer fence can only arrive from a later committed
-        # machine claim. Supersede the old host shell; this does not mint or
-        # mutate authority.
-        if active is not None:
-            active.superseded = True
-            active.cancellation.set()
-            if active.task is not None and not active.task.done():
-                active.task.cancel()
-
         cancellation = asyncio.Event()
         reporter = _DetachedJobReporter(authority, self._job_rpc)
         context = DetachedJobContext(
@@ -653,11 +664,11 @@ class CallbackDispatcher:
             runner_handle=runner_handle,
             cancellation=cancellation,
             task=None,
+            runner=registration.execution.handler,
         )
-        self._job_highest_fence[authority.job_id] = authority.fence
-        self._job_attempts[authority.job_id] = attempt
+        self._install_job_attempt(attempt)
         task = asyncio.create_task(
-            self._run_job(attempt, registration.execution.handler, context, reporter),
+            self._run_job(attempt, context, reporter),
             name=f"meta-job-{authority.job_id}-{authority.attempt_id}",
         )
         attempt.task = task
@@ -665,21 +676,37 @@ class CallbackDispatcher:
         task.add_done_callback(self._job_tasks.discard)
         return {"accepted": True, "runner_handle": runner_handle}
 
+    def _install_job_attempt(self, attempt: _ActiveJobAttempt) -> None:
+        # Only a later committed claim may replace an active attempt.
+        job_id = attempt.authority.job_id
+        previous = self._job_attempts.get(job_id)
+        if previous is not None:
+            previous.superseded = True
+            previous.cancellation.set()
+            previous.interrupt_handler()
+        self._job_highest_fence[job_id] = attempt.authority.fence
+        self._job_attempts[job_id] = attempt
+
     async def _run_job(
         self,
         attempt: _ActiveJobAttempt,
-        runner: Any,
         context: DetachedJobContext,
         reporter: _DetachedJobReporter,
     ) -> None:
-        run = getattr(runner, "run", runner)
         try:
-            if inspect.iscoroutinefunction(run):
-                result = await run(context)
-            else:
-                result = await asyncio.to_thread(run, context)
-                if inspect.isawaitable(result):
-                    result = await result
+            if context.cancelled:
+                raise asyncio.CancelledError
+            run = getattr(attempt.runner, "run", attempt.runner)
+            attempt.running_handler = True
+            try:
+                if inspect.iscoroutinefunction(run):
+                    result = await run(context)
+                else:
+                    result = await asyncio.to_thread(run, context)
+                    if inspect.isawaitable(result):
+                        result = await result
+            finally:
+                attempt.running_handler = False
             if attempt.superseded:
                 return
             if context.cancelled:
@@ -741,61 +768,72 @@ class CallbackDispatcher:
             if not isinstance(authority_raw, Mapping):
                 raise ValueError("reconcile attempt requires authority")
             authority = DetachedJobAuthority.from_dict(authority_raw)
-            runner_key = self._runner_key(raw_attempt)
-            runner_handle = raw_attempt.get("runner_handle")
-            if not isinstance(runner_handle, str) or not runner_handle:
-                raise ValueError("reconcile attempt requires runner_handle")
-            active = self._job_attempts.get(authority.job_id)
-            if active is not None and (
-                active.authority == authority
-                and active.runner_key == runner_key
-                and active.runner_handle == runner_handle
-            ):
-                if (
-                    not active.cancellation.is_set()
-                    and (active.task is None or not active.task.done())
-                    and await self._renew_reconciled_attempt(authority)
-                ):
+            async with self._job_mutation(authority.job_id):
+                if await self._reconcile_job_locked(raw_attempt, authority):
                     live.append(authority.to_dict())
-                continue
+        return {"live_attempts": live}
 
-            registration = self._job_runners.get(runner_key)
+    async def _reconcile_job_locked(
+        self, raw_attempt: dict[str, Any], authority: DetachedJobAuthority
+    ) -> bool:
+        runner_key = self._runner_key(raw_attempt)
+        runner_handle = raw_attempt.get("runner_handle")
+        if not isinstance(runner_handle, str) or not runner_handle:
+            raise ValueError("reconcile attempt requires runner_handle")
+        active = self._job_attempts.get(authority.job_id)
+        highest = self._job_highest_fence.get(authority.job_id)
+        if highest is not None and authority.fence < highest:
+            return False
+        if active is not None and active.authority.fence == authority.fence:
+            if (
+                active.authority != authority
+                or active.runner_key != runner_key
+                or active.runner_handle != runner_handle
+                or active.cancellation.is_set()
+            ):
+                return False
+            attempt = active
+        else:
+            # Replay and resume require a later machine-authorized claim.
             if raw_attempt.get("restart_class") != "adoptable":
-                # A reconstruction hook may adopt only work whose generated
-                # lifecycle declaration permits adoption. Replay/resume is a
-                # later machine-authorized claim, never a host inference.
-                continue
-            reconcile = (
-                getattr(registration.execution.handler, "reconcile", None)
-                if registration is not None
-                else None
-            )
+                return False
+            registration = self._job_runners.get(runner_key)
+            if registration is None:
+                return False
+            runner = registration.execution.handler
+            reconcile = getattr(runner, "reconcile", None)
             if not callable(reconcile):
-                continue
+                return False
             adopted = reconcile(raw_attempt)
             if inspect.isawaitable(adopted):
                 adopted = await adopted
             if adopted is not True:
-                continue
-            highest = self._job_highest_fence.get(authority.job_id)
-            if highest is not None and authority.fence < highest:
-                continue
-            self._job_highest_fence[authority.job_id] = authority.fence
-            self._job_attempts[authority.job_id] = _ActiveJobAttempt(
+                return False
+            attempt = _ActiveJobAttempt(
                 authority=authority,
                 runner_key=runner_key,
                 runner_handle=runner_handle,
                 cancellation=asyncio.Event(),
                 task=None,
+                runner=runner,
                 adopted=True,
+                awaiting_first_renewal=True,
             )
-            if not await self._renew_reconciled_attempt(authority):
-                current = self._job_attempts.get(authority.job_id)
-                if current is not None and current.authority == authority:
-                    self._job_attempts.pop(authority.job_id, None)
-                continue
-            live.append(authority.to_dict())
-        return {"live_attempts": live}
+            self._install_job_attempt(attempt)
+
+        # Cancellation and normal completion can race the heartbeat. Never
+        # publish a stale success or forget a cancellation while renewing.
+        renewed = await self._renew_reconciled_attempt(authority)
+        if (
+            self._job_attempts.get(authority.job_id) is not attempt
+            or attempt.cancellation.is_set()
+        ):
+            return False
+        # Adoption pins the runner even if the first heartbeat failed. Later
+        # offers retry renewal on this attempt, keeping its cancellation route.
+        if renewed:
+            attempt.awaiting_first_renewal = False
+        return renewed
 
     async def _cancel_job(self, params: dict[str, Any]) -> dict[str, Any]:
         authority_raw = params.get("authority")
@@ -805,20 +843,25 @@ class CallbackDispatcher:
         active = self._job_attempts.get(authority.job_id)
         if active is None or active.authority != authority:
             return {"accepted": False}
-        active.cancellation.set()
-        registration = self._job_runners.get(active.runner_key)
-        cancel = (
-            getattr(registration.execution.handler, "cancel", None)
-            if registration is not None
-            else None
-        )
-        if callable(cancel):
-            result = cancel(authority.to_dict())
-            if inspect.isawaitable(result):
-                await result
-        if active.task is not None and not active.task.done():
-            active.task.cancel()
-        return {"accepted": True}
+        # A hook can await another cancel through the gateway. Accept the
+        # same in-flight request without waiting for the hook to finish.
+        # Only the worker reports cancel_ack, and only hook success skips
+        # later retries. Set the guard before the first possible suspension.
+        if active.cancel_in_progress or active.cancel_delivered:
+            return {"accepted": True}
+        active.cancel_in_progress = True
+        try:
+            active.cancellation.set()
+            cancel = getattr(active.runner, "cancel", None)
+            if callable(cancel):
+                result = cancel(authority.to_dict())
+                if inspect.isawaitable(result):
+                    await result
+            active.interrupt_handler()
+            active.cancel_delivered = True
+            return {"accepted": True}
+        finally:
+            active.cancel_in_progress = False
 
     # --- Provider dispatch helpers ---
 

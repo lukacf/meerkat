@@ -8868,6 +8868,22 @@ async fn console_send_identity_first_governed(
             mark,
         ))
         .await?
+    } else if attribution.waiter == crate::console_aggregator::ConsoleSendWaiter::NoOne {
+        let lane = crate::console_aggregator::ScheduledSendLane::for_local(
+            identity_runtime
+                .console_human_delivery_is_keyed(&identity)
+                .await,
+        );
+        attribution.scheduled_lane = Some(lane);
+        Box::pin(aggregator.reserve_scheduled_interaction_for_mob(
+            request.clone(),
+            mob,
+            session_id.as_deref(),
+            &governance.scope,
+            governance.sender.as_ref(),
+            lane,
+        ))
+        .await?
     } else {
         Box::pin(aggregator.reserve_identity_first_interaction_for_mob(
             request.clone(),
@@ -8927,6 +8943,10 @@ async fn console_send_identity_first_governed(
                 NativeSendObservation::Absent
                     if governed.is_none()
                         && accepted.session_id.is_some()
+                        && (attribution.waiter
+                            != crate::console_aggregator::ConsoleSendWaiter::NoOne
+                            || crate::console_aggregator::ScheduledSendLane::recorded(&frame)
+                                == Some(crate::console_aggregator::ScheduledSendLane::Local))
                         && identity_runtime
                             .console_human_delivery_is_keyed(&identity)
                             .await =>
@@ -8944,6 +8964,12 @@ async fn console_send_identity_first_governed(
                             &frame.payload,
                         )
                         .map_err(ConsoleSendError::InvalidRequest)?;
+                    if request.origin_kind
+                        == Some(crate::console_aggregator::ConsoleTurnOrigin::Scheduler)
+                    {
+                        attribution.scheduled_lane =
+                            crate::console_aggregator::ScheduledSendLane::recorded(&frame);
+                    }
                     (accepted, Some(claim), false)
                 }
                 // A governed send that submitted nothing (see
@@ -9150,6 +9176,10 @@ async fn console_send_identity_first_governed(
     let dispatch_skill_references = request.selected_skill_keys();
     let dispatch_origin = request.origin.clone();
     let dispatch_accepted = accepted.clone();
+    // The matching request fingerprint retains the typed origin even
+    // when the stored frame's payload was fully redacted.
+    attribution.waiter =
+        crate::console_aggregator::ConsoleSendWaiter::of_origin_kind(request.origin_kind);
     let dispatch_attribution = attribution;
     let dispatch_expected_alias =
         if crate::member_comms_id::is_reserved_generated_alias(&requested_identity) {
@@ -9197,6 +9227,14 @@ async fn console_send_identity_first_governed(
                 }
             }
             Err(err) => {
+                if dispatch_attribution.waiter
+                    == crate::console_aggregator::ConsoleSendWaiter::NoOne
+                    && err.scheduled_admission_unobserved(dispatch_attribution.scheduled_lane)
+                {
+                    tracing::warn!(frame_id = %dispatch_accepted.input_frame_id, error = %err,
+                        "scheduled send lost its admission reply, awaiting evidence");
+                    return;
+                }
                 if let crate::identity_first::IdentityRuntimeError::GovernedInput(
                     crate::identity_first::GovernedInputError::Held(hold),
                 ) = &err

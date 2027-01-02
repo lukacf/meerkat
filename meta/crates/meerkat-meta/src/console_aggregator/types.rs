@@ -677,6 +677,7 @@ impl ConsoleSender {
                 .and_then(meerkat_mob::SenderLabel::new),
             operator_notice: None,
             waiter: ConsoleSendWaiter::APerson,
+            scheduled_lane: None,
         }
     }
 }
@@ -719,6 +720,43 @@ impl ConsoleSendWaiter {
     }
 }
 
+/// The delivery selected when reserving a scheduled send. A bridge-backed
+/// external member can have a session too, but receives unkeyed work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduledSendLane {
+    Local,
+    External,
+}
+
+impl ScheduledSendLane {
+    const FIELD: &str = "scheduled_send_lane";
+
+    pub(crate) fn for_local(local: bool) -> Self {
+        if local { Self::Local } else { Self::External }
+    }
+
+    pub(crate) fn record(self, payload: &mut Value) {
+        // A visibility policy may have replaced the entire payload,
+        // including with null. Keep the constraint without restoring
+        // anything the policy removed.
+        if !payload.is_object() {
+            *payload = Value::Object(Default::default());
+        }
+        payload[Self::FIELD] = Value::from(match self {
+            Self::Local => "local",
+            Self::External => "external",
+        });
+    }
+
+    pub(crate) fn recorded(frame: &ConsoleFrame) -> Option<Self> {
+        match frame.payload.get(Self::FIELD)?.as_str()? {
+            "local" => Some(Self::Local),
+            "external" => Some(Self::External),
+            _ => None,
+        }
+    }
+}
+
 /// What a console send carries to the agent's run for the person who sent
 /// it: the requester the run works for and the sender label its model reads
 /// before the message. Both are absent for every send that names no person.
@@ -731,6 +769,7 @@ pub(crate) struct ConsoleHumanAttribution {
     pub(crate) sender_label: Option<meerkat_mob::SenderLabel>,
     pub(crate) operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
     pub(crate) waiter: ConsoleSendWaiter,
+    pub(crate) scheduled_lane: Option<ScheduledSendLane>,
 }
 
 impl ConsoleHumanAttribution {

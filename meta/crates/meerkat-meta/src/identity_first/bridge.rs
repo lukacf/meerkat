@@ -13145,14 +13145,22 @@ impl MobSessionBridge {
         // on which a resolution failure returns early and abandons a turn that
         // is already running. That invariant used to depend on statement order;
         // now it is structural.
-        let session_result = self
-            .resolve_runtime_session_id(
+        let session_result = if waiter == HostHumanWaiter::NoOne
+            && let Some(session) = &admitted.session_id
+        {
+            // Scheduled host-human admission is session-pinned. Core's
+            // receipt proves the exact admitted session, even if the
+            // member moves or the actor disappears immediately afterward.
+            Ok(session.clone())
+        } else {
+            self.resolve_runtime_session_id(
                 runtime_id,
                 &mid,
                 "member has no bridge session after deliver",
                 &deadline,
             )
-            .await;
+            .await
+        };
 
         let receipt = match (pending_turn, output_spec) {
             // The LLM turn and its own output. Awaited by the CALLER, after it

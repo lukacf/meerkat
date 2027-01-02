@@ -580,8 +580,8 @@ impl ConsoleSchedules {
 #[async_trait]
 pub(crate) trait ConsoleScheduleDoor: Send + Sync {
     /// Send `send` as its sender, deduplicated under `delivery_key` (the
-    /// occurrence's delivery idempotency key) in the sender's scope. `Err`
-    /// carries why the Console refused it; nothing was sent then.
+    /// occurrence's delivery idempotency key) in the sender's scope. Success
+    /// requires admission. An unsettled send defers the same occurrence.
     ///
     /// With `fire`, the send path has the send's fire read against the
     /// member it finds for the send, before it reserves or records anything
@@ -592,7 +592,7 @@ pub(crate) trait ConsoleScheduleDoor: Send + Sync {
         send: &ConsoleScheduledSend,
         delivery_key: &str,
         fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> Result<(), String>;
+    ) -> Result<(), HostRunnableError>;
 
     /// Whether a person can decide on this Console: it can identify a
     /// person and it takes changes. On one that cannot, nobody answers what
@@ -607,7 +607,7 @@ pub(crate) trait ConsoleScheduleDoor: Send + Sync {
 
 #[cfg(test)]
 mod question_test_door {
-    use super::{BoxedSend, ConsoleScheduleDoor, ConsoleScheduledSend};
+    use super::{BoxedSend, ConsoleScheduleDoor, ConsoleScheduledSend, HostRunnableError};
 
     /// The Console facts used by question tests. A Console can require a
     /// person and still refuse every caller if it trusts no signing key.
@@ -635,7 +635,7 @@ mod question_test_door {
             _send: &'life1 ConsoleScheduledSend,
             _delivery_key: &'life2 str,
             fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-        ) -> BoxedSend<'async_trait, Result<(), String>>
+        ) -> BoxedSend<'async_trait, Result<(), HostRunnableError>>
         where
             'life0: 'async_trait,
             'life1: 'async_trait,
@@ -644,7 +644,7 @@ mod question_test_door {
         {
             fn no_send(
                 fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-            ) -> BoxedSend<'static, Result<(), String>> {
+            ) -> BoxedSend<'static, Result<(), HostRunnableError>> {
                 Box::pin(async move {
                     drop(fire);
                     Ok(())
@@ -787,8 +787,7 @@ impl HostRunnable for ConsoleScheduleRunnable {
         });
         let door = self.door().await.map_err(failed)?;
         door.send(&send, &invocation.delivery_idempotency_key, fire)
-            .await
-            .map_err(failed)?;
+            .await?;
         Ok(HostRunnableOutcome::completed())
     }
 }
@@ -4127,7 +4126,7 @@ mod tests {
             send: &ConsoleScheduledSend,
             delivery_key: &str,
             _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-        ) -> Result<(), String> {
+        ) -> Result<(), HostRunnableError> {
             self.0
                 .lock()
                 .unwrap()

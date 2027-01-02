@@ -12349,6 +12349,10 @@ create that names `expected_revision` or `take_over_sender` is refused
 (`-32602`, `unsupported_param`) rather than read as a condition it would
 not keep.
 
+An occurrence completes when the Console records that the runtime admitted
+the message. Reserving a send leaves it pending. The occurrence does not
+wait for the agent's reply.
+
 A refused or failed send fails that occurrence (`delivery_failed` in the
 schedule store), and the schedule keeps its later times. That covers a
 sender who lost `agent.send`, a console that turned read-only, and an agent
@@ -12408,9 +12412,14 @@ Known limits:
 - **Dedupe across a restart.** A gateway whose console send dedupe store is
   in memory forgets a fire's key when it restarts, so an occurrence
   redelivered after a crash can send twice.
-- **Unobserved admission.** A fire whose admission the Console could not
-  observe (a timeout) is recorded failed, although the message may have been
-  admitted; it is never sent twice under its key.
+- **Unobserved admission.** If a dispatch times out or the gateway stops
+  before the Console records admission, the schedule driver can recover the
+  occurrence under the same delivery key. With a durable Console log it can
+  confirm an earlier admission or repeat a keyed local submission pinned to
+  its original session when the runtime reports no admission. If the Console
+  cannot establish the outcome, for example because the original send had no
+  recorded session, recovery can exhaust the driver's attempts. A lease
+  failure in that case leaves the message's admission uncertain.
 - **No fire history in the Console.** A failed fire is recorded on its
   occurrence in the schedule store and in the gateway's log, not in the list.
 - **Edits from an older view.** An update is checked against the revision

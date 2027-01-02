@@ -193,6 +193,7 @@ async fn bridged_deliveries_carry_no_operator_memory() -> Result<(), Box<dyn Err
                 sender_label: None,
                 operator_notice: None,
                 waiter: crate::console_aggregator::ConsoleSendWaiter::APerson,
+                scheduled_lane: None,
             },
             None,
         )

@@ -275,9 +275,9 @@ pub trait AnnouncementStore: Send + Sync {
         self.seal_batch(member, batch_id, policy, now_ms).await
     }
 
-    /// The last check before a native submission of batch `id`, which is in
-    /// state `expected`: sealed, or submitting after an answer that nothing
-    /// was committed. Every item is checked again against its member's
+    /// Check the items before preparing a permit for sealed or submitting
+    /// batch `id` at version `expected`. For peers the writer checks again
+    /// when issuing the permit. Every item is checked against its member's
     /// coverage and routes (`facts`). When all pass, the batch is left as it
     /// is. When one fails and `may_cancel` (nothing native can hold the
     /// batch any more), the batch is cancelled: its failing items are held,
@@ -353,10 +353,19 @@ pub trait AnnouncementStore: Send + Sync {
     async fn newest_unsettled_batch(&self) -> Result<Option<BatchPosition>>;
 
     /// Commit the single generated outcome at the observed version.
-    /// Check [`Batch::check_version`], call [`super::BatchState::decide`],
+    /// Check [`Batch::check_version`], call [`Batch::decide`],
     /// apply its item, gap, late read and handling actions, advance the
     /// revision and save the next state in the same transaction.
     /// A submission is authorized only by the returned commit receipt.
+    /// Mark new peer batches with [`Batch::peer_attempts_tracked`] when
+    /// sealing. Preserve their issue time when resuming observation.
+    /// For both first submission and retry supply the current registrations,
+    /// destination route and per-row source permission to [`Batch::decide`]
+    /// under this fence. Use the event's roster facts for audience grants.
+    /// A paused registration cannot vouch for an active row. If a peer seal
+    /// is released, settle rows whose registrations retired and free the
+    /// remaining rows for another seal. A retry that returns [`super::AfterCommit::Observe`]
+    /// preserves both the outstanding attempt and its issue time.
     async fn advance_batch(
         &self,
         id: &BatchId,
@@ -369,7 +378,9 @@ pub trait AnnouncementStore: Send + Sync {
     /// whose next late read is due at `now_ms`, the longest due first. A
     /// batch enters this set when it settles so, and leaves it when
     /// [`Self::record_late_read`] names no next read or retention removes
-    /// it.
+    /// it. Legacy peer batches without a timer that still satisfy
+    /// [`Batch::awaits_late_read`] are due on recovery until a read restores
+    /// the timer or settles the observation.
     async fn late_reads_due(&self, now_ms: u64, limit: usize) -> Result<Vec<Batch>>;
 
     /// Record a late read of a batch that settled without its delivery being
@@ -491,9 +502,8 @@ pub trait AnnouncementStore: Send + Sync {
     /// nothing native holding it, at most `limit` of each kind: owed
     /// announcements no batch holds (each once per member), and sealed
     /// batches sealed before the window whose last change is older than
-    /// `quiet_ms`. A sealed batch may be owed again after a refused
-    /// submission while an earlier request for it can still commit, so it
-    /// waits out the quiet window after its last request first. The
+    /// `quiet_ms`. Legacy peer records without proof of exclusive issuance
+    /// must resume observation before any settlement. The
     /// member's next batch reports them as gaps. A batch the native owner
     /// may hold is never expired here.
     async fn expire(

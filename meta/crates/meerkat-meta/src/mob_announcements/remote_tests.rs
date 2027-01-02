@@ -266,6 +266,7 @@ fn remote_batch(id: &str, body_text: &str) -> Batch {
     );
     Batch {
         revision: 0,
+        peer_attempts_tracked: true,
         member: Member::new(
             MobId::new(PEER).unwrap(),
             MemberIdentity::new(MEMBER).unwrap(),
@@ -317,11 +318,12 @@ async fn granted_pair() -> (Peer, RemoteMemberDelivery, Arc<AtomicU64>) {
 #[tokio::test]
 async fn a_remote_batch_commits_once_and_every_replay_returns_the_original_receipt() {
     let (peer, delivery, clock) = granted_pair().await;
-    let batch = remote_batch("batch-1", "card declined");
+    let mut batch = remote_batch("batch-1", "card declined");
     let first = delivery.submit(&batch).await.unwrap();
     // A later attempt is a new request (new nonce, new issue time) for the
     // same immutable batch: the same commit answers it.
     clock.fetch_add(1_000, Ordering::SeqCst);
+    batch.updated_at_ms = clock.load(Ordering::SeqCst);
     let second = delivery.submit(&batch).await.unwrap();
     assert_eq!(first, second);
     assert_eq!(peer.receiver.commits(), 1);
@@ -539,6 +541,30 @@ async fn keyed_inject_verbs_need_a_grant_that_names_them() {
 }
 
 #[tokio::test]
+async fn peer_submission_delay_cannot_refresh_the_durable_attempt_window() {
+    let (peer, delivery, clock) = granted_pair().await;
+    let mut batch = remote_batch("batch-delayed", "card declined");
+
+    // The sender stopped after persisting BeginSubmit. Both clocks agree
+    // when it runs again, but this attempt's issue time is already stale.
+    let resumed = batch.updated_at_ms + WINDOW_MS + 1;
+    clock.store(resumed, Ordering::SeqCst);
+    peer.receiver.now.store(resumed, Ordering::SeqCst);
+    let outcome = delivery.submit(&batch).await;
+    assert_eq!(peer.receiver.commits(), 0, "stale attempt: {outcome:?}");
+    assert!(matches!(
+        outcome,
+        Err(NativeSubmitError::NotCommitted { .. })
+    ));
+
+    // A new, durable attempt can use the same key with a new issue time.
+    batch.state = BatchState::Submitting { attempt: 2 };
+    batch.updated_at_ms = resumed;
+    delivery.submit(&batch).await.unwrap();
+    assert_eq!(peer.receiver.commits(), 1);
+}
+
+#[tokio::test]
 async fn the_freshness_window_admits_its_edges_and_nothing_beyond() {
     let (peer, delivery, clock) = granted_pair().await;
     let cases = [
@@ -549,7 +575,8 @@ async fn the_freshness_window_admits_its_edges_and_nothing_beyond() {
     ];
     for (id, issued_at, fresh) in cases {
         clock.store(issued_at, Ordering::SeqCst);
-        let batch = remote_batch(id, "card declined");
+        let mut batch = remote_batch(id, "card declined");
+        batch.updated_at_ms = issued_at;
         let outcome = delivery.submit(&batch).await;
         if fresh {
             assert!(outcome.is_ok(), "{id}: {outcome:?}");
@@ -1136,7 +1163,8 @@ async fn a_request_issued_before_the_serving_process_started_is_stale() {
     let (peer, delivery, clock) = granted_pair().await;
     peer.receiver.started_at.store(NOW_MS, Ordering::SeqCst);
     clock.store(NOW_MS - 1, Ordering::SeqCst);
-    let batch = remote_batch("batch-before-start", "an announcement");
+    let mut batch = remote_batch("batch-before-start", "an announcement");
+    batch.updated_at_ms = NOW_MS - 1;
     assert_eq!(
         delivery.submit(&batch).await,
         Err(NativeSubmitError::NotCommitted {
@@ -1149,6 +1177,7 @@ async fn a_request_issued_before_the_serving_process_started_is_stale() {
     );
     assert_eq!(peer.receiver.submits(), 0);
     clock.store(NOW_MS, Ordering::SeqCst);
+    batch.updated_at_ms = NOW_MS;
     delivery.submit(&batch).await.unwrap();
     assert_eq!(peer.receiver.commits(), 1);
 }

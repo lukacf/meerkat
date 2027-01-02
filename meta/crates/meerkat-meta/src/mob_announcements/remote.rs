@@ -321,7 +321,9 @@ impl RemoteMemberDelivery {
     /// outcome unknown, except where this gateway never asked.
     pub(crate) async fn submit(&self, batch: &Batch) -> Result<NativeReceipt, NativeSubmitError> {
         let peer = Self::peer_of(&batch.member);
-        let issued_at_ms = (self.clock)();
+        // The committed permit dates the request. A suspended dispatcher
+        // cannot grant an older attempt a fresh window on the wire.
+        let issued_at_ms = batch.updated_at_ms;
         let outcome = match self.reachable(peer).and_then(|()| self.proxy(peer)) {
             Ok(proxy) => {
                 let summary = batch_summary(batch);

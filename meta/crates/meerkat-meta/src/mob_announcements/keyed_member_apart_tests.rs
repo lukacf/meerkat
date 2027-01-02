@@ -650,7 +650,7 @@ async fn a_generated_alias_of_an_identity_kept_apart_answers_as_that_of_a_name_n
 #[tokio::test(flavor = "multi_thread")]
 async fn an_identity_the_record_keeps_apart_answers_the_keyed_verbs_as_a_name_no_identity_has() {
     let state = tempfile::tempdir().expect("state dir");
-    let (runtime, server) = server(state.path(), "mob-k-record").await;
+    let (runtime, server) = server(state.path(), "mob-k-record-apart").await;
     let scope = KeyedInjectCallerScope::for_grant_label("peer-gateway");
     let digest = content_digest("a body");
     let deadline = NOW_MS + WINDOW_MS;

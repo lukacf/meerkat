@@ -563,6 +563,240 @@ fn resume_needs_a_live_version_and_proof_of_no_submission() {
 }
 
 #[test]
+fn peer_submission_absence_allows_only_the_original_key_to_be_replayed() {
+    use batch::*;
+    let mut withdrawn = AnnouncementBatchMachineAuthority::new();
+    assert_eq!(
+        withdrawn
+            .apply(BatchInput::BeginPeer { covered: false })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::ReleaseItems]
+    );
+    assert!(!withdrawn.state().owes);
+    let mut owner = AnnouncementBatchMachineAuthority::new();
+    assert_eq!(
+        owner
+            .apply(BatchInput::BeginPeer { covered: true })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::Submit]
+    );
+    let pending = owner.state().clone();
+    for event in [
+        BatchInput::Retry,
+        BatchInput::BeginPeer { covered: true },
+        BatchInput::BeginPeer { covered: false },
+        BatchInput::UnconfirmedRefusal { peer: true },
+        BatchInput::PendingConflict {
+            same_id: false,
+            same_digest: false,
+        },
+        BatchInput::Contradiction { peer: true },
+        BatchInput::ReleaseAbsent,
+        BatchInput::CancelAbsent,
+        BatchInput::ExpireAbsent,
+        BatchInput::Reopen,
+    ] {
+        let mut restored =
+            AnnouncementBatchMachineAuthority::recover_from_state(pending.clone()).unwrap();
+        assert!(restored.apply(event).is_err());
+        assert_eq!(restored.state(), &pending);
+    }
+    for (blocked, expected) in [
+        (true, BatchEffect::BlockItems),
+        (false, BatchEffect::RefuseItems),
+    ] {
+        let mut restored =
+            AnnouncementBatchMachineAuthority::recover_from_state(pending.clone()).unwrap();
+        assert_eq!(
+            restored
+                .apply(BatchInput::PeerRequestEnded {
+                    sole_request: false,
+                    blocked
+                })
+                .unwrap()
+                .into_effects(),
+            [BatchEffect::Watch]
+        );
+        assert_eq!(restored.state(), &pending);
+        assert_eq!(
+            restored
+                .apply(BatchInput::PeerRequestEnded {
+                    sole_request: true,
+                    blocked
+                })
+                .unwrap()
+                .into_effects(),
+            [expected]
+        );
+        assert!(!restored.state().owes);
+    }
+    let mut committed =
+        AnnouncementBatchMachineAuthority::recover_from_state(pending.clone()).unwrap();
+    committed.apply(BatchInput::Commit).unwrap();
+    assert!(
+        committed
+            .apply(BatchInput::Contradiction { peer: true })
+            .is_err()
+    );
+    assert!(
+        committed
+            .apply(BatchInput::UnconfirmedRefusal { peer: true })
+            .is_err()
+    );
+    assert!(
+        committed
+            .apply(BatchInput::PendingConflict {
+                same_id: true,
+                same_digest: true
+            })
+            .is_err()
+    );
+    for (same_id, same_digest) in [(true, false), (false, true), (false, false)] {
+        let mut restored =
+            AnnouncementBatchMachineAuthority::recover_from_state(committed.state().clone())
+                .unwrap();
+        assert_eq!(
+            restored
+                .apply(BatchInput::PendingConflict {
+                    same_id,
+                    same_digest
+                })
+                .unwrap()
+                .into_effects(),
+            [BatchEffect::BlockItems]
+        );
+        assert!(!restored.state().owes);
+    }
+    assert!(committed.state().owes);
+    assert_eq!(
+        owner
+            .apply(BatchInput::ReplayPeer {
+                all_active: true,
+                covered: false
+            })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::Watch]
+    );
+    assert_eq!(owner.state(), &pending);
+    let mut refused =
+        AnnouncementBatchMachineAuthority::recover_from_state(pending.clone()).unwrap();
+    assert_eq!(
+        refused
+            .apply(BatchInput::Refuse {
+                same_id: false,
+                same_digest: false
+            })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::RefuseItems]
+    );
+    for wanted in [true, false] {
+        for (due, quiet, expected) in [
+            (
+                false,
+                false,
+                if wanted {
+                    BatchEffect::PrepareReplay
+                } else {
+                    BatchEffect::NextRound
+                },
+            ),
+            (true, false, BatchEffect::NextRound),
+            (true, true, BatchEffect::UnverifiedDue),
+        ] {
+            let result = owner
+                .apply(BatchInput::Check {
+                    wanted,
+                    paused: false,
+                    due,
+                    quiet,
+                    attempted: false,
+                })
+                .unwrap();
+            assert_eq!(result.into_effects(), [expected]);
+            assert_eq!(owner.state(), &pending);
+        }
+    }
+    assert_eq!(
+        owner
+            .apply(BatchInput::ReplayPeer {
+                all_active: false,
+                covered: true
+            })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::Watch]
+    );
+    assert_eq!(owner.state(), &pending);
+    assert_eq!(
+        owner
+            .apply(BatchInput::ReplayPeer {
+                all_active: true,
+                covered: true
+            })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::Submit]
+    );
+    assert_eq!(
+        owner
+            .apply(BatchInput::RefusedPeer {
+                sole_request: false
+            })
+            .unwrap()
+            .into_effects(),
+        [BatchEffect::Watch]
+    );
+    assert_eq!(owner.state(), &pending);
+    assert_eq!(
+        owner.apply(BatchInput::LostCommit).unwrap().into_effects(),
+        [BatchEffect::MissingCommit]
+    );
+    // Once the missing commit has been reported, a stale decision
+    // cannot reopen the batch or change its disposition.
+    let unverified = owner.state().clone();
+    for event in [
+        BatchInput::BeginPeer { covered: true },
+        BatchInput::Resume,
+        BatchInput::ResumePeer,
+        BatchInput::Cancel,
+        BatchInput::Release,
+        BatchInput::Contradiction { peer: true },
+        BatchInput::Expire,
+    ] {
+        assert!(owner.apply(event).is_err());
+        assert_eq!(owner.state(), &unverified);
+    }
+}
+
+#[test]
+fn local_receiptless_refusal_blocks_only_after_commit() {
+    use batch::*;
+    for committed in [false, true] {
+        let mut owner = AnnouncementBatchMachineAuthority::new();
+        owner.apply(BatchInput::Begin).unwrap();
+        if committed {
+            owner.apply(BatchInput::Commit).unwrap();
+        }
+        assert_eq!(
+            owner
+                .apply(BatchInput::UnconfirmedRefusal { peer: false })
+                .unwrap()
+                .into_effects(),
+            [if committed {
+                BatchEffect::BlockItems
+            } else {
+                BatchEffect::RefuseItems
+            }]
+        );
+        assert!(!owner.state().owes);
+    }
+}
+
+#[test]
 fn one_native_contradiction_blocks_every_successor() {
     use batch::*;
     let mut owner = AnnouncementBatchMachineAuthority::new();

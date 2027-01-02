@@ -546,19 +546,6 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/member-residency-audit.XXXXXX")"
 # An interrupted or killed run ends its TLC child too (tlc_run_cap.sh).
 trap 'if declare -F tlc_run_cap_reap >/dev/null; then tlc_run_cap_reap; fi; rm -rf "${work_dir}"' EXIT
 
-replace_exact_line() {
-  local from="$1" to="$2" file="$3"
-  local count
-  count="$(grep -cxF -- "${from}" "${file}" || true)"
-  if [[ "${count}" != "1" ]]; then
-    echo "error: expected exactly one line '${from}' in ${ci_cfg}, found ${count}" >&2
-    exit 1
-  fi
-  FROM="${from}" TO="${to}" awk '$0 == ENVIRON["FROM"] { print ENVIRON["TO"]; next } { print }' \
-    "${file}" > "${file}.next"
-  mv "${file}.next" "${file}"
-}
-
 # The VIEW leaves out model_step_count, topology_epoch and the identity life
 # marker (identity_life_resets, identity_life_ends), so the generated
 # model must read them nowhere but in their own updates, Init, the UNCHANGED
@@ -624,7 +611,8 @@ read -r step_index epoch_index life_resets_index life_ends_index <<<"${view_posi
 # rotate-same, recover-rotation, replay-same or placed-close.
 write_cfg() {
   local run="$1" cfg="$2" invariants="$3" properties="$4"
-  local spec run_properties run_invariants max_attempts section_end
+  local spec run_properties run_invariants max_attempts
+  local -a domains
   case "${run}" in
     seed)
       spec="AuditSeedSpec"
@@ -770,38 +758,24 @@ write_cfg() {
       exit 1
       ;;
   esac
-  cp "${ci_cfg}" "${cfg}"
-  replace_exact_line "  AgentIdentityValues = {}" '  AgentIdentityValues = {"agentidentity_1", "agentidentity_2"}' "${cfg}"
-  replace_exact_line "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"agentruntimeid_1", "agentruntimeid_2", "agentruntimeid_3"}' "${cfg}"
-  replace_exact_line "  FenceTokenValues = {1}" "  FenceTokenValues = {1, 2, 3}" "${cfg}"
-  replace_exact_line "  GenerationValues = {1}" "  GenerationValues = {0, 1}" "${cfg}"
-  replace_exact_line "  MobIdValues = {}" '  MobIdValues = {"mobid_1"}' "${cfg}"
-  replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1", "sessionid_2", "sessionid_3"}' "${cfg}"
-  replace_exact_line "  StringValues = {}" '  StringValues = {"profile_1", "model_1", "digest_1", "reason_1", "code_1", "objective_1"}' "${cfg}"
-  replace_exact_line "  ResumeAttemptIdValues = {}" '  ResumeAttemptIdValues = {"resumeattemptid_1"}' "${cfg}"
-  replace_exact_line "CONSTANTS" "CONSTANTS
+  domains=(
+    "  AgentIdentityValues = {}" '  AgentIdentityValues = {"agentidentity_1", "agentidentity_2"}'
+    "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"agentruntimeid_1", "agentruntimeid_2", "agentruntimeid_3"}'
+    "  FenceTokenValues = {1}" "  FenceTokenValues = {1, 2, 3}"
+    "  GenerationValues = {1}" "  GenerationValues = {0, 1}"
+    "  MobIdValues = {}" '  MobIdValues = {"mobid_1"}'
+    "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1", "sessionid_2", "sessionid_3"}'
+    "  StringValues = {}" '  StringValues = {"profile_1", "model_1", "digest_1", "reason_1", "code_1", "objective_1"}'
+    "  ResumeAttemptIdValues = {}" '  ResumeAttemptIdValues = {"resumeattemptid_1"}'
+    "CONSTANTS" "CONSTANTS
   AuditStepIndex = ${step_index}
   AuditEpochIndex = ${epoch_index}
   AuditLifeResetsIndex = ${life_resets_index}
   AuditLifeEndsIndex = ${life_ends_index}
-  AuditMaxAttempts = ${max_attempts}" "${cfg}"
-  replace_exact_line "SPECIFICATION Spec" "SPECIFICATION ${spec}" "${cfg}"
-  replace_exact_line "INVARIANTS" "PROPERTIES${run_properties}${properties}
-INVARIANTS" "${cfg}"
-  # The audit's invariants follow the generated ones: TLC reports the first
-  # invariant a state breaks in the config's order, so a mutant seeded
-  # against a generated invariant is refused by that invariant even where
-  # its state also breaks an audit invariant.
-  section_end="$(awk '/^INVARIANTS$/ { inside = 1; next } inside && /^[A-Z]/ { print; exit }' "${cfg}")"
-  if [[ "${section_end}" != "CONSTRAINTS" ]]; then
-    echo "error: expected the CONSTRAINTS section right after INVARIANTS in ${ci_cfg}, found '${section_end}'" >&2
-    exit 1
-  fi
-  replace_exact_line "CONSTRAINTS" "${run_invariants#$'\n'}${invariants}
-VIEW AuditView
-CONSTRAINTS" "${cfg}"
-  replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
-  printf 'CHECK_DEADLOCK FALSE\n' >> "${cfg}"
+  AuditMaxAttempts = ${max_attempts}"
+  )
+  awk -f "${spec_dir}/identity_audit_config.awk" "${ci_cfg}" \
+    "${spec}" "${run_properties}${properties}" "${run_invariants#$'\n'}${invariants}" "${domains[@]}" > "${cfg}" || exit 1
 }
 
 # The generated model's initial predicate needs a deep JVM stack on both the

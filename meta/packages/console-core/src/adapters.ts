@@ -3647,7 +3647,7 @@ function renderSessionHistoryTextCompleteEntry(
     peerRegistry?: Map<string, string>;
     blobBaseUrl?: string;
     textMode?: ConversationTextMode;
-    toolResults?: Map<string, HistoryToolResult>;
+    toolResultsForHistory?: (frame: ConsoleFrame) => Map<string, HistoryToolResult>;
   } = {},
 ): ConversationTimelineEntry | null {
   if (frame.sourceKind !== "session_history") return null;
@@ -3656,10 +3656,14 @@ function renderSessionHistoryTextCompleteEntry(
     : {};
   const message = record.message && typeof record.message === "object"
     ? record.message as Record<string, unknown> : null;
+  // Scoping tool results scans the page. Request them only for tool calls,
+  // including the alternate type field accepted by blockAssistantRichBlocks.
+  let hasToolCall = false;
   const projectedMessage = message?.role === "block_assistant"
     ? { ...message, blocks: Array.isArray(message.blocks) ? message.blocks.filter((block) => {
         if (!block || typeof block !== "object") return true;
         const item = block as Record<string, unknown>;
+        if (item.block_type === "tool_use" || item.type === "tool_use") hasToolCall = true;
         const kind = item.block_type || item.type;
         if (kind === "text" && options.suppressAssistantText) return false;
         if (kind === "reasoning" && options.consumeDuplicateReasoningBlock?.(reasoningBlockText(item))) return false;
@@ -3670,7 +3674,7 @@ function renderSessionHistoryTextCompleteEntry(
     projectedMessage,
     options.peerRegistry,
     options.blobBaseUrl,
-    options.toolResults,
+    hasToolCall ? options.toolResultsForHistory?.(frame) : undefined,
     frame.sourceKind,
     options.consumeDuplicateCommsBlock,
     options.textMode,
@@ -3823,10 +3827,13 @@ export function mapFramesToTimelineEntries(
   const emittedMcpApps = new Set<string>();
   const toolBlocks = buildToolBlocks(orderedFrames, options.blobBaseUrl);
   const peerRegistry = buildPeerRegistry(orderedFrames);
-  const sessionToolResults = historyToolResults(orderedFrames, false, options.blobBaseUrl);
+  let sessionToolResults: Map<string, HistoryToolResult> | undefined;
   const occurrenceToolResults = new Map<string, Map<string, HistoryToolResult>>();
   function toolResultsForHistory(frame: ConsoleFrame): Map<string, HistoryToolResult> {
-    if (!assistantMessageKey(frame)) return sessionToolResults;
+    if (!assistantMessageKey(frame)) {
+      sessionToolResults ??= historyToolResults(orderedFrames, false, options.blobBaseUrl);
+      return sessionToolResults;
+    }
     const scope = JSON.stringify([frame.runtimeKey, frame.identity, frame.sessionId]);
     let result = occurrenceToolResults.get(scope);
     if (!result) {
@@ -4297,7 +4304,7 @@ export function mapFramesToTimelineEntries(
         textMode,
         peerRegistry,
         blobBaseUrl: options.blobBaseUrl,
-        toolResults: toolResultsForHistory(frame),
+        toolResultsForHistory,
         consumeDuplicateCommsBlock: (key) => {
           const runtimeKey = runtimeAppendNoticeKey(frame);
           if (runtimeKey) key = `${runtimeKey}:${key}`;
@@ -4608,22 +4615,35 @@ export class ConsoleActivityProjection {
   get runOpen(): boolean { return this.runsOpen.size > 0; }
 
   private matching(owners: LifecycleOwner[] | undefined, frame: ConsoleFrame): LifecycleOwner | undefined {
-    const matches = owners?.filter(owner => !ownerContextsConflict(owner.context, frame)
-      && !(owner.interactionId && frame.interactionId && owner.interactionId !== frame.interactionId));
-    return matches?.length === 1 ? matches[0] : undefined;
+    if (!owners) return undefined;
+    let match: LifecycleOwner | undefined;
+    for (const owner of owners) {
+      if (ownerContextsConflict(owner.context, frame)
+        || (owner.interactionId && frame.interactionId && owner.interactionId !== frame.interactionId)) continue;
+      // Without enough context, a shared ID cannot select either owner.
+      if (match) return undefined;
+      match = owner;
+    }
+    return match;
   }
   private index(map: Map<string, LifecycleOwner[]>, key: string, owner: LifecycleOwner): void {
-    const owners = map.get(key) ?? [];
-    if (!owners.includes(owner)) map.set(key, [...owners, owner]);
+    const owners = map.get(key);
+    if (!owners) map.set(key, [owner]);
+    else if (!owners.includes(owner)) owners.push(owner);
+  }
+  private unindex(map: Map<string, LifecycleOwner[]>, key: string, owner: LifecycleOwner): void {
+    const owners = map.get(key);
+    if (!owners) return;
+    const at = owners.indexOf(owner);
+    if (at < 0) return;
+    if (owners.length === 1) map.delete(key);
+    else owners.splice(at, 1);
   }
   private forget(owner: LifecycleOwner): void {
-    const remove = (map: Map<string, LifecycleOwner[]>, key: string) => {
-      const remaining = map.get(key)?.filter(value => value !== owner) ?? [];
-      if (remaining.length) map.set(key, remaining); else map.delete(key);
-    };
-    if (owner.interactionId) remove(this.interactions, owner.interactionId);
-    for (const id of owner.runIds) remove(this.runs, id);
-    this.anonymous = this.anonymous.filter(value => value !== owner);
+    if (owner.interactionId) this.unindex(this.interactions, owner.interactionId, owner);
+    for (const id of owner.runIds) this.unindex(this.runs, id, owner);
+    const at = this.anonymous.indexOf(owner);
+    if (at >= 0) this.anonymous.splice(at, 1);
     this.active.delete(owner);
     this.busyOwners.delete(owner);
     this.interactionsOpen.delete(owner);
@@ -4634,7 +4654,8 @@ export class ConsoleActivityProjection {
     const run = typeof frame.runId === "string" && frame.runId.length ? frame.runId : undefined;
     const byInteraction = interaction ? this.matching(this.interactions.get(interaction), frame) : undefined;
     const byRun = run ? this.matching(this.runs.get(run), frame) : undefined;
-    if (byInteraction && byRun && ownerContextsConflict(byInteraction.context, byRun.context)) return undefined;
+    if (byInteraction && byRun && byInteraction !== byRun
+      && ownerContextsConflict(byInteraction.context, byRun.context)) return undefined;
     let owner = byInteraction ?? byRun;
     // A frame carrying both IDs establishes their relationship. An earlier
     // run-only observation may then join the separately observed interaction.

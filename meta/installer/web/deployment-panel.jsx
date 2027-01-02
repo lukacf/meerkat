@@ -88,7 +88,7 @@ export function DeploymentPanel({ state, plan, build, designBusy, pendingManual,
   const downloadPending = useRef(new Map());
   const [experienceSnapshot, setExperienceSnapshot] = useState({ key: "", value: null, issue: null, pending: false });
   const [experienceRetry, setExperienceRetry] = useState(0);
-  const latest = useRef({ state, build }), timer = useRef(null), generation = useRef(0);
+  const latest = useRef({ state, build }), pollLoop = useRef(null), generation = useRef(0);
   const polling = useRef(null);
   if (!polling.current) polling.current = createDeploymentPollingGate();
   const receipt = snapshot.guideId === state.id && snapshot.receipt?.guide_id === state.id ? snapshot.receipt : null;
@@ -258,7 +258,18 @@ export function DeploymentPanel({ state, plan, build, designBusy, pendingManual,
 
   async function refresh() {
     const ownerCurrent = captureGuideSelection(selectionScope, state, selectionToken);
-    if (!ownerCurrent) return;
+    const loop = pollLoop.current;
+    if (!ownerCurrent || !loop) return;
+    // Explicit checks and command readbacks replace the scheduled poll. Only
+    // the latest read in this selection may rearm the single timer.
+    clearTimeout(loop.timer);
+    loop.timer = null;
+    const read = ++loop.read;
+    const checked = await observeDeployment(ownerCurrent);
+    if (pollLoop.current === loop && read === loop.read) loop.schedule(checked);
+  }
+
+  async function observeDeployment(ownerCurrent) {
     const identity = state.id;
     const operation = busyOperation.current;
     publishCommandReturn(null);
@@ -358,6 +369,7 @@ export function DeploymentPanel({ state, plan, build, designBusy, pendingManual,
           next.actionObservation.action_request.outcome === "returned" &&
           next.receipt?.guide_id === pendingError.intent.guide_id &&
           next.receipt.deployment_id === pendingError.intent.deployment_id) setError("");
+      if (confirmed && !busyOperation.current) return next.receipt;
     }
   }
 
@@ -392,15 +404,35 @@ export function DeploymentPanel({ state, plan, build, designBusy, pendingManual,
     setConnection({ guideId: state.id, confirmed: false, unavailable: false });
     setSupportTracking({ guideId: state.id, confirmed: false, storageAvailable: true,
       ordinaryClear: false, intent: null, observation: null });
-    let stopped = false;
-    async function poll() {
-      if (stopped) return;
-      await refresh();
-      if (!stopped) timer.current = setTimeout(poll, 1500);
+    const loop = { read: 0, timer: null, due: 0, schedule };
+    // Split the first 1.5 s interval into thirds on entering a startup
+    // phase. A failed read ends the burst without resetting that phase.
+    let phase = null, earlyChecks = 0;
+    function schedule(next) {
+      const status = deploymentInstalledSourceKind(next, state.id) ? next.status : null;
+      if (next === undefined) earlyChecks = 0;
+      else if (status !== phase) {
+        phase = status;
+        earlyChecks = ["queued", "checking", "starting"].includes(status) ? 3 : 0;
+      }
+      const delay = earlyChecks > 0 ? 500 : 1500;
+      if (earlyChecks > 0) earlyChecks -= 1;
+      const due = performance.now() + delay;
+      if (loop.timer != null && loop.due <= due) return;
+      clearTimeout(loop.timer);
+      loop.due = due;
+      loop.timer = setTimeout(poll, delay);
     }
+    function poll() {
+      loop.timer = null;
+      if (pollLoop.current !== loop) return;
+      if (!guideSelectionAvailable(selectionScope, state, selectionToken)) return schedule(null);
+      return refresh();
+    }
+    pollLoop.current = loop;
     poll();
     return () => {
-      stopped = true; portEpoch.current += 1; clearTimeout(timer.current); polling.current.close(scope);
+      pollLoop.current = null; portEpoch.current += 1; clearTimeout(loop.timer); polling.current.close(scope);
       if (busyOperation.current?.scope === scope) finishBusyOperation(busyOperation.current);
     };
   }, [state.id, selectionToken, selectionBlocked]);
@@ -635,6 +667,8 @@ export function DeploymentPanel({ state, plan, build, designBusy, pendingManual,
       if (!responseCurrent() || !polling.current.admit(selected.pollToken, latest.current.state.id)) return;
       setSnapshot({ guideId: selected.guideId, selectionToken, receipt: next, observation: "known" });
       setConnection({ guideId: selected.guideId, confirmed: true, unavailable: false });
+      // Bring the pending timer forward without overlapping an in-flight read.
+      if (pollLoop.current?.timer != null) pollLoop.current.schedule(next);
       // Credentials are never persisted in browser storage or sent to the guide.
       setValues({}); setUseHost(false); setFormOpen(false);
     } catch (failure) {

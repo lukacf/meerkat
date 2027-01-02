@@ -3669,6 +3669,31 @@ test("mapFramesToTimelineEntries renders live typed comms system notices as comm
   assert.equal(block?.peerBody, "grandchild-worker ping acknowledgement.");
 });
 
+test("peer prompt suppression keeps the 30 second boundary and original frame positions", () => {
+  const peer = "team/reviewer/a";
+  const prompt = (id: string, timestampMs?: number): ConsoleFrame => ({
+    id, event: "run_started", timestampMs,
+    data: { prompt: `Peer message from ${peer}:\nReady.` },
+  });
+  const notice = (timestampMs?: number): ConsoleFrame => ({
+    id: "notice", event: "system_notice", sourceKind: "session_history", timestampMs,
+    data: { message: typedCommsNotice({ peer, body: "Ready." }) },
+  });
+  const ids = (...frames: ConsoleFrame[]) => mapFramesToTimelineEntries(null, frames).map(entry => entry.id);
+
+  assert.deepEqual(ids(prompt("raw", 1_000), notice(31_000)), ["notice"]);
+  assert.deepEqual(ids(prompt("raw", 1_000), notice(31_001)), ["raw", "notice"]);
+  // A tie consumes only the first eligible prompt. A start after the
+  // notice stays visible even when their timestamps are equal.
+  assert.deepEqual(ids(prompt("first", 2), prompt("next", 2), notice(2)), ["next", "notice"]);
+  assert.deepEqual(ids(notice(2), prompt("later", 2)), ["notice", "later"]);
+
+  // No clock or explicit ID. The closest start and its fallback ID must
+  // refer to the index in the whole transcript, including non-start frames.
+  const other = { id: "other", event: "reasoning_complete", data: { text: "Checking" } };
+  assert.deepEqual(ids(prompt("first"), other, prompt(""), notice()), ["first", "other", "notice"]);
+});
+
 test("mapFramesToTimelineEntries suppresses raw run_started peer envelopes when structured comms notice exists", () => {
   const entries = mapFramesToTimelineEntries(
     {
@@ -10119,6 +10144,20 @@ test("stock run duration uses exact start and terminal across a delayed stream a
   assert.equal(timed[0].kind === "message" ? timed[0].runDurationMs : undefined, 5686);
   assert.equal(timed[0].createdAt, new Date(1790399985000).toISOString());
   assert.equal(entries.find((entry) => entry.id === "duration-notice")?.identity.role, "system");
+});
+
+test("an open run gains a zero duration when completion arrives after streamed text", () => {
+  const frames = DURATION_FRAMES.slice(0, 4).map((frame, i) => ({
+    ...frame, timestampMs: 1000, cursor: `console:${i + 1}`,
+  }));
+  const first = deriveTimelineEntries(DURATION_AGENT, frames.slice(0, 3));
+  const open = deriveTimelineEntries(DURATION_AGENT, frames, {}, first);
+  assert.equal(first.resume, null, "the last text chunk extended the existing fold");
+  assert.ok(open.entries.every((entry) => entry.kind !== "message" || entry.runDurationMs === undefined));
+  const terminal = { ...DURATION_FRAMES[4], timestampMs: 1000, cursor: "console:5" };
+  const completed = deriveTimelineEntries(DURATION_AGENT, [...frames, terminal], {}, open);
+  const last = completed.entries.find((entry) => entry.id === "duration-final");
+  assert.equal(last?.kind === "message" ? last.runDurationMs : undefined, 0);
 });
 
 test("stock run duration requires valid complete run timing", () => {

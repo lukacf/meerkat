@@ -282,6 +282,30 @@ for (const [surface, map] of [["stock", stock], ["shared", shared]] as const) {
     ]));
     assert.equal(rows.length, 2);
   });
+  test(`${surface}: text before a saved tool keeps its result scoped and prefers history over live`, () => {
+    const result = (id: string, sourceKind: string, sessionId = "session") =>
+      frame(id, "tool_execution_completed", { tool_call_id: "call", result: id }, { sourceKind, sessionId });
+    for (const kind of [{ block_type: "tool_use" }, { type: "tool_use" }]) {
+      const rows = assistantRows(project([
+        history("first", A, "Opening"),
+        history("next", B, "", {}, [{ ...kind, data: { id: "call", name: "lookup" } }]),
+        result("saved", "session_history"),
+        result("live", "console_event"),
+        result("other", "session_history", "fork"),
+      ]));
+      const tools = rows.flatMap(row => row.blocks ?? []).filter(block => block.type === "tool-call");
+      assert.deepEqual(tools.map(block => [block.toolCallId, block.result]), [["call", "saved"]]);
+    }
+  });
+  test(`${surface}: a legacy tool still resolves its saved result after plain replies`, () => {
+    const rows = assistantRows(project([
+      history("first", A, "Opening"),
+      history("legacy", null, "", {}, [{ type: "tool_use", id: "old", name: "lookup" }]),
+      frame("result", "tool_execution_completed", { tool_call_id: "old", result: "available" }, { sourceKind: "session_history" }),
+    ]));
+    const tools = rows.flatMap(row => row.blocks ?? []).filter(block => block.type === "tool-call");
+    assert.deepEqual(tools.map(block => [block.toolCallId, block.result]), [["old", "available"]]);
+  });
   test(`${surface}: canonical tool blocks own their exact tool IDs and never consume equal-signature siblings`, () => {
     const blocks = (id: string) => [
       { block_type: "text", data: { text: "Before" } },

@@ -1,5 +1,3 @@
-import { CallToolResultSchema, ReadResourceResultSchema, ToolSchema } from "@modelcontextprotocol/core";
-import { getToolUiResourceUri } from "@modelcontextprotocol/ext-apps/app-bridge";
 import { mcpSandboxUrl, type ConsoleMcpAppsHost, type McpAppLocator } from "../../../packages/console-components/src/mcp-apps";
 import { ConsoleMemberDoorUnknownError, ConsoleMobNotLoadedError, type MemberDoor } from "../../../packages/console-core/src/mob-door";
 import { CONSOLE_REST_PATHS } from "../lib/contract";
@@ -94,6 +92,9 @@ export function createNativeMcpAppsHost(options: NativeMcpAppsHostOptions): Cons
       const response = await request(CONSOLE_REST_PATHS.mcpAppsResolve, original, {}, signal);
       if (response === null) return null;
       if (!response || typeof response !== "object" || Array.isArray(response)) throw new Error("Invalid MCP App response");
+      const { CallToolResultSchema, ReadResourceResultSchema, ToolSchema, getToolUiResourceUri } =
+        await import("../../../packages/console-components/src/mcp-app-sdk");
+      signal.throwIfAborted();
       const resolved = response as Record<string, unknown>;
       const tool = ToolSchema.parse(resolved.tool);
       const args = resolved.arguments;

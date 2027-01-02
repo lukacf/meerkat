@@ -127,6 +127,34 @@ describe("Roster grouped by mob", () => {
     expect(second.getByTestId("sidebar-mob-toggle:research").getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("shows shared ancestors once for search matches and restores collapsed and empty mobs", () => {
+    const view = render(<Sidebar
+      {...props}
+      mobs={[
+        ...MOBS,
+        { mob_id: "writing-room", parent_mob_id: "research", member_count: 1, state: "running" },
+        { mob_id: "empty", parent_mob_id: "ops-team", member_count: 0, state: "running" },
+      ]}
+      agents={[...AGENTS, agent("editor", "Proofreader", "writing-room")]}
+    />);
+    fireEvent.click(view.getByTestId("sidebar-mob-toggle:research"));
+    const before = listing(view.container);
+    expect(before).toContain("sidebar-mob:empty");
+    expect(before).not.toContain("sidebar-mob:reading-room");
+    const search = view.getByTestId("sidebar-search");
+    fireEvent.change(search, { target: { value: "reader" } });
+    expect(listing(view.container)).toEqual([
+      "sidebar-mob:ops-team",
+      "sidebar-mob:research",
+      "sidebar-mob:reading-room",
+      "sidebar-agent:reader",
+      "sidebar-mob:writing-room",
+      "sidebar-agent:editor",
+    ]);
+    fireEvent.change(search, { target: { value: "" } });
+    expect(listing(view.container)).toEqual(before);
+  });
+
   it("keeps the person's grouping choice, and offers Category and None beside Mob", () => {
     const first = render(<Sidebar {...props} />);
     fireEvent.click(first.getByTestId("sidebar-view-menu"));

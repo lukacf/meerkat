@@ -5,6 +5,7 @@ pub(crate) mod audit;
 pub(crate) mod decisions;
 mod every_mob;
 mod files;
+mod frontend_assets;
 mod instruction_original;
 mod mcp_apps;
 pub(crate) mod mcp_door;
@@ -1025,14 +1026,8 @@ pub fn console_frontend_router() -> Router {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/console", get(console_frontend_index_handler))
         .route("/console/", get(console_frontend_index_handler))
-        .route(
-            "/console/assets/console-app.js",
-            get(console_frontend_app_js_handler),
-        )
-        .route(
-            "/console/assets/console-app.css",
-            get(console_frontend_app_css_handler),
-        )
+        .route("/console/assets/console-app.js", get(frontend_assets::js))
+        .route("/console/assets/console-app.css", get(frontend_assets::css))
 }
 
 /// How often a gating stream re-checks access and applies expiry without a

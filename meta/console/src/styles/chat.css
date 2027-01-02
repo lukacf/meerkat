@@ -248,6 +248,7 @@
 }
 
 .conv-turn {
+  translate: var(--conv-return-translate, none);
   display: flex;
   flex-direction: column;
   gap: 14px;

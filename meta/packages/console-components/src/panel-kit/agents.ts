@@ -54,8 +54,9 @@ export function createAgentDirectory(entries: readonly AgentDirectoryEntry[]): A
   const nestedMobIds = new Set<string>();
   const add = (key: string | null | undefined, entry: AgentDirectoryEntry) => {
     const trimmed = typeof key === "string" ? key.trim() : "";
-    if (!trimmed) return;
-    if (!byKey.has(trimmed)) byKey.set(trimmed, entry);
+    // A key already registered has also registered its bare form.
+    if (!trimmed || byKey.has(trimmed)) return;
+    byKey.set(trimmed, entry);
     const bare = stripAgentKeyPrefix(trimmed);
     if (bare && !byKey.has(bare)) byKey.set(bare, entry);
   };

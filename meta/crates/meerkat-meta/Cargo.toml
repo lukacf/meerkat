@@ -365,6 +365,9 @@ path = "../../examples/004-mdm-console-pack/target.rs"
 name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
+[build-dependencies]
+flate2 = "1"
+
 [dev-dependencies]
 # Rendering models is a test dependency only.
 meerkat-machine-codegen.workspace = true

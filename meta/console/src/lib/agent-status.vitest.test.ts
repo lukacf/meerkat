@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   agentHealth,
+  agentHealthAndWorking,
   agentStateWord,
   isAgentRetired,
   isAgentWorking,
@@ -94,6 +95,20 @@ describe("the one health rule", () => {
     expect(agentHealth(agent({ state: "broken", progress: progress("run_open", "unknown") })).word).toBe("Broken");
     expect(agentHealth(agent({ state: "retired", progress: progress("idle", "unknown") })).word).toBe("Retired");
     expect(agentHealth(agent({ response_phase: "generating", progress: progress("run_open", "unknown") })).word).not.toMatch(/unknown/i);
+  });
+
+  it("shares one state read across the roster rules, including unknown health and open runs", () => {
+    for (const state of [" Active ", "BROKEN", "retiring", "completed", "degraded", "needs_repair"]) {
+      const fields = agent({ state, progress: progress("unknown", "unknown") });
+      for (const openRun of [false, true]) {
+        let reads = 0;
+        const result = agentHealthAndWorking({ ...fields, get state() { reads++; return state; } }, { openRun });
+        expect(reads).toBe(1);
+        expect(result.health).toBe(agentHealth(fields, { openRun }));
+        expect(result.working).toBe(isAgentWorking(fields, { openRun }));
+        expect(["retired", "retiring"].includes(result.health.kind)).toBe(isAgentRetired(fields));
+      }
+    }
   });
 
   it("reads the member state without case or padding", () => {

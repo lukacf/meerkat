@@ -117,7 +117,12 @@ test("reading back from the current run equals replaying the whole timeline", ()
         : roll < 0.3 && runId ? { identity: { run_id: runId } } : {};
       return frame(`${sequence}-${i}`, event, { data, ...(roll >= 0.3 ? { runId } : {}) });
     });
-    assert.equal(activeRunIdFromFrames(frames), replay(frames), JSON.stringify(frames.map((f) => [f.event, f.runId, f.data])));
+    const expected = replay(frames);
+    assert.equal(activeRunIdFromFrames(frames), expected, JSON.stringify(frames.map((f) => [f.event, f.runId, f.data])));
+    for (let length = 0; length <= frames.length; length++) {
+      const prefix = { length, activeRunId: replay(frames.slice(0, length)) };
+      assert.equal(activeRunIdFromFrames(frames, prefix), expected);
+    }
   }
 });
 

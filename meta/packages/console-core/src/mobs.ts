@@ -153,7 +153,10 @@ function possessive(name: string): string {
  * area. {@link consoleMobTree} tells listed mobs of one name apart.
  */
 export function mobDisplayName(mobId: string | null | undefined, creatorName?: string | null): string {
-  const reading = readMobId(mobId);
+  return displayMobReading(readMobId(mobId), creatorName);
+}
+
+function displayMobReading(reading: MobIdReading, creatorName?: string | null): string {
   const creator = (creatorName ?? "").trim();
   if (creator) return `${possessive(creator)} ${mobNoun(reading)}`;
   if (reading.kind === "helpers") return "Delegated helpers";
@@ -161,8 +164,7 @@ export function mobDisplayName(mobId: string | null | undefined, creatorName?: s
 }
 
 /** Whether a mob's name says nothing of its own: a generated id and no creator named. */
-function isGenericMob(mobId: string, creatorName: string | null): boolean {
-  const reading = readMobId(mobId);
+function isGenericMob(reading: MobIdReading, creatorName: string | null): boolean {
   return !creatorName && reading.kind === "team" && !reading.words;
 }
 
@@ -275,22 +277,30 @@ export function consoleMobTree(
     const id = typeof mob?.mob_id === "string" ? mob.mob_id.trim() : "";
     if (id && !byId.has(id)) byId.set(id, mob);
   }
-  const listedParent = (id: string): string | null => {
-    const parent = byId.get(id)?.parent_mob_id?.trim();
-    return parent && parent !== id && byId.has(parent) ? parent : null;
-  };
-  const onLoop = (id: string): boolean => {
-    const seen = new Set<string>();
-    let current = listedParent(id);
-    while (current && !seen.has(current)) {
-      if (current === id) return true;
-      seen.add(current);
-      current = listedParent(current);
-    }
-    return false;
-  };
   const placedParent = new Map<string, string | null>();
-  for (const id of byId.keys()) placedParent.set(id, onLoop(id) ? null : listedParent(id));
+  for (const [id, mob] of byId) {
+    const parent = mob.parent_mob_id?.trim();
+    placedParent.set(id, parent && parent !== id && byId.has(parent) ? parent : null);
+  }
+  // Mark each ancestor with the walk that first reached it. Rejoining
+  // that same walk closes a loop. Only the loop itself becomes roots.
+  const visitedFrom = new Map<string, string>();
+  for (const id of byId.keys()) {
+    if (visitedFrom.has(id)) continue;
+    let current: string | null = id;
+    while (current && !visitedFrom.has(current)) {
+      visitedFrom.set(current, id);
+      current = placedParent.get(current)!;
+    }
+    if (current && visitedFrom.get(current) === id) {
+      const loopStart = current;
+      do {
+        const parent: string = placedParent.get(current)!;
+        placedParent.set(current, null);
+        current = parent;
+      } while (current !== loopStart);
+    }
+  }
   const children = new Map<string | null, string[]>();
   for (const [id, parent] of placedParent) {
     const siblings = children.get(parent) || [];
@@ -310,15 +320,21 @@ export function consoleMobTree(
   const generic: string[] = [];
   for (const id of byId.keys()) {
     const creator = hosts.get(id)!.name;
-    names.set(id, mobDisplayName(id, creator));
-    if (isGenericMob(id, creator)) generic.push(id);
+    const reading = readMobId(id);
+    names.set(id, displayMobReading(reading, creator));
+    if (isGenericMob(reading, creator)) generic.push(id);
   }
   // A mob that was given an ordinal keeps it while it is listed, alone too.
   const ordinals = options.ordinals ?? new Map<string, number>();
   if (generic.length > 1) {
-    let next = Math.max(0, ...ordinals.values()) + 1;
-    for (const id of [...generic].sort(byIdOrder)) {
-      if (!ordinals.has(id)) ordinals.set(id, next++);
+    // The session can remember far more names than the current roster.
+    // Only scan those numbers when assigning a new one, without spreading
+    // the entire history into a single function call.
+    const unnamed = generic.filter(id => !ordinals.has(id));
+    if (unnamed.length) {
+      let highest = 0;
+      for (const ordinal of ordinals.values()) highest = Math.max(highest, ordinal);
+      for (const id of unnamed.sort(byIdOrder)) ordinals.set(id, ++highest);
     }
   }
   for (const id of generic) {
@@ -330,7 +346,9 @@ export function consoleMobTree(
   const sameName = new Map<string, string[]>();
   for (const [id, name] of names) {
     const key = name.toLowerCase();
-    sameName.set(key, [...(sameName.get(key) || []), id]);
+    const group = sameName.get(key);
+    if (group) group.push(id);
+    else sameName.set(key, [id]);
   }
   for (const ids of sameName.values()) {
     if (ids.length < 2) continue;
@@ -339,10 +357,11 @@ export function consoleMobTree(
       return parent ? names.get(parent)! : "";
     });
     const distinctParents = parents.every(Boolean) && new Set(parents.map((name) => name.toLowerCase())).size === ids.length;
-    const ordered = [...ids].sort(byIdOrder);
-    ids.forEach((id, index) => {
-      details.set(id, distinctParents ? `in ${parents[index]!}` : `${ordered.indexOf(id) + 1} of ${ids.length}`);
-    });
+    if (distinctParents) {
+      ids.forEach((id, index) => details.set(id, `in ${parents[index]!}`));
+    } else {
+      ids.sort(byIdOrder).forEach((id, index) => details.set(id, `${index + 1} of ${ids.length}`));
+    }
   }
 
   const bySiblingOrder = (a: string, b: string): number => {
@@ -353,7 +372,17 @@ export function consoleMobTree(
     return byIdOrder(a, b);
   };
   const tree: ConsoleMobNode[] = [];
-  const visit = (id: string, depth: number): void => {
+  // Push siblings in reverse order so popping visits each subtree in order.
+  const pending: { id: string; depth: number }[] = [];
+  const pushChildren = (parent: string | null, depth: number): void => {
+    const siblings = children.get(parent);
+    if (!siblings) return;
+    siblings.sort(bySiblingOrder);
+    for (let i = siblings.length - 1; i >= 0; i--) pending.push({ id: siblings[i]!, depth });
+  };
+  pushChildren(null, 0);
+  while (pending.length) {
+    const { id, depth } = pending.pop()!;
     const mob = byId.get(id)!;
     const count = Number(mob.member_count);
     const host = hosts.get(id)!;
@@ -369,9 +398,8 @@ export function consoleMobTree(
       loaded: mobLoaded(mob.state),
       memberCount: mobLoaded(mob.state) && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0,
     });
-    for (const child of [...(children.get(id) || [])].sort(bySiblingOrder)) visit(child, depth + 1);
-  };
-  for (const root of [...(children.get(null) || [])].sort(bySiblingOrder)) visit(root, 0);
+    pushChildren(id, depth + 1);
+  }
   return tree;
 }
 

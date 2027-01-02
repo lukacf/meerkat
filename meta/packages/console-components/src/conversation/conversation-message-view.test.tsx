@@ -348,6 +348,32 @@ describe("ConversationMessageView", () => {
     expect(card).toHaveAttribute("open");
   });
 
+  test.each(["assistant", "user"] as const)("a closed %s tool with a quote source skips the result until expansion", (role) => {
+    const readResult = vi.fn(() => "First output");
+    const entry: ConversationTimelineEntry = {
+      id: "saved",
+      kind: "message",
+      variant: "rich",
+      identity: { id: role, label: role, role },
+      copyText: "Canonical text",
+      blocks: [{
+        type: "tool-call",
+        toolCallId: "read-1",
+        name: "read_file",
+        arguments: '{"path":"notes.txt"}',
+        status: "success",
+        get result() { return readResult(); },
+      }],
+    };
+    const view = render(<ConversationMessageView entry={entry} />);
+    expect(view.container.querySelector("[data-quote-source]")).toHaveAttribute("data-quote-source", entry.copyText);
+    expect(screen.getByText("path: notes.txt")).toBeVisible();
+    expect(readResult).not.toHaveBeenCalled();
+    readResult.mockReturnValue("Updated output");
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText("Updated output")).toBeVisible();
+  });
+
   test("labels single outgoing peer tools with the concrete tool name", () => {
     const entry: ConversationTimelineEntry = {
       id: "peer-tool-1",

@@ -4,6 +4,7 @@ import { buildWorkGraphModel } from "./workgraph-layout";
 import type { WorkGraphEventsResult, WorkGraphSnapshotResult, WorkGraphWireEvent, WorkGraphWireItem } from "../types";
 import {
   WORKGRAPH_COUNT_AGE_MS,
+  type WorkGraphPanelRead,
   readWorkGraphActivity,
   readWorkGraphLedger,
   readWorkGraphPanel,
@@ -264,6 +265,59 @@ describe("readWorkGraphPanel", () => {
     // Every item (1,020) less the unfinished ones the first read counted.
     expect(result.finishedCounts).toEqual({ total: 1000, failed: countOf(ledger, "failed") });
     expect(countOf(ledger, "failed")).toBeGreaterThan(0);
+  });
+
+  it("publishes only after checking page links, readiness and open drawers, and retries a failed count", async () => {
+    const scope = { event_high_water_mark: 7, total_items: 2 };
+    const first = { ...scope, items: [item("a")], ready_item_ids: [], truncated: true, next_cursor: "next" };
+    const edges = [{ from_id: "b", to_id: "a", kind: "blocks" }];
+    const second = { ...scope, items: [item("b")], ready_item_ids: ["b"], edges, truncated: false };
+    const all = { ...scope, total_items: 10 };
+    const gateway = reader([first, second, all, new Error("count failed"), first, second, all, scope]);
+    let published = 0;
+    const options = {
+      limit: 1, finished: false, counts: "changed" as const, keep: ["gone"], readItem: async () => null,
+      onInitialWorkingSet: (rows: WorkGraphPanelRead) => {
+        published++;
+        expect(gateway.calls).toHaveLength(2);
+        expect(rows.ledger.edges).toEqual(edges);
+        expect(rows.ledger.readyItemIds).toEqual(["b"]);
+        expect(rows.memory.unreadable).toEqual(new Set(["gone"]));
+        expect(rows.finishedCounts).toBeNull();
+      },
+    };
+    const initial = await readWorkGraphPanel(gateway.read, { ...options, previous: null });
+    expect(initial.finishedCounts).toBeNull();
+    expect(initial.ledger.items.map(row => row.id)).toEqual(["a", "b"]);
+    const next = await readWorkGraphPanel(gateway.read, { ...options, previous: initial.memory });
+    expect(next.finishedCounts).toEqual({ total: 8, failed: 2 });
+    expect(published).toBe(1);
+  });
+
+  it("never attaches a count from another scope or revision to the working set", async () => {
+    const scope = { realm_id: "realm", namespace: "tasks", event_high_water_mark: 7 };
+    const live = { ...scope, items: [item("a")], total_items: 1 };
+    const all = { ...scope, total_items: 8 };
+    const failed = { ...scope, total_items: 2 };
+    const options = { limit: 1000, finished: false, counts: "changed", previous: null } as const;
+    for (const mismatch of [
+      { realm_id: "other" }, { namespace: "other" }, { all_namespaces: true },
+      { event_high_water_mark: 8 }, { event_high_water_mark: undefined },
+      { changed_since_anchor: true }, { anchor_event_seq: 6 },
+    ]) {
+      for (const answers of [[live, { ...all, ...mismatch }], [live, all, { ...failed, ...mismatch }]]) {
+        const gateway = reader(answers);
+        const result = await readWorkGraphPanel(gateway.read, options);
+        expect(gateway.calls).toHaveLength(answers.length);
+        expect(result.ledger.items).toEqual(live.items);
+        expect(result.finishedCounts).toBeNull();
+        expect(result.memory.countedIds).toBeNull();
+      }
+    }
+    const first = await readWorkGraphPanel(reader([live, all, failed]).read, options);
+    const other = reader([live, { ...all, total_items: 11 }, failed].map(answer => ({ ...answer, namespace: "other" })));
+    const next = await readWorkGraphPanel(other.read, { ...options, previous: first.memory });
+    expect(next.finishedCounts).toEqual({ total: 10, failed: 2 });
   });
 
   it("counts the finished items again only when an item joined or left the working set", async () => {
@@ -753,7 +807,7 @@ describe("WorkGraph snapshot cursors", () => {
     truncated: i < 4, next_cursor: i < 4 ? "position-" + (i + 1) : undefined,
   }));
   const openRead = { limit: 1, finished: false, counts: "changed", previous: null } as const;
-  const counts = [{ total_items: 15 }, { total_items: 2 }];
+  const counts = [15, 2].map(total_items => ({ namespace: "issues", event_high_water_mark: 42, total_items }));
 
   const gate = "2026-11-18T09:00:10Z";
   const gatedPage = { ...page, items: [{ ...item("open"), not_before: gate }, item("done", "completed")], ready_item_ids: [] };
@@ -1102,4 +1156,144 @@ describe("WorkGraph snapshot cursors", () => {
     expect(calls.length).toBe(2);
     await expect(readWorkGraphLedger(reader([page, new Error("refused")]).read, 2)).rejects.toThrow("refused");
   });
+});
+
+describe("history counts from the working snapshot", () => {
+  const options = { finished: false, limit: 1, counts: "changed" as const, previous: null };
+  const page = {
+    operational: true, realm_id: "r", namespace: "team", captured_at: AT,
+    event_high_water_mark: 7, anchor_event_seq: 7, changed_since_anchor: false,
+    items: [item("a")], total_items: 1, truncated: false, finished_counts: { total: 3, failed: 1 },
+  };
+  const fallback = { ...page, items: [], finished_counts: undefined };
+  it("refreshes the figures even if the working ids never change", async () => {
+    const { calls, read } = reader([page, { ...page, event_high_water_mark: 8, anchor_event_seq: 8,
+      finished_counts: { total: 4, failed: 2 } }]);
+    const first = await readWorkGraphPanel(read, options);
+    expect(first.finishedCounts).toEqual(page.finished_counts);
+    const second = await readWorkGraphPanel(read, { ...options, previous: first.memory });
+    expect(second.finishedCounts).toEqual({ total: 4, failed: 2 });
+    expect(second.memory.countedMark).toBe(8);
+    expect(calls).toEqual([{ limit: 1 }, { limit: 1 }]);
+  });
+  it.each(["conflict", "partial", "legacy", "recount failed"])(
+    "checks new page counts with unchanged working ids (%s)", async scenario => {
+      const warm = { ...page, items: [item("a"), item("b")], total_items: 2, finished_counts: { total: 1, failed: 0 } };
+      const next = { ...page, total_items: 2, event_high_water_mark: 8, anchor_event_seq: 8 };
+      const counts = { ...next, items: [], finished_counts: undefined };
+      const { calls, read } = reader([
+        warm,
+        { ...next, truncated: true, next_cursor: "second", finished_counts: scenario === "legacy" ? undefined : page.finished_counts },
+        { ...next, items: [item("b")], finished_counts: ["legacy", "partial"].includes(scenario)
+          ? undefined : { total: 4, failed: 2 } },
+        scenario === "recount failed" ? new Error("Unavailable") : { ...counts, total_items: 7 },
+        { ...counts, total_items: 2 },
+      ]);
+      const first = await readWorkGraphPanel(read, { ...options, limit: 2 });
+      const result = await readWorkGraphPanel(read, { ...options, previous: first.memory });
+      expect(calls.slice(3)).toEqual(scenario === "legacy" ? [] : scenario === "recount failed" ? COUNT_READS.slice(0, 1) : COUNT_READS);
+      expect(result.finishedCounts).toEqual(scenario === "legacy" ? warm.finished_counts
+        : scenario === "recount failed" ? null : { total: 5, failed: 2 });
+    },
+  );
+  it.each(["consistent", "missing", "inconsistent", "unanchored"])("checks every cursor page (%s)", async scenario => {
+    const { calls, read } = reader([
+      { ...page, total_items: 2, next_cursor: "next", truncated: true },
+      { ...page, items: [item("b")], total_items: 2,
+        anchor_event_seq: scenario === "unanchored" ? undefined : 7,
+        finished_counts: scenario === "missing" ? undefined : scenario === "inconsistent"
+          ? { total: 3, failed: 0 } : page.finished_counts },
+      { ...fallback, total_items: 7 }, { ...fallback, total_items: 2 },
+    ]);
+    const result = await readWorkGraphPanel(read, options);
+    const fast = scenario === "consistent";
+    expect(result.finishedCounts).toEqual(fast ? page.finished_counts : { total: 5, failed: 2 });
+    expect(calls.slice(2)).toEqual(fast ? [] : COUNT_READS);
+  });
+  it.each([{ total: 2, failed: -1 }, { total: 1, failed: 2 }, { total: 2.5, failed: 0 },
+    { total: Number.MAX_SAFE_INTEGER + 1, failed: 0 }])("falls back for invalid counts %j", async counts => {
+    const { calls, read } = reader([{ ...page, finished_counts: counts },
+      { ...fallback, total_items: 1 }, { ...fallback, total_items: 0 }]);
+    expect((await readWorkGraphPanel(read, options)).finishedCounts).toEqual({ total: 0, failed: 0 });
+    expect(calls.slice(1)).toEqual(COUNT_READS);
+  });
+  const history = { ...fallback, items: [item("done", "completed")], total_items: 4,
+    next_cursor: "older", truncated: true };
+  const historical = { ...options, finished: true, maxPages: 1 };
+  it("uses the joined working set's counts when history has advanced", async () => {
+    const { calls, read } = reader([{ ...page, event_high_water_mark: 6, anchor_event_seq: 6,
+      finished_counts: { total: 3, failed: 0 } }, history, page]);
+    const first = await readWorkGraphPanel(read, options);
+    const result = await readWorkGraphPanel(read, { ...historical, previous: first.memory });
+    expect(result.finishedCounts).toEqual({ total: 3, failed: 1 });
+    expect(result.memory.countedMark).toBe(7);
+    expect(calls).toHaveLength(3);
+  });
+  it.each(["legacy", "disagree", "unanchored", "changed"])("counts separately for %s history", async scenario => {
+    const { calls, read } = reader([
+      { ...history, anchor_event_seq: scenario === "unanchored" ? undefined : 7,
+        changed_since_anchor: scenario === "changed" },
+      { ...page, finished_counts: scenario === "legacy" ? undefined
+        : scenario === "disagree" ? { total: 4, failed: 1 } : page.finished_counts },
+      { ...fallback, total_items: 2 },
+    ]);
+    const result = await readWorkGraphPanel(read, historical);
+    expect(result.finishedCounts).toEqual({ total: 3, failed: 2 });
+    expect(calls.slice(2)).toEqual([{ include_terminal: true, statuses: ["failed"], limit: 0 }]);
+  });
+  it("discards live figures across a namespace change", async () => {
+    const { read } = reader([history, { ...page, namespace: "another" }]);
+    const result = await readWorkGraphPanel(read, historical);
+    expect(result.ledger.moved).toBe(true);
+    expect(result.finishedCounts).toBeNull();
+  });
+  it("still fetches the missing failure row on demand and propagates refusals", async () => {
+    const { read, calls } = reader([history, page, new Error("refused")]);
+    await expect(readWorkGraphPanel(read, { ...historical, includeFailures: true })).rejects.toThrow("refused");
+    expect(calls[2]).toEqual({ include_terminal: true, statuses: ["failed"], limit: 1 });
+  });
+});
+
+describe("read-only History while the cursor is pending", () => {
+  const scope = { realm_id: "r", namespace: "team" };
+  const page = {
+    ...scope, operational: true, captured_at: AT, event_high_water_mark: 7, anchor_event_seq: 7,
+    items: [{ ...item("a"), ...scope }, { ...item("b", "completed"), ...scope }],
+    total_items: 3, truncated: true, next_cursor: "next",
+  };
+  const options = {
+    previous: { countedScope: scope, countedIds: null, finishedCounts: null },
+    limit: 2, finished: true, counts: "changed" as const,
+  };
+  it("exposes only finished items before the next read, then retires the preview", async () => {
+    const order: string[] = [];
+    const result = await readWorkGraphPanel(async params => {
+      order.push(params.cursor ?? "start");
+      return params.cursor ? { ...page, items: [{ ...item("c", "failed"), ...scope }],
+        next_cursor: undefined, truncated: false } : page;
+    }, { ...options, onHistoryPreview: value => order.push(value ? value.items.map(row => row.id).join(",") : "clear") });
+    expect(order).toEqual(["start", "b", "next", "clear"]);
+    expect(result.ledger.items.map(row => row.id)).toEqual(["a", "b", "c"]);
+  });
+  it("withdraws rows on a continuation refusal", async () => {
+    const seen: boolean[] = [];
+    await expect(readWorkGraphPanel(reader([page, new Error("denied")]).read,
+      { ...options, onHistoryPreview: value => seen.push(!!value) })).rejects.toThrow("denied");
+    expect(seen).toEqual([true, false]);
+  });
+  it.each(["namespace", "item", "changed", "duplicate", "anchor", "all", "empty"])(
+    "withholds a preview on %s", async reason => {
+      const seen: boolean[] = [];
+      const changed = { ...page, namespace: reason === "namespace" ? "other" : scope.namespace,
+        changed_since_anchor: reason === "changed", all_namespaces: reason === "all",
+        anchor_event_seq: reason === "anchor" ? 8 : 7,
+        items: reason === "duplicate" ? [page.items[1], page.items[1]]
+          : reason === "item" ? [{ ...page.items[1], realm_id: "other" }]
+          : reason === "empty" ? [page.items[0]] : page.items };
+      await expect(readWorkGraphPanel(reader([changed, new Error("stop")]).read, {
+        ...options, onHistoryPreview: value => seen.push(!!value),
+      })).rejects.toThrow("stop");
+      expect(seen).toEqual([]);
+    },
+  );
 });

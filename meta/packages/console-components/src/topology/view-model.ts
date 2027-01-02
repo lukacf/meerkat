@@ -206,6 +206,8 @@ export interface TopologyViewOptions {
 export interface TopologyViewModel {
   nodes: VizNode[];
   edges: VizEdge[];
+  /** Every visible relation, including roster routes hidden on the map. */
+  listEdges: VizEdge[];
   lanes: VizLane[];
   counts: TopologyCounts;
   problems: TopologyProblem[];
@@ -268,7 +270,7 @@ function labelOf(graph: TopoGraph, id: string): string {
 
 /** "Triage to Support · 12 messages in the last hour". */
 export function topologyEdgeTitle(graph: TopoGraph, edge: TopoEdge, window: TopologyWindow, now?: number): string {
-  const from = labelOf(graph, edge.from);
+  const from = edge.relation === "route" && edge.channel ? edge.channel : labelOf(graph, edge.from);
   const to = labelOf(graph, edge.to);
   switch (edge.relation) {
     case "traffic": {
@@ -285,7 +287,7 @@ export function topologyEdgeTitle(graph: TopoGraph, edge: TopoEdge, window: Topo
     }
     case "route": {
       const routes = edge.routes || [];
-      const parts = [`${edge.channel || from} routes to ${to}`];
+      const parts = [`${from} routes to ${to}`];
       if (edge.managed) parts.push("every member's own route");
       else if (routes.length > 1) parts.push(plural(routes.length, "route"));
       if (edge.sentDeliveries || edge.failedDeliveries) {
@@ -297,14 +299,14 @@ export function topologyEdgeTitle(graph: TopoGraph, edge: TopoEdge, window: Topo
       return `${from} started ${to} · ${topologyLineageWord(edge.lineage)}`;
     case "cross":
     case "wired": {
-      const parts = [`${from} and ${to}`];
-      if (edge.relation === "cross") parts.push("another team");
-      if (edge.state === "pending") parts.push(edge.pendingAction === "disconnect" ? "disconnecting" : "connecting");
-      else if (edge.degraded) parts.push("declared, not wired");
-      else if (edge.suppressed) parts.push("declared, disconnected by an operator");
-      else if (edge.conflict) parts.push("wired, though an operator asked to disconnect");
-      else parts.push(edge.operatorAdded ? "wired by an operator" : "wired");
-      return parts.join(" · ");
+      const pair = `${from} and ${to}${edge.relation === "cross" ? " · another team" : ""}`;
+      let state: string;
+      if (edge.state === "pending") state = edge.pendingAction === "disconnect" ? "disconnecting" : "connecting";
+      else if (edge.degraded) state = "declared, not wired";
+      else if (edge.suppressed) state = "declared, disconnected by an operator";
+      else if (edge.conflict) state = "wired, though an operator asked to disconnect";
+      else state = edge.operatorAdded ? "wired by an operator" : "wired";
+      return `${pair} · ${state}`;
     }
   }
 }
@@ -321,13 +323,34 @@ function sourceLabel(source: TopoSource, members: number): string {
 
 /** Build the drawable model. */
 export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions): TopologyViewModel {
-  const window = TOPOLOGY_WINDOWS[options.window || DEFAULT_TOPOLOGY_WINDOW];
+  return prepareTopologyView(graph, options)(true);
+}
+
+/**
+ * Roles and Connections use the same status and summary as the map. Prepare
+ * its drawing only when a view needs it, once per graph and set of options.
+ */
+export function prepareTopologyView(graph: TopoGraph, options: TopologyViewOptions) {
+  const statusById = new Map<string, ConsoleTopologyAgentStatus>();
+  for (const agent of graph.agents) statusById.set(agent.id, options.statusOf(agent));
+  const facts = topologyFacts(graph, statusById);
+  const summary: TopologyViewModel = { nodes: [], edges: [], listEdges: [], lanes: [], ...facts };
+  let full: TopologyViewModel | undefined;
+  return (draw: boolean): TopologyViewModel => {
+    if (!draw) return summary;
+    return full ??= { ...topologyDrawing(graph, options, statusById), ...facts };
+  };
+}
+
+function topologyDrawing(
+  graph: TopoGraph,
+  options: TopologyViewOptions,
+  statusById: ReadonlyMap<string, ConsoleTopologyAgentStatus>,
+) {
   const showHelpers = options.showHelpers !== false;
   const showChannels = options.showChannels !== false;
-  const statusById = new Map<string, ConsoleTopologyAgentStatus>();
   const sectionById = new Map<string, string>();
   for (const agent of graph.agents) {
-    statusById.set(agent.id, options.statusOf(agent));
     if (agent.kind !== "external") sectionById.set(agent.id, options.sectionOf(agent) || "Other");
   }
   // A helper sits in its host's lane.
@@ -338,12 +361,14 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
   }
 
   const visibleAgents = graph.agents.filter((agent) => showHelpers || agent.kind !== "helper");
-  const visible = new Set(visibleAgents.map((agent) => agent.id));
   const members = graph.agents.filter((agent) => agent.kind !== "helper" && agent.kind !== "external" && !statusById.get(agent.id)?.retired).length;
 
   // Nodes.
   const nodes: VizNode[] = [];
   const sections = new Set<string>();
+  // These captions repeat across the map. Keep the cache local to this drawing.
+  const roles = new Map<string, string>();
+  const connections = new Map<number, string>();
   let hasExternal = false;
   for (const agent of visibleAgents) {
     const status = statusById.get(agent.id)!;
@@ -355,15 +380,28 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
     else sections.add(lane);
     const kind = vizKind(agent, section || "", options.wiringRoles);
     const degree = graph.degree[agent.id] || 0;
+    let connectionCount = connections.get(degree);
+    if (connectionCount === undefined) {
+      connectionCount = plural(degree, "connection");
+      connections.set(degree, connectionCount);
+    }
+    let role = roles.get(agent.role);
+    if (role === undefined) {
+      role = humanizeEnum(agent.role);
+      roles.set(agent.role, role);
+    }
+    const caption = agent.kind === "external"
+      ? `${role || "Agent"} in ${agent.authority || "another team"}`
+      : roleAndSection(role, section);
     nodes.push({
       id: agent.id,
       kind,
       label: agent.label,
       sublabel: agent.kind === "external"
-        ? `${humanizeEnum(agent.role) || "Agent"} · ${agent.authority || "another team"}`
+        ? `${role || "Agent"} · ${agent.authority || "another team"}`
         : agent.kind === "helper" && agent.parent
           ? `${humanizeEnum(topologyLineageWord(agent.lineage))} of ${labelOf(graph, agent.parent)}`
-          : roleAndSection(humanizeEnum(agent.role), section),
+          : caption,
       lane,
       anchor: agent.kind === "helper" ? agent.parent : undefined,
       tone: presentation.tone,
@@ -375,9 +413,9 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
       memory: scope && scope.records > 0 ? "idle" : "none",
       title: [
         agent.label,
-        agent.kind === "external" ? `${humanizeEnum(agent.role) || "Agent"} in ${agent.authority || "another team"}` : roleAndSection(humanizeEnum(agent.role), section),
+        caption,
         presentation.word,
-        plural(degree, "connection"),
+        connectionCount,
       ].filter(Boolean).join("\n"),
       attributes: { "data-topology-kind": agent.kind },
       data: agent,
@@ -422,8 +460,12 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
   if (graph.stores.length > 0) lanes.push({ id: TOPOLOGY_LANE_SHARED, label: "Shared" });
   if (hasExternal) lanes.push({ id: TOPOLOGY_LANE_OTHER_TEAMS, label: "Other teams" });
 
-  const edges = topologyVizEdges(graph, options);
+  const { edges, listEdges } = topologyEdgeLists(graph, options);
 
+  return { nodes, edges, listEdges, lanes };
+}
+
+function topologyFacts(graph: TopoGraph, statusById: Map<string, ConsoleTopologyAgentStatus>) {
   // Counts.
   const counts: TopologyCounts = {
     agents: 0,
@@ -508,19 +550,45 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
   // A roster channel's routes (the runtime's own route to every member)
   // connect no one: a team with only those has no connections yet.
   const hasRelations = graph.edges.some((edge) => !(edge.relation === "route" && edge.managed));
-  return { nodes, edges, lanes, counts, problems, hasRelations, statusById };
+  return { counts, problems, hasRelations, statusById };
 }
 
+type TopologyEdgeOptions = Pick<TopologyViewOptions, "showHelpers" | "showChannels" | "focus" | "reveal" | "window" | "now">;
+
 /**
- * The edges to draw: every relation whose ends are shown, a roster
- * channel's routes only for the revealed nodes, and in the Focus edge mode
- * only the edges of the focused nodes. Separate from the nodes, so hovering
- * changes the edges and never the node list.
+ * Reveal routes on the default map without formatting every relation again.
+ * In focus mode the revealed nodes are also the entire focus set, so any
+ * incident edge in the list qualifies, including a managed channel route.
  */
 export function topologyVizEdges(
-  graph: TopoGraph,
-  options: Pick<TopologyViewOptions, "showHelpers" | "showChannels" | "focus" | "reveal" | "window" | "now">,
+  model: Pick<TopologyViewModel, "edges" | "listEdges">,
+  reveal: ReadonlySet<string>,
+  focused: boolean,
 ): VizEdge[] {
+  const incident = (edge: VizEdge) => reveal.has(edge.from) || reveal.has(edge.to);
+  if (focused) return reveal.size ? model.listEdges.filter(incident) : [];
+  if (!reveal.size || model.edges === model.listEdges) return model.edges;
+
+  // Both lists share objects in graph order. Only entries absent from
+  // the default map need a membership check. Keep the original array
+  // when hovering a node that reveals nothing, avoiding a fresh layout.
+  let visible = 0;
+  let expanded: VizEdge[] | undefined;
+  for (const edge of model.listEdges) {
+    if (edge === model.edges[visible]) visible++;
+    else if (incident(edge)) expanded ??= model.edges.slice(0, visible);
+    else continue;
+    expanded?.push(edge);
+  }
+  return expanded ?? model.edges;
+}
+
+// Format each edge once. The map and list share one array until the first
+// edge hidden by focus or reveal.
+function topologyEdgeLists(
+  graph: TopoGraph,
+  options: TopologyEdgeOptions,
+) {
   const window = TOPOLOGY_WINDOWS[options.window || DEFAULT_TOPOLOGY_WINDOW];
   const showHelpers = options.showHelpers !== false;
   const showChannels = options.showChannels !== false;
@@ -528,21 +596,22 @@ export function topologyVizEdges(
   const shownSources = new Set(showChannels ? graph.sources.map((source) => source.id) : []);
   const managedSources = new Set(graph.sources.filter((source) => source.managed).map((source) => source.id));
   const edges: VizEdge[] = [];
+  let listEdges: VizEdge[] | undefined;
   for (const edge of graph.edges) {
     const endsVisible = (visible.has(edge.from) || shownSources.has(edge.from)) && visible.has(edge.to);
     if (!endsVisible) continue;
     if (edge.relation === "lineage" && !showHelpers) continue;
-    if (edge.relation === "route") {
-      if (!shownSources.has(edge.from)) continue;
-      if (managedSources.has(edge.from) && edge.managed) {
-        const reveal = options.reveal;
-        if (!reveal || !(reveal.has(edge.from) || reveal.has(edge.to))) continue;
-      }
-    }
-    if (options.focus && !(options.focus.has(edge.from) || options.focus.has(edge.to))) continue;
-    edges.push(toVizEdge(graph, edge, window, options.now));
+    if (edge.relation === "route" && !shownSources.has(edge.from)) continue;
+    const hiddenRoute = edge.relation === "route" && edge.managed && managedSources.has(edge.from)
+      && !options.reveal?.has(edge.from) && !options.reveal?.has(edge.to);
+    const outsideFocus = options.focus && !options.focus.has(edge.from) && !options.focus.has(edge.to);
+    const hidden = hiddenRoute || outsideFocus;
+    if (hidden) listEdges ??= edges.slice();
+    const item = toVizEdge(graph, edge, window, options.now);
+    if (!hidden) edges.push(item);
+    listEdges?.push(item);
   }
-  return edges;
+  return { edges, listEdges: listEdges ?? edges };
 }
 
 function joinWords(...parts: Array<string | null | undefined>): string {

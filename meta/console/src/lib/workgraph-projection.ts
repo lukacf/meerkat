@@ -1,7 +1,6 @@
 import {
-  buildWorkGraphModel,
+  prepareWorkGraphModel,
   workGraphItemStatus,
-  type WorkGraphModel,
   type WorkGraphModelInput,
 } from "./workgraph-layout";
 
@@ -51,11 +50,7 @@ function crossedGate(input: WorkGraphModelInput, before: number, after: number):
   return false;
 }
 
-interface Projection {
-  model: WorkGraphModel;
-  items: WorkGraphModelInput["items"];
-  edges: WorkGraphModelInput["edges"];
-}
+type Projection = ReturnType<typeof prepareWorkGraphModel>;
 
 /** One immutable snapshot per pane. Freshness, counts, activity and access
  * notices live outside the projection and always come from the latest read. */
@@ -77,8 +72,7 @@ export function createWorkGraphProjection() {
         return previous.result;
       }
     }
-    const model = buildWorkGraphModel({ ...input, now });
-    const result = { model, items: input.items, edges: input.edges };
+    const result = prepareWorkGraphModel({ ...input, now });
     previous = { input, at, result };
     return result;
   };

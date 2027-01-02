@@ -208,8 +208,24 @@ export function plainSnippetText(value: string): string {
     .replace(/\*\*|__|`/g, "");
 }
 
+function snippetWords(value: string): string {
+  return plainSnippetText(value).replace(/\s+/g, " ").trim();
+}
+
 function snippetOf(value: string): string | undefined {
-  const text = plainSnippetText(stripPeerTransportScaffold(value)).replace(/\s+/g, " ").trim();
+  const clean = stripPeerTransportScaffold(value);
+  let text: string | undefined;
+  const start = SNIPPET_MAX * 2;
+  if (clean.length > start * 2) {
+    // End on a letter so extending the line cannot turn it into a Markdown
+    // separator, complete a list prefix or split a pair of formatting marks.
+    const end = /\p{L}/u.exec(clean.slice(start, start * 2));
+    if (end) {
+      const prefix = snippetWords(clean.slice(0, start + end.index + end[0].length));
+      if (prefix.length > SNIPPET_MAX) text = prefix;
+    }
+  }
+  text ??= snippetWords(clean);
   if (!text || /^You have been spawned as\b/i.test(text)) return undefined;
   return text.length > SNIPPET_MAX ? `${text.slice(0, SNIPPET_MAX - 3).trimEnd()}...` : text;
 }

@@ -15,6 +15,20 @@ const snapshot = (): WorkGraphModelInput => ({
 });
 
 describe("WorkGraph projection across refreshes", () => {
+  it("counts the last valid copy per ID and keeps the same critical path when drawing later", () => {
+    const input = snapshot();
+    const result = createWorkGraphProjection()({
+      ...input, items: [{ id: "a", status: "failed" }, {}, ...input.items, { id: "c", status: "cancelled" }],
+    });
+    expect(result.summary).toMatchObject({ total: 3, open: 2, cancelled: 1, failed: 0 });
+    expect(result.criticalPath.itemIds).toEqual(["a", "b"]);
+    const model = result.model;
+    expect(result.model).toBe(model);
+    expect(model.criticalPath).toBe(result.criticalPath);
+    expect(model.counts).toMatchObject(result.summary);
+    expect(model.invalidCount).toBe(2);
+  });
+
   it("retains the layout, links and outline inputs across equal wire copies", () => {
     const project = createWorkGraphProjection();
     const first = project(snapshot());

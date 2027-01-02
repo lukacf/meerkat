@@ -37,11 +37,14 @@ import {
   useHoldings,
 } from "./holdings";
 import {
+  Button,
+  DetailDrawer,
   DrawerLayout,
   EmptyState,
   IconButton,
   KitGlyph,
   LoadingState,
+  Notice,
   PanelBody,
   PanelHeader,
   PanelShell,
@@ -112,18 +115,17 @@ export interface MemoryPanelProps {
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
   detailLoading?: boolean;
+  detailError?: { realm: string | undefined; memoryId: string; message: string } | null;
   refreshing?: boolean;
   canReviewQuarantine?: boolean;
   /// Memory is not set up on this runtime (no memory store): the panel
   /// shows the not-set-up state instead of empty sections.
   unavailable?: boolean;
   error?: string | null;
-  /// False while the panel renders before its first records page has
-  /// landed, when `records` and `realms` are an empty placeholder rather than
-  /// the store's listing. The lattice page-walk waits for the listing: a walk
-  /// over the placeholder would settle a verdict before the records arrive,
-  /// and their arrival would then walk the same store again.
+  /// Wait for all sections before computing checks, starting a lattice
+  /// walk or reporting freshness. Records can be browsed independently.
   loaded?: boolean;
+  recordsLoaded?: boolean;
   /// Keyset cursor from the initial records page.
   nextCursor?: string | null;
   /// Per-section -32030 outcomes: the section data is empty because the
@@ -228,11 +230,13 @@ export function MemoryPanel({
   dreams,
   detail,
   detailLoading = false,
+  detailError,
   refreshing: refreshingOverview = false,
   canReviewQuarantine = false,
   unavailable = false,
   error,
   loaded = true,
+  recordsLoaded = loaded,
   nextCursor = null,
   recordsDenied = false,
   dreamsDenied = false,
@@ -283,10 +287,10 @@ export function MemoryPanel({
     queue?.scrollIntoView?.({ block: "start" });
   }
   React.useLayoutEffect(() => {
-    if (tab === "pipeline" && reviewRequested.current) revealReview();
-  }, [tab]);
+    if (loaded && tab === "pipeline" && reviewRequested.current) revealReview();
+  }, [loaded, tab]);
   function openReview(): void {
-    if (tab === "pipeline") revealReview();
+    if (loaded && tab === "pipeline") revealReview();
     else {
       reviewRequested.current = true;
       setTab("pipeline");
@@ -582,9 +586,12 @@ export function MemoryPanel({
   const partialRecords = overviewScopes
     ? readRecords.length < totals.total
     : Boolean(nextCursor && !lattice?.complete);
+  const loadFailed = !loaded && Boolean(error);
   const glanceInputs: GlanceInputs = {
     partialRecords,
     loaded,
+    loadFailed,
+    recordsLoaded,
     recordsDenied,
     totals,
     totalsFromStore: overviewScopes !== null,
@@ -620,8 +627,6 @@ export function MemoryPanel({
         <ChecksStrip tiles={tiles} recordTitles={recordTitles} onOpen={openTile} onOpenRecord={selectRecord} />
         {recordsDenied ? (
           <HoldingsDenied />
-        ) : !loaded ? (
-          <HoldingsLoading />
         ) : (
           <Landscape
             holdings={holdings}
@@ -709,8 +714,12 @@ export function MemoryPanel({
 
   const main = (
     <PanelBody key={tab} className="memory-panel__body" tabPanel={{ idBase: tabIds, tab }}>
-      {tab === "holdings" ? renderHoldings() : null}
-      {tab === "records" ? (
+      {loadFailed && !(readingRecords && recordsLoaded) ? (
+        <EmptyState kind="error" testId="memory-load-failed" title="This memory view could not be loaded." />
+      ) : null}
+      {!loaded && !loadFailed && !readingRecords ? <HoldingsLoading /> : null}
+      {loaded && tab === "holdings" ? renderHoldings() : null}
+      {readingRecords && (recordsLoaded || !loadFailed) ? (
         <RecordsTab
           listView={listView}
           readRecords={readRecords}
@@ -729,7 +738,7 @@ export function MemoryPanel({
           refinement={refinement}
           onRefinement={setRefinement}
           realms={realms}
-          loaded={loaded}
+          loaded={recordsLoaded}
           pageProblem={recordsDenied ? null : pageProblem}
           pageLoading={pageRequest === "replace"}
           appending={pageRequest === "append"}
@@ -742,7 +751,7 @@ export function MemoryPanel({
           onLoadMore={loadMore}
         />
       ) : null}
-      {tab === "knowledge" ? (
+      {loaded && tab === "knowledge" ? (
         <KnowledgeTab
           records={readRecords}
           overviewScopes={overviewScopes}
@@ -759,7 +768,7 @@ export function MemoryPanel({
           onSelectRecord={selectRecord}
         />
       ) : null}
-      {tab === "pipeline" ? (
+      {loaded && tab === "pipeline" ? (
         <PipelineTab
           flow={pipelineFlow()}
           proposals={proposals}
@@ -779,7 +788,7 @@ export function MemoryPanel({
           onOpenGating={onOpenGating}
         />
       ) : null}
-      {tab === "dreams" ? (
+      {loaded && tab === "dreams" ? (
         <DreamsTab
           dreams={dreams}
           dreamsDenied={dreamsDenied}
@@ -797,10 +806,29 @@ export function MemoryPanel({
     </PanelBody>
   );
 
+  const recordFailure = detailError ? (
+    <Notice
+      tone="crit"
+      role="status"
+      testId="memory-detail-error"
+      action={
+        <Button size="sm" onClick={() => detail
+          ? onRefresh({ realm: detail.realm, memoryId: detail.record.id })
+          : selectRecord(detailError.realm, detailError.memoryId)}>
+          Retry record
+        </Button>
+      }
+    >
+      {detailError.message}
+    </Notice>
+  ) : null;
   const drawer = detail ? (
     <Biography
       key={JSON.stringify([detail.realm, detail.record.id, detail.record.content_hash])}
       detail={detail}
+      recordFailure={recordFailure}
+      reviewState={!loaded ? (loadFailed ? "failed" : "loading")
+        : dreamsDenied || dreamsWithheld || auditVerdictsDenied ? "restricted" : "ready"}
       dreams={dreams}
       auditVerdicts={auditVerdicts}
       recordTitles={recordTitles}
@@ -816,6 +844,10 @@ export function MemoryPanel({
     <div className="memory-drawer-loading">
       <LoadingState label="Loading record" rows={5} />
     </div>
+  ) : recordFailure ? (
+    <DetailDrawer title="Record unavailable" onClose={closeDetail} closeTestId="memory-detail-back">
+      {recordFailure}
+    </DetailDrawer>
   ) : null;
 
   return (
@@ -872,13 +904,13 @@ export function MemoryPanel({
         error={error ?? (tab === "holdings" && !recordsDenied ? latticeError : null)}
         errorTestId="memory-error"
         updatedAt={updatedAt ?? undefined}
-        onRetry={refresh}
+        onRetry={detail || detailLoading ? () => onRefresh() : refresh}
       />
       <DrawerLayout
         className="memory-stage"
         main={main}
         drawer={drawer}
-        open={Boolean(detail) || detailLoading}
+        open={Boolean(drawer)}
         onClose={closeDetail}
         persistKey="memory"
         defaultWidth={400}

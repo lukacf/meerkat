@@ -485,7 +485,7 @@ function ToolCallBlock({
     const peerIntent = conversationRichPeerIntentForDisplay(block.peerIntent, peerBody);
     const content = peerBody || peerIntent || "";
     const arrow = block.peerIncoming ? "↙" : "↗";
-    const detailRows = peerDetailRows(block);
+    const detailRows = expanded ? peerDetailRows(block) : null;
     return (
       <section data-quote-exclude className={clsx("cc-tool-call cc-tool-call--peer", block.peerIncoming && "cc-tool-call--incoming", statusClass, className)}>
         <ToolHeader blocks={[block]} toggle={toggle} expanded={expanded}>
@@ -498,7 +498,7 @@ function ToolCallBlock({
           <span className="cc-tool-call__status">{statusIcon}</span>
         </ToolHeader>
         <ToolCallImages images={block.peerImages} />
-        {expanded && detailRows.length > 0 && (
+        {detailRows && detailRows.length > 0 && (
           <div className="cc-tool-call__body">
             {detailRows.map((row) => (
               <div className="cc-tool-call__section" key={`${row.label}:${row.value}`}>
@@ -729,6 +729,12 @@ export function ConversationRichContent({
   displayNormalization = true,
 }: ConversationRichContentProps) {
   const insideDisclosure = useInsideCompletedToolDisclosure();
+  // A single block has no tool siblings to group. Keep the same key and
+  // React depth when siblings arrive. Streaming style still needs the
+  // class applied below.
+  if (blocks.length === 1 && richStyle !== "streaming") {
+    return renderBlock(blocks[0], 0, Icon, displayNormalization, markdownUrlPolicy);
+  }
   if (!insideDisclosure && canFoldCompletedTools(blocks)) {
     return <CompletedToolDisclosure blocks={blocks}><ConversationRichContent blocks={blocks} markdownUrlPolicy={markdownUrlPolicy} richStyle={richStyle} Icon={Icon} displayNormalization={displayNormalization} /></CompletedToolDisclosure>;
   }

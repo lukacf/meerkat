@@ -67,8 +67,8 @@ async function mountedDeployment(initialReceipt, verify, fixture = {}) {
     HTMLElement: dom.window.HTMLElement, sessionStorage: dom.window.sessionStorage,
     IS_REACT_ACT_ENVIRONMENT: true,
     setTimeout(callback, delay, ...args) {
-      if (delay !== 1500) return originalSetTimeout(callback, delay, ...args);
-      const token = { syntheticPoll: ++nextPoll };
+      if (delay !== 1500 && delay !== 500) return originalSetTimeout(callback, delay, ...args);
+      const token = { syntheticPoll: ++nextPoll, delay };
       polls.set(token, () => callback(...args));
       return token;
     },
@@ -225,6 +225,10 @@ async function mountedDeployment(initialReceipt, verify, fixture = {}) {
   try {
     await render();
     await verify({ document, window: dom.window, calls, button, privateForm, hostSelection, enter, poll,
+      nextDelay() {
+        assert.equal(polls.size, 1, "Only one deployment status timer should be armed.");
+        return polls.keys().next().value.delay;
+      },
       async revise(nextGuide, nextBuild, nextSourceKind = selectedSourceKind) {
         selectedGuide = structuredClone(nextGuide); selectedBuild = structuredClone(nextBuild);
         selectedSourceKind = nextSourceKind; await render();
@@ -319,6 +323,76 @@ async function mountedDeployment(initialReceipt, verify, fixture = {}) {
 
 const healthyApplication = { ...stopped, current: true, status: "running", process_live: true, health: "ready",
   console_url: "http://127.0.0.1:18088/console", bootstrap: { complete: true, ready: true, counts: { broken: 0 }, identities: {} } };
+
+test("a settled Start checks for readiness early and only a fresh running receipt opens the Console", async () => {
+  await mountedDeployment({ ...stopped, execution_mode: "background" }, async ({ document, calls, button,
+    returnStartResponse, restoreStatusReads, poll, nextDelay }) => {
+    const panel = () => document.querySelector(".deployment-panel");
+    const consoleLink = () => panel().querySelector(".deployment-interface-scope a[href]");
+    assert.equal(nextDelay(), 1500);
+    returnStartResponse();
+    restoreStatusReads({ ...stopped, execution_mode: "background", status: "starting" });
+    await act(async () => button("Start installed application").click());
+    assert.equal(panel().dataset.deploymentStatus, "starting");
+    assert.equal(consoleLink(), null);
+    const delay = nextDelay();
+    restoreStatusReads();
+    await poll({ ...healthyApplication, execution_mode: "background" });
+    assert.equal(panel().dataset.deploymentStatus, "running");
+    assert.ok(consoleLink());
+    assert.equal(calls.filter(call => call.method === "POST").length, 1);
+    assert.equal(calls.filter(call => call.method === "GET" && call.target === installUrl).length, 3);
+    assert.equal(nextDelay(), 1500);
+    assert.equal(delay, 500, "Scheduled wait from confirmed startup to the first ready response");
+  });
+});
+
+test("a blocked deployment poll retries when the same guide selection becomes available", async () => {
+  const token = {};
+  let available = true;
+  const selectionScope = { token: () => token, capture(selected, expected) {
+    return () => available && selected.id === guide.id && (expected === undefined || expected === token);
+  } };
+  await mountedDeployment({ ...stopped, status: "starting" }, async ({ document, calls, poll, nextDelay }) => {
+    const statusReads = () => calls.filter(call => call.method === "GET" && call.target === installUrl).length;
+    assert.equal(nextDelay(), 500);
+    const initial = statusReads();
+    available = false;
+    await poll(healthyApplication);
+    assert.equal(statusReads(), initial);
+    assert.equal(nextDelay(), 1500);
+    available = true;
+    await poll(healthyApplication);
+    assert.equal(statusReads(), initial + 1);
+    assert.equal(document.querySelector(".deployment-panel").dataset.deploymentStatus, "running");
+    assert.equal(nextDelay(), 1500);
+    assert.equal(calls.some(call => call.method !== "GET"), false);
+  }, { selectionScope });
+});
+
+test("early checks are bounded by installation phase and fall back after a lost observation", async () => {
+  await mountedDeployment({ ...stopped, status: "checking" }, async ({ document, calls, poll, nextDelay, loseStatusReads, restoreStatusReads }) => {
+    for (const status of ["checking", "starting"]) {
+      if (status === "starting") await poll({ ...stopped, status });
+      for (const delay of [500, 500, 500, 1500, 1500]) {
+        assert.equal(nextDelay(), delay);
+        await poll({ ...stopped, status });
+      }
+    }
+    await poll(stopped);
+    assert.equal(nextDelay(), 1500);
+    await poll({ ...stopped, status: "starting" });
+    assert.equal(nextDelay(), 500);
+    loseStatusReads();
+    await poll(healthyApplication);
+    assert.equal(nextDelay(), 1500);
+    assert.equal(document.querySelector(".deployment-panel h2").textContent, "Installation status unavailable");
+    restoreStatusReads();
+    await poll({ ...stopped, status: "starting" });
+    assert.equal(nextDelay(), 1500, "Recovery within the same phase must not restart early checks.");
+    assert.equal(calls.some(call => call.method !== "GET"), false);
+  });
+});
 
 const recoverableBackgroundStopped = { ...stopped, execution_mode: "background", runtime_pid: null,
   service: { manager: "launchd" }, service_observation: { owned: true, loaded: false, state: "stopped" } };

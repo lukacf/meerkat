@@ -52,6 +52,95 @@ test("worker hosts preserve roster order and nested identity boundaries without 
   assert.equal(__sidebarTest.findSpawnHost(child, [local, child, nested, commander], commander), nested);
 });
 
+test("deep same-team families stay in preorder with the root pinned and a leaf-first roster", () => {
+  const agents = Array.from({ length: 10_000 }, (_, i): ConsoleAgent => ({
+    agent_id: `member-${i}`,
+    member_id: `member-${i}`,
+    identity: `member-${i}`,
+    label: `Agent ${i}`,
+    kind: "mob_agent",
+    role: i ? "worker" : "lead",
+    labels: i ? { spawned_by: `member-${i - 1}` } : {},
+  }));
+  const root = agents[0]!;
+  const leaf = agents[agents.length - 1]!;
+  const grouped = __sidebarTest.groupSidebarAgents(agents.reverse());
+  const family = grouped.get("Personal")!;
+  assert.equal(family.length, agents.length);
+  assert.equal(family[0]!.agent, root);
+  assert.equal(family[family.length - 1]!.agent, leaf);
+  assert.equal(family[family.length - 1]!.depth, agents.length - 1);
+  const rows = __sidebarTest.buildSidebarVirtualRows({
+    sectionNames: ["Personal"],
+    grouped,
+    pinnedAgentIds: new Set([root.member_id]),
+    collapsedSections: new Set(),
+    collapsedSubgroups: new Set(),
+  });
+  const members = rows.filter(row => row.kind === "agent");
+  assert.equal(members.length, family.length);
+  for (const [index, row] of members.entries()) assert.equal(row.row, family[index]);
+});
+
+test("group selectors distinguish an inherited match from an equal root fallback in leaf-first families", () => {
+  const member = (id: string, labels: Record<string, string>): ConsoleAgent => ({
+    agent_id: id, member_id: id, identity: id, label: id, kind: "mob_agent", labels,
+  });
+  const agents = [
+    member("leaf", { spawned_by: "branch", desk: "Later", region: "West" }),
+    member("branch", { spawned_by: "root", region: "Ops" }),
+    member("sibling", { spawned_by: "root", desk: "First", region: "Second" }),
+    member("root", { console_group: "Ops" }),
+  ];
+  const grouped = __sidebarTest.groupSidebarAgents(agents, { group_by: ["labels.desk", "label:region"] });
+  assert.deepEqual(grouped.get("Ops")?.map(row => [row.agent.member_id, row.depth]), [
+    ["root", 0], ["branch", 1], ["leaf", 2],
+  ]);
+  assert.deepEqual(grouped.get("First")?.map(row => row.agent.member_id), ["sibling"]);
+});
+
+test("missing group selectors examine each ancestor a bounded number of times", () => {
+  let reads = 0;
+  const agents = Array.from({ length: 200 }, (_, i): ConsoleAgent => ({
+    agent_id: `a-${i}`, member_id: `a-${i}`, identity: `a-${i}`, label: `Agent ${i}`, kind: "mob_agent",
+    labels: {
+      spawned_by: i ? `a-${i - 1}` : "",
+      get desk() { reads++; return " "; },
+    },
+  }));
+  const grouped = __sidebarTest.groupSidebarAgents(agents.reverse(), {
+    group_by: ["labels.desk"], fallback_group: "Unassigned",
+  });
+  assert.equal(grouped.get("Unassigned")?.length, agents.length);
+  assert.ok(reads <= agents.length * 2, `read desk ${reads} times`);
+});
+
+test("subgroups inherit the earliest match and leave a missing ancestor open to children", () => {
+  let reads = 0;
+  const agents = Array.from({ length: 200 }, (_, i): ConsoleAgent => ({
+    agent_id: `a-${i}`, member_id: `a-${i}`, label: `Agent ${i}`, kind: "mob_agent",
+    labels: {
+      spawned_by: i ? `a-${i - 1}` : "",
+      get project() { reads++; return i === 50 ? "Late" : ""; },
+      region: i === 30 ? "East" : "",
+    },
+  }));
+  const config = {
+    group_by: ["labels.missing"], fallback_group: "Team",
+    subgroup_by: [" labels.project ", "label:region"], fallback_subgroup: " None ",
+  };
+  const grouped = __sidebarTest.groupSidebarAgents(agents.reverse(), config);
+  const family = grouped.get("Team")!;
+  assert.equal(family.length, agents.length);
+  for (const row of family) assert.equal(row.subgroup, row.depth < 30 ? "None" : "East");
+  assert.ok(reads <= agents.length, `read project ${reads} times`);
+  const byId = new Map(agents.map(a => [a.member_id, a]));
+  const parents = new Map(family.map(row => [row.agent.member_id, row.parentMemberId!]));
+  for (const row of family) {
+    assert.equal(row.subgroup, __sidebarTest.configuredAgentSubgroup(row.agent, config, parents, byId));
+  }
+});
+
 test("sidebar configured links reuse console href allowlist", () => {
   assert.equal(__sidebarTest.safeConsoleHref("https://example.test/docs"), "https://example.test/docs");
   assert.equal(__sidebarTest.safeConsoleHref("/console/docs"), "/console/docs");
@@ -628,6 +717,36 @@ function virtualRowsForAgents(
   });
 }
 
+test("sidebar uses the first matching placeholder after pinning a category's last agent", () => {
+  const agent = opsAgent({ id: "a", label: "A", group: "Desk", scope: "ops" });
+  const first = { name: "DESK", empty_text: "No assignments" };
+  const grouping = { group_by: ["group"], sections: [first, { name: "Desk", empty_text: "Later" }] };
+  const grouped = __sidebarTest.groupSidebarAgents([agent], grouping);
+  const rows = __sidebarTest.buildSidebarVirtualRows({
+    grouping, grouped, sectionNames: __sidebarTest.orderedSectionNames(grouped, grouping),
+    collapsedSections: new Set(["DESK"]), collapsedSubgroups: new Set(),
+    pinnedAgentIds: new Set([agent.member_id]),
+  });
+  const empty = rows.filter(row => row.kind === "empty");
+  assert.equal(empty.length, 1);
+  assert.equal(empty[0]?.bucket, "Desk");
+  assert.equal(empty[0]?.sectionConfig, first);
+});
+
+test("sidebar resolves empty category placeholders in one pass", () => {
+  let nameReads = 0;
+  const sectionNames = Array.from({ length: 128 }, (_, i) => `Desk ${i}`);
+  const sections = sectionNames.map(name => ({
+    get name() { nameReads++; return name; },
+  }));
+  const rows = __sidebarTest.buildSidebarVirtualRows({
+    grouping: { sections }, grouped: new Map(), sectionNames,
+    collapsedSections: new Set(), collapsedSubgroups: new Set(),
+  });
+  assert.equal(rows.filter(row => row.kind === "empty").length, sections.length);
+  assert.ok(nameReads <= sections.length * 2, `read ${nameReads} section names`);
+});
+
 test("sidebar section collapse storage overrides config defaults after first load", () => {
   const storage = new MemoryStorage();
   const storageKey = __sidebarTest.sidebarStorageKey("sections", "runtime-a");
@@ -1063,6 +1182,35 @@ test("stock sidebar renderer flattens its ConsoleNavigationModel", () => {
   );
 });
 
+test("sidebar keeps visible navigation order without formatting offscreen titles", () => {
+  let reads = 0;
+  const agents = Array.from({ length: 120 }, (_, i) => ({
+    ...opsAgent({ id: String(i), label: "", group: "initiatives", scope: i % 2 ? "east" : "west" }),
+    get label() { reads++; return "Item " + i; },
+  }));
+  const rows = virtualRowsForAgents(agents, {
+    pinnedAgentIds: new Set(["member:0"]),
+    collapsedSubgroups: new Set([__sidebarTest.sidebarSubgroupStorageId("initiatives", "west")]),
+  });
+  reads = 0;
+  const visible = __sidebarTest.visibleNavigationRows(rows);
+  assert.equal(reads, 0);
+  assert.deepEqual(visible, __sidebarTest.sidebarNavigationRows(__sidebarTest.sidebarNavigationModelFromRows(rows)));
+});
+
+test("sidebar drops children of duplicate and unnamed navigation groups", () => {
+  const rows = virtualRowsForAgents([
+    opsAgent({ id: "alpha", label: "Alpha", group: "First", scope: "" }),
+    opsAgent({ id: "bravo", label: "Bravo", group: "Second", scope: "" }),
+  ]);
+  const second = rows[2];
+  assert.ok(second?.kind === "section");
+  for (const header of [{ ...second, key: rows[0]!.key }, { ...second, bucket: "" }]) {
+    const input = [...rows.slice(0, 2), header, ...rows.slice(3)];
+    assert.deepEqual(__sidebarTest.visibleNavigationRows(input), rows.slice(0, 2));
+  }
+});
+
 test("stock sidebar navigation model keeps ungrouped agents at section level", () => {
   const agents = [
     opsAgent({ id: "initiative-cto", label: "CTO Initiative", group: "initiatives", scope: "cto", role: "initiative" }),
@@ -1130,6 +1278,33 @@ test("stock sidebar navigation model does not collide with a configured Pinned g
       .map((row) => row.row.agent.member_id),
     ["member:initiative-cto", "member:literal-pinned"],
   );
+});
+
+test("sidebar builds saved keys per subgroup and keeps the order of ties", t => {
+  const scopes = ["alpha", 'beta,"east"', "gamma", ""];
+  const agents = Array.from({ length: 120 }, (_, index) => opsAgent({
+    id: String(index), label: "Task " + index, group: "initiatives", scope: scopes[index % scopes.length],
+  }));
+  const grouped = __sidebarTest.groupSidebarAgents(agents, opsGrouping);
+  const key = (scope: string) => __sidebarTest.sidebarSubgroupStorageId("initiatives", scope);
+  const order = [key("missing"), key(scopes[1]), key(scopes[1]), key("gamma")];
+  const stringify = t.mock.method(JSON, "stringify");
+  const sequence = __sidebarTest.sidebarCategorySequence(grouped, opsGrouping, [], order);
+  const calls = stringify.mock.callCount();
+  stringify.mock.restore();
+  const expected = [scopes[1], "gamma", "alpha", ""].flatMap(scope =>
+    agents.filter(agent => agent.labels?.scope_id === scope));
+  assert.deepEqual(sequence.map(row => row.agent.member_id), expected.map(agent => agent.member_id));
+  assert.ok(calls <= 3, `serialized ${calls} keys for three subgroups`);
+});
+
+test("sidebar preserves the last position of repeated member ids without subgroups", () => {
+  const agents = ["a", "b", "a"].map((id, index) => opsAgent({
+    id, label: "Task " + index, group: "initiatives", scope: "",
+  }));
+  const grouped = __sidebarTest.groupSidebarAgents(agents);
+  assert.deepEqual(__sidebarTest.sidebarCategorySequence(grouped).map(row => row.agent.label),
+    ["Task 1", "Task 0", "Task 2"]);
 });
 
 test("sidebar applies persisted section and subgroup drag order without moving Pinned from the top", () => {
@@ -2111,4 +2286,19 @@ test("sidebar pins move to the per-user key and read the configuration key only 
   const fresh = new MemoryStorage();
   assert.deepEqual([...readSidebarPins(fresh, userKey, configurationKey, ["agent:default"])], ["agent:default"]);
   assert.equal(fresh.getItem(userKey), null, "defaults are not written");
+});
+
+test("sidebar drag groups distinguish siblings of pinned and visible parents from section roots", () => {
+  const child = (id: string, parent: string) => teamAgent(id, id, { labels: { spawned_by: parent } });
+  const rows = sortedRows([
+    teamAgent("a", "A"), child("a1", "a"), child("a2", "a"), child("a3", "a"),
+    teamAgent("b", "B"), child("b1", "b"), child("b2", "b"), teamAgent("c", "C"),
+  ], { pinnedAgentIds: new Set(["agent:a1"]) });
+  const containers = new Map(rows.flatMap(row => row.kind === "agent"
+    ? [[row.row.agent.member_id, JSON.parse(row.container)] as const] : []));
+  assert.deepEqual(containers.get("a"), ["Pinned", null, null]);
+  assert.deepEqual(containers.get("a1"), ["Pinned", null, "a"]);
+  for (const id of ["a2", "a3"]) assert.deepEqual(containers.get(id), ["Team", null, "a"]);
+  for (const id of ["b1", "b2"]) assert.deepEqual(containers.get(id), ["Team", null, "b"]);
+  for (const id of ["b", "c"]) assert.deepEqual(containers.get(id), ["Team", null, null]);
 });

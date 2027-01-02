@@ -43,7 +43,7 @@ async function checkNavigationRetirement(shadowParent) {
     sandboxUrl.searchParams.set('csp', JSON.stringify({ frameDomains: [replacementOrigin] }));
     const bundle = await build({
       stdin: { contents: `
-        import { McpAppTransport } from '../packages/console-components/src/mcp-apps.tsx';
+        import { McpAppTransport } from '../packages/console-components/src/mcp-app-sdk.ts';
         const frame = document.querySelector('iframe');
         window.evidence = { retirements: 0, ready: false, calls: [], callsAtRetirement: null, lateProbeReceived: false };
         const transport = new McpAppTransport(frame.contentWindow, ${JSON.stringify(sandboxUrl.origin)}, () => {

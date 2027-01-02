@@ -32,6 +32,21 @@ function memoryStorage(): Storage {
 }
 
 describe("mob names", () => {
+  it("keeps team numbers stable across a long session and assigns new ones in id order", () => {
+    const ordinals = new Map<string, number>();
+    for (let i = 1; i <= 150_000; i++) ordinals.set(String(i), i);
+    const mobs = ["500000", "100000", "400000"].map(mob_id => ({ mob_id, member_count: 1, state: "running" }));
+    consoleMobTree(mobs, undefined, { ordinals });
+    expect(mobs.map(mob => ordinals.get(mob.mob_id))).toEqual([150002, 100000, 150001]);
+    const original = ordinals.values;
+    ordinals.values = () => { throw new Error("no new team needs a number"); };
+    try {
+      consoleMobTree(mobs, undefined, { ordinals });
+    } finally {
+      ordinals.values = original;
+    }
+  });
+
   it("reads a mob id as words, as Memory and the topology name a team", () => {
     expect(mobDisplayName("ops-team")).toBe("Ops team");
     expect(mobDisplayName("research")).toBe("Research team");
@@ -101,6 +116,38 @@ describe("the mob tree", () => {
     expect(tree.find((mob) => mob.mobId === "orphan")).toMatchObject({ depth: 0, parentMobId: null });
     expect(tree.filter((mob) => mob.depth === 0).length).toBeGreaterThanOrEqual(2);
     expect(new Set(tree.map((mob) => mob.mobId)).size).toBe(tree.length);
+  });
+
+  it("keeps descendants of a loop attached and ranks repeated names by id, even with a primary", () => {
+    const tree = consoleMobTree([
+      { mob_id: "leaf", parent_mob_id: "branch" },
+      { mob_id: "branch", parent_mob_id: "research_team" },
+      { mob_id: "research_team", parent_mob_id: "research" },
+      { mob_id: "research", parent_mob_id: "research-team" },
+      { mob_id: "research-team", parent_mob_id: "research_team" },
+      { mob_id: "sibling", parent_mob_id: "branch" },
+      { mob_id: " branch ", parent_mob_id: "research-team" },
+    ], "research_team");
+    expect(tree.map((mob) => [mob.mobId, mob.parentMobId, mob.depth, mob.detail])).toEqual([
+      ["research_team", null, 0, "3 of 3"],
+      ["branch", "research_team", 1, null],
+      ["leaf", "branch", 2, null],
+      ["sibling", "branch", 2, null],
+      ["research", null, 0, "1 of 3"],
+      ["research-team", null, 0, "2 of 3"],
+    ]);
+    expect([...mobAndNestedIds(tree, "research_team")]).toEqual(["research_team", "branch", "leaf", "sibling"]);
+  });
+
+  it("places a deeply nested list supplied leaf first without exhausting the call stack", () => {
+    const mobs = Array.from({ length: 10_000 }, (_, index) => ({
+      mob_id: `team-${index}`,
+      parent_mob_id: index ? `team-${index - 1}` : null,
+    }));
+    const tree = consoleMobTree(mobs.reverse());
+    expect(tree).toHaveLength(mobs.length);
+    expect(tree[0]).toMatchObject({ mobId: "team-0", parentMobId: null, depth: 0 });
+    expect(tree[9999]).toMatchObject({ mobId: "team-9999", parentMobId: "team-9998", depth: 9999 });
   });
 
   it("names a mob and the mobs nested under it", () => {

@@ -35,6 +35,8 @@ export default defineConfig({
       { find: "mdast-util-gfm-table", replacement: path.resolve(__dirname, "node_modules/mdast-util-gfm-table") },
       { find: "micromark-extension-gfm-table", replacement: path.resolve(__dirname, "node_modules/micromark-extension-gfm-table") },
       { find: "remark-gfm", replacement: path.resolve(__dirname, "node_modules/remark-gfm") },
+      { find: "remark-parse", replacement: path.resolve(__dirname, "node_modules/remark-parse") },
+      { find: "unified", replacement: path.resolve(__dirname, "node_modules/unified") },
     ],
   },
   optimizeDeps: {

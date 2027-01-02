@@ -445,3 +445,26 @@ test("late saved activity cannot override an explicit terminal phase", () => {
     assert.equal(resolvePanelResponsePhase({ frames: rows, serverPhase: "waiting" }), null);
   }
 });
+
+test("an ambiguous terminal leaves both sessions active until each is named", () => {
+  for (const ids of [{}, { interactionId: "shared-input", runId: "shared-run" }]) {
+    const projection = new ConsoleActivityProjection();
+    const fold = (event: string, sessionId?: string) => projection.fold(frame(event, {
+      ...ids, sessionId, sourceKind: "console_event",
+    }));
+    fold("interaction_started", "first");
+    fold("text_delta", "first");
+    fold("interaction_started", "second");
+    fold("tool_call", "second");
+    fold("interaction_complete");
+    assert.equal(projection.phase, "tool-executing");
+    assert.equal(projection.terminal, false);
+    fold("interaction_complete", "second");
+    assert.equal(projection.phase, "generating");
+    assert.equal(projection.interactionOpen, true);
+    fold("interaction_complete", "first");
+    assert.equal(projection.busy, false);
+    assert.equal(projection.phase, null);
+    assert.equal(projection.terminal, true);
+  }
+});

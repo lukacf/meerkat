@@ -991,17 +991,19 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     return merged;
   }, [baseLabels, hover, highlight, kind, model, sidesFor, labelRadius, measures.label, viewport.scale]);
 
-  // Edge geometry for the current positions.
+  // Canvas draws directly from boxes and routes. Only labelled edges need
+  // SVG geometry for the overlay when the canvas renderer is active.
   const edgeGeometry = React.useMemo(() => {
     const map = new Map<string, { geometry: EdgeGeometry; shape: EdgeShape }>();
     for (const edge of model.edges) {
+      if (useCanvas && !edge.label) continue;
       const from = boxes.get(edge.from);
       const to = boxes.get(edge.to);
       if (!from || !to) continue;
       map.set(edge.id, edgeGeometryFor(edge, from, to, layout, model.offsets.get(edge.id) ?? 0, model.byId.get(edge.to), dots));
     }
     return map;
-  }, [model, boxes, layout, dots]);
+  }, [model, boxes, layout, dots, useCanvas]);
 
   const visibleEdgeLabels = React.useMemo(() => {
     const ids: string[] = [];
@@ -1926,9 +1928,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             );
           })}
           {[...badges.entries()].map(([key, badge]) => {
-            const entry = edgeGeometry.get(key);
-            if (!entry) return null;
-            return <EdgeBadge key={`badge:${key}`} x={entry.geometry.mid.x} y={entry.geometry.mid.y} count={badge.count} />;
+            // A message burst can also land on an unlabelled canvas edge.
+            const edge = model.edgeById.get(key);
+            if (!edge) return null;
+            const from = boxes.get(edge.from);
+            const to = boxes.get(edge.to);
+            if (!from || !to) return null;
+            const mid = edgeGeometry.get(key)?.geometry.mid ?? pointAt(edgeShape(from, to, layout.routes.get(key)), 0.5);
+            return <EdgeBadge key={`badge:${key}`} x={mid.x} y={mid.y} count={badge.count} />;
           })}
         </g>
         {kind === "lanes" ? (

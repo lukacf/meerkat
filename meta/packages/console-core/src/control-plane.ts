@@ -234,15 +234,20 @@ function stringRecord(value: unknown): Record<string, string> {
     return {};
   }
 
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>)
-      .map(([key, raw]) => {
-        const normalizedKey = trimString(key);
-        const normalizedValue = trimString(raw);
-        return normalizedKey && normalizedValue ? [normalizedKey, normalizedValue] : null;
-      })
-      .filter((entry): entry is [string, string] => Boolean(entry)),
-  );
+  const labels: Record<string, string> = {};
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    const name = trimString(key);
+    const label = trimString(record[key]);
+    if (!name || !label) continue;
+    // Keep the ordinary object and own data properties of Object.fromEntries.
+    if (name === "__proto__") {
+      Object.defineProperty(labels, name, { value: label, writable: true, enumerable: true, configurable: true });
+    } else {
+      labels[name] = label;
+    }
+  }
+  return labels;
 }
 
 export function normalizeResponsePhase(value: unknown): ResponsePhase {
@@ -410,30 +415,27 @@ export function normalizeIdentityStatusRow(value: unknown): IdentityStatusRow | 
     return null;
   }
 
-  return {
+  const row: IdentityStatusRow = {
     identity,
     state,
     addressability,
     labels: stringRecord(record.labels),
-    ...(trimString(record.display_name) ? { display_name: trimString(record.display_name) } : {}),
-    ...(trimString(record.role) ? { role: trimString(record.role) } : {}),
-    ...(typeof record.generation === "number" && Number.isFinite(record.generation) ? { generation: record.generation } : {}),
-    ...((): { progress?: MemberProgress } => {
-      const progress = normalizeMemberProgress(record.progress);
-      return progress ? { progress } : {};
-    })(),
-    ...((): { session_repair?: IdentitySessionRepair } => {
-      const session_repair = normalizeIdentitySessionRepair(record.session_repair);
-      return session_repair ? { session_repair } : {};
-    })(),
-    ...((): { unobserved?: UnobservedFacts } => {
-      const unobserved = normalizeUnobservedFacts(record.unobserved);
-      return unobserved ? { unobserved } : {};
-    })(),
-    ...(typeof record.last_activity_ms === "number" && Number.isFinite(record.last_activity_ms) && record.last_activity_ms >= 0
-      ? { last_activity_ms: record.last_activity_ms }
-      : {}),
   };
+  if (trimString(record.display_name)) row.display_name = trimString(record.display_name);
+  if (trimString(record.role)) row.role = trimString(record.role);
+  if (typeof record.generation === "number" && Number.isFinite(record.generation)) {
+    row.generation = record.generation;
+  }
+  const progress = normalizeMemberProgress(record.progress);
+  if (progress) row.progress = progress;
+  const repair = normalizeIdentitySessionRepair(record.session_repair);
+  if (repair) row.session_repair = repair;
+  const unobserved = normalizeUnobservedFacts(record.unobserved);
+  if (unobserved) row.unobserved = unobserved;
+  if (typeof record.last_activity_ms === "number" && Number.isFinite(record.last_activity_ms) && record.last_activity_ms >= 0) {
+    row.last_activity_ms = record.last_activity_ms;
+  }
+  return row;
 }
 
 export function normalizeUnobservedFacts(value: unknown): UnobservedFacts | null {

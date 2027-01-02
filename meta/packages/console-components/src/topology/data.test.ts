@@ -3,7 +3,7 @@ import { describe, test } from "vitest";
 
 import type { TopologyOperationReceipt } from "@console-core";
 
-import { buildGraph, deriveTopologyActivity, deriveTopologyTraffic, topologyReferenceMatchesKey } from "./data";
+import { buildGraph, deriveTopologyActivity, deriveTopologyTraffic, topologyReferenceMatchesKey, withTopologyTraffic } from "./data";
 import type { ConsoleAgent, ConsoleFrame, ConsoleTopologyLink, ConsoleTopologyNode } from "./types";
 
 const key = (authority: string, identity: string) => `mk1|${encodeURIComponent(authority)}|${encodeURIComponent(identity)}`;
@@ -58,6 +58,19 @@ describe("topology graph model", () => {
     for (const reference of ["billing", key("ops", "billing"), "ops/specialist/billing", "BILLING"]) {
       assert.equal(graph.resolve(reference), "billing", reference);
     }
+  });
+
+  test("explicit endpoint fields win independently and an empty query suppresses legacy wiring", () => {
+    const first = key("ops", "old");
+    const second = key("old", "billing/a");
+    const graph = buildGraph([
+      { identity: first, ref: { id: first, identity: " dispatch " }, wired_to: [second] },
+      { identity: second, ref: { id: second, authority: "ops" } },
+    ], [agent("billing/a", { wired_to: ["dispatch"] })], { links: [] });
+    assert.deepEqual(graph.byId.get("dispatch")?.ref, { id: first, identity: "dispatch", authority: "ops" });
+    assert.deepEqual(graph.byId.get("billing/a")?.ref, { id: second, identity: "billing/a", authority: "ops" });
+    assert.deepEqual(graph.edges, []);
+    assert.equal(graph.degree.dispatch, 0);
   });
 
   test("names a nameless agent the way every surface does", () => {
@@ -137,6 +150,42 @@ describe("topology graph model", () => {
     assert.deepEqual(graph.byId.get("billing")?.wiredTo, ["dispatch", "ledger@finance"]);
   });
 
+  test("display ID collisions retain both actual peer lists but count only the displayed pair", () => {
+    const graph = buildGraph(["a", "b:c", "a:b", "c"].map((id) => queryNode(id)), [], {
+      links: [link("a", "b:c", { actual: true }), link("c", "a:b", { actual: true })],
+    });
+    assert.deepEqual(relations(graph), ["wired:a:b>c:normal"]);
+    assert.deepEqual(graph.byId.get("a")?.wiredTo, ["b:c"]);
+    assert.deepEqual(graph.byId.get("a:b")?.wiredTo, ["c"]);
+    assert.deepEqual(graph.degree, { a: 0, "b:c": 0, "a:b": 1, c: 1 });
+  });
+
+  test("traffic replaces the prior window and counts a reversed connection only once", () => {
+    const graph = buildGraph(["a", "b", "c", "d"].map((id) => queryNode(id)), [], {
+      links: [link("a", "b", { actual: true }), link("b", "a", { desired: true, cross: true })],
+      traffic: [{ from: "c", to: "d", count: 1 }],
+    });
+    assert.deepEqual(graph.degree, { a: 1, b: 1, c: 1, d: 1 });
+    const last = graph.edges.find((edge) => edge.relation === "cross")!;
+    const previous = {
+      ...graph,
+      degree: { a: 42 },
+      edges: [...graph.edges, { ...last, from: "b", to: "a", state: "declared" as const }],
+    };
+    const current = withTopologyTraffic(previous, [
+      { from: "b", to: "a", count: 2 },
+      { from: "a", to: "b", count: 3 },
+      { from: "a", to: "c", count: 4 },
+    ]);
+    assert.deepEqual(current.degree, { a: 2, b: 1, c: 1, d: 0 });
+    const traffic = current.edges.filter((edge) => edge.relation === "traffic");
+    assert.equal(traffic.length, 2);
+    assert.deepEqual(traffic[0]?.counts, { forward: 3, backward: 2 });
+    assert.equal(traffic[0]?.wired, false);
+    assert.equal(traffic[0]?.endpoints, last.endpoints);
+    assert.deepEqual(previous.degree, { a: 42 });
+  });
+
   test("a connect or disconnect in flight turns its pair pending, and a new connect draws one", () => {
     const operation = (action: "connect" | "disconnect", from: string, to: string, status = "running"): TopologyOperationReceipt => ({
       operationId: `${action}-${from}-${to}`,
@@ -160,6 +209,7 @@ describe("topology graph model", () => {
     assert.deepEqual(relations(graph), ["wired:a>b:pending", "wired:c>d:pending"]);
     assert.equal(graph.edges[0]?.pendingAction, "disconnect");
     assert.equal(graph.edges[1]?.pendingAction, "connect");
+    assert.deepEqual(graph.degree, { a: 1, b: 1, c: 1, d: 1 });
   });
 
   test("helpers hang off their parent: typed lineage first, then the labels", () => {
@@ -189,6 +239,22 @@ describe("topology graph model", () => {
     assert.equal(graph.byId.get("ticket-4411")?.parent, "support");
     assert.equal(graph.byId.get("notes")?.lineage, "side_chat");
     assert.equal(graph.edges.find((edge) => edge.relation === "lineage")?.directed, true);
+  });
+
+  test("keeps first-seen recipients per channel across aliases and colliding route IDs", () => {
+    const graph = buildGraph([queryNode("east:billing"), queryNode("billing"), queryNode("support")], [], {
+      routes: [
+        { key: "first", channel: "ops", recipient: "east:billing" },
+        { key: "second", channel: "ops:east", recipient: "support" },
+        { key: "third", channel: "ops:east", recipient: "billing" },
+        { key: "again", channel: "ops:east", recipient: "ops/billing" },
+        { key: "repeat", channel: "ops", recipient: "east:billing" },
+      ],
+    });
+    const source = (channel: string) => graph.sources.find((entry) => entry.channel === channel);
+    assert.deepEqual(source("ops")?.recipients, ["east:billing"]);
+    assert.deepEqual(source("ops:east")?.recipients, ["support", "billing"]);
+    assert.deepEqual(source("ops:east")?.routes.map((route) => route.key), ["second", "third", "again"]);
   });
 
   test("routes feed their recipients from one source node per channel", () => {
@@ -383,6 +449,43 @@ describe("topology traffic from frames", () => {
     const activity = deriveTopologyActivity(frames, graph);
     assert.deepEqual(activity.busy, { billing: false, dispatch: true });
     assert.deepEqual(activity.active, { billing: 30, dispatch: 10 });
+  });
+
+  test("fuzzy lookups keep the longest match, token boundaries and non-ASCII keys", () => {
+    const graph = buildGraph([], [
+      agent("billing"),
+      agent("billing-review"),
+      agent("dispatch", { member_id: "queue-ops" }),
+      agent("東京"),
+    ]);
+    assert.equal(graph.resolve("team:billing #Review"), "billing-review");
+    assert.equal(graph.resolve("team:rebilling"), null);
+    assert.equal(graph.resolve("team:東京"), "東京");
+    assert.equal(graph.resolve("team:大阪"), null);
+    assert.equal(graph.resolve("team:Queue Ops"), "dispatch");
+    assert.equal(graph.resolve("team:billing"), "billing");
+  });
+
+  test("fuzzy route matches keep key priority across token runs, collisions and literal names", () => {
+    const graph = buildGraph([], [
+      agent("ab"),
+      agent("a--b"),
+      agent("expedite"),
+      agent("東京"),
+      agent("東:京"),
+      agent("queue", { member_id: "ab-cd" }),
+    ]);
+    assert.equal(graph.resolve("ops#a b"), "a--b");
+    assert.equal(graph.resolve("ops#東京#京"), "東京");
+    assert.equal(graph.resolve("ops#東:京"), null);
+    assert.equal(graph.resolve("ops#ab:東京:cd"), "queue");
+    assert.equal(graph.resolve("ops#a b#expedite"), "expedite");
+    assert.equal(graph.resolve("ops#expedite#a b"), "expedite");
+    assert.equal(graph.resolve("ops#xab:cd"), null);
+    assert.equal(graph.resolve("ops:".repeat(24) + "a b#expedite"), "expedite");
+    assert.equal(graph.resolve("ops:".repeat(16) + "東京"), "東京");
+    assert.equal(graph.resolve("ops:".repeat(16) + "東:京"), null);
+    assert.equal(graph.resolve("ab"), "ab");
   });
 
   test("the fuzzy reference match is the sidebar's", () => {

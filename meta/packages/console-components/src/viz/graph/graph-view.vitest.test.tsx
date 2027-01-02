@@ -577,6 +577,31 @@ describe("GraphView", () => {
     expect(pick).not.toHaveBeenCalled();
   });
 
+  it("keeps labels and overflow badges in place when switching between canvas and SVG", () => {
+    const { nodes, edges } = team();
+    const messages = Array.from({ length: 13 }, (_, i) => ({
+      id: String(i), from: "router", to: "billing", at: Date.now(),
+    }));
+    const panel = (renderer: "canvas" | "svg") => (
+      <GraphView nodes={nodes} edges={edges} messages={messages} renderer={renderer}
+        layout="lanes" lanes={lanes} edgeLabels="always" ariaLabel="g" testIdPrefix="t" />
+    );
+    const { container, rerender } = render(panel("canvas"));
+    const badge = () => container.querySelector(".cc-viz-edge-badge");
+    const label = () => screen.getByTestId("t-edge-label:t1");
+    expect(badge()).toHaveTextContent("+1");
+    expect(label()).toHaveTextContent("12/h");
+    const position = badge()?.getAttribute("transform");
+    expect(position).toBeTruthy();
+    rerender(panel("svg"));
+    expect(screen.getByTestId("t-edge:router:billing:wired")).toBeInTheDocument();
+    expect(badge()?.getAttribute("transform")).toBe(position);
+    expect(label()).toHaveTextContent("12/h");
+    rerender(panel("canvas"));
+    expect(screen.queryByTestId("t-edge:router:billing:wired")).toBeNull();
+    expect(badge()?.getAttribute("transform")).toBe(position);
+  });
+
   it("draws above 300 nodes on a canvas with one focus proxy, and switches force to clusters above 150", () => {
     const nodes: VizNode[] = Array.from({ length: 320 }, (_, index) => ({ id: `n${index}`, kind: index < 4 ? "coordinator" : "agent", label: `Agent ${index}`, lane: `g${index % 4}` }));
     const edges: VizEdge[] = nodes.slice(4).map((node, index) => ({ id: `e${index}`, from: `n${index % 4}`, to: node.id, relation: "wired" }));

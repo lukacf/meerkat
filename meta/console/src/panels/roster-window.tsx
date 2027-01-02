@@ -169,6 +169,57 @@ export function RosterWindow<T extends Member>({
     }
   };
 
+  const cell = (band: Band<T>, member: T, offset: number, row: number) => (
+    <div
+      key={`member:${member.agent.member_id}`}
+      ref={cell => {
+        if (cell && requested.current === member.agent.member_id) {
+          requested.current = null;
+          // VirtualRows keeps the destination centered as newly mounted
+          // cards are measured. A second scroll would cancel that jump.
+          focusTitle(cell, false);
+        }
+      }}
+      className={cards ? "roster__cell" : undefined}
+      style={cards ? { gridRow: row, gridColumn: offset + 1 } : undefined}
+      role={cards ? "group" : "listitem"}
+      aria-label={cards ? `${member.retired ? "Retired" : member.bucket}, ${band.start + offset + 1} of ${rows.length}` : undefined}
+      aria-posinset={cards ? undefined : band.start + offset + 1}
+      aria-setsize={cards ? undefined : rows.length}
+      data-roster-index={band.start + offset}
+    >
+      {render(member)}
+    </div>
+  );
+
+  // Keep cards keyed under one parent. Removing a member can change every
+  // subsequent band without changing the identity of any remaining card.
+  const grid = (visible: Band<T>[], measure: (key: string) => React.RefCallback<HTMLElement>) => {
+    const cells: React.ReactNode[] = [];
+    let row = 1;
+    for (const band of visible) {
+      const first = row;
+      if (band.heading) {
+        cells.push(
+          <div key={`heading:${band.key}`} className="roster__group-head" data-first={band.start === 0 || undefined} role="heading" aria-level={3}
+            style={{ gridRow: row }}>
+            {band.heading.label} <Count value={band.heading.count} />
+          </div>,
+        );
+        row++;
+      }
+      // An empty grid item stretches over the cards and optional heading
+      // to measure their combined height without wrapping the cards.
+      cells.push(
+        <div key={`measure:${band.key}`} ref={measure(band.key)} aria-hidden="true"
+          style={{ gridRow: `${first} / ${row + 1}`, gridColumn: "1 / -1", pointerEvents: "none" }} />,
+      );
+      band.members.forEach((member, offset) => cells.push(cell(band, member, offset, row)));
+      row++;
+    }
+    return cells;
+  };
+
   return (
     <div
       ref={scroll}
@@ -203,37 +254,14 @@ export function RosterWindow<T extends Member>({
         {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
           <div role="presentation" style={{ minHeight }}>
             <div style={{ height: padTop }} aria-hidden="true" />
-            {bands.slice(start, end).map(band => (
+            {cards ? (
+              <div role="presentation" className="roster__grid"
+                style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
+                {grid(bands.slice(start, end), measureRef)}
+              </div>
+            ) : bands.slice(start, end).map(band => (
               <div key={band.key} ref={measureRef(band.key)} role="presentation" className="roster__band">
-                {band.heading && (
-                  <div className="roster__group-head" role="heading" aria-level={3}>
-                    {band.heading.label} <Count value={band.heading.count} />
-                  </div>
-                )}
-                <div role="presentation" className={cards ? "roster__grid" : undefined}
-                  style={cards ? { gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` } : undefined}>
-                  {band.members.map((member, offset) => (
-                    <div
-                      key={member.agent.member_id}
-                      ref={cell => {
-                        if (cell && requested.current === member.agent.member_id) {
-                          requested.current = null;
-                          // VirtualRows keeps the destination centered as newly mounted
-                          // cards are measured. A second scroll would cancel that jump.
-                          focusTitle(cell, false);
-                        }
-                      }}
-                      className={cards ? "roster__cell" : undefined}
-                      role={cards ? "group" : "listitem"}
-                      aria-label={cards ? `${member.retired ? "Retired" : member.bucket}, ${band.start + offset + 1} of ${rows.length}` : undefined}
-                      aria-posinset={cards ? undefined : band.start + offset + 1}
-                      aria-setsize={cards ? undefined : rows.length}
-                      data-roster-index={band.start + offset}
-                    >
-                      {render(member)}
-                    </div>
-                  ))}
-                </div>
+                <div role="presentation">{cell(band, band.members[0], 0, 0)}</div>
               </div>
             ))}
             <div style={{ height: padBottom }} aria-hidden="true" />

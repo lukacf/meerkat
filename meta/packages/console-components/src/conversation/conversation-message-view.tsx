@@ -258,11 +258,14 @@ export function ConversationMessageView({
     return <article className={`${assistantClassName} cc-message--meta`}><p>{entry.text}</p></article>;
   }
 
+  // Tool copy text always starts with "$" or a peer arrow. Avoid assembling
+  // the entire input and result just to prove the card has visible content.
+  const visibleRichBlocks = entry.variant === "rich" && entry.blocks?.length
+    ? entry.blocks.filter((block) => block.type === "tool-call" || conversationRichBlockCopyText(block).trim().length > 0)
+    : [];
+
   if (presentation === "user") {
     const source = describeConversationEntrySource(entry);
-    const visibleRichBlocks = entry.variant === "rich" && entry.blocks?.length
-      ? entry.blocks.filter((block) => conversationRichBlockCopyText(block).trim().length > 0)
-      : [];
     const copyText = entry.copyText || entry.text || conversationRichBlocksToText(visibleRichBlocks) || "";
     return (
       <article className={`cc-message cc-message--user${visibleRichBlocks.length ? " cc-message--rich" : ""}`}>
@@ -286,10 +289,6 @@ export function ConversationMessageView({
       </article>
     );
   }
-
-  const visibleRichBlocks = entry.variant === "rich" && entry.blocks?.length
-    ? entry.blocks.filter((block) => conversationRichBlockCopyText(block).trim().length > 0)
-    : [];
 
   if (entry.variant === "rich" && visibleRichBlocks.length) {
     return (

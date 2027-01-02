@@ -53,8 +53,8 @@ async function mountedPorts(initialReceipt, verify) {
         deadlines.set(token, () => callback(...args));
         return token;
       }
-      if (delay !== 1500) return originalSetTimeout(callback, delay, ...args);
-      const token = { syntheticPoll: ++nextPoll };
+      if (delay !== 1500 && delay !== 500) return originalSetTimeout(callback, delay, ...args);
+      const token = { syntheticPoll: ++nextPoll, delay };
       polls.set(token, () => callback(...args));
       return token;
     },
@@ -138,6 +138,7 @@ async function mountedPorts(initialReceipt, verify) {
       { state: selectedGuide, plan: { project: { name: "Synthetic app", slug: "synthetic-app" } },
         build: selectedBuild, designBusy: false, pendingManual: false, Icon: () => null })));
     await verify({ document, window: dom.window, calls, button, privateForm, hostSelection, enter, poll,
+      pollDelays: () => [...polls.keys()].map(token => token.delay),
       loseResponse() { loseInstallResponse = true; }, rejectInstall(value = true) { rejectInstall = value; },
       failCheck(value = true) { failCheck = value; },
       delayCheck(phase = "headers") { delayed = { phase }; },
@@ -169,7 +170,7 @@ async function mountedPorts(initialReceipt, verify) {
 }
 
 test("occupied default offers an explicit alternate that changes only the current draft", async () => {
-  await mountedPorts(null, async ({ document, calls, button, privateForm, enter, hostSelection }) => {
+  await mountedPorts(null, async ({ document, calls, button, privateForm, enter, hostSelection, pollDelays }) => {
     await act(async () => button("Install on this computer").click());
     await enter("APP_USER", "synthetic-custom-user");
     await act(async () => hostSelection().click());
@@ -190,6 +191,7 @@ test("occupied default offers an explicit alternate that changes only the curren
     assert.equal(calls.at(-1).target, `${installUrl}/options?build_id=${checked.build_id}&console_port=59123`);
     assert.equal(button("Install and start").disabled, false);
     await act(async () => button("Install and start").click());
+    assert.deepEqual(pollDelays(), [500], "Admission moves the pending status poll forward without adding another timer.");
     const posts = calls.filter((call) => call.method === "POST");
     assert.equal(posts.length, 1);
     assert.equal(posts[0].body.settings.MOBKIT_PORT, "59123");

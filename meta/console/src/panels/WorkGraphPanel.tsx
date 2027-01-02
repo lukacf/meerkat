@@ -39,6 +39,7 @@ import {
   createWorkGraphFilter,
   workGraphFilterCleared,
   workGraphFilterNarrows,
+  workGraphFilterIsDefault,
   workGraphFilterShowFinished,
   workGraphFilterToggle,
   workGraphOutlineRows,
@@ -46,7 +47,7 @@ import {
 } from "../lib/workgraph-filter";
 import type { WorkGraphFacet, WorkGraphFilter, WorkGraphStatusChip } from "../lib/workgraph-filter";
 import { workGraphEventsParams, workGraphLedgerNotice } from "../lib/workgraph-read";
-import type { WorkGraphFinishedCounts } from "../lib/workgraph-read";
+import type { HistoryPreview, WorkGraphFinishedCounts } from "../lib/workgraph-read";
 import { formatWorkGraphTimestamp } from "../lib/workgraph-time";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { RangePager, groupedPageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
@@ -113,7 +114,7 @@ import type { CardBookmark } from "./WorkCardList";
 import type { QueueScope } from "../lib/workgraph-queue";
 import type { DispositionApi } from "../lib/workgraph-disposition";
 import type { UpdateWait } from "./WorkGraphWait";
-import { WorkGraphQueue } from "./WorkGraphQueue";
+import { WorkGraphQueue, pendingHistory } from "./WorkGraphQueue";
 
 export { WORKGRAPH_EVENTS_LIMIT, WORKGRAPH_SNAPSHOT_LIMIT };
 
@@ -199,6 +200,10 @@ export interface WorkGraphPanelData {
   readingMore?: boolean;
   /** A person requested a fresh snapshot, including the finished counts. */
   refreshing?: boolean;
+  /// Initial page only. Wait for the ledger before requesting activity
+  /// or dropping saved goals which may still appear on the next page.
+  opening?: boolean;
+  historyPreview?: HistoryPreview;
   /// Items of every status matching before the limit, when finished rows
   /// were read and the runtime reports it.
   total?: number | null;
@@ -1052,7 +1057,8 @@ export function WorkGraphPanel({
     [project, data.items, data.edges, data.attention, data.readyItemIds, data.outsideSnapshotIds,
       data.capturedAt, finishedHeld, data.truncated, data.liveComplete],
   );
-  const { model } = projection;
+  const { summary: counts, criticalPath } = projection;
+  const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   const width = useMeasuredWidth(measureRef);
   // What is shown: open work unless the person asks for finished items too,
@@ -1117,7 +1123,7 @@ export function WorkGraphPanel({
     }
   }, [selectedId]);
   // A selection that left the snapshot closes its drawer.
-  const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
+  const selected = selectedId && projection.model.items.has(selectedId) ? selectedId : null;
   // The selected item stays in the Graph whatever the filters hide (a link
   // from another panel can open a finished item).
   const keptId = viewChoice === "tree" ? null : selected;
@@ -1139,14 +1145,26 @@ export function WorkGraphPanel({
   // remains immediate, including Escape and the Clear filters action.
   const deferred = React.useDeferredValue(filter);
   const applied = filter.text && deferred.text !== filter.text ? deferred : filter;
-  const filterWork = React.useMemo(() => createWorkGraphFilter(model, directory), [model, directory]);
+  // With the default filter, the number in scope and whether the menu
+  // can reveal a path depend only on the open count. Do not index owners,
+  // facets and ancestors until the user requests a filtered view.
+  const requestedView = viewChoice ?? (data.operational === true ? "queue" : null);
+  const queue = requestedView === "queue";
+  // The preview belongs to a separate read. Its own timestamp replaces
+  // the live snapshot's figures and time while History is active.
+  const previewing = queue && !!pendingHistory(data, queueScope);
+  const simpleQueue = queue && !keptId && workGraphFilterIsDefault(applied);
+  const filterWork = React.useMemo(
+    () => simpleQueue ? null : createWorkGraphFilter(projection.model, directory),
+    [simpleQueue, projection, directory],
+  );
   const shownView = React.useMemo(
-    () => filterWork(applied, { keep: keptId ? [keptId] : [], unheld }),
+    () => filterWork?.(applied, { keep: keptId ? [keptId] : [], unheld }),
     [filterWork, applied, keptId, unheld],
   );
-  const viewMode: WorkGraphViewMode = viewChoice ?? (
-    data.operational === true ? "queue" :
-    width && preferWorkCards(model, shownView.matched) ? "cards" : workGraphDefaultView(width, shownView.inScope)
+  const inScope = shownView?.inScope ?? liveCount;
+  const viewMode: WorkGraphViewMode = requestedView ?? (
+    width && shownView && preferWorkCards(projection.model, shownView.matched) ? "cards" : workGraphDefaultView(width, inScope)
   );
   // Reopening a cached ledger only needs the pane width on the first
   // layout pass. Avoid mounting an entire outline and pager before Graph.
@@ -1160,19 +1178,20 @@ export function WorkGraphPanel({
   // or hiding a dock tab must not discard an active trace or outline page.
   // Only an explicit choice carries over to another mount.
   React.useLayoutEffect(() => {
-    if (viewChoice === null && width && shownView.inScope > 0) setViewChoice(viewMode);
-  }, [viewChoice, width, shownView.inScope, viewMode]);
+    if (viewChoice === null && width && inScope > 0) setViewChoice(viewMode);
+  }, [viewChoice, width, inScope, viewMode]);
   const setViewMode = (mode: WorkGraphViewMode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
   };
   const [criticalChoice, setCriticalChoice] = React.useState<boolean | null>(workGraphCriticalPathMemory);
   const reclaimable = React.useMemo(() => {
+    if (queue) return 0;
     let count = 0;
-    for (const entry of model.items.values()) if (entry.ready && entry.status === "in_progress") count++;
+    for (const entry of projection.model.items.values()) if (entry.ready && entry.status === "in_progress") count++;
     return count;
-  }, [model]);
-  const chainLength = model.criticalPath.itemIds.length;
+  }, [queue, projection]);
+  const chainLength = criticalPath.itemIds.length;
   const highlightCriticalPath = chainLength >= 2 && (criticalChoice ?? true);
   const setHighlightCriticalPath = (on: boolean) => {
     workGraphCriticalPathMemory = on;
@@ -1197,7 +1216,7 @@ export function WorkGraphPanel({
   // The Graph focused on one item's dependencies; an item that left the
   // snapshot ends the focus.
   const [focusChoice, setFocusChoice] = React.useState<string | null>(null);
-  const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
+  const focusId = focusChoice && projection.model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId: string | null) => {
     setSelectedId(itemId);
     if (itemId) {
@@ -1243,10 +1262,10 @@ export function WorkGraphPanel({
   // A goal whose finished items were opened and that the ledger no longer
   // holds (another team's ledger, a goal that is gone) is dropped: nothing
   // on screen could close it, and it would keep finished rows being read.
-  const loadedOnce = Boolean(data.capturedAt);
+  const loadedOnce = !data.opening && Boolean(data.capturedAt);
   const openedHeld = React.useMemo(
-    () => filter.openedGoals.filter((id) => model.items.has(id)),
-    [filter.openedGoals, model],
+    () => filter.openedGoals.filter((id) => projection.model.items.has(id)),
+    [filter.openedGoals, projection],
   );
   React.useEffect(() => {
     if (!loadedOnce || openedHeld.length === filter.openedGoals.length) return;
@@ -1255,7 +1274,6 @@ export function WorkGraphPanel({
   }, [loadedOnce, openedHeld, filter]);
   // The host reads finished rows while a person asks for them: all of them,
   // or one goal's.
-  const queue = viewMode === "queue";
   const wantFinished = queue ? queueScope === "history" : filter.showFinished || openedHeld.length > 0;
   const wantFailures = !queue && filter.showFinished && filter.statuses.includes("failed");
   const toldWantFinished = React.useRef<boolean | "failed" | null>(null);
@@ -1282,16 +1300,16 @@ export function WorkGraphPanel({
   // an item, never with the items. A host that hands events over itself
   // (no `activity`) is asked for nothing.
   const activity = data.activity ?? HOST_READ_ACTIVITY;
-  const readActivity = data.activity && onReadActivity ? onReadActivity : undefined;
+  const readActivity = !data.opening && data.activity && onReadActivity ? onReadActivity : undefined;
   React.useEffect(() => {
     if (!selected || !readActivity || activity.state === "reading") return;
     if (activity.readAt !== null && Date.now() - activity.readAt < WORKGRAPH_ACTIVITY_FRESH_MS) return;
     readActivity();
-    // Once for each item a person opens.
+    // Once for each item a person opens, after paging.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected]);
-  const visibleSet = shownView.shown;
-  const contextSet = shownView.context;
+  }, [selected, data.opening]);
+  const visibleSet = shownView?.shown;
+  const contextSet = shownView?.context;
   const openedGoals = React.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
   const narrowed = workGraphFilterNarrows(filter);
   // The goals drawn open although every item under them is finished: the
@@ -1300,15 +1318,18 @@ export function WorkGraphPanel({
   // folded goal would count its matches and show none of them. (With every
   // other hook of the panel, this one stands before the returns below.)
   const unfoldedGoals = React.useMemo(
-    () => (narrowed ? new Set(model.frames.map((frame) => frame.id)) : openedGoals),
-    [narrowed, model, openedGoals],
+    () => (!queue && narrowed ? new Set(projection.model.frames.map((frame) => frame.id)) : openedGoals),
+    [queue, narrowed, projection, openedGoals],
   );
 
-  const frameById = React.useMemo(() => new Map(model.frames.map(frame => [frame.id, frame])), [model]);
+  const frameById = React.useMemo(
+    () => new Map(showOutline ? projection.model.frames.map(frame => [frame.id, frame] as const) : []),
+    [showOutline, projection],
+  );
   const { pages, sections, otherTotal, goalTotal } = React.useMemo(() => {
-    if (!showOutline) return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
-    const rows = workGraphOutlineRows(model, { shown: visibleSet, context: contextSet }).map(row => ({
-      item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth,
+    if (!showOutline || !visibleSet || !contextSet) return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
+    const rows = workGraphOutlineRows(projection.model, { shown: visibleSet, context: contextSet }).map(row => ({
+      item: projection.model.items.get(row.id)!.item, itemId: row.id, depth: row.depth,
     }));
     const groups = groupWorkGraphTree(rows);
     if (filter.showFinished) {
@@ -1325,7 +1346,7 @@ export function WorkGraphPanel({
       const goals: WorkGraphGoalGroup[] = [];
       const looseItems: WorkGraphGoalGroup[] = [];
       for (const group of page.groups) {
-        const root = model.items.get(group.root.itemId)!;
+        const root = projection.model.items.get(group.root.itemId)!;
         if (root.isGoal || group.children.length || root.bindings.length) {
           goals.push(group);
           if (!group.part?.start) goalTotal++;
@@ -1337,7 +1358,7 @@ export function WorkGraphPanel({
       return { goals, looseItems, start };
     });
     return { pages, sections, otherTotal, goalTotal };
-  }, [showOutline, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
+  }, [showOutline, projection, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const { goals, looseItems, start: otherStart } = sections[range.index] ?? { goals: [], looseItems: [], start: 0 };
@@ -1368,10 +1389,6 @@ export function WorkGraphPanel({
     if (destination >= 0) setOutlinePage(destination);
   }, [pages, selected, currentPage, showOutline]);
 
-  const counts = model.counts;
-  // The unfinished items held. (While finished rows are not held the model
-  // may still hold a finished item: the one a person has open.)
-  const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
   // A sibling may have asked for history, or it can still be held
   // until the next refresh after hiding it. This pane only needs open
   // pages while its history is hidden.
@@ -1430,8 +1447,8 @@ export function WorkGraphPanel({
     // Older snapshots estimate readiness locally. Only offer to replace
     // a claim when the server judged the item ready at this revision.
     canClaim: item => {
-      if (model.readySource !== "server") return item.status === "open";
-      const entry = item.id && model.items.get(item.id);
+      if (projection.model.readySource !== "server") return item.status === "open";
+      const entry = item.id && projection.model.items.get(item.id);
       if (!entry || !entry.ready || entry.item.revision !== item.revision) return false;
       const op = item.operational;
       if (op && (op.revision !== item.revision || !op.ready || op.state !== "ready")) return false;
@@ -1449,13 +1466,13 @@ export function WorkGraphPanel({
     reassignChoices,
   };
   const goalRevisionOf = (binding: WorkGraphWireBinding) => workGraphGoalRevisionOf(binding, data.items);
-  const titleOf = (itemId: string) => model.items.get(itemId)?.title;
+  const titleOf = (itemId: string) => projection.model.items.get(itemId)?.title;
 
   // A loaded snapshot always carries its capture time; until one arrives
   // (and nothing failed) the panel is loading.
   const loaded = Boolean(data.capturedAt);
   const loading = !loaded && !data.error && !data.denied
-    && model.items.size === 0 && data.attention.length === 0 && data.events.length === 0;
+    && counts.total === 0 && data.attention.length === 0 && data.events.length === 0;
   const capturedLabel = formatWorkGraphTimestamp(data.capturedAt, { date: true, seconds: true });
   // The finished items of the ledger: the model's own while it holds their
   // rows; otherwise the runtime's counts, which say how many finished and
@@ -1473,25 +1490,25 @@ export function WorkGraphPanel({
   const partialTotal = data.truncated && reported != null && reported > ledgerTotal ? reported : null;
   /// The ledger holds something: an item here, or finished ones not held
   /// (which may exist when the runtime did not count them).
-  const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || (loaded && !finishedFigures.known);
+  const ledgerHasItems = counts.total > 0 || finishedTotal > 0 || (loaded && !finishedFigures.known);
   /// Finished rows were asked for and are not held yet.
   const finishedPending = wantFinished && !finishedHeld;
   const showFigures = !queue && !data.denied && !loading && ledgerHasItems;
-  const nothingShown = shownView.shown.size === 0;
+  const nothingShown = (visibleSet?.size ?? liveCount) === 0;
   /// The body shows items (a view of them), not a state on its own.
-  const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
+  const showsItems = !data.denied && !loading && counts.total > 0 && !nothingShown;
 
   // ── Outline: goals as cards, plain roots in Other work ────────────────
-  const bindingsOf = (itemId: string) => model.items.get(itemId)?.bindings ?? [];
+  const bindingsOf = (itemId: string) => projection.model.items.get(itemId)?.bindings ?? [];
   // Every loaded goal now has a page of its own. Only bindings to missing
   // goals belong here, never hundreds of bindings from other pages.
-  const otherAttention = data.attention.filter(binding => {
+  const otherAttention = !showOutline ? [] : data.attention.filter(binding => {
     const itemId = binding.work_ref?.item_id;
-    return !itemId || !model.items.has(itemId);
+    return !itemId || !projection.model.items.has(itemId);
   });
   const otherCount = looseItems.length === otherTotal ? otherTotal
     : `${(otherStart + 1).toLocaleString()}–${(otherStart + looseItems.length).toLocaleString()} of ${otherTotal.toLocaleString()}`;
-  const isContext = (itemId: string) => contextSet.has(itemId);
+  const isContext = (itemId: string) => contextSet?.has(itemId) ?? false;
   /// What a goal's card offers for the finished items under it: nothing
   /// while a filter narrows the list (they would not match it anyway).
   /// `hidden` is null while the finished rows are not held: the card then
@@ -1502,13 +1519,13 @@ export function WorkGraphPanel({
     if (!frame) return null;
     const opened = openedGoals.has(goalId);
     const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
-    if (!model.historyComplete && !filter.showFinished) {
+    if (!projection.model.historyComplete && !filter.showFinished) {
       // The gateway can count all finished rows, but a partial page cannot
       // tell us how many of them belong to this goal.
       if (data.finishedCounts?.total === 0) return null;
       return { hidden: null, opened, onToggle };
     }
-    const finished = frame.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
+    const finished = frame.allItemIds.filter((id) => isWorkGraphTerminal(projection.model.items.get(id)?.status ?? "open")).length;
     if (finished === 0 || (filter.showFinished && frame.state !== "done")) return null;
     return { hidden: finished, opened, onToggle };
   };
@@ -1574,7 +1591,7 @@ export function WorkGraphPanel({
     content = viewChoice === "graph"
       ? <LoadingState variant="graph" label="Loading work items" />
       : <LoadingState variant="cards" rows={3} label="Loading work items" />;
-  } else if (!loaded && data.error && model.items.size === 0) {
+  } else if (!loaded && data.error && counts.total === 0) {
     content = (
       <EmptyState
         kind="error"
@@ -1599,7 +1616,7 @@ export function WorkGraphPanel({
         ) : null}
       </>
     );
-  } else if (queue) {
+  } else if (queue || !shownView) {
     content = <WorkGraphQueue data={data} observer={observer} scope={queueScope} onScope={setQueueScope} onReadActivity={readActivity}
       recovery={canManage ? row => workGraphItemActions(row.item, row.id, canManage, {
         onUnblock, canClaim: handlers.canClaim,
@@ -1644,7 +1661,7 @@ export function WorkGraphPanel({
         events={data.events}
         activity={data.activity}
         readyItemIds={data.readyItemIds}
-        model={model}
+        model={projection.model}
         selectedId={selected ?? undefined}
         onSelect={select}
         cardView={viewMode === "cards" ? cardView : undefined}
@@ -1713,7 +1730,7 @@ export function WorkGraphPanel({
                 <GoalCard
                   key={goalId}
                   group={group}
-                  model={model}
+                  model={projection.model}
                   context={isContext(goalId)}
                   isContext={isContext}
                   selectedId={selected}
@@ -1742,8 +1759,8 @@ export function WorkGraphPanel({
                   selected={selected === group.root.itemId}
                   onOpen={openItem}
                   blockers={blockers.get(group.root.itemId)}
-                  ready={model.items.get(group.root.itemId)?.ready}
-                  waitsUnseen={model.items.get(group.root.itemId)?.waitsUnseen}
+                  ready={projection.model.items.get(group.root.itemId)?.ready}
+                  waitsUnseen={projection.model.items.get(group.root.itemId)?.waitsUnseen}
                   bindings={[]}
                   canManage={canManage}
                   handlers={handlers}
@@ -1788,7 +1805,7 @@ export function WorkGraphPanel({
         main={outlineList}
         drawer={selected ? (
           <WorkGraphItemDrawer
-            model={model}
+            model={projection.model}
             itemId={selected}
             items={data.items}
             events={data.events}
@@ -1813,7 +1830,7 @@ export function WorkGraphPanel({
   }
 
   // ── Header and figures ───────────────────────────────────────────────
-  const summary: Array<SummaryFact | null> = data.denied
+  const summary: Array<SummaryFact | null> = data.denied || previewing
     ? []
     : loading
       ? [{ key: "loading", text: "Loading work items", announce: false }]
@@ -1824,14 +1841,14 @@ export function WorkGraphPanel({
         !queue && counts.inProgress ? { key: "in-progress", text: `${counts.inProgress.toLocaleString()} in progress`, tone: "live" } : null,
         counts.blocked ? { key: "blocked", text: `${counts.blocked.toLocaleString()} blocked`, tone: "warn" } : null,
         finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed.toLocaleString()} failed`, tone: "crit" } : null,
-        !queue && counts.ready ? { key: "ready", text: `${counts.ready.toLocaleString()} ready`, tone: "ok" } : null,
+        !queue && projection.model.counts.ready ? { key: "ready", text: `${projection.model.counts.ready.toLocaleString()} ready`, tone: "ok" } : null,
         // A single independent item does not explain how far the work is from done.
         width && width < 480 && chainLength >= 2
           ? { key: "to-finish", text: plural(chainLength, "linked step") }
           : null,
       ];
   const showPath = () => {
-    const start = model.criticalPath.itemIds[chainLength > 2 ? 1 : 0];
+    const start = criticalPath.itemIds[chainLength > 2 ? 1 : 0];
     if (!start) return;
     setHighlightCriticalPath(true);
     if (hiddenRelations.includes("blocks")) showRelation("blocks", true);
@@ -1865,7 +1882,7 @@ export function WorkGraphPanel({
   // (the ones it has) can be hidden and shown again here, and the links
   // between goals drawn for every item instead of the selected one.
   if (viewMode === "graph") {
-    const present = new Set<VizRelation>(model.links.map((link) => link.relation));
+    const present = new Set<VizRelation>(projection.model.links.map((link) => link.relation));
     const toggles = WORKGRAPH_LINK_TOGGLES.filter((toggle) => present.has(toggle.relation));
     if (toggles.length) {
       viewOptions.push({ kind: "separator", id: "links-sep" });
@@ -1969,10 +1986,10 @@ export function WorkGraphPanel({
       />
     );
   };
-  const doneTodayLabel = (() => {
+  const doneTodayLabel = !showFigures ? null : (() => {
     const start = startOfToday(now);
     let count = 0;
-    for (const entry of model.items.values()) {
+    for (const entry of projection.model.items.values()) {
       if (entry.status !== "completed" || !entry.item.terminal_at) continue;
       const at = Date.parse(entry.item.terminal_at);
       if (Number.isFinite(at) && at >= start) count += 1;
@@ -2005,7 +2022,7 @@ export function WorkGraphPanel({
         summary={summary}
         summaryTestId="workgraph-summary"
         refreshing={data.refreshing}
-        freshness={data.denied || !loaded ? undefined : {
+        freshness={data.denied || previewing || !loaded ? undefined : {
           at: data.capturedAt ?? undefined,
           updating: data.refreshing,
           title: capturedLabel ? `Snapshot as of ${capturedLabel}` : undefined,
@@ -2127,8 +2144,8 @@ export function WorkGraphPanel({
             tone="live"
             live={counts.inProgress > 0}
             value={counts.inProgress}
-            foot={counts.inProgressOwners
-              ? `${plural(counts.inProgressOwners, "agent")} on them`
+            foot={projection.model.counts.inProgressOwners
+              ? `${plural(projection.model.counts.inProgressOwners, "agent")} on them`
               : counts.inProgress ? "unclaimed" : "nothing moving"}
             {...statusControl("in_progress")}
             testId="workgraph-glance:in_progress"
@@ -2137,18 +2154,18 @@ export function WorkGraphPanel({
             label="Blocked"
             tone="warn"
             value={counts.blocked}
-            foot={workGraphBlockedFoot(model)}
+            foot={workGraphBlockedFoot(projection.model)}
             {...statusControl("blocked")}
             testId="workgraph-glance:blocked"
           />
           <FigureTile
             label="Ready"
             tone="ok"
-            value={counts.ready}
+            value={projection.model.counts.ready}
             foot={reclaimable
-              ? `${counts.ready - reclaimable} open · ${reclaimable} to reclaim`
-              : counts.ready ? "can start now" : "nothing can start yet"}
-            title={model.readySource === "server"
+              ? `${projection.model.counts.ready - reclaimable} open · ${reclaimable} to reclaim`
+              : projection.model.counts.ready ? "can start now" : "nothing can start yet"}
+            title={projection.model.readySource === "server"
               ? "Counts loaded items that the runtime reports as ready and for which the snapshot records no blockers. Panel filters do not change this count."
               : undefined}
             {...statusControl("ready")}
@@ -2198,7 +2215,7 @@ export function WorkGraphPanel({
           {ledgerNotice}
         </Notice>
       ) : null}
-      {showFilters ? (
+      {showFilters && shownView ? (
         <div className="workgraph__filters">
           <FilterBar
             testId="workgraph-filters"
@@ -2255,7 +2272,7 @@ export function WorkGraphPanel({
                     searchPlaceholder="Search by goal, holder or ID"
                     choices={() => sections.flatMap(section => section.goals.flatMap(group => {
                       if (group.part?.start) return [];
-                      const item = model.items.get(group.root.itemId)!;
+                      const item = projection.model.items.get(group.root.itemId)!;
                       const holder = workGraphItemOwner(item.item, directory)?.name;
                       return [{ key: item.id, label: item.title, detail: holder,
                         search: [item.title, holder, item.id].join(" ").toLowerCase() }];
@@ -2328,8 +2345,8 @@ export function WorkGraphPanel({
           // A state on its own (no access, failed, nothing yet, nothing
           // shown) sits mid-pane.
           (data.denied
-            || (!queue && !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0))
-            || (!queue && !loading && model.items.size > 0 && nothingShown)) && "is-state",
+            || (!queue && !loading && counts.total === 0 && (ledgerHasItems || data.attention.length === 0))
+            || (!queue && !loading && counts.total > 0 && nothingShown)) && "is-state",
         )}
       >
         <div ref={measureRef} className="workgraph__measure" aria-hidden="true" />

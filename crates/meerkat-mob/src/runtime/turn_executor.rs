@@ -5,6 +5,7 @@ use crate::ids::{AgentIdentity, FenceToken, Generation, RunId, StepId};
 use crate::tokio;
 use async_trait::async_trait;
 use meerkat_core::service::TurnToolOverlay;
+use meerkat_core::time_compat::Instant;
 use meerkat_core::types::ContentInput;
 use serde_json::Value;
 use std::fmt;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 pub struct ActorTurnTicket {
     pub(crate) run_id: RunId,
@@ -40,6 +42,31 @@ pub struct RemoteTurnTicket {
     pub(crate) completion_rx: Mutex<Option<oneshot::Receiver<FlowTurnOutcome>>>,
 }
 
+impl RemoteTurnTicket {
+    // Losing the registry sender proves nothing about the host. Leave the
+    // original input in custody for reconciliation. A failed turn outcome
+    // here would let the flow consume a retry and dispatch a fresh input.
+    fn completion_lost(&self) -> MobError {
+        MobError::Internal(format!(
+            "remote turn completion channel closed before terminal outcome for input {}",
+            self.input_id
+        ))
+    }
+
+    pub(super) async fn await_terminal(
+        &self,
+        timeout: Duration,
+    ) -> Result<FlowTurnOutcome, MobError> {
+        let receiver = self.completion_rx.lock().await.take().ok_or_else(|| {
+            MobError::Internal("flow turn ticket cannot be awaited twice".to_string())
+        })?;
+        tokio::time::timeout(timeout, receiver)
+            .await
+            .map_err(|_| MobError::FlowTurnTimedOut)?
+            .map_err(|_| self.completion_lost())
+    }
+}
+
 #[derive(Clone)]
 pub enum FlowTurnTicket {
     Actor(Arc<ActorTurnTicket>),
@@ -47,6 +74,39 @@ pub enum FlowTurnTicket {
 }
 
 impl FlowTurnTicket {
+    /// A remote delivery can return its terminal with the ticket. In
+    /// particular, a certified rejection has no later journal row. Consume
+    /// that exact receipt before waiting for anything else. A local ticket
+    /// still needs its executor to join the subscription bridge.
+    pub(super) async fn wait_for_terminal_or_cancel(
+        &self,
+        wait: impl Future<Output = Result<FlowTurnOutcome, MobError>>,
+        cancel: &CancellationToken,
+    ) -> Option<Result<FlowTurnOutcome, MobError>> {
+        if let Self::Remote(ticket) = self {
+            let mut slot = ticket.completion_rx.lock().await;
+            if let Some(receiver) = slot.as_mut() {
+                // Both a value and a closed sender consume the receiver.
+                // Only Empty may pass the receiver to the ordinary waiter.
+                let result = match receiver.try_recv() {
+                    Ok(outcome) => Some(Ok(outcome)),
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        Some(Err(ticket.completion_lost()))
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => None,
+                };
+                if result.is_some() {
+                    *slot = None;
+                    return result;
+                }
+            }
+        }
+        tokio::select! {
+            result = wait => Some(result),
+            () = cancel.cancelled() => None,
+        }
+    }
+
     #[must_use]
     pub(crate) fn remote_obligation(&self) -> Option<RemoteTurnObligationEvent> {
         match self {
@@ -131,6 +191,98 @@ pub enum TimeoutDisposition {
     Canceled,
 }
 
+/// Live observations for a single target, carried through preparation.
+/// Check at the last boundary before handing off work. After that point
+/// the ticket or durable obligation owns completion.
+#[derive(Clone, Debug)]
+pub struct FlowStepAdmission {
+    pub(super) run_id: RunId,
+    pub(super) step_id: StepId,
+    pub(super) target: AgentIdentity,
+    deadline: Option<Instant>,
+    cancel: Option<CancellationToken>,
+}
+
+impl FlowStepAdmission {
+    pub(super) fn new(
+        run_id: &RunId,
+        step_id: &StepId,
+        target: &AgentIdentity,
+        deadline: Option<Instant>,
+        cancel: Option<&CancellationToken>,
+    ) -> Self {
+        Self {
+            run_id: run_id.clone(),
+            step_id: step_id.clone(),
+            target: target.clone(),
+            deadline,
+            cancel: cancel.cloned(),
+        }
+    }
+
+    /// Run that requested this handoff.
+    pub fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+
+    /// Step within the run.
+    pub fn step_id(&self) -> &StepId {
+        &self.step_id
+    }
+
+    /// Selected member for this attempt.
+    pub fn target(&self) -> &AgentIdentity {
+        &self.target
+    }
+
+    /// Ask MobMachine about this handoff, sampling the clock and the
+    /// original run's cancellation token anew on each call.
+    pub fn check(&self) -> Result<(), MobError> {
+        use crate::machines::mob_machine::FlowStepAdmissionKind;
+        match crate::run::mob_machine_flow_step_admission(
+            &self.run_id,
+            &self.step_id,
+            &self.target,
+            self.deadline
+                .is_some_and(|deadline| Instant::now() >= deadline),
+            self.cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled),
+        )? {
+            FlowStepAdmissionKind::Admit => Ok(()),
+            FlowStepAdmissionKind::Canceled => Err(MobError::RunCanceled(self.run_id.clone())),
+            FlowStepAdmissionKind::DeadlineElapsed => {
+                let deadline = self.deadline.ok_or_else(|| {
+                    MobError::Internal(
+                        "MobMachine reported an elapsed deadline for an unbounded flow".to_owned(),
+                    )
+                })?;
+                Err(MobError::FlowFailed {
+                    run_id: self.run_id.clone(),
+                    reason: super::flow::flow_deadline_reason(deadline, &self.run_id),
+                })
+            }
+        }
+    }
+}
+
+/// A refusal proves no input was sent and no custody was acquired. A
+/// delivery error cannot supply that proof.
+#[derive(Debug)]
+pub enum FlowStepHandoff<T> {
+    Admitted(T),
+    Refused(MobError),
+}
+
+impl<T> FlowStepHandoff<T> {
+    pub(super) fn into_result(self) -> Result<T, MobError> {
+        match self {
+            Self::Admitted(value) => Ok(value),
+            Self::Refused(error) => Err(error),
+        }
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait FlowTurnExecutor: Send + Sync {
@@ -142,6 +294,28 @@ pub trait FlowTurnExecutor: Send + Sync {
         message: ContentInput,
         turn_tool_overlay: Option<TurnToolOverlay>,
     ) -> Result<FlowTurnTicket, MobError>;
+
+    /// Dispatch for a flow with a live budget. Executors that await
+    /// preparation recheck admission immediately before their handoff.
+    async fn dispatch_with_admission(
+        &self,
+        admission: &FlowStepAdmission,
+        message: ContentInput,
+        turn_tool_overlay: Option<TurnToolOverlay>,
+    ) -> Result<FlowStepHandoff<FlowTurnTicket>, MobError> {
+        if let Err(error) = admission.check() {
+            return Ok(FlowStepHandoff::Refused(error));
+        }
+        self.dispatch(
+            &admission.run_id,
+            &admission.step_id,
+            &admission.target,
+            message,
+            turn_tool_overlay,
+        )
+        .await
+        .map(FlowStepHandoff::Admitted)
+    }
 
     async fn await_terminal(
         &self,

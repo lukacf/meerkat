@@ -1475,8 +1475,9 @@ pub(super) enum MobCommand {
     /// mints the next sequence and records custody in one authority turn.
     ReserveRemoteTurnObligation {
         intent: Box<crate::run::MobRunRemoteTurnIntent>,
+        admission: super::turn_executor::FlowStepAdmission,
         reply_tx: oneshot::Sender<
-            Result<super::remote_flow_ticket::ReservedRemoteTurnIntent, MobError>,
+            Result<super::turn_executor::FlowStepHandoff<super::remote_flow_ticket::ReservedRemoteTurnIntent>, MobError>,
         >,
     },
     /// Atomically persist a replay-complete run receipt, then commit the exact

@@ -4,7 +4,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 \* Generated semantic machine model for MobMachine.
 
 \* RustU64Max is the TLA boundary for Expr::U64Max; production generated Rust renders u64::MAX.
-CONSTANTS AdaptiveDecisionKindValues, AdaptiveLayerAdmissionKindValues, AdaptiveLayerDispositionKindValues, AdaptiveLayerIdValues, AdaptiveLayerPhaseValues, AdaptiveLayerSetupFaultKindValues, AdaptiveRunIdValues, AdaptiveRunPhaseValues, AdaptiveStopReasonValues, AgentIdentityValues, AgentLaneMemberAdmissionKindValues, AgentRuntimeIdValues, ArchivedSessionForgetReasonValues, AutonomousShutdownMemberActionKindValues, BooleanValues, BootMaterializationKindValues, BranchIdValues, CancelAllWorkRejectReasonKindValues, CollectionPolicyKindValues, CompositionAuthorityKindValues, ConstructionEndKindValues, ConstructionEndVerdictValues, ControlScopeValues, CoordinationResourceRefValues, CreatedIdentityRecordVerdictValues, DeclaredApplyOpenVerdictValues, DeclaredRosterSealVerdictValues, DependencyModeValues, EntryPlacementKindValues, EventSubscriptionRejectReasonKindValues, ExternalMemberRebindCapabilityValues, ExternalPeerEdgeValues, ExternalPeerKeyValues, ExternalRouteObligationValues, FenceTokenValues, FirstBootRequestKindValues, FlowFrameReducerCommandKindValues, FlowNodeFailurePolicyValues, FlowNodeIdValues, FlowNodeKindValues, FlowRunPublicResultClassKindValues, FlowRunReducerCommandKindValues, FlowRunStatusValues, FlowStepDispatchKindValues, FrameIdValues, FrameScopeValues, FrameStatusValues, GenerationValues, HostAdoptionEntryVerdictValues, HostBindPhaseValues, HostBindingGenerationTombstoneValues, HostIdValues, HostPreparationCauseValues, IdentityAdoptionSourceValues, IdentityAdoptionVerdictValues, IdentityAuthorityConditionValues, IdentityChangeAdmissionKindValues, IdentityChangeConsentKindValues, IdentityChangeReceiptKindValues, IdentityEntryChangeVerdictValues, IdentityEntryOriginValues, IdentityEntryVerdictValues, IdentityExternalCeremonyConditionValues, IdentityExternalTrustConditionValues, IdentityImportVerdictValues, IdentityInitialDeliveryConditionValues, IdentityLeaseConditionValues, IdentityNotAdoptableReasonValues, IdentityReceiptConditionValues, IdentityReconcileDecisionValues, IdentityReplacementConditionValues, IdentityResourceConditionValues, IdentityRowsPurgeVerdictValues, IdentitySessionConditionValues, ImportedRecordKindValues, ImportedRowStateValues, InputIdValues, InstructionEffectValues, InstructionTargetKindValues, KickoffIntentValues, KickoffPhaseValues, LegacyIdentityEntryAdoptionKindValues, LiveWsEndpointUrlValues, LoopIdValues, LoopInstanceIdValues, LoopIterationReducerCommandKindValues, LoopIterationStageValues, LoopStatusValues, MemberAdmissionVerdictKindValues, MemberBootObligationCauseValues, MemberCustodyCauseKindValues, MemberCustodyRestoreKindValues, MemberDispatchAdmissionHostAnswerValues, MemberDispatchAdmissionLineageValues, MemberDispatchAdmissionVerdictValues, MemberHealthClassValues, MemberInstructionBlockValues, MemberInstructionDeferReasonValues, MemberLifecycleKindValues, MemberLiveMaterializationObservationKindValues, MemberMaterializationLossCauseValues, MemberMaterializationPhaseValues, MemberMaterializationReleaseOutcomeValues, MemberOperatorRejectKindValues, MemberPeerEndpointValues, MemberProgressEventKindValues, MemberRecoveryObligationKindValues, MemberReleaseVerdictValues, MemberRestorePolicyKindValues, MemberRevivalVerdictKindValues, MemberSessionDisposalValues, MemberUnwireAdmissionValues, MemberWaitClassificationKindValues, MemberWakeAbandonCauseValues, MemberWakeAbandonKindValues, MemberWakeCauseValues, MemberWakeFeedbackVerdictValues, MemberWakeRefusalKindValues, MemberWakeRetryableKindValues, MemberWakeVerdictKindValues, MobBridgeRejectionCauseValues, MobBridgeRejectionRecoveryValues, MobCoordinationEventKindValues, MobCoordinationResourceClaimKindValues, MobCoordinationResourceClaimStatusValues, MobCoordinationWorkIntentStatusValues, MobCreateMobAdmissionKindValues, MobCurrentMobAdmissionKindValues, MobFlowDelegationEdgeAdmissionKindValues, MobFlowDelegationEdgeModeKindValues, MobFlowDelegationEdgeRuleVerdictKindValues, MobFrameSeedDispositionValues, MobIdValues, MobLifecycleJournalKindValues, MobMemberOperationEligibilityKindValues, MobMemberStateValues, MobPendingSupervisorAcceptanceKindValues, MobProfileMutationAdmissionKindValues, MobRemoteMemberRuntimeObservedStateValues, MobRemoteMemberRuntimeTerminalityValues, MobSpawnManyFailureCauseKindValues, MobSpawnManyFailureObservationKindValues, MobSpawnMemberAdmissionKindValues, MobSpawnToolAdmissionKindValues, MobToolCallerProvenanceValues, NatValues, NodeRunStatusValues, OpaquePrincipalTokenValues, OperatorInstructionRefusalValues, OwnedEdgeDeclareVerdictValues, OwnedEdgeEndCauseValues, OwnedEdgeEndVerdictValues, OwnedEdgeRealizationValues, OwnedEdgeRestoreVerdictValues, PeerAddressValues, PeerIdValues, PeerInputClassValues, PeerNoticeDispositionValues, PeerSigningKeyValues, PlacedCarrierCleanupObligationValues, PlacedCompletionLifecycleIntentKindValues, PlacedCompletionObligationValues, PlacedKickoffClosureKindValues, PlacedKickoffObligationValues, PlacedKickoffOutcomeKindValues, PlacedRetirementQuiesceValues, PlacedSpawnIdValues, PolicyDecisionValues, PreparationConstructionVerdictValues, PreparationSettleVerdictValues, PrincipalIdValues, RecoveredPresenceValues, RemoteTurnObligationValues, ResourceClaimIdValues, RespawnRefusalReasonValues, RespawnTopologyPeerIdValues, RespawnTopologyRestoreResultKindValues, ResumeAttemptIdValues, ResumeMemberBindingValues, ResumeMemberOutcomeDispositionValues, RetireAtScopeVerdictKindValues, RotationTargetValues, RouteInstallObligationValues, RunIdValues, RuntimeEpochIdValues, SessionIdValues, SetOfAgentIdentityValues, SetOfAgentRuntimeIdValues, SetOfControlScopeValues, SetOfCoordinationResourceRefValues, SetOfExternalPeerEdgeValues, SetOfExternalRouteObligationValues, SetOfFlowNodeIdValues, SetOfFrameIdValues, SetOfHostBindingGenerationTombstoneValues, SetOfHostIdValues, SetOfLoopInstanceIdValues, SetOfMemberPeerEndpointValues, SetOfPeerIdValues, SetOfPlacedCarrierCleanupObligationValues, SetOfPlacedCompletionObligationValues, SetOfPlacedKickoffObligationValues, SetOfRemoteTurnObligationValues, SetOfRouteInstallObligationValues, SetOfSessionIdValues, SetOfStepIdValues, SetOfStringValues, SetOfWiringEdgeValues, SpawnExecPhaseValues, SpawnPolicyRuntimeModeValues, StepFaultDispositionKindValues, StepIdValues, StepOutputFaultKindValues, StepRunStatusValues, StringValues, SubmitWorkRejectReasonKindValues, SupervisorEscalationFailureCauseValues, SupervisorProtocolVersionValues, TurnTimeoutDispositionValues, U32Values, UnlistEntryVerdictValues, UnseatedEntryCauseValues, WiringEdgeValues, WiringLifecycleKindValues, WorkContentAttributionValues, WorkIdValues, WorkIntentIdValues, WorkOriginValues, RustU64Max
+CONSTANTS AdaptiveDecisionKindValues, AdaptiveLayerAdmissionKindValues, AdaptiveLayerDispositionKindValues, AdaptiveLayerIdValues, AdaptiveLayerPhaseValues, AdaptiveLayerSetupFaultKindValues, AdaptiveRunIdValues, AdaptiveRunPhaseValues, AdaptiveStopReasonValues, AgentIdentityValues, AgentLaneMemberAdmissionKindValues, AgentRuntimeIdValues, ArchivedSessionForgetReasonValues, AutonomousShutdownMemberActionKindValues, BooleanValues, BootMaterializationKindValues, BranchIdValues, CancelAllWorkRejectReasonKindValues, CollectionPolicyKindValues, CompositionAuthorityKindValues, ConstructionEndKindValues, ConstructionEndVerdictValues, ControlScopeValues, CoordinationResourceRefValues, CreatedIdentityRecordVerdictValues, DeclaredApplyOpenVerdictValues, DeclaredRosterSealVerdictValues, DependencyModeValues, EntryPlacementKindValues, EventSubscriptionRejectReasonKindValues, ExternalMemberRebindCapabilityValues, ExternalPeerEdgeValues, ExternalPeerKeyValues, ExternalRouteObligationValues, FenceTokenValues, FirstBootRequestKindValues, FlowFrameReducerCommandKindValues, FlowNodeFailurePolicyValues, FlowNodeIdValues, FlowNodeKindValues, FlowRunPublicResultClassKindValues, FlowRunReducerCommandKindValues, FlowRunStatusValues, FlowStepAdmissionKindValues, FlowStepDispatchKindValues, FrameIdValues, FrameScopeValues, FrameStatusValues, GenerationValues, HostAdoptionEntryVerdictValues, HostBindPhaseValues, HostBindingGenerationTombstoneValues, HostIdValues, HostPreparationCauseValues, IdentityAdoptionSourceValues, IdentityAdoptionVerdictValues, IdentityAuthorityConditionValues, IdentityChangeAdmissionKindValues, IdentityChangeConsentKindValues, IdentityChangeReceiptKindValues, IdentityEntryChangeVerdictValues, IdentityEntryOriginValues, IdentityEntryVerdictValues, IdentityExternalCeremonyConditionValues, IdentityExternalTrustConditionValues, IdentityImportVerdictValues, IdentityInitialDeliveryConditionValues, IdentityLeaseConditionValues, IdentityNotAdoptableReasonValues, IdentityReceiptConditionValues, IdentityReconcileDecisionValues, IdentityReplacementConditionValues, IdentityResourceConditionValues, IdentityRowsPurgeVerdictValues, IdentitySessionConditionValues, ImportedRecordKindValues, ImportedRowStateValues, InputIdValues, InstructionEffectValues, InstructionTargetKindValues, KickoffIntentValues, KickoffPhaseValues, LegacyIdentityEntryAdoptionKindValues, LiveWsEndpointUrlValues, LoopIdValues, LoopInstanceIdValues, LoopIterationReducerCommandKindValues, LoopIterationStageValues, LoopStatusValues, MemberAdmissionVerdictKindValues, MemberBootObligationCauseValues, MemberCustodyCauseKindValues, MemberCustodyRestoreKindValues, MemberDispatchAdmissionHostAnswerValues, MemberDispatchAdmissionLineageValues, MemberDispatchAdmissionVerdictValues, MemberHealthClassValues, MemberInstructionBlockValues, MemberInstructionDeferReasonValues, MemberLifecycleKindValues, MemberLiveMaterializationObservationKindValues, MemberMaterializationLossCauseValues, MemberMaterializationPhaseValues, MemberMaterializationReleaseOutcomeValues, MemberOperatorRejectKindValues, MemberPeerEndpointValues, MemberProgressEventKindValues, MemberRecoveryObligationKindValues, MemberReleaseVerdictValues, MemberRestorePolicyKindValues, MemberRevivalVerdictKindValues, MemberSessionDisposalValues, MemberUnwireAdmissionValues, MemberWaitClassificationKindValues, MemberWakeAbandonCauseValues, MemberWakeAbandonKindValues, MemberWakeCauseValues, MemberWakeFeedbackVerdictValues, MemberWakeRefusalKindValues, MemberWakeRetryableKindValues, MemberWakeVerdictKindValues, MobBridgeRejectionCauseValues, MobBridgeRejectionRecoveryValues, MobCoordinationEventKindValues, MobCoordinationResourceClaimKindValues, MobCoordinationResourceClaimStatusValues, MobCoordinationWorkIntentStatusValues, MobCreateMobAdmissionKindValues, MobCurrentMobAdmissionKindValues, MobFlowDelegationEdgeAdmissionKindValues, MobFlowDelegationEdgeModeKindValues, MobFlowDelegationEdgeRuleVerdictKindValues, MobFrameSeedDispositionValues, MobIdValues, MobLifecycleJournalKindValues, MobMemberOperationEligibilityKindValues, MobMemberStateValues, MobPendingSupervisorAcceptanceKindValues, MobProfileMutationAdmissionKindValues, MobRemoteMemberRuntimeObservedStateValues, MobRemoteMemberRuntimeTerminalityValues, MobSpawnManyFailureCauseKindValues, MobSpawnManyFailureObservationKindValues, MobSpawnMemberAdmissionKindValues, MobSpawnToolAdmissionKindValues, MobToolCallerProvenanceValues, NatValues, NodeRunStatusValues, OpaquePrincipalTokenValues, OperatorInstructionRefusalValues, OwnedEdgeDeclareVerdictValues, OwnedEdgeEndCauseValues, OwnedEdgeEndVerdictValues, OwnedEdgeRealizationValues, OwnedEdgeRestoreVerdictValues, PeerAddressValues, PeerIdValues, PeerInputClassValues, PeerNoticeDispositionValues, PeerSigningKeyValues, PlacedCarrierCleanupObligationValues, PlacedCompletionLifecycleIntentKindValues, PlacedCompletionObligationValues, PlacedKickoffClosureKindValues, PlacedKickoffObligationValues, PlacedKickoffOutcomeKindValues, PlacedRetirementQuiesceValues, PlacedSpawnIdValues, PolicyDecisionValues, PreparationConstructionVerdictValues, PreparationSettleVerdictValues, PrincipalIdValues, RecoveredPresenceValues, RemoteTurnObligationValues, ResourceClaimIdValues, RespawnRefusalReasonValues, RespawnTopologyPeerIdValues, RespawnTopologyRestoreResultKindValues, ResumeAttemptIdValues, ResumeMemberBindingValues, ResumeMemberOutcomeDispositionValues, RetireAtScopeVerdictKindValues, RotationTargetValues, RouteInstallObligationValues, RunIdValues, RuntimeEpochIdValues, SessionIdValues, SetOfAgentIdentityValues, SetOfAgentRuntimeIdValues, SetOfControlScopeValues, SetOfCoordinationResourceRefValues, SetOfExternalPeerEdgeValues, SetOfExternalRouteObligationValues, SetOfFlowNodeIdValues, SetOfFrameIdValues, SetOfHostBindingGenerationTombstoneValues, SetOfHostIdValues, SetOfLoopInstanceIdValues, SetOfMemberPeerEndpointValues, SetOfPeerIdValues, SetOfPlacedCarrierCleanupObligationValues, SetOfPlacedCompletionObligationValues, SetOfPlacedKickoffObligationValues, SetOfRemoteTurnObligationValues, SetOfRouteInstallObligationValues, SetOfSessionIdValues, SetOfStepIdValues, SetOfStringValues, SetOfWiringEdgeValues, SpawnExecPhaseValues, SpawnPolicyRuntimeModeValues, StepFaultDispositionKindValues, StepIdValues, StepOutputFaultKindValues, StepRunStatusValues, StringValues, SubmitWorkRejectReasonKindValues, SupervisorEscalationFailureCauseValues, SupervisorProtocolVersionValues, TurnTimeoutDispositionValues, U32Values, UnlistEntryVerdictValues, UnseatedEntryCauseValues, WiringEdgeValues, WiringLifecycleKindValues, WorkContentAttributionValues, WorkIdValues, WorkIntentIdValues, WorkOriginValues, RustU64Max
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -8814,39 +8814,151 @@ ComputeRespawnGenerationDestroyed(agent_identity) ==
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+CheckFlowStepAdmissionAdmitRunning(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
     /\ phase = "Running"
-    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+CheckFlowStepAdmissionAdmitStopped(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
     /\ phase = "Stopped"
-    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+CheckFlowStepAdmissionAdmitCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
     /\ phase = "Completed"
-    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
     /\ phase' = "Completed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+CheckFlowStepAdmissionAdmitDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
     /\ phase = "Destroyed"
-    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+CheckFlowStepAdmissionDeadlineElapsedRunning(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionDeadlineElapsedStopped(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionDeadlineElapsedCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionDeadlineElapsedDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionCanceledRunning(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionCanceledStopped(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionCanceledCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+CheckFlowStepAdmissionCanceledDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Running"
     /\ (attempt >= max_retries)
     /\ phase' = "Running"
@@ -8854,7 +8966,7 @@ ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault,
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Stopped"
     /\ (attempt >= max_retries)
     /\ phase' = "Stopped"
@@ -8862,7 +8974,7 @@ ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault,
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Completed"
     /\ (attempt >= max_retries)
     /\ phase' = "Completed"
@@ -8870,9 +8982,85 @@ ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, faul
     /\ UnchangedFrame_4d609d0c328e4da1
 
 
-ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Destroyed"
     /\ (attempt >= max_retries)
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultDeadlineElapsedRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultDeadlineElapsedStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultDeadlineElapsedCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultDeadlineElapsedDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+    /\ phase' = "Destroyed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultCanceledRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultCanceledStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Stopped"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultCanceledCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
+    /\ phase' = "Completed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_4d609d0c328e4da1
+
+
+ClassifyStepOutputFaultCanceledDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
     /\ phase' = "Destroyed"
     /\ model_step_count' = model_step_count + 1
     /\ UnchangedFrame_4d609d0c328e4da1
@@ -30295,14 +30483,34 @@ Next ==
     \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : ComputeRespawnGenerationStopped(agent_identity)
     \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : ComputeRespawnGenerationCompleted(agent_identity)
     \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : ComputeRespawnGenerationDestroyed(agent_identity)
-    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionAdmitRunning(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionAdmitStopped(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionAdmitCompleted(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionAdmitDestroyed(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionDeadlineElapsedRunning(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionDeadlineElapsedStopped(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionDeadlineElapsedCompleted(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : CheckFlowStepAdmissionDeadlineElapsedDestroyed(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : CheckFlowStepAdmissionCanceledRunning(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : CheckFlowStepAdmissionCanceledStopped(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : CheckFlowStepAdmissionCanceledCompleted(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : CheckFlowStepAdmissionCanceledDestroyed(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultDeadlineElapsedRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultDeadlineElapsedStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultDeadlineElapsedCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : ClassifyStepOutputFaultDeadlineElapsedDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : ClassifyStepOutputFaultCanceledRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : ClassifyStepOutputFaultCanceledStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : ClassifyStepOutputFaultCanceledCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : ClassifyStepOutputFaultCanceledDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
     \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E supervisor_identity \in AgentIdentityValues : \E turn_timeout_ms \in 0..2 : EscalateToSupervisorTargetFoundRunning(run_id, step_id, supervisor_identity, turn_timeout_ms)
     \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E supervisor_identity \in AgentIdentityValues : \E turn_timeout_ms \in 0..2 : EscalateToSupervisorTargetFoundStopped(run_id, step_id, supervisor_identity, turn_timeout_ms)
     \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E supervisor_identity \in AgentIdentityValues : \E turn_timeout_ms \in 0..2 : EscalateToSupervisorTargetFoundCompleted(run_id, step_id, supervisor_identity, turn_timeout_ms)

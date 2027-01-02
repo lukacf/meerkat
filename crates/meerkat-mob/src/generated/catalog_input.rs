@@ -277,6 +277,7 @@ pub enum MobMachineCatalogInput {
     ResolvePlacedMemberRetirementQuiesce,
     ClassifyMemberBuildDelivery,
     ClassifyScheduledFlowRecovery,
+    ClassifyFlowStepAdmission,
 }
 
 impl MobMachineCatalogInput {
@@ -554,6 +555,7 @@ impl MobMachineCatalogInput {
         Self::ResolvePlacedMemberRetirementQuiesce,
         Self::ClassifyMemberBuildDelivery,
         Self::ClassifyScheduledFlowRecovery,
+        Self::ClassifyFlowStepAdmission,
     ];
 
     #[must_use]
@@ -834,6 +836,7 @@ impl MobMachineCatalogInput {
             Self::ResolvePlacedMemberRetirementQuiesce => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePlacedMemberRetirementQuiesce,
             Self::ClassifyMemberBuildDelivery => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyMemberBuildDelivery,
             Self::ClassifyScheduledFlowRecovery => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyScheduledFlowRecovery,
+            Self::ClassifyFlowStepAdmission => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ClassifyFlowStepAdmission,
         }
     }
 
@@ -1143,6 +1146,7 @@ impl MobMachineCatalogInput {
             Self::ResolvePlacedMemberRetirementQuiesce => "ResolvePlacedMemberRetirementQuiesce",
             Self::ClassifyMemberBuildDelivery => "ClassifyMemberBuildDelivery",
             Self::ClassifyScheduledFlowRecovery => "ClassifyScheduledFlowRecovery",
+            Self::ClassifyFlowStepAdmission => "ClassifyFlowStepAdmission",
         }
     }
 }

@@ -544,7 +544,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CancelPendingSpawn`(agent_identity: AgentIdentity)
 - `ProbeMemberAdmission`(agent_identity: AgentIdentity, entry_custody: Bool, created_custody: Bool)
 - `ComputeRespawnGeneration`(agent_identity: AgentIdentity)
-- `ClassifyStepOutputFault`(run_id: RunId, step_id: StepId, target_retry_key: String, fault: StepOutputFaultKind, attempt: u32, max_retries: u32)
+- `ClassifyStepOutputFault`(run_id: RunId, step_id: StepId, target_retry_key: String, fault: StepOutputFaultKind, attempt: u32, max_retries: u32, deadline_elapsed: Bool, cancel_requested: Bool)
 - `EscalateToSupervisor`(run_id: RunId, step_id: StepId, supervisor_identity: AgentIdentity, turn_timeout_ms: u64)
 - `EscalateToSupervisorNoEligibleTarget`(run_id: RunId, step_id: StepId)
 - `EvaluateTopologyEdge`(from_role: String, to_role: String, rule_match: Option<PolicyDecision>)
@@ -644,6 +644,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ResolvePlacedMemberRetirementQuiesce`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, outcome: PlacedRetirementQuiesce)
 - `ClassifyMemberBuildDelivery`(agent_identity: AgentIdentity, build_release_owed: Bool, registered: Bool)
 - `ClassifyScheduledFlowRecovery`(run_id: RunId, status: Option<FlowRunStatus>, replay_safe: Bool)
+- `ClassifyFlowStepAdmission`(run_id: RunId, step_id: StepId, target: AgentIdentity, deadline_elapsed: Bool, cancel_requested: Bool)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -982,6 +983,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RedriveScheduledFlow`(run_id: RunId)
 - `DeferScheduledFlow`(run_id: RunId)
 - `MemberInstructionFeedbackAuthorized`(agent_identity: AgentIdentity, session_id: SessionId, generation: u64)
+- `FlowStepAdmissionClassified`(run_id: RunId, step_id: StepId, target: AgentIdentity, admission: FlowStepAdmissionKind)
 
 ## Helpers
 - `work_member_stands`(destroying: Bool, destroyed: Bool, placements: Map<AgentIdentity, HostId>, remote_orders: Set<AgentIdentity>, sessions: Map<AgentIdentity, SessionId>, bindings: Map<AgentIdentity, AgentRuntimeId>, generations: Map<AgentIdentity, Generation>, failures: Map<AgentIdentity, String>, markers: Map<AgentRuntimeId, MobMemberState>, detaching: Set<AgentRuntimeId>, live: Set<AgentRuntimeId>, member: AgentIdentity, runtime: AgentRuntimeId, generation: Generation) -> `Bool`
@@ -6790,41 +6792,153 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `RespawnGenerationComputed`
 - To: `Destroyed`
 
+### `CheckFlowStepAdmissionAdmitRunning`
+- From: `Running`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `within_flow_budget`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Running`
+
+### `CheckFlowStepAdmissionAdmitStopped`
+- From: `Stopped`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `within_flow_budget`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Stopped`
+
+### `CheckFlowStepAdmissionAdmitCompleted`
+- From: `Completed`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `within_flow_budget`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Completed`
+
+### `CheckFlowStepAdmissionAdmitDestroyed`
+- From: `Destroyed`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `within_flow_budget`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Destroyed`
+
+### `CheckFlowStepAdmissionDeadlineElapsedRunning`
+- From: `Running`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Running`
+
+### `CheckFlowStepAdmissionDeadlineElapsedStopped`
+- From: `Stopped`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Stopped`
+
+### `CheckFlowStepAdmissionDeadlineElapsedCompleted`
+- From: `Completed`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Completed`
+
+### `CheckFlowStepAdmissionDeadlineElapsedDestroyed`
+- From: `Destroyed`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Destroyed`
+
+### `CheckFlowStepAdmissionCanceledRunning`
+- From: `Running`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `cancel_requested`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Running`
+
+### `CheckFlowStepAdmissionCanceledStopped`
+- From: `Stopped`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `cancel_requested`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Stopped`
+
+### `CheckFlowStepAdmissionCanceledCompleted`
+- From: `Completed`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `cancel_requested`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Completed`
+
+### `CheckFlowStepAdmissionCanceledDestroyed`
+- From: `Destroyed`
+- On: `ClassifyFlowStepAdmission`(run_id, step_id, target, deadline_elapsed, cancel_requested)
+- Guards:
+  - `cancel_requested`
+- Emits: `FlowStepAdmissionClassified`
+- To: `Destroyed`
+
 ### `ClassifyStepOutputFaultRetryRunning`
 - From: `Running`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_remaining`
+  - `not_canceled`
+  - `within_flow_budget`
 - Emits: `StepOutputFaultClassified`
 - To: `Running`
 
 ### `ClassifyStepOutputFaultRetryStopped`
 - From: `Stopped`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_remaining`
+  - `not_canceled`
+  - `within_flow_budget`
 - Emits: `StepOutputFaultClassified`
 - To: `Stopped`
 
 ### `ClassifyStepOutputFaultRetryCompleted`
 - From: `Completed`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_remaining`
+  - `not_canceled`
+  - `within_flow_budget`
 - Emits: `StepOutputFaultClassified`
 - To: `Completed`
 
 ### `ClassifyStepOutputFaultRetryDestroyed`
 - From: `Destroyed`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_remaining`
+  - `not_canceled`
+  - `within_flow_budget`
 - Emits: `StepOutputFaultClassified`
 - To: `Destroyed`
 
 ### `ClassifyStepOutputFaultTerminalRunning`
 - From: `Running`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_exhausted`
 - Emits: `StepOutputFaultClassified`
@@ -6832,7 +6946,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyStepOutputFaultTerminalStopped`
 - From: `Stopped`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_exhausted`
 - Emits: `StepOutputFaultClassified`
@@ -6840,7 +6954,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyStepOutputFaultTerminalCompleted`
 - From: `Completed`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_exhausted`
 - Emits: `StepOutputFaultClassified`
@@ -6848,9 +6962,85 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 
 ### `ClassifyStepOutputFaultTerminalDestroyed`
 - From: `Destroyed`
-- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
 - Guards:
   - `attempts_exhausted`
+- Emits: `StepOutputFaultClassified`
+- To: `Destroyed`
+
+### `ClassifyStepOutputFaultDeadlineElapsedRunning`
+- From: `Running`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `StepOutputFaultClassified`
+- To: `Running`
+
+### `ClassifyStepOutputFaultDeadlineElapsedStopped`
+- From: `Stopped`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `StepOutputFaultClassified`
+- To: `Stopped`
+
+### `ClassifyStepOutputFaultDeadlineElapsedCompleted`
+- From: `Completed`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `StepOutputFaultClassified`
+- To: `Completed`
+
+### `ClassifyStepOutputFaultDeadlineElapsedDestroyed`
+- From: `Destroyed`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `not_canceled`
+  - `flow_deadline_elapsed`
+- Emits: `StepOutputFaultClassified`
+- To: `Destroyed`
+
+### `ClassifyStepOutputFaultCanceledRunning`
+- From: `Running`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `cancel_requested`
+- Emits: `StepOutputFaultClassified`
+- To: `Running`
+
+### `ClassifyStepOutputFaultCanceledStopped`
+- From: `Stopped`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `cancel_requested`
+- Emits: `StepOutputFaultClassified`
+- To: `Stopped`
+
+### `ClassifyStepOutputFaultCanceledCompleted`
+- From: `Completed`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `cancel_requested`
+- Emits: `StepOutputFaultClassified`
+- To: `Completed`
+
+### `ClassifyStepOutputFaultCanceledDestroyed`
+- From: `Destroyed`
+- On: `ClassifyStepOutputFault`(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+- Guards:
+  - `attempts_remaining`
+  - `cancel_requested`
 - Emits: `StepOutputFaultClassified`
 - To: `Destroyed`
 

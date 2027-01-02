@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "0197ed91a97e54c41c9a2d695157625212144107fb84c39f802792197c9d0621",
-    "config_sha256": "ab82e27daea5c7bc7ddd1c9a0c2525f49f746870339b8fad3571a12b50dc7819",
-    "incoming_companion_sha256": "aa0c6b2d8e2c56ed622b48076e6de70bd02fa0c4ee2bad07279e486ca95262c8",
-    "output_companion_sha256": "f4764142c9f5d7b350027f6dc51f4f0fa997c7d55c18dee62f7d9d750490d12d",
+    "model_sha256": "b18662e31809a841e0d04df59e09aca097d7877260f229014a08d8d68af0816d",
+    "config_sha256": "45ec74e2ab110cd94dc7fa2ff0a4f23ebde5babee96833b4432d012b3ccd58ad",
+    "incoming_companion_sha256": "a6b9dd92073cdc9d5424d43dcbb4c76c2d9ce3a45162047f962141cb91860b53",
+    "output_companion_sha256": "e8a980028cedc26b05ee70a6ec7eb781debb1de6ee1d6983c7ad0d2f9f5a5075",
     "admitted_transitions": {
       "AbortSpawnExecDestroyed": [
         "AgentIdentityValues"
@@ -4580,10 +4580,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "0197ed91a97e54c41c9a2d695157625212144107fb84c39f802792197c9d0621",
-    "config_sha256": "048979d5d6dd90acd03c62a72ee32aa601e0841e365b6f3db6c039101fa88695",
-    "incoming_companion_sha256": "aa0c6b2d8e2c56ed622b48076e6de70bd02fa0c4ee2bad07279e486ca95262c8",
-    "output_companion_sha256": "610897ac61393d496e4072195d7bf6ff682e136c125483789b8ae1a18dd021b5",
+    "model_sha256": "b18662e31809a841e0d04df59e09aca097d7877260f229014a08d8d68af0816d",
+    "config_sha256": "62d65884f2aee69f25b4ce4913f669d017fdba2dfa4e61481d3ca441ac8be32b",
+    "incoming_companion_sha256": "a6b9dd92073cdc9d5424d43dcbb4c76c2d9ce3a45162047f962141cb91860b53",
+    "output_companion_sha256": "49d626dc6c54ac4fb39a676a20a9c8776637b0b3ce3bc8fc00edf783fd55b178",
     "admitted_transitions": {
       "AbandonMemberWakeBrokenRunning": [
         "AgentIdentityValues",
@@ -7133,6 +7133,90 @@
       "CancelPendingSpawnPresentStopped": [
         "AgentIdentityValues"
       ],
+      "CheckFlowStepAdmissionAdmitCompleted": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionAdmitDestroyed": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionAdmitRunning": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionAdmitStopped": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionCanceledCompleted": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionCanceledDestroyed": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionCanceledRunning": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionCanceledStopped": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedCompleted": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedDestroyed": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedRunning": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedStopped": [
+        "RunIdValues",
+        "StepIdValues",
+        "AgentIdentityValues",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
       "ClassifyFlowRunPublicResultFailureRunning": [
         "RunIdValues",
         "FlowRunStatusValues"
@@ -7342,13 +7426,95 @@
         "AgentIdentityValues",
         "PeerInputClassValues"
       ],
+      "ClassifyStepOutputFaultCanceledCompleted": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultCanceledDestroyed": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultCanceledRunning": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultCanceledStopped": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedCompleted": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedDestroyed": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedRunning": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedStopped": [
+        "RunIdValues",
+        "StepIdValues",
+        "StringValues",
+        "StepOutputFaultKindValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
+      ],
       "ClassifyStepOutputFaultRetryCompleted": [
         "RunIdValues",
         "StepIdValues",
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultRetryDestroyed": [
         "RunIdValues",
@@ -7356,7 +7522,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultRetryRunning": [
         "RunIdValues",
@@ -7364,7 +7532,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultRetryStopped": [
         "RunIdValues",
@@ -7372,7 +7542,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultTerminalCompleted": [
         "RunIdValues",
@@ -7380,7 +7552,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultTerminalDestroyed": [
         "RunIdValues",
@@ -7388,7 +7562,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultTerminalRunning": [
         "RunIdValues",
@@ -7396,7 +7572,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyStepOutputFaultTerminalStopped": [
         "RunIdValues",
@@ -7404,7 +7582,9 @@
         "StringValues",
         "StepOutputFaultKindValues",
         "0..2",
-        "0..2"
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN"
       ],
       "ClassifyTurnTimeoutDispositionCanceledCompleted": [
         "RunIdValues",
@@ -11957,7 +12137,7 @@
       "cfg:SessionIdValues": "{\"sessionid_1\", \"sessionid_2\"}",
       "cfg:SpawnPolicyRuntimeModeValues": "{\"AutonomousHost\", \"TurnDriven\"}",
       "cfg:StepIdValues": "{\"stepid_1\", \"stepid_2\"}",
-      "cfg:StepOutputFaultKindValues": "{\"MalformedJson\"}",
+      "cfg:StepOutputFaultKindValues": "{\"MalformedJson\", \"ObservedTurnFailure\", \"CertifiedNoEffect\"}",
       "cfg:StepRunStatusValues": "{\"Dispatched\", \"Completed\", \"Failed\", \"Skipped\", \"Canceled\"}",
       "cfg:StringValues": "{\"alpha\", \"beta\"}",
       "cfg:SupervisorProtocolVersionValues": "{\"supervisorprotocolversion_1\", \"supervisorprotocolversion_2\"}",
@@ -14358,6 +14538,70 @@
       "CancelPendingSpawnPresentStopped": [
         "agent_identity"
       ],
+      "CheckFlowStepAdmissionAdmitCompleted": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionAdmitDestroyed": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionAdmitRunning": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionAdmitStopped": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionCanceledCompleted": [
+        "run_id",
+        "step_id",
+        "target",
+        "deadline_elapsed"
+      ],
+      "CheckFlowStepAdmissionCanceledDestroyed": [
+        "run_id",
+        "step_id",
+        "target",
+        "deadline_elapsed"
+      ],
+      "CheckFlowStepAdmissionCanceledRunning": [
+        "run_id",
+        "step_id",
+        "target",
+        "deadline_elapsed"
+      ],
+      "CheckFlowStepAdmissionCanceledStopped": [
+        "run_id",
+        "step_id",
+        "target",
+        "deadline_elapsed"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedCompleted": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedDestroyed": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedRunning": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedStopped": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
       "ClassifyFlowRunPublicResultFailureRunning": [
         "status",
         "run_id"
@@ -14564,6 +14808,74 @@
         "sender",
         "notice_class"
       ],
+      "ClassifyStepOutputFaultCanceledCompleted": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault",
+        "deadline_elapsed"
+      ],
+      "ClassifyStepOutputFaultCanceledDestroyed": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault",
+        "deadline_elapsed"
+      ],
+      "ClassifyStepOutputFaultCanceledRunning": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault",
+        "deadline_elapsed"
+      ],
+      "ClassifyStepOutputFaultCanceledStopped": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault",
+        "deadline_elapsed"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedCompleted": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedDestroyed": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedRunning": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedStopped": [
+        "attempt",
+        "max_retries",
+        "run_id",
+        "step_id",
+        "target_retry_key",
+        "fault"
+      ],
       "ClassifyStepOutputFaultRetryCompleted": [
         "attempt",
         "max_retries",
@@ -14602,7 +14914,9 @@
         "run_id",
         "step_id",
         "target_retry_key",
-        "fault"
+        "fault",
+        "deadline_elapsed",
+        "cancel_requested"
       ],
       "ClassifyStepOutputFaultTerminalDestroyed": [
         "attempt",
@@ -14610,7 +14924,9 @@
         "run_id",
         "step_id",
         "target_retry_key",
-        "fault"
+        "fault",
+        "deadline_elapsed",
+        "cancel_requested"
       ],
       "ClassifyStepOutputFaultTerminalRunning": [
         "attempt",
@@ -14618,7 +14934,9 @@
         "run_id",
         "step_id",
         "target_retry_key",
-        "fault"
+        "fault",
+        "deadline_elapsed",
+        "cancel_requested"
       ],
       "ClassifyStepOutputFaultTerminalStopped": [
         "attempt",
@@ -14626,7 +14944,9 @@
         "run_id",
         "step_id",
         "target_retry_key",
-        "fault"
+        "fault",
+        "deadline_elapsed",
+        "cancel_requested"
       ],
       "ClassifyTurnTimeoutDispositionCanceledCompleted": [
         "timed_out_run_id"
@@ -19197,6 +19517,66 @@
       "CancelPendingSpawnDestroyed": [
         "agent_identity"
       ],
+      "CheckFlowStepAdmissionAdmitCompleted": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionAdmitDestroyed": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionAdmitRunning": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionAdmitStopped": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionCanceledCompleted": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionCanceledDestroyed": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionCanceledRunning": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionCanceledStopped": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedCompleted": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedDestroyed": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedRunning": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
+      "CheckFlowStepAdmissionDeadlineElapsedStopped": [
+        "run_id",
+        "step_id",
+        "target"
+      ],
       "ClassifyFlowRunPublicResultFailureRunning": [
         "run_id"
       ],
@@ -19281,6 +19661,54 @@
         "notice_class",
         "recipient",
         "sender"
+      ],
+      "ClassifyStepOutputFaultCanceledCompleted": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultCanceledDestroyed": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultCanceledRunning": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultCanceledStopped": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedCompleted": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedDestroyed": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedRunning": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
+      ],
+      "ClassifyStepOutputFaultDeadlineElapsedStopped": [
+        "fault",
+        "run_id",
+        "step_id",
+        "target_retry_key"
       ],
       "ClassifyStepOutputFaultRetryCompleted": [
         "fault",

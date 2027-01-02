@@ -18,11 +18,12 @@ pub use meerkat_machine_schema::catalog::dsl::mob_machine::{
     AdaptiveDecisionKind, AdaptiveLayerAdmissionKind, AdaptiveLayerDispositionKind,
     AdaptiveLayerPhase, AdaptiveLayerSetupFaultKind, AdaptiveRunPhase, AdaptiveStopReason,
     ExternalMemberRebindCapability, FlowFrameReducerCommandKind, FlowRunPublicResultClassKind,
-    FlowRunReducerCommandKind, LoopIterationReducerCommandKind, MemberAdmissionVerdictKind,
-    MemberHealthClass, MemberProgressEventKind, MobLifecycleJournalKind,
-    PlacedCompletionLifecycleIntentKind, PolicyDecision, ResumeMemberOutcomeDisposition,
-    RetireAtScopeVerdictKind, SpawnExecPhase, StepFaultDispositionKind, StepOutputFaultKind,
-    SupervisorEscalationFailureCause, TurnTimeoutDisposition, WorkContentAttribution,
+    FlowRunReducerCommandKind, FlowStepAdmissionKind, LoopIterationReducerCommandKind,
+    MemberAdmissionVerdictKind, MemberHealthClass, MemberProgressEventKind,
+    MobLifecycleJournalKind, PlacedCompletionLifecycleIntentKind, PolicyDecision,
+    ResumeMemberOutcomeDisposition, RetireAtScopeVerdictKind, SpawnExecPhase,
+    StepFaultDispositionKind, StepOutputFaultKind, SupervisorEscalationFailureCause,
+    TurnTimeoutDisposition, WorkContentAttribution,
 };
 // Member residency (Dormant / Waking / Live): the schema's own types, one
 // definition for both instantiations of the machine.

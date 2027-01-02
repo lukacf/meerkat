@@ -3314,6 +3314,55 @@ fn no_generated_kernel_constructs_a_transition_id() {
     }
 }
 
+#[test]
+fn flow_retry_limits_append_to_the_published_mob_transition_ids() {
+    let rendered = render_machine_kernel_module(&mob_machine());
+    let variants = transition_id_variants(&rendered);
+    assert_eq!(
+        &variants[2122..2143],
+        &[
+            "AuthorizeMemberInstructionFeedbackStaleDestroyed",
+            "ClassifyStepOutputFaultDeadlineElapsedRunning",
+            "ClassifyStepOutputFaultDeadlineElapsedStopped",
+            "ClassifyStepOutputFaultDeadlineElapsedCompleted",
+            "ClassifyStepOutputFaultDeadlineElapsedDestroyed",
+            "ClassifyStepOutputFaultCanceledRunning",
+            "ClassifyStepOutputFaultCanceledStopped",
+            "ClassifyStepOutputFaultCanceledCompleted",
+            "ClassifyStepOutputFaultCanceledDestroyed",
+            "CheckFlowStepAdmissionAdmitRunning",
+            "CheckFlowStepAdmissionAdmitStopped",
+            "CheckFlowStepAdmissionAdmitCompleted",
+            "CheckFlowStepAdmissionAdmitDestroyed",
+            "CheckFlowStepAdmissionDeadlineElapsedRunning",
+            "CheckFlowStepAdmissionDeadlineElapsedStopped",
+            "CheckFlowStepAdmissionDeadlineElapsedCompleted",
+            "CheckFlowStepAdmissionDeadlineElapsedDestroyed",
+            "CheckFlowStepAdmissionCanceledRunning",
+            "CheckFlowStepAdmissionCanceledStopped",
+            "CheckFlowStepAdmissionCanceledCompleted",
+            "CheckFlowStepAdmissionCanceledDestroyed",
+        ]
+    );
+    for name in ["Input", "InputKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[272..274],
+            &["ClassifyScheduledFlowRecovery", "ClassifyFlowStepAdmission"]
+        );
+    }
+    for name in ["Effect", "EffectKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            &variants[220..222],
+            &[
+                "MemberInstructionFeedbackAuthorized",
+                "FlowStepAdmissionClassified",
+            ]
+        );
+    }
+}
+
 /// Dispatch may interleave new transitions, but persisted discriminants
 /// must retain their 0.9.42 positions. Later additions may follow these.
 #[test]

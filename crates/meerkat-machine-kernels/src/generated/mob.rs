@@ -2149,6 +2149,60 @@ impl std::fmt::Display for FlowRunStatus {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum FlowStepAdmissionKind {
+    #[default]
+    #[serde(rename = "Admit")]
+    Admit,
+    #[serde(rename = "DeadlineElapsed")]
+    DeadlineElapsed,
+    #[serde(rename = "Canceled")]
+    Canceled,
+}
+impl FlowStepAdmissionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admit => "Admit",
+            Self::DeadlineElapsed => "DeadlineElapsed",
+            Self::Canceled => "Canceled",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for FlowStepAdmissionKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Admit" => Ok(Self::Admit),
+            "DeadlineElapsed" => Ok(Self::DeadlineElapsed),
+            "Canceled" => Ok(Self::Canceled),
+            other => Err(format!("invalid FlowStepAdmissionKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for FlowStepAdmissionKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for FlowStepAdmissionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum FlowStepDispatchKind {
     #[default]
     #[serde(rename = "Local")]
@@ -10166,12 +10220,18 @@ pub enum StepFaultDispositionKind {
     Retry,
     #[serde(rename = "Terminal")]
     Terminal,
+    #[serde(rename = "DeadlineElapsed")]
+    DeadlineElapsed,
+    #[serde(rename = "Canceled")]
+    Canceled,
 }
 impl StepFaultDispositionKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Retry => "Retry",
             Self::Terminal => "Terminal",
+            Self::DeadlineElapsed => "DeadlineElapsed",
+            Self::Canceled => "Canceled",
         }
     }
 }
@@ -10181,6 +10241,8 @@ impl std::convert::TryFrom<&str> for StepFaultDispositionKind {
         match value {
             "Retry" => Ok(Self::Retry),
             "Terminal" => Ok(Self::Terminal),
+            "DeadlineElapsed" => Ok(Self::DeadlineElapsed),
+            "Canceled" => Ok(Self::Canceled),
             other => Err(format!("invalid StepFaultDispositionKind value `{other}`")),
         }
     }
@@ -10242,11 +10304,17 @@ pub enum StepOutputFaultKind {
     #[default]
     #[serde(rename = "MalformedJson")]
     MalformedJson,
+    #[serde(rename = "ObservedTurnFailure")]
+    ObservedTurnFailure,
+    #[serde(rename = "CertifiedNoEffect")]
+    CertifiedNoEffect,
 }
 impl StepOutputFaultKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::MalformedJson => "MalformedJson",
+            Self::ObservedTurnFailure => "ObservedTurnFailure",
+            Self::CertifiedNoEffect => "CertifiedNoEffect",
         }
     }
 }
@@ -10255,6 +10323,8 @@ impl std::convert::TryFrom<&str> for StepOutputFaultKind {
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
             "MalformedJson" => Ok(Self::MalformedJson),
+            "ObservedTurnFailure" => Ok(Self::ObservedTurnFailure),
+            "CertifiedNoEffect" => Ok(Self::CertifiedNoEffect),
             other => Err(format!("invalid StepOutputFaultKind value `{other}`")),
         }
     }
@@ -12435,6 +12505,8 @@ pub mod inputs {
         pub fault: StepOutputFaultKind,
         pub attempt: u32,
         pub max_retries: u32,
+        pub deadline_elapsed: bool,
+        pub cancel_requested: bool,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct EscalateToSupervisor {
@@ -13056,6 +13128,14 @@ pub mod inputs {
         pub status: Option<FlowRunStatus>,
         pub replay_safe: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyFlowStepAdmission {
+        pub run_id: RunId,
+        pub step_id: StepId,
+        pub target: AgentIdentity,
+        pub deadline_elapsed: bool,
+        pub cancel_requested: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13345,6 +13425,7 @@ pub enum Input {
     ResolvePlacedMemberRetirementQuiesce(inputs::ResolvePlacedMemberRetirementQuiesce),
     ClassifyMemberBuildDelivery(inputs::ClassifyMemberBuildDelivery),
     ClassifyScheduledFlowRecovery(inputs::ClassifyScheduledFlowRecovery),
+    ClassifyFlowStepAdmission(inputs::ClassifyFlowStepAdmission),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13716,6 +13797,7 @@ impl Input {
             }
             Self::ClassifyMemberBuildDelivery(_) => InputKind::ClassifyMemberBuildDelivery,
             Self::ClassifyScheduledFlowRecovery(_) => InputKind::ClassifyScheduledFlowRecovery,
+            Self::ClassifyFlowStepAdmission(_) => InputKind::ClassifyFlowStepAdmission,
         }
     }
 }
@@ -13994,6 +14076,7 @@ pub enum InputKind {
     ResolvePlacedMemberRetirementQuiesce,
     ClassifyMemberBuildDelivery,
     ClassifyScheduledFlowRecovery,
+    ClassifyFlowStepAdmission,
 }
 
 pub mod signals {
@@ -16258,6 +16341,13 @@ pub mod effects {
         pub session_id: SessionId,
         pub generation: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct FlowStepAdmissionClassified {
+        pub run_id: RunId,
+        pub step_id: StepId,
+        pub target: AgentIdentity,
+        pub admission: FlowStepAdmissionKind,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16491,6 +16581,7 @@ pub enum Effect {
     RedriveScheduledFlow(effects::RedriveScheduledFlow),
     DeferScheduledFlow(effects::DeferScheduledFlow),
     MemberInstructionFeedbackAuthorized(effects::MemberInstructionFeedbackAuthorized),
+    FlowStepAdmissionClassified(effects::FlowStepAdmissionClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16715,6 +16806,7 @@ pub enum EffectKind {
     RedriveScheduledFlow,
     DeferScheduledFlow,
     MemberInstructionFeedbackAuthorized,
+    FlowStepAdmissionClassified,
 }
 
 pub mod command_capabilities {
@@ -18983,6 +19075,26 @@ pub enum TransitionId {
     AuthorizeMemberInstructionFeedbackStaleStopped,
     AuthorizeMemberInstructionFeedbackStaleCompleted,
     AuthorizeMemberInstructionFeedbackStaleDestroyed,
+    ClassifyStepOutputFaultDeadlineElapsedRunning,
+    ClassifyStepOutputFaultDeadlineElapsedStopped,
+    ClassifyStepOutputFaultDeadlineElapsedCompleted,
+    ClassifyStepOutputFaultDeadlineElapsedDestroyed,
+    ClassifyStepOutputFaultCanceledRunning,
+    ClassifyStepOutputFaultCanceledStopped,
+    ClassifyStepOutputFaultCanceledCompleted,
+    ClassifyStepOutputFaultCanceledDestroyed,
+    CheckFlowStepAdmissionAdmitRunning,
+    CheckFlowStepAdmissionAdmitStopped,
+    CheckFlowStepAdmissionAdmitCompleted,
+    CheckFlowStepAdmissionAdmitDestroyed,
+    CheckFlowStepAdmissionDeadlineElapsedRunning,
+    CheckFlowStepAdmissionDeadlineElapsedStopped,
+    CheckFlowStepAdmissionDeadlineElapsedCompleted,
+    CheckFlowStepAdmissionDeadlineElapsedDestroyed,
+    CheckFlowStepAdmissionCanceledRunning,
+    CheckFlowStepAdmissionCanceledStopped,
+    CheckFlowStepAdmissionCanceledCompleted,
+    CheckFlowStepAdmissionCanceledDestroyed,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

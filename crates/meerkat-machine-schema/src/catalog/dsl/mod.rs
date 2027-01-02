@@ -4253,8 +4253,18 @@ pub fn mob_machine_schema_metadata() -> MachineSchemaMetadata {
                     "IdentityNameReserved",
                 ],
             ),
-            NamedTypeBinding::string_enum("StepOutputFaultKind", &["MalformedJson"]),
-            NamedTypeBinding::string_enum("StepFaultDispositionKind", &["Retry", "Terminal"]),
+            NamedTypeBinding::string_enum(
+                "FlowStepAdmissionKind",
+                &["Admit", "DeadlineElapsed", "Canceled"],
+            ),
+            NamedTypeBinding::string_enum(
+                "StepOutputFaultKind",
+                &["MalformedJson", "ObservedTurnFailure", "CertifiedNoEffect"],
+            ),
+            NamedTypeBinding::string_enum(
+                "StepFaultDispositionKind",
+                &["Retry", "Terminal", "DeadlineElapsed", "Canceled"],
+            ),
             NamedTypeBinding::string_enum(
                 "SupervisorEscalationFailureCause",
                 &["NoEligibleSupervisor", "TimeoutExceeded"],
@@ -6047,6 +6057,7 @@ runtime_internal_inputs!(
         // actor during an explicit resume. Not a surface command of its own.
         RecordExplicitResumeMemberOperationOwnerEndedDormant,
         ClassifyMemberBuildDelivery,
+        ClassifyFlowStepAdmission,
     ]
 );
 

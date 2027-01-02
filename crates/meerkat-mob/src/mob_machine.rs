@@ -638,6 +638,10 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::FlowProjectionAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ClassifyFlowStepAdmission,
+        reason: MobMachineRuntimeInternalReason::FlowProjectionAuthority,
+    },
+    MobMachineRuntimeInternalClassificationRecord {
         input: MobMachineCatalogInput::ClassifyFlowStepTerminality,
         reason: MobMachineRuntimeInternalReason::FlowProjectionAuthority,
     },
@@ -1242,9 +1246,8 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         reason: MobMachineRuntimeInternalReason::SpawnProfileAuthority,
     },
     MobMachineRuntimeInternalClassificationRecord {
-        // Step-output fault retry-vs-terminal disposition is decided by
-        // MobMachine from attempt/max-retries state; the flow engine drives this
-        // runtime-internal flow-projection authority input during step execution.
+        // MobMachine classifies each settled attempt from its fault, retry
+        // count, deadline and cancellation observations at dispatch.
         input: MobMachineCatalogInput::ClassifyStepOutputFault,
         reason: MobMachineRuntimeInternalReason::FlowProjectionAuthority,
     },

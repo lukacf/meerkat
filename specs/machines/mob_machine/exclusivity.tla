@@ -164,7 +164,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:KickoffQuiesced " \o IF ((AgentI
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:CancelPendingSpawn " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ProbeMemberAdmission " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ComputeRespawnGeneration " \o IF ((AgentIdentityValues) # {}) THEN "eligible" ELSE "empty")
-ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyStepOutputFault " \o IF ((0..2) # {} /\ (RunIdValues) # {} /\ (StepIdValues) # {} /\ (StepOutputFaultKindValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyStepOutputFault " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (RunIdValues) # {} /\ (StepIdValues) # {} /\ (StepOutputFaultKindValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:EscalateToSupervisor " \o IF ((0..2) # {} /\ (AgentIdentityValues) # {} /\ (RunIdValues) # {} /\ (StepIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:EscalateToSupervisorNoEligibleTarget " \o IF ((RunIdValues) # {} /\ (StepIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:EvaluateTopologyEdge " \o IF ((OptionPolicyDecisionValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
@@ -264,6 +264,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:BeginPlacedMemberRetirementQuies
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolvePlacedMemberRetirementQuiesce " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (PlacedRetirementQuiesceValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyMemberBuildDelivery " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyScheduledFlowRecovery " \o IF ((BOOLEAN) # {} /\ (OptionFlowRunStatusValues) # {} /\ (RunIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyFlowStepAdmission " \o IF ((AgentIdentityValues) # {} /\ (BOOLEAN) # {} /\ (RunIdValues) # {} /\ (StepIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:ObserveRuntimeReady " \o IF ((AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (OptionRuntimeEpochIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:RetireMember " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:AdmitDestroyMemberRetire " \o IF ((AgentIdentityValues) # {} /\ (AgentRuntimeIdValues) # {} /\ (FenceTokenValues) # {} /\ (GenerationValues) # {} /\ (MobIdValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -3731,21 +3732,85 @@ GuardEnabled_ComputeRespawnGenerationDestroyed(agent_identity) ==
     /\ phase = "Destroyed"
     /\ (mob_machine_next_minted_generation(identity_runtime_generations, identity_generation_highwater, agent_identity) # None)
 
-GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries) ==
+GuardEnabled_CheckFlowStepAdmissionAdmitRunning(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+
+GuardEnabled_CheckFlowStepAdmissionAdmitStopped(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+
+GuardEnabled_CheckFlowStepAdmissionAdmitCompleted(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+
+GuardEnabled_CheckFlowStepAdmissionAdmitDestroyed(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
+
+GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedRunning(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedStopped(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedCompleted(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedDestroyed(deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionCanceledRunning(cancel_requested) ==
+    /\ phase = "Running"
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionCanceledStopped(cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionCanceledCompleted(cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_CheckFlowStepAdmissionCanceledDestroyed(cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Running"
     /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
 
-GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries) ==
+GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Stopped"
     /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
 
-GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries) ==
+GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Completed"
     /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
 
-GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries) ==
+GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ phase = "Destroyed"
     /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = FALSE)
 
 GuardEnabled_ClassifyStepOutputFaultTerminalRunning(attempt, max_retries) ==
     /\ phase = "Running"
@@ -3762,6 +3827,50 @@ GuardEnabled_ClassifyStepOutputFaultTerminalCompleted(attempt, max_retries) ==
 GuardEnabled_ClassifyStepOutputFaultTerminalDestroyed(attempt, max_retries) ==
     /\ phase = "Destroyed"
     /\ (attempt >= max_retries)
+
+GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedRunning(attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedStopped(attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedCompleted(attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = FALSE)
+    /\ (deadline_elapsed = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultCanceledRunning(attempt, max_retries, cancel_requested) ==
+    /\ phase = "Running"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultCanceledStopped(attempt, max_retries, cancel_requested) ==
+    /\ phase = "Stopped"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultCanceledCompleted(attempt, max_retries, cancel_requested) ==
+    /\ phase = "Completed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
+
+GuardEnabled_ClassifyStepOutputFaultCanceledDestroyed(attempt, max_retries, cancel_requested) ==
+    /\ phase = "Destroyed"
+    /\ (attempt < max_retries)
+    /\ (cancel_requested = TRUE)
 
 GuardEnabled_EscalateToSupervisorTargetFoundRunning ==
     /\ phase = "Running"
@@ -18202,68 +18311,228 @@ Checked_ComputeRespawnGenerationDestroyed(agent_identity) ==
     /\ ComputeRespawnGenerationDestroyed(agent_identity)
     /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
-    /\ GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalRunning(attempt, max_retries)))
+Checked_CheckFlowStepAdmissionAdmitRunning(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionAdmitRunning(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedRunning(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledRunning(cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ CheckFlowStepAdmissionAdmitRunning(run_id, step_id, target, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
-    /\ GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalStopped(attempt, max_retries)))
+Checked_CheckFlowStepAdmissionAdmitStopped(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionAdmitStopped(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedStopped(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledStopped(cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ CheckFlowStepAdmissionAdmitStopped(run_id, step_id, target, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
-    /\ GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalCompleted(attempt, max_retries)))
+Checked_CheckFlowStepAdmissionAdmitCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionAdmitCompleted(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedCompleted(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledCompleted(cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ CheckFlowStepAdmissionAdmitCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
-    /\ GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalDestroyed(attempt, max_retries)))
+Checked_CheckFlowStepAdmissionAdmitDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionAdmitDestroyed(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedDestroyed(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledDestroyed(cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ CheckFlowStepAdmissionAdmitDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+Checked_CheckFlowStepAdmissionDeadlineElapsedRunning(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedRunning(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitRunning(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledRunning(cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionDeadlineElapsedRunning(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionDeadlineElapsedStopped(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedStopped(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitStopped(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledStopped(cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionDeadlineElapsedStopped(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionDeadlineElapsedCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedCompleted(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitCompleted(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledCompleted(cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionDeadlineElapsedCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionDeadlineElapsedDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedDestroyed(deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitDestroyed(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionCanceledDestroyed(cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionDeadlineElapsedDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionCanceledRunning(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionCanceledRunning(cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitRunning(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedRunning(deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionCanceledRunning(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionCanceledStopped(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionCanceledStopped(cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitStopped(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedStopped(deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionCanceledStopped(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionCanceledCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionCanceledCompleted(cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitCompleted(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedCompleted(deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionCanceledCompleted(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_CheckFlowStepAdmissionCanceledDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_CheckFlowStepAdmissionCanceledDestroyed(cancel_requested)
+    /\ IF ((GuardEnabled_CheckFlowStepAdmissionAdmitDestroyed(deadline_elapsed, cancel_requested)) \/ (GuardEnabled_CheckFlowStepAdmissionDeadlineElapsedDestroyed(deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ CheckFlowStepAdmissionCanceledDestroyed(run_id, step_id, target, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalRunning(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedRunning(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledRunning(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalStopped(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedStopped(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledStopped(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalCompleted(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledCompleted(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultTerminalDestroyed(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledDestroyed(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ GuardEnabled_ClassifyStepOutputFaultTerminalRunning(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries)))
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedRunning(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledRunning(attempt, max_retries, cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+Checked_ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ GuardEnabled_ClassifyStepOutputFaultTerminalStopped(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries)))
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedStopped(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledStopped(attempt, max_retries, cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+Checked_ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ GuardEnabled_ClassifyStepOutputFaultTerminalCompleted(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries)))
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledCompleted(attempt, max_retries, cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
-Checked_ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries) ==
+Checked_ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
     /\ GuardEnabled_ClassifyStepOutputFaultTerminalDestroyed(attempt, max_retries)
-    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries)))
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledDestroyed(attempt, max_retries, cancel_requested)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
-       ELSE /\ ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+       ELSE /\ ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultDeadlineElapsedRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedRunning(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalRunning(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledRunning(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultDeadlineElapsedRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultDeadlineElapsedStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedStopped(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalStopped(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledStopped(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultDeadlineElapsedStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultDeadlineElapsedCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalCompleted(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledCompleted(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultDeadlineElapsedCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultDeadlineElapsedDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalDestroyed(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultCanceledDestroyed(attempt, max_retries, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultDeadlineElapsedDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultCanceledRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultCanceledRunning(attempt, max_retries, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryRunning(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalRunning(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedRunning(attempt, max_retries, deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultCanceledRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultCanceledStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultCanceledStopped(attempt, max_retries, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryStopped(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalStopped(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedStopped(attempt, max_retries, deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultCanceledStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultCanceledCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultCanceledCompleted(attempt, max_retries, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalCompleted(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedCompleted(attempt, max_retries, deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultCanceledCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ClassifyStepOutputFaultCanceledDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested) ==
+    /\ GuardEnabled_ClassifyStepOutputFaultCanceledDestroyed(attempt, max_retries, cancel_requested)
+    /\ IF ((GuardEnabled_ClassifyStepOutputFaultRetryDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)) \/ (GuardEnabled_ClassifyStepOutputFaultTerminalDestroyed(attempt, max_retries)) \/ (GuardEnabled_ClassifyStepOutputFaultDeadlineElapsedDestroyed(attempt, max_retries, deadline_elapsed, cancel_requested)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ClassifyStepOutputFaultCanceledDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
             /\ ambiguous_transition' = FALSE
 
 Checked_EscalateToSupervisorTargetFoundRunning(run_id, step_id, supervisor_identity, turn_timeout_ms) ==
@@ -29188,14 +29457,34 @@ ExclusivityNext ==
     \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : Checked_ComputeRespawnGenerationStopped(agent_identity)
     \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : Checked_ComputeRespawnGenerationCompleted(agent_identity)
     \/ (phase = "Destroyed") /\ \E agent_identity \in AgentIdentityValues : Checked_ComputeRespawnGenerationDestroyed(agent_identity)
-    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries)
-    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionAdmitRunning(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionAdmitStopped(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionAdmitCompleted(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionAdmitDestroyed(run_id, step_id, target, FALSE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionDeadlineElapsedRunning(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionDeadlineElapsedStopped(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionDeadlineElapsedCompleted(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : Checked_CheckFlowStepAdmissionDeadlineElapsedDestroyed(run_id, step_id, target, TRUE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : Checked_CheckFlowStepAdmissionCanceledRunning(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : Checked_CheckFlowStepAdmissionCanceledStopped(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : Checked_CheckFlowStepAdmissionCanceledCompleted(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target \in AgentIdentityValues : \E deadline_elapsed \in BOOLEAN : Checked_CheckFlowStepAdmissionCanceledDestroyed(run_id, step_id, target, deadline_elapsed, TRUE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultRetryDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, FALSE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : Checked_ClassifyStepOutputFaultTerminalRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : Checked_ClassifyStepOutputFaultTerminalStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : Checked_ClassifyStepOutputFaultTerminalCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : \E cancel_requested \in BOOLEAN : Checked_ClassifyStepOutputFaultTerminalDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultDeadlineElapsedRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultDeadlineElapsedStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultDeadlineElapsedCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : Checked_ClassifyStepOutputFaultDeadlineElapsedDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, TRUE, FALSE)
+    \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : Checked_ClassifyStepOutputFaultCanceledRunning(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
+    \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : Checked_ClassifyStepOutputFaultCanceledStopped(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
+    \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : Checked_ClassifyStepOutputFaultCanceledCompleted(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
+    \/ (phase = "Destroyed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E target_retry_key \in StringValues : \E fault \in StepOutputFaultKindValues : \E attempt \in 0..2 : \E max_retries \in 0..2 : \E deadline_elapsed \in BOOLEAN : Checked_ClassifyStepOutputFaultCanceledDestroyed(run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, TRUE)
     \/ (phase = "Running") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E supervisor_identity \in AgentIdentityValues : \E turn_timeout_ms \in 0..2 : Checked_EscalateToSupervisorTargetFoundRunning(run_id, step_id, supervisor_identity, turn_timeout_ms)
     \/ (phase = "Stopped") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E supervisor_identity \in AgentIdentityValues : \E turn_timeout_ms \in 0..2 : Checked_EscalateToSupervisorTargetFoundStopped(run_id, step_id, supervisor_identity, turn_timeout_ms)
     \/ (phase = "Completed") /\ \E run_id \in RunIdValues : \E step_id \in StepIdValues : \E supervisor_identity \in AgentIdentityValues : \E turn_timeout_ms \in 0..2 : Checked_EscalateToSupervisorTargetFoundCompleted(run_id, step_id, supervisor_identity, turn_timeout_ms)

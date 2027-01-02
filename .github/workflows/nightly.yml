@@ -125,7 +125,7 @@ on:
 permissions:
   actions: read
   contents: read
-  # The reusable BuildBuddy workflow authenticates to GCP with OIDC.
+  # BuildBuddy and the release-stack-budget and e2e-system caches use GCP OIDC.
   id-token: write
 
 env:
@@ -151,7 +151,7 @@ env:
   # 346.6 minutes, and 36 times on 11-04, when it ran out of its 360; it
   # took 184 and 201 minutes in all on 10-28 and 11-03, which printed none.
   SCCACHE_IDLE_TIMEOUT: "0"
-  # A failed sccache install never fails a job either: each Setup sccache
+  # For jobs using mozilla-actions/sccache-action, each Setup sccache
   # step continues on error (so does the action's post step, which reads
   # the stats), and the step after it then sets an empty RUSTC_WRAPPER,
   # which Cargo reads as no wrapper.
@@ -1591,6 +1591,15 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RUSTC_WRAPPER: sccache
+      # Keep repo-cargo's toolchain wrapper path stable across nightly runs.
+      RUST_LANE_ID: ci
+      # Keep compiler objects out of the short-lived GitHub cache.
+      # Disable the workflow default even when the shared action falls back
+      # to local disk. The server log lets it detect a read-only write probe.
+      SCCACHE_GHA_ENABLED: "false"
+      SCCACHE_GCS_BUCKET_NAME: ${{ vars.MEERKAT_SCCACHE_GCS_BUCKET }}
+      SCCACHE_ERROR_LOG: /home/runner/work/_temp/sccache.log
+      SCCACHE_LOG: info
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1599,18 +1608,13 @@ jobs:
         uses: ./.github/actions/setup-rust-ci
 
       - name: Setup sccache
-        id: sccache
-        continue-on-error: true
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        uses: ./.github/actions/setup-sccache-ci
         with:
-          version: v0.18.0
-
-      - name: Compile without sccache when its install failed
-        if: ${{ steps.sccache.outcome == 'failure' }}
-        shell: bash
-        run: |
-          echo "::warning::sccache-action did not install sccache (see its Setup sccache step); this job compiles without sccache"
-          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+          bucket: ${{ env.SCCACHE_GCS_BUCKET_NAME }}
+          workload_identity_provider: ${{ vars.MEERKAT_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.MEERKAT_GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.MEERKAT_GCP_PROJECT_ID }}
+          key_prefix: sccache/${{ env.RUSTUP_TOOLCHAIN }}/linux-x64
 
       - name: Setup mold linker
         uses: ./.github/actions/setup-mold-ci
@@ -1619,9 +1623,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: nightly-release-stack
-          # Registry only: compiled objects come from sccache. Per-job target
-          # caches would exceed the repository's 10 GB cache limit and evict the
-          # pull-request lanes' sccache objects every night.
+          # Keep compiled objects out of the Cargo registry cache.
           cache-targets: "false"
 
       - name: Install nextest
@@ -1649,6 +1651,11 @@ jobs:
           export MEERKAT_MCP_TEST_SERVER
           make stack-budget-release
 
+      - name: Report release stack compiler cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        continue-on-error: true
+        run: sccache --show-stats
+
   e2e-system:
     name: System e2e lane
     needs: gcp-buildbuddy
@@ -1656,6 +1663,15 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RUSTC_WRAPPER: sccache
+      # Keep repo-cargo's toolchain wrapper path stable across nightly runs.
+      RUST_LANE_ID: ci
+      # Keep compiler objects out of the short-lived GitHub cache.
+      # Disable the workflow default even when the shared action falls back
+      # to local disk. The server log lets it detect a read-only write probe.
+      SCCACHE_GHA_ENABLED: "false"
+      SCCACHE_GCS_BUCKET_NAME: ${{ vars.MEERKAT_SCCACHE_GCS_BUCKET }}
+      SCCACHE_ERROR_LOG: /home/runner/work/_temp/sccache.log
+      SCCACHE_LOG: info
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1664,18 +1680,13 @@ jobs:
         uses: ./.github/actions/setup-rust-ci
 
       - name: Setup sccache
-        id: sccache
-        continue-on-error: true
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        uses: ./.github/actions/setup-sccache-ci
         with:
-          version: v0.18.0
-
-      - name: Compile without sccache when its install failed
-        if: ${{ steps.sccache.outcome == 'failure' }}
-        shell: bash
-        run: |
-          echo "::warning::sccache-action did not install sccache (see its Setup sccache step); this job compiles without sccache"
-          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+          bucket: ${{ env.SCCACHE_GCS_BUCKET_NAME }}
+          workload_identity_provider: ${{ vars.MEERKAT_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.MEERKAT_GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.MEERKAT_GCP_PROJECT_ID }}
+          key_prefix: sccache/${{ env.RUSTUP_TOOLCHAIN }}/linux-x64
 
       - name: Setup mold linker
         uses: ./.github/actions/setup-mold-ci
@@ -1684,9 +1695,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           shared-key: nightly-e2e-system
-          # Registry only: compiled objects come from sccache. Per-job target
-          # caches would exceed the repository's 10 GB cache limit and evict the
-          # pull-request lanes' sccache objects every night.
+          # Keep compiled objects out of the Cargo registry cache.
           cache-targets: "false"
 
       - name: Install nextest
@@ -1698,6 +1707,11 @@ jobs:
 
       - name: Real-binary system lane
         run: make e2e-system
+
+      - name: Report system e2e compiler cache statistics
+        if: ${{ always() && env.RUSTC_WRAPPER == 'sccache' }}
+        continue-on-error: true
+        run: sccache --show-stats
 
   sdk-web:
     name: Web SDK build + tests

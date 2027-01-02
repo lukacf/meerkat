@@ -3185,7 +3185,7 @@ if (section()) {
 // meerkat-meta's library test target aborts without the dependency graph
 // that wrapper gives it (scripts/test-setup-sccache-ci.sh runs both). So a
 // third kind of wrapper fails here until the action's fallback knows it,
-// those jobs must name that wrapper, and no step of a workflow that uses the
+// those jobs must name that wrapper, and no step of a job that uses the
 // action may write a RUSTC_WRAPPER of its own. meta-ci.yml's three jobs that
 // build one part of the same target on a pull request keep sccache itself:
 // with the graph that compilation held 13.8 and 14.7 GiB on two hosts, too
@@ -3239,11 +3239,18 @@ if (section()) {
     .filter(({ text }) => text.includes("uses: ./.github/actions/setup-sccache-ci"));
   assert.ok(users.some(({ name }) => name === "ci.yml"), "ci.yml sets up sccache through the repository's action");
   for (const { name, text } of users) {
-    const mentions = text.split("\n").filter((line) => namesTheVariable(line));
+    // Nightly still has jobs with the Mozilla action. Only those jobs
+    // clear the wrapper themselves when that action fails to install.
+    const mentions = text.split(/(?=^  [a-z0-9-]+:$)/m).flatMap((block) => {
+      const legacy = name === "nightly.yml" && block.includes("uses: mozilla-actions/sccache-action@") &&
+        !block.includes("uses: ./.github/actions/setup-sccache-ci");
+      return block.split("\n").filter((line) =>
+        namesTheVariable(line) && !(legacy && line.trim() === 'echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"'));
+    });
     assert.deepEqual(
       mentions.filter((line) => withoutReads(line).includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
       [],
-      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself; a line that only prints it must not spell \`RUSTC_WRAPPER=\``,
+      `${name}: no step of a job that uses the sccache action writes RUSTC_WRAPPER itself; a line that only prints it must not spell \`RUSTC_WRAPPER=\``,
     );
     assert.deepEqual(
       mentions.filter((line) => !/^ +RUSTC_WRAPPER: \S/.test(line)).map((line) => line.trim()),
@@ -3259,6 +3266,27 @@ if (section()) {
     );
   }
   const ci = users.find(({ name }) => name === "ci.yml").text;
+  const nightly = users.find(({ name }) => name === "nightly.yml").text;
+  for (const job of ["release-stack-budget", "e2e-system"]) {
+    const lines = jobLines(nightly, job);
+    assert.deepEqual(stepLines(nightly, job, "Setup sccache"), stepLines(ci, "ratchets", "Setup sccache"),
+      `${job} uses the same cache policy and namespace as Linux CI`);
+    assert.deepEqual(lines.filter((line) => line.includes("SCCACHE_GHA_ENABLED")), ['      SCCACHE_GHA_ENABLED: "false"']);
+    assert.ok(lines.includes("      SCCACHE_GCS_BUCKET_NAME: ${{ vars.MEERKAT_SCCACHE_GCS_BUCKET }}"));
+    assert.ok(lines.includes("      RUSTC_WRAPPER: sccache") && lines.includes("      RUST_LANE_ID: ci"));
+    assert.ok(!lines.some((line) => line.includes("mozilla-actions/sccache-action")));
+    assert.ok(lines.includes('          cache-targets: "false"'));
+  }
+  assert.deepEqual(stepLines(nightly, "e2e-system", "Real-binary system lane"), ["        run: make e2e-system"]);
+  assert.deepEqual(stepLines(nightly, "release-stack-budget", "RPC router tests on a 1 MiB release stack"), [
+    "        shell: bash",
+    "        run: |",
+    "          set -euo pipefail",
+    '          MEERKAT_MCP_TEST_SERVER="$(scripts/mcp-test-server-fixture)"',
+    "          export MEERKAT_MCP_TEST_SERVER",
+    "          make stack-budget-release",
+  ]);
+
   // The same wrapper gives meerkat-meta's library test target rustc's
   // dependency graph in a build and in a check too: without it that one
   // compilation passes the compiler's 32-bit task limit, as a unit row's did.

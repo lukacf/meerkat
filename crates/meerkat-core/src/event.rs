@@ -3453,7 +3453,8 @@ pub enum RunResumePointKind {
 impl From<&crate::session::RunResumePoint> for RunResumePointKind {
     fn from(point: &crate::session::RunResumePoint) -> Self {
         match point {
-            crate::session::RunResumePoint::ToolsPending { .. } => Self::ToolsPending,
+            crate::session::RunResumePoint::ToolsPending { .. }
+            | crate::session::RunResumePoint::ToolsPendingWithRefusals(_) => Self::ToolsPending,
             crate::session::RunResumePoint::AwaitingModel => Self::AwaitingModel,
         }
     }

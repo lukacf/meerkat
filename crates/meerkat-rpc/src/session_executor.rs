@@ -1025,6 +1025,16 @@ pub(crate) fn core_executor_error_from_rpc(err: RpcError) -> CoreExecutorError {
 
 #[async_trait::async_trait]
 impl CoreExecutor for SessionRuntimeExecutor {
+    async fn require_input_resume(
+        &self,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        self.runtime
+            .persistent_service()
+            .require_input_resume(&self.session_id, run_id)
+            .await
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }
@@ -1151,8 +1161,7 @@ impl CoreExecutor for SessionRuntimeExecutor {
                 run_id.clone(),
                 &primitive,
             )
-            .await
-            .map_err(CoreExecutorError::apply_failed_runtime_context)?
+            .await?
         {
             return Ok(output);
         }
@@ -1466,6 +1475,20 @@ mod persistent_cleanup_tests {
 #[cfg(feature = "mob")]
 #[async_trait::async_trait]
 impl CoreExecutor for MobRpcRuntimeExecutor {
+    async fn require_input_resume(
+        &self,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or(meerkat_core::lifecycle::CoreExecutorError::Stopped)?;
+        runtime
+            .persistent_service()
+            .require_input_resume(&self.session_id, run_id)
+            .await
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }

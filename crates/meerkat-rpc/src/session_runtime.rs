@@ -1318,7 +1318,7 @@ impl RpcMobSessionService {
     ) -> Result<CoreApplyOutput, SessionError> {
         let result_session_id = session_id.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        MeerkatMachine::spawn_runtime_apply(async move {
             let result = service
                 .apply_runtime_turn_with_reserved_admission(
                     &session_id,
@@ -1893,6 +1893,14 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
         <PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::forked_participant_source_runtime(
             Arc::clone(&self.service),
         )
+    }
+
+    async fn require_input_resume(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        self.service.require_input_resume(session_id, run_id).await
     }
 
     /// Interrupted-run notices of RPC-hosted mob members land in the wrapped
@@ -6780,7 +6788,7 @@ impl SessionRuntime {
     ) -> RecoverableServiceApplyRuntimeTurnResultReceiver {
         let service = Arc::clone(&self.service);
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        MeerkatMachine::spawn_runtime_apply(async move {
             let result = service
                 .apply_runtime_turn_with_recoverable_reserved_admission(
                     &session_id,
@@ -9767,11 +9775,23 @@ impl SessionRuntime {
         session_id: &SessionId,
         run_id: RunId,
         primitive: &RunPrimitive,
-    ) -> Result<Option<CoreApplyOutput>, String> {
+    ) -> Result<Option<CoreApplyOutput>, meerkat_core::lifecycle::CoreExecutorError> {
+        use meerkat_core::lifecycle::CoreExecutorError;
+        use meerkat_runtime::meerkat_machine::RuntimeApplyRoute;
+
         let Some((host, channel_id)) = self.active_live_channel_for_session(session_id).await
         else {
             return Ok(None);
         };
+        match self
+            .runtime_adapter
+            .runtime_apply_route(session_id, &run_id, primitive)
+            .await
+        {
+            Ok(RuntimeApplyRoute::NativeResume) => return Ok(None),
+            Ok(RuntimeApplyRoute::LiveEligible) => {}
+            Err(_) => return Err(CoreExecutorError::Stopped),
+        }
         let Some(text) = Self::live_text_from_runtime_primitive(primitive) else {
             return Ok(None);
         };
@@ -9785,7 +9805,7 @@ impl SessionRuntime {
                 meerkat_core::live_adapter::LiveAdapterCommand::Interrupt,
             )
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| CoreExecutorError::apply_failed_runtime_context(err.to_string()))?;
         }
 
         host.send_command(
@@ -9795,7 +9815,7 @@ impl SessionRuntime {
             },
         )
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| CoreExecutorError::apply_failed_runtime_context(err.to_string()))?;
 
         let message_count = self
             .load_persisted_session(session_id)

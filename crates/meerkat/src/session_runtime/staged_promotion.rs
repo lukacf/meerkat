@@ -433,7 +433,7 @@ pub fn spawn_pending_create_and_apply_runtime_turn_with_admission_guard(
     generated_machine_archived_resume_admission: GeneratedMachineArchivedResumeAdmission,
 ) -> ServiceApplyRuntimeTurnSpawnReceiver {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    MeerkatMachine::spawn_runtime_apply(async move {
         let (create_result, create_was_attempted) = match (
             promotion_cleanup.take_staged_capacity_admission(),
             generated_machine_archived_resume_admission.is_authorized_by_generated_authority(),
@@ -624,7 +624,7 @@ pub fn spawn_pending_create_and_apply_runtime_turn_with_admission_guard(
         let (turn_result_tx, turn_result_rx) = tokio::sync::oneshot::channel();
         let service_for_turn = Arc::clone(&service);
         let session_for_turn = session_id.clone();
-        tokio::spawn(async move {
+        MeerkatMachine::spawn_runtime_apply(async move {
             let result = service_for_turn
                 .apply_runtime_turn(
                     &session_for_turn,
@@ -726,7 +726,7 @@ pub fn spawn_recovered_create_and_apply_runtime_turn_with_admission_guard(
     admission: ActiveCapacityGuard,
 ) -> ServiceApplyRuntimeTurnSpawnReceiver {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    MeerkatMachine::spawn_runtime_apply(async move {
         let result = match materialize_attached_actor_under_runtime_turn_boundary(
             &service,
             &runtime_adapter,
@@ -740,7 +740,7 @@ pub fn spawn_recovered_create_and_apply_runtime_turn_with_admission_guard(
                 let (turn_result_tx, turn_result_rx) = tokio::sync::oneshot::channel();
                 let service_for_turn = Arc::clone(&service);
                 let session_for_turn = session_id.clone();
-                tokio::spawn(async move {
+                MeerkatMachine::spawn_runtime_apply(async move {
                     let result = service_for_turn
                         .apply_runtime_turn(
                             &session_for_turn,

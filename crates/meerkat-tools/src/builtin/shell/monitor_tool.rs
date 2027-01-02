@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    JobId, JobManager, MonitorOutputProtocol, MonitorProtocolLimits, MonitorStartOptions,
+    JobCall, JobId, JobManager, MonitorOutputProtocol, MonitorProtocolLimits, MonitorStartOptions,
     ShellConfig,
 };
 use crate::builtin::{BuiltinTool, BuiltinToolError, ToolOutput};
@@ -36,23 +36,13 @@ impl MonitorStartTool {
         }
     }
 
-    async fn call_with_tool_call_id(
-        &self,
-        args: Value,
-        tool_call_id: Option<&str>,
-        run_id: Option<&meerkat_core::RunId>,
-    ) -> Result<ToolOutput, BuiltinToolError> {
-        self.call_with_entry(args, tool_call_id, run_id, None).await
-    }
-
     /// The single native entry step runs immediately before the durable job
     /// handoff, after every local validation step; a refusal publishes no
     /// monitor job.
     async fn call_with_entry(
         &self,
         args: Value,
-        tool_call_id: Option<&str>,
-        run_id: Option<&meerkat_core::RunId>,
+        call: JobCall<'_>,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<ToolOutput, BuiltinToolError> {
         let input: MonitorStartInput = serde_json::from_value(args)
@@ -106,36 +96,18 @@ impl MonitorStartTool {
             limits,
             delivery: input.delivery.into_job_delivery_kind(),
         };
-        let job_id = match tool_call_id {
-            Some(tool_call_id) => {
-                self.job_manager
-                    .spawn_monitor_for_call_in_run_entering(
-                        &input.command,
-                        working_dir.as_deref(),
-                        timeout_secs,
-                        tool_call_id,
-                        run_id,
-                        options,
-                        entry,
-                    )
-                    .await
-            }
-            None => {
-                let nonce = meerkat_core::time_compat::new_uuid_v7().to_string();
-                self.job_manager
-                    .spawn_monitor_for_call_in_run_entering(
-                        &input.command,
-                        working_dir.as_deref(),
-                        timeout_secs,
-                        &nonce,
-                        run_id,
-                        options,
-                        entry,
-                    )
-                    .await
-            }
-        }
-        .map_err(BuiltinToolError::from)?;
+        let job_id = self
+            .job_manager
+            .spawn_monitor_for_call_in_run_entering(
+                &input.command,
+                working_dir.as_deref(),
+                timeout_secs,
+                call,
+                options,
+                entry,
+            )
+            .await
+            .map_err(BuiltinToolError::from)?;
         Ok(ToolOutput::Json(serde_json::json!({
             "job_id": job_id.to_string(),
             "status": "running",
@@ -327,7 +299,9 @@ impl BuiltinTool for MonitorStartTool {
     }
 
     async fn call(&self, args: Value) -> Result<ToolOutput, BuiltinToolError> {
-        self.call_with_tool_call_id(args, None, None).await
+        let nonce = meerkat_core::time_compat::new_uuid_v7().to_string();
+        self.call_with_entry(args, JobCall::OutsideRound(&nonce, None), None)
+            .await
     }
 
     async fn call_with_context(
@@ -340,7 +314,7 @@ impl BuiltinTool for MonitorStartTool {
         // run interrupted by an abrupt host stop is settled, not replayed.
         let enter: &(dyn Fn() -> Result<(), meerkat_core::ToolError> + Send + Sync) =
             &|| context.enter_reviewed_effect(call, None).map(drop);
-        self.call_with_entry(args, Some(call.id), context.run_id(), Some(enter))
+        self.call_with_entry(args, JobCall::dispatched(call, context)?, Some(enter))
             .await
     }
 

@@ -5822,6 +5822,14 @@ macro_rules! delegate_mob_session_service {
                 self.inner.observe_member_status_view(session_id).await
             }
 
+            async fn require_input_resume(
+                &self,
+                session_id: &meerkat_core::SessionId,
+                run_id: &meerkat_core::RunId,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                self.inner.require_input_resume(session_id, run_id).await
+            }
+
             // Forwarded exactly: the inner persistent service records the
             // interrupted-run notice in the durable transcript without a turn.
             // The trait default refuses, so behind this wrapper the notice
@@ -7482,6 +7490,14 @@ impl MobSessionService for AfterCreateMobSessionService {
         session_id: &meerkat_core::SessionId,
     ) -> Result<meerkat_mob::MemberStatusSessionView, SessionError> {
         self.inner.observe_member_status_view(session_id).await
+    }
+
+    async fn require_input_resume(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        self.inner.require_input_resume(session_id, run_id).await
     }
 
     // Forwarded exactly, as in `delegate_mob_session_service!`: the typed
@@ -24631,6 +24647,8 @@ comms = true
                 meerkat_core::CommittedSessionBoundaryAuthority,
             )>,
         >,
+        /// The only session and run the probe can restart from inputs.
+        input_resume: Mutex<Option<(meerkat_core::SessionId, meerkat_core::RunId)>>,
         /// Every exact run the probe was asked to suspend.
         suspended_runs: Mutex<
             Vec<(
@@ -25193,6 +25211,23 @@ comms = true
         fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
             self.record("session_comms_identity_root");
             probe_comms_identity_root()
+        }
+
+        async fn require_input_resume(
+            &self,
+            session_id: &meerkat_core::SessionId,
+            run_id: &meerkat_core::RunId,
+        ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+            self.record("require_input_resume");
+            let expected = self.input_resume.lock().expect("probe input resume");
+            if expected
+                .as_ref()
+                .is_some_and(|(session, run)| session == session_id && run == run_id)
+            {
+                Ok(())
+            } else {
+                Err(meerkat_core::lifecycle::CoreExecutorError::Stopped)
+            }
         }
 
         async fn fork_source_tools(
@@ -25985,6 +26020,35 @@ comms = true
                     .expect("probe acknowledgements"),
                 vec![(session_id.clone(), authority.clone())],
                 "{shape}: the exact authority reaches the inner service"
+            );
+        }
+    }
+
+    /// After a store fence gap before the first checkpoint, the persistent
+    /// service decides whether this exact dispatch can restart from inputs.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_input_resume_decision() {
+        let session_id = meerkat_core::SessionId::new();
+        let run_id = meerkat_core::RunId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        *probe.input_resume.lock().expect("probe input resume") =
+            Some((session_id.clone(), run_id.clone()));
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            wrapper
+                .require_input_resume(&session_id, &run_id)
+                .await
+                .unwrap_or_else(|error| panic!("{shape} refused the current dispatch: {error}"));
+            assert!(matches!(
+                wrapper
+                    .require_input_resume(&session_id, &meerkat_core::RunId::new())
+                    .await,
+                Err(meerkat_core::lifecycle::CoreExecutorError::Stopped)
+            ));
+            assert_eq!(
+                probe.calls(),
+                ["require_input_resume", "require_input_resume"],
+                "{shape} must consult the owner once for each dispatch"
             );
         }
     }

@@ -675,6 +675,15 @@ where
         self.run_start_input_ids = input_ids;
     }
 
+    /// Stage a restart from bound inputs, including an empty snapshot if
+    /// there are no interrupted processes. None clears any pending restart.
+    pub fn set_run_start_interrupted_calls(
+        &mut self,
+        calls: Option<&[crate::tool_process::InterruptedToolCall]>,
+    ) {
+        self.run_start_interrupted_calls = calls.map(<[_]>::to_vec);
+    }
+
     pub fn set_active_transcript_identity(
         &mut self,
         transcript_identity: Option<TranscriptMessageIdentity>,
@@ -713,6 +722,7 @@ where
         self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
+        self.run_start_interrupted_calls = None;
         self.pending_resumed_round = None;
         self.pending_resumed_no_action = None;
         self.round_commits = Default::default();
@@ -1452,7 +1462,7 @@ where
     }
 
     /// Observe each durable round commit, first and second, with the cursor
-    /// it wrote (a first commit's resume point is `ToolsPending`). Called
+    /// it wrote (a first commit stages the round's message). Called
     /// after the commit's checkpoint returned its receipt and before any tool
     /// of a first commit's round is admitted. The callback receives no
     /// authority and returns no decision.
@@ -2709,6 +2719,7 @@ where
         let saved_unconcluded_run_start_instructions =
             self.unconcluded_run_start_instructions.take();
         let saved_run_start_reserved_run_id = self.run_start_reserved_run_id.take();
+        let saved_input_restart = self.run_start_interrupted_calls.take();
         let saved_runtime_terminal_failure_witness = self.runtime_terminal_failure_witness.take();
         let saved_active_transcript_identity = self.active_transcript_identity.take();
         let saved_active_turn_request_contexts =
@@ -2805,6 +2816,7 @@ where
         self.run_started_fresh = saved_run_started_fresh;
         self.unconcluded_run_start_instructions = saved_unconcluded_run_start_instructions;
         self.run_start_reserved_run_id = saved_run_start_reserved_run_id;
+        self.run_start_interrupted_calls = saved_input_restart;
         self.runtime_terminal_failure_witness = saved_runtime_terminal_failure_witness;
         self.active_transcript_identity = saved_active_transcript_identity;
         self.active_turn_request_contexts = saved_active_turn_request_contexts;
@@ -3038,9 +3050,10 @@ where
     /// those), its round index, counters, usage account and the turn horizon
     /// it had used.
     ///
-    /// - At `ToolsPending` the round's staged assistant message is the
-    ///   round's model response: the model is not asked again, and the
-    ///   message's tool calls are dispatched again under their call ids, with
+    /// - At either tools-pending cursor the staged assistant message stands
+    ///   in for the model response. A refusal recorded before dispatch
+    ///   restores the original invalid-arguments error. The remaining
+    ///   calls are considered for replay under their original call ids, with
     ///   the same dedupe keys, each through the full admission path (pre- and
     ///   post-tool hooks, visibility, review; no earlier approval is reused).
     ///   A call that admission refuses now answers outcome-uncertain with the
@@ -3721,7 +3734,7 @@ where
         // A staged batch enters the same id-keyed dispatch path as a
         // live response. Check it before run admission, even on a direct
         // resume with no staged input ids.
-        if let crate::RunResumePoint::ToolsPending { assistant_message } = &cursor.resume_point {
+        if let Some(assistant_message) = cursor.resume_point.staged_message() {
             super::validate_tool_batch_identity(&assistant_message.blocks, &[]).map_err(
                 |error| AgentError::InternalError(format!("invalid staged tool batch: {error}")),
             )?;
@@ -4126,6 +4139,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             latest_run_checkpoint_receipt: None,
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
+            run_start_interrupted_calls: None,
             pending_resumed_round: None,
             pending_resumed_no_action: None,
             tool_application_observations: Default::default(),

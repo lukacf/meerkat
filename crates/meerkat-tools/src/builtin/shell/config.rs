@@ -38,6 +38,15 @@ pub enum ShellError {
     #[error("Job not found: {0}")]
     JobNotFound(String),
 
+    /// A pre-upgrade submission might already own this resumed call.
+    #[error(
+        "No new job submitted. Job {job_id} has the same call id but no round identity. Check its status before retrying."
+    )]
+    AmbiguousResumedJob {
+        tool_name: String,
+        job_id: meerkat_jobs::JobId,
+    },
+
     /// Job is not in running state
     #[error("Job is not running")]
     JobNotRunning,
@@ -57,6 +66,13 @@ pub enum ShellError {
 
 impl From<ShellError> for crate::builtin::BuiltinToolError {
     fn from(error: ShellError) -> Self {
+        if let ShellError::AmbiguousResumedJob { tool_name, .. } = &error {
+            // This entry was refused, but the earlier call may have run.
+            return Self::EntryRefused(Box::new(meerkat_core::ToolError::outcome_uncertain(
+                tool_name.as_str(),
+                error.to_string(),
+            )));
+        }
         if let ShellError::Io(io_error) = &error
             && let Some(refusal) = io_error.get_ref().and_then(|source| {
                 source.downcast_ref::<meerkat_core::confinement::ConfinementRefusal>()

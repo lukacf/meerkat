@@ -9700,6 +9700,8 @@ export interface TranscriptRewriteSelectionCompactionMessageRange {
 
 export type TranscriptRewriteSelection = TranscriptRewriteSelectionMessageRange | TranscriptRewriteSelectionEditMessageRange | TranscriptRewriteSelectionCompactionMessageRange;
 
+export type AssistantMessageId = string;
+
 export type BackgroundJobTerminalStatus = "completed" | "failed" | "aborted" | "cancelled" | "retired" | "terminated";
 
 export type CommsNoticeKind = string;
@@ -9907,6 +9909,7 @@ export interface SystemNoticeBlockRuntimeNotice {
 }
 
 export interface SystemNoticeBlockToolProcessInterrupted {
+  assistant_message_id?: AssistantMessageId | null;
   cessation: ToolProcessCessation;
   disposition: InterruptedToolRunDisposition;
   run_id: RunId;
@@ -10204,7 +10207,7 @@ export interface WireSessionMessageUser {
 }
 
 export interface WireSessionMessageBlockAssistant {
-  assistant_message_id?: string | null;
+  assistant_message_id?: AssistantMessageId | null;
   blocks: WireAssistantBlock[];
   created_at: string;
   interaction_id?: InteractionId | null;

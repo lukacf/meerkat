@@ -227,6 +227,144 @@ async fn start_the_command(
     (session_id, completion)
 }
 
+/// The image keeps this response out of the cursor. The command runs
+/// first and the sibling must wait for the only dispatch permit.
+pub(super) fn image_shell_response(
+    control: &FenceControl,
+    usage: meerkat_core::TurnUsage,
+) -> meerkat_llm_core::LlmStream<'static> {
+    use meerkat_core::AssistantBlock;
+    let command = control.shell_command().expect("the row offers a command");
+    let shell = |id: &str| AssistantBlock::ToolUse {
+        id: id.to_string(),
+        name: "shell".into(),
+        args: serde_json::value::to_raw_value(&json!({"command": command, "timeout_secs": 60}))
+            .expect("shell arguments"),
+        meta: None,
+    };
+    Box::pin(stream::iter(vec![
+        Ok(LlmEvent::AssistantOutput {
+            blocks: vec![
+                AssistantBlock::Image {
+                    image_id: meerkat_core::AssistantImageId::new(uuid::Uuid::new_v4()),
+                    blob_ref: meerkat_core::BlobRef {
+                        blob_id: meerkat_core::BlobId::new("unstaged-image"),
+                        media_type: "image/png".to_string(),
+                    },
+                    media_type: meerkat_core::MediaType::new("image/png"),
+                    width: 8,
+                    height: 8,
+                    revised_prompt: meerkat_core::RevisedPromptDisposition::NotRequested,
+                    meta: meerkat_core::ProviderImageMetadata::NotEmitted,
+                },
+                shell(SHELL_ROUND),
+                shell("waiting-sibling"),
+            ],
+        }),
+        Ok(LlmEvent::UsageUpdate { usage }),
+        Ok(LlmEvent::Done {
+            outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+        }),
+    ]))
+}
+
+/// The writer stops while the first shell still holds its permit. The
+/// sibling reaches the closed dispatch fence and the run is suspended
+/// without a tail. When the same run asks the model again, the first
+/// call's exact key still belongs to the process that exited here.
+#[tokio::test]
+async fn a_fence_gap_before_the_first_image_round_commits_does_not_repeat_its_shell() {
+    let durable = Durable::new();
+    offer_the_command(&durable);
+    let process = Process::open(
+        &durable,
+        AcquireMode::Exclusive,
+        vec![
+            ModelStep::ShellImageWithSibling,
+            ModelStep::Shell(SHELL_ROUND),
+            ModelStep::Text,
+        ],
+    )
+    .await;
+    let _ = durable.control.realm.set(Arc::downgrade(&process.realm));
+    let (session_id, completion) = start_the_command(&process, &durable).await;
+    assert_eq!(
+        lines(&durable, "starts"),
+        1,
+        "the first shell owns the only permit"
+    );
+    let (phase, run) = the_custody_record(&durable, &session_id);
+    assert_eq!(phase, "spawned");
+
+    // Close the window before the first call releases its permit. The
+    // next dispatch must wait even if the batch persists operations later.
+    durable.control.fail_acquires.store(true, Ordering::SeqCst);
+    durable
+        .control
+        .hang_next_renew
+        .store(true, Ordering::SeqCst);
+    durable.control.wait_until_stopped().await;
+    release_the_command(&durable);
+    assert!(
+        durable.control.writer_stopped(),
+        "the timed-out renew closed the window"
+    );
+    let answer = tokio::time::timeout(ANSWER_DEADLINE, completion.wait())
+        .await
+        .expect("the waiter observes suspension");
+    assert!(
+        matches!(answer, Err(CompletionWaitError::RequeuedAcrossStop { .. })),
+        "the input stays pending during the gap: {answer:?}"
+    );
+    assert!(durable.control.writer_stopped());
+    assert_eq!(
+        tokio::time::timeout(
+            ANSWER_DEADLINE,
+            process.machine.resumable_run_id(&session_id)
+        )
+        .await
+        .expect("read the suspended run id")
+        .as_ref(),
+        Some(&run)
+    );
+    assert!(
+        tokio::time::timeout(
+            ANSWER_DEADLINE,
+            process
+                .runtime_store
+                .load_whole_blob_provisional_tail(&LogicalRuntimeId::for_session(&session_id)),
+        )
+        .await
+        .expect("the provisional tail read answered")
+        .expect("read the suspended run's tail")
+        .is_none(),
+        "the image prevented the first commit"
+    );
+    assert_eq!(durable.control.model_requests().len(), 1);
+    assert_eq!(
+        the_custody_record(&durable, &session_id),
+        ("exited".to_string(), run.clone())
+    );
+    assert_eq!(
+        (lines(&durable, "starts"), lines(&durable, "runs")),
+        (1, 1),
+        "the sibling never started"
+    );
+
+    durable.control.fail_acquires.store(false, Ordering::SeqCst);
+    tokio::time::timeout(
+        TURN_DEADLINE + ANSWER_DEADLINE,
+        assert_resumed_without_a_second_run(&process, &durable, &session_id, &run),
+    )
+    .await
+    .expect("the resumed run and its final store reads answered");
+    assert_eq!(
+        durable.control.model_requests().len(),
+        3,
+        "one regeneration and one final answer"
+    );
+}
+
 /// Which of the runtime's commits the store leaves unsettled once the
 /// command has ended, applying nothing of it. Either way the round's result
 /// is not in the store, and the run stays open at its round's first commit.

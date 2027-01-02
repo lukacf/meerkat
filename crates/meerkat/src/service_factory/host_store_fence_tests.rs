@@ -194,6 +194,8 @@ enum Reacquire {
 /// Shared between the host, the model and the tools of one row.
 #[derive(Default)]
 struct FenceControl {
+    /// The submission contract Core supplied to the first dispatched tool.
+    first_submission: OnceLock<Option<meerkat_core::session::ToolCallSubmissionVersion>>,
     /// How the row stops the writer.
     stop: Stop,
     /// Every renew from now on fails.
@@ -874,6 +876,10 @@ enum ModelStep {
     /// Ask for one call of Core's `shell` tool under this call id, with the
     /// row's command ([`FenceControl::offer_shell`]).
     Shell(&'static str),
+    /// An unstaged image response with a shell and a sibling waiting for
+    /// its permit, so the run can suspend before its first checkpoint.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ShellImageWithSibling,
     /// Fail the request with an error the agent's loop does not retry (an
     /// invalid request).
     Refused,
@@ -988,6 +994,10 @@ impl LlmClient for FenceModel {
                     outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
                 }),
             ]));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if step == ModelStep::ShellImageWithSibling {
+            return shell_class::image_shell_response(&self.control, usage);
         }
         if let ModelStep::Shell(id) = step {
             let command = self.control.shell_command().unwrap_or_default();
@@ -1184,6 +1194,17 @@ impl AgentToolDispatcher for FenceTools {
             ));
         }
         tools.into()
+    }
+
+    async fn dispatch_with_context(
+        &self,
+        call: ToolCallView<'_>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> Result<ToolDispatchOutcome, ToolError> {
+        self.control
+            .first_submission
+            .get_or_init(|| context.tool_call_submission_version());
+        self.dispatch(call).await
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
@@ -2270,6 +2291,11 @@ async fn an_ordinary_runs_fence_gap_after_a_round_suspends_it_and_it_resumes_onc
     );
     assert_eq!(row.dispatched(), 1, "the round's call did not run again");
     assert_eq!(
+        row.control.first_submission.get().copied().flatten(),
+        Some(meerkat_core::session::ToolCallSubmissionVersion::RoundV1),
+        "the first dispatch preceded suspension and used the fresh contract"
+    );
+    assert_eq!(
         row.committed_rows().await,
         vec![
             "user probe once".to_string(),
@@ -2483,6 +2509,11 @@ async fn a_round_commit_that_meets_a_fence_gap_suspends_the_run_and_it_runs_once
         "the run asks for its round again, then for the answer"
     );
     assert_eq!(row.dispatched(), 1, "the round's call runs once");
+    assert_eq!(
+        row.control.first_submission.get().copied().flatten(),
+        Some(meerkat_core::session::ToolCallSubmissionVersion::Unversioned),
+        "the session preserved the restart even with no cursor and no process custody"
+    );
     assert_eq!(
         row.committed_rows().await,
         vec![

@@ -528,6 +528,14 @@ impl SessionAgent for FactoryAgent {
         self.agent.set_run_start_input_ids(input_ids);
     }
 
+    fn set_run_start_interrupted_calls(
+        &mut self,
+        calls: Option<&[meerkat_core::tool_process::InterruptedToolCall]>,
+    ) -> Result<(), meerkat_core::error::AgentError> {
+        self.agent.set_run_start_interrupted_calls(calls);
+        Ok(())
+    }
+
     fn clear_work_authorization(&mut self) {
         self.agent.clear_work_authorization();
     }

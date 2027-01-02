@@ -1560,6 +1560,16 @@ pub trait MobSessionService:
         None
     }
 
+    /// The turn owner must deliver the current run's process evidence
+    /// when restarting from inputs. A wrapper forwards this to that owner.
+    async fn require_input_resume(
+        &self,
+        _session_id: &meerkat_core::SessionId,
+        _run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        Err(meerkat_core::lifecycle::CoreExecutorError::Stopped)
+    }
+
     /// Record a typed system notice in the live session's durable transcript
     /// without a turn (no model call). The caller holds the runtime
     /// turn-finalization boundary and the actor is idle. Services without
@@ -4157,6 +4167,17 @@ where
     ) -> Result<Option<meerkat_core::AuthBindingRef>, SessionError> {
         meerkat_session::PersistentSessionService::<B>::recorded_auth_binding(self, auth_binding)
             .await
+    }
+
+    async fn require_input_resume(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        meerkat_session::PersistentSessionService::<B>::require_input_resume(
+            self, session_id, run_id,
+        )
+        .await
     }
 
     async fn append_system_notice_under_runtime_turn_boundary(

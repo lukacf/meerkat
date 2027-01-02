@@ -2953,10 +2953,9 @@ pub enum SystemNoticeBlock {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<ContentBlock>,
     },
-    /// A tool process of an earlier run was settled by the host's
-    /// process-custody recovery after the host stopped abruptly. When the run
-    /// was still in flight its inputs were settled as interrupted and not
-    /// replayed; the tool's effects may be partial or complete.
+    /// Recovery settled a tool process of an earlier run. Its effects may
+    /// be partial or complete. The disposition records whether recovery
+    /// also settled the run's inputs.
     ToolProcessInterrupted {
         /// The run the process belonged to; with the other fields, the
         /// notice's typed identity.
@@ -2964,6 +2963,9 @@ pub enum SystemNoticeBlock {
         /// Provider tool-call id of the interrupted call, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
+        /// Identifies the issuing round when provider call ids repeat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assistant_message_id: Option<AssistantMessageId>,
         spawner: crate::tool_process::ToolProcessSpawner,
         cessation: crate::tool_process::ToolProcessCessation,
         disposition: crate::tool_process::InterruptedToolRunDisposition,
@@ -3071,6 +3073,8 @@ enum SystemNoticeBlockKnown {
         run_id: crate::lifecycle::RunId,
         #[serde(default)]
         tool_call_id: Option<String>,
+        #[serde(default)]
+        assistant_message_id: Option<AssistantMessageId>,
         spawner: crate::tool_process::ToolProcessSpawner,
         cessation: crate::tool_process::ToolProcessCessation,
         disposition: crate::tool_process::InterruptedToolRunDisposition,
@@ -3197,12 +3201,14 @@ impl From<SystemNoticeBlockKnown> for SystemNoticeBlock {
             SystemNoticeBlockKnown::ToolProcessInterrupted {
                 run_id,
                 tool_call_id,
+                assistant_message_id,
                 spawner,
                 cessation,
                 disposition,
             } => Self::ToolProcessInterrupted {
                 run_id,
                 tool_call_id,
+                assistant_message_id,
                 spawner,
                 cessation,
                 disposition,
@@ -3551,13 +3557,12 @@ impl SystemNoticeBlock {
                         )
                     }
                     InterruptedToolRunDisposition::RunCompleted => format!(
-                        "The host stopped abruptly. The {spawner}{call} started by an earlier, \
-                         completed run {cessation}. Nothing was re-run; verify its effects \
-                         before relying on them."
+                        "The {spawner}{call} of an earlier run {cessation}. That run has ended. \
+                         Verify the process's effects before relying on them."
                     ),
                     InterruptedToolRunDisposition::Unknown => format!(
-                        "The host stopped abruptly. The {spawner}{call} of an earlier run \
-                         {cessation}. Verify the current state before repeating the action."
+                        "The {spawner}{call} of an earlier run {cessation}. \
+                         Verify the current state before repeating the action."
                     ),
                 }
             }
@@ -3763,16 +3768,12 @@ impl SystemNoticeMessage {
         )
     }
 
-    /// The typed record that an earlier run's tool processes were settled by
-    /// the host's process-custody recovery after an abrupt stop, and what
-    /// that did to the run. One block per settled tool process.
+    /// Record an earlier run's recovered processes and the disposition of
+    /// its inputs. Recovery may occur in the same host process.
     pub fn tool_process_interrupted(blocks: Vec<SystemNoticeBlock>) -> Self {
         Self::with_blocks(
             SystemNoticeKind::ToolProcessRecovery,
-            Some(
-                "The host stopped abruptly; recovery settled tool processes of an earlier run."
-                    .to_string(),
-            ),
+            Some("Recovery settled tool processes of an earlier run.".to_string()),
             blocks,
         )
     }

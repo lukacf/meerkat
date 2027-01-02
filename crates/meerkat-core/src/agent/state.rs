@@ -1114,6 +1114,16 @@ struct CallingLlmToolBatch {
     deferred_failure: Option<crate::session::DeferredToolBatchFailureKind>,
 }
 
+/// An older process record proves only the run. It cannot be assigned to
+/// the first round after a checkpoint, or retired when that round finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProcessEvidenceScope {
+    Run,
+    Round(u64),
+}
+
+type ProcessEvidenceByCall = BTreeMap<String, Vec<crate::tool_process::InterruptedToolCall>>;
+
 /// Per-round commit state of the active run.
 ///
 /// A durable run commits every tool round twice: after the model call (the
@@ -1126,6 +1136,12 @@ pub(crate) struct RunRoundCommits {
     run_id: Option<RunId>,
     /// Zero-based index of the round the loop is in.
     round: u64,
+    /// A WholeBlob store without rebase can leave several tool rounds
+    /// after its last cursor. Keep each round's evidence until it is used.
+    interrupted_calls: BTreeMap<ProcessEvidenceScope, ProcessEvidenceByCall>,
+    /// The cursor owns the submission version across a restart, including
+    /// when the interrupted dispatch had no first commit.
+    tool_call_submission_version: crate::session::ToolCallSubmissionVersion,
     /// Every input bound to the run so far, in bind order: the inputs that
     /// started it and each steer or peer input written into it at a boundary.
     bound_input_ids: Vec<crate::lifecycle::InputId>,
@@ -1164,6 +1180,21 @@ pub(crate) struct RunRoundCommits {
 }
 
 impl RunRoundCommits {
+    fn current_process_evidence(&self) -> impl Iterator<Item = &ProcessEvidenceByCall> {
+        [
+            ProcessEvidenceScope::Run,
+            ProcessEvidenceScope::Round(self.round),
+        ]
+        .into_iter()
+        .filter_map(move |scope| self.interrupted_calls.get(&scope))
+    }
+
+    fn advance_round(&mut self) {
+        self.interrupted_calls
+            .remove(&ProcessEvidenceScope::Round(self.round));
+        self.round = self.round.saturating_add(1);
+    }
+
     /// A compaction rewrote the live transcript: the run's earlier rows may
     /// be gone from its live tail.
     pub(crate) fn note_transcript_rewrite(&mut self) {
@@ -1225,10 +1256,8 @@ impl RunRoundCommits {
 pub(crate) struct ResumedToolRound {
     /// The staged assistant message, with its own assistant message id.
     pub(crate) assistant_message: BlockAssistantMessage,
-    /// Process custody evidence of the run's calls, by provider call id. A
-    /// call whose process may have run is answered as interrupted instead of
-    /// being dispatched again.
-    pub(crate) interrupted_calls: BTreeMap<String, crate::tool_process::InterruptedToolCall>,
+    /// Calls proven refused before any dispatch in the staging process.
+    pub(crate) refused_before_dispatch: BTreeMap<String, crate::ToolArgumentsRefusal>,
 }
 
 /// What a resumed run restores when it starts.
@@ -2250,13 +2279,55 @@ where
         // is the last thing the session holds: this run comes after it.
         self.session.clear_no_action_record();
         let commits_enabled = self.round_commits_enabled();
+        // A restart from inputs has no cursor to prove which submission
+        // contract an earlier dispatch used. Even without custody records,
+        // that dispatch may have admitted a detached job.
+        let restart = self.run_start_interrupted_calls.take();
         self.round_commits = RunRoundCommits {
             run_id: Some(run_id.clone()),
+            tool_call_submission_version: if restart.is_some() {
+                crate::session::ToolCallSubmissionVersion::Unversioned
+            } else {
+                crate::session::ToolCallSubmissionVersion::RoundV1
+            },
             commits_enabled,
             ..RunRoundCommits::default()
         };
         for input_id in std::mem::take(&mut self.run_start_input_ids) {
             self.round_commits.bind_input(input_id);
+        }
+        if let Some(custody) = restart {
+            self.restore_process_evidence(run_id, custody);
+        }
+    }
+
+    /// Index from the first round the model may regenerate. A skipped
+    /// stage can leave evidence even for round zero, with no cursor. A
+    /// skipped results commit can leave it for later rounds too. Legacy
+    /// records without a round remain ambiguous throughout the run.
+    fn restore_process_evidence(
+        &mut self,
+        run_id: &RunId,
+        custody: Vec<crate::tool_process::InterruptedToolCall>,
+    ) {
+        for call in custody {
+            if &call.run_id != run_id || !call.cessation.may_have_run() {
+                continue;
+            }
+            let scope = match &call.tool_round {
+                Some(origin) if origin.round < self.round_commits.round => continue,
+                Some(origin) => ProcessEvidenceScope::Round(origin.round),
+                None => ProcessEvidenceScope::Run,
+            };
+            if let Some(id) = &call.tool_call_id {
+                self.round_commits
+                    .interrupted_calls
+                    .entry(scope)
+                    .or_default()
+                    .entry(id.clone())
+                    .or_default()
+                    .push(call);
+            }
         }
     }
 
@@ -2270,14 +2341,15 @@ where
     /// the round's second commit writes one. The run's bound inputs are the
     /// cursor's.
     fn resume_round_commits(&mut self, cursor: &crate::SessionRunCursor) {
-        let (round, run_row_since_rewrite) = match cursor.resume_point {
-            crate::RunResumePoint::ToolsPending { .. } => (cursor.round, false),
-            crate::RunResumePoint::AwaitingModel => (cursor.round.saturating_add(1), true),
+        let (round, run_row_since_rewrite) = match cursor.resume_point.staged_message() {
+            Some(_) => (cursor.round, false),
+            None => (cursor.round.saturating_add(1), true),
         };
         let commits_enabled = self.round_commits_enabled();
         self.round_commits = RunRoundCommits {
             run_id: Some(cursor.run_id.clone()),
             round,
+            tool_call_submission_version: cursor.loop_state.tool_call_submission_version,
             cursor_written: true,
             run_row_since_rewrite,
             commits_enabled,
@@ -2326,19 +2398,15 @@ where
                     ))
                 })?;
         }
-        match resume_point {
-            crate::RunResumePoint::ToolsPending { assistant_message } => {
-                let interrupted_calls = custody
-                    .into_iter()
-                    .filter(|call| &call.run_id == run_id)
-                    .filter_map(|call| Some((call.tool_call_id.clone()?, call)))
-                    .collect();
+        self.restore_process_evidence(run_id, custody);
+        match resume_point.into_staged_round() {
+            Some(staged) => {
                 self.pending_resumed_round = Some(ResumedToolRound {
-                    assistant_message,
-                    interrupted_calls,
+                    assistant_message: staged.assistant_message,
+                    refused_before_dispatch: staged.refused_arguments,
                 });
             }
-            crate::RunResumePoint::AwaitingModel => {
+            None => {
                 // The committed round's tools recorded a declaration of no
                 // action: the resumed run ends as declared, at its boundary,
                 // without a model request. A word this build does not know
@@ -2404,6 +2472,7 @@ where
             None => None,
         };
         Ok(crate::RunLoopCarryOver {
+            tool_call_submission_version: self.round_commits.tool_call_submission_version,
             turn_count,
             tool_call_count: ctx.tool_call_count,
             has_visible_or_actionable_output: *ctx.run_has_visible_or_actionable_output,
@@ -2444,9 +2513,8 @@ where
     /// message carries an image, because the cursor travels in the session
     /// head, which media externalization does not reach, and for a message
     /// without an assistant message id, which recovery could not match. The
-    /// caller skips it for a fourth kind of round, one with a call whose
-    /// arguments were refused where they entered: the staged message would
-    /// keep an empty argument object for that call. A round that skips it
+    /// cursor carries refusals alongside the sanitized message so siblings
+    /// keep their original identities. A round that skips the first commit
     /// dispatches its calls without one; a crash inside it asks the model
     /// again, and only a call with the same name and arguments under the
     /// same call id meets the same dedupe key.
@@ -2459,6 +2527,7 @@ where
         &mut self,
         ctx: &CallingLlmTurnCtx<'_>,
         assistant_msg: &BlockAssistantMessage,
+        refused_arguments: &BTreeMap<String, crate::ToolArgumentsRefusal>,
     ) -> Result<(), AgentError> {
         // Recovery matches a staged message to the transcript by its
         // assistant message id; every message the loop stamps has one.
@@ -2472,9 +2541,8 @@ where
             ctx.run_id.clone(),
             self.round_commits.bound_input_ids.clone(),
             self.round_commits.round,
-            crate::RunResumePoint::ToolsPending {
-                assistant_message: assistant_msg.clone(),
-            },
+            crate::RunResumePoint::stage_tools(assistant_msg.clone(), refused_arguments.clone())
+                .map_err(|reason| AgentError::InternalError(reason.to_string()))?,
         );
         cursor.loop_state = self.round_loop_carry_over(ctx, ctx.turn_count, Vec::new())?;
         if self.write_round_commit(ctx.run_id, &mut cursor).await? {
@@ -2517,6 +2585,10 @@ where
         // The round is complete: a resumed run continues from the next turn.
         cursor.loop_state =
             self.round_loop_carry_over(ctx, ctx.turn_count.saturating_add(1), pending_ops)?;
+        // An old WholeBlob host unable to rebase after a rewrite may have
+        // submitted jobs in any number of later rounds without another
+        // checkpoint. A results commit settles this round only. Carry the
+        // run's submission contract through every commit until the run ends.
         self.write_round_commit(ctx.run_id, &mut cursor).await?;
         Ok(())
     }
@@ -8398,9 +8470,9 @@ where
         // keeps an empty argument object and is not dispatched again. It is
         // answered as a call whose outcome is unknown, since the run that
         // staged it may have dispatched it
-        // ([`Agent::partition_resumed_calls`]). A round this build stages
-        // holds no such call, since a round with a refused call takes no
-        // first commit; a round staged any other way meets the same check.
+        // ([`Agent::partition_resumed_calls`]). This check only discovers
+        // new refusals. Calls already refused at the first commit carry
+        // sanitized arguments and their original verdict separately.
         let mut assistant_msg = resumed.assistant_message.clone();
         let mut refused_arguments = BTreeMap::new();
         super::settle_refused_tool_use_blocks(&mut assistant_msg.blocks, &mut refused_arguments)
@@ -11530,8 +11602,11 @@ where
             .map_err(|error| AgentError::InternalError(error.to_string()))?;
         // Every call of the round carries the round's dedupe key, fresh or
         // dispatched again after a resume.
-        self.tool_dispatch_context
-            .bind_round(self.round_commits.round);
+        self.tool_dispatch_context.bind_round(
+            self.round_commits.round,
+            self.round_commits.tool_call_submission_version,
+            assistant_msg.assistant_message_id,
+        );
         // What the session's live tool layers answer for this round: a tool
         // that asks whether anything narrows the session reads it here, not
         // from a value of its call.
@@ -11542,15 +11617,10 @@ where
         // resumed round's first commit is the tail it resumed from. Boxed so
         // the checkpoint future stays out of this driver's frame, which sits
         // beneath the executing tools.
-        //
-        // A round with a call whose arguments were refused takes none: its
-        // message keeps an empty argument object for that call, and a run
-        // resumed from it would dispatch the call with it. A crash inside
-        // such a round asks the model again, as in any round without a first
-        // commit.
         if resumed.is_none()
-            && refused_arguments.is_empty()
-            && let Err(error) = Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg)).await
+            && let Err(error) =
+                Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg, &refused_arguments))
+                    .await
         {
             self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
@@ -11568,14 +11638,25 @@ where
             .enumerate()
             .map(|(tool_index, (tc, args))| (tool_index, tc, args))
             .collect::<Vec<_>>();
-        let (indexed_calls, mut interrupted_calls) = match resumed.as_ref() {
-            Some(round) => self.partition_resumed_calls(round, indexed_calls, &refused_arguments),
-            None => (indexed_calls, Vec::new()),
-        };
-        // A fresh response's calls with refused arguments: none of them was
-        // dispatched. A resumed round's were answered by the split above.
+        // A refusal recorded before admission is definitive. Only calls
+        // that could have run enter restart classification, including those
+        // whose arguments this reader refused for the first time.
+        let known_refusals = resumed
+            .as_ref()
+            .map_or(&refused_arguments, |round| &round.refused_before_dispatch);
         let (indexed_calls, mut calls_with_refused_arguments) =
-            answer_refused_arguments(indexed_calls, &refused_arguments);
+            answer_refused_arguments(indexed_calls, known_refusals);
+        let (indexed_calls, mut interrupted_calls) = if resumed.is_some()
+            || self
+                .round_commits
+                .current_process_evidence()
+                .next()
+                .is_some()
+        {
+            self.partition_resumed_calls(resumed.is_some(), indexed_calls, &refused_arguments)
+        } else {
+            (indexed_calls, Vec::new())
+        };
         let CallingLlmToolAdmission {
             executable_tool_calls,
             mut refused_tool_calls,
@@ -11672,7 +11753,7 @@ where
     /// arguments.
     fn partition_resumed_calls(
         &self,
-        round: &ResumedToolRound,
+        staged: bool,
         calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
         refused_arguments: &BTreeMap<String, crate::ToolArgumentsRefusal>,
     ) -> (
@@ -11686,7 +11767,7 @@ where
                 Some(refusal) => ResumedCallDisposition::Interrupted {
                     reason: refusal.interrupted_staged_call_reason(),
                 },
-                None => self.resumed_call_disposition(round, &tc),
+                None => self.resumed_call_disposition(staged, &tc),
             };
             match disposition {
                 ResumedCallDisposition::Rerun => rerun.push((tool_index, tc, args)),
@@ -11718,22 +11799,52 @@ where
     /// and the model decides. A staged call whose arguments the resume
     /// refused does not come here: [`Agent::partition_resumed_calls`]
     /// answers it before its class is asked.
-    fn resumed_call_disposition(
-        &self,
-        round: &ResumedToolRound,
-        tc: &ToolCallOwned,
-    ) -> ResumedCallDisposition {
-        if let Some(evidence) = round.interrupted_calls.get(&tc.id)
-            && evidence.cessation.may_have_run()
-        {
-            return ResumedCallDisposition::Interrupted {
-                reason: format!(
-                    "a host restart interrupted this call: its {} {}. It was not run again; \
-                     whether it took effect is unknown",
-                    evidence.spawner.description(),
-                    evidence.cessation.description()
-                ),
-            };
+    fn resumed_call_disposition(&self, staged: bool, tc: &ToolCallOwned) -> ResumedCallDisposition {
+        let mut entries = self
+            .round_commits
+            .current_process_evidence()
+            .filter_map(|calls| calls.get(&tc.id))
+            .flatten()
+            .peekable();
+        if entries.peek().is_some() {
+            // Run, provider id and any recorded round match. A regenerated
+            // response has a new assistant id even for the same key. If it
+            // changed the call digest, that is new work, including after a
+            // second restart from the regenerated response's first commit.
+            let key = self
+                .tool_dispatch_context
+                .tool_call_dedupe_key(tc.as_view());
+            let message_id = self.tool_dispatch_context.round_assistant_message_id();
+            let mut possible = entries.filter(|call| {
+                match (&call.tool_round, &key) {
+                    // Only a canonical stored digest can establish that
+                    // the regenerated response requested a different call.
+                    (Some(origin), Some(key))
+                        if crate::session::is_canonical_sha256_hex(&origin.call_digest) =>
+                    {
+                        origin.call_digest == key.call_digest
+                            || (message_id.is_some() && message_id == origin.assistant_message_id)
+                    }
+                    // Missing or conflicting evidence cannot prove safe replay.
+                    _ => true,
+                }
+            });
+            if let Some(call) = possible.next() {
+                let reason = match (&call.tool_round, &key) {
+                    (Some(origin), Some(key)) if origin.call_digest == key.call_digest && possible.next().is_none() => format!(
+                        "this call's {} {}. It was not run again; whether it took effect is unknown",
+                        call.spawner.description(),
+                        call.cessation.description()
+                    ),
+                    _ => "process records cannot rule out an earlier execution of this call. It was not run again; whether it took effect is unknown".to_owned(),
+                };
+                return ResumedCallDisposition::Interrupted { reason };
+            }
+        }
+        // The model's fresh response goes through ordinary admission.
+        // Only a staged call could itself have been dispatched before.
+        if !staged {
+            return ResumedCallDisposition::Rerun;
         }
         // The dispatcher's own catalog, not the boundary's visible scope: a
         // comms tool hidden at the resume is still one Core knows sends.
@@ -12551,7 +12662,7 @@ where
                 self.terminalize_round_failure(ctx.run_id, &error).await?;
                 return Err(error);
             }
-            self.round_commits.round = self.round_commits.round.saturating_add(1);
+            self.round_commits.advance_round();
         }
 
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
@@ -13282,7 +13393,7 @@ fn answer_refused_arguments(
     for (tool_index, tc, args) in calls {
         match refused.get(tc.id.as_str()) {
             Some(refusal) => {
-                let error = ToolError::invalid_arguments(tc.name.as_str(), refusal.to_string());
+                let error = refusal.before_dispatch_error(tc.name.as_str());
                 answered.push((tool_index, tc, Err(error), 0));
             }
             None => admitted.push((tool_index, tc, args)),
@@ -46660,6 +46771,7 @@ mod tests {
                                 SystemNoticeBlock::ToolProcessInterrupted {
                                     run_id: crate::lifecycle::RunId::new(),
                                     tool_call_id: None,
+                                    assistant_message_id: None,
                                     spawner,
                                     cessation: *cessation,
                                     disposition:

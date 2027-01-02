@@ -112,12 +112,10 @@ impl MeerkatMachine {
     ///
     /// The attachment that serves the registration leaves a run with a
     /// provisional tail out of its settlement: the run keeps its inputs and
-    /// resumes. So its calls owe the model no notice; the resumed round reads
-    /// them here and answers each call whose process may have run before the
-    /// restart as interrupted, with an outcome-uncertain result, instead of
-    /// dispatching it again. They are read from the durable evidence, not
-    /// handed over by the attachment, so a resumed round that the loop starts
-    /// before that hand-off still finds them.
+    /// resumes. The resumed round reads the evidence here to avoid repeating
+    /// a call whose process may have run. This does not settle the evidence:
+    /// a call's result cannot account for a job, monitor or hook it started.
+    /// The runtime settles the evidence after the run commits.
     ///
     /// The evidence is the one the attachment installed on the session's
     /// bindings when it settled the session's earlier-incarnation processes.
@@ -141,6 +139,8 @@ impl MeerkatMachine {
         session_id: &meerkat_core::types::SessionId,
         run_id: &meerkat_core::lifecycle::RunId,
     ) -> Result<Vec<meerkat_core::tool_process::InterruptedToolCall>, RuntimeDriverError> {
+        // A new dispatch always consults custody. Even under the same run
+        // id the prior execution may have started additional processes.
         let Some(evidence) = self.bound_interrupted_tool_evidence(session_id).await else {
             if self.interrupted_tool_evidence_source().is_some() {
                 return Err(RuntimeDriverError::Internal(format!(
@@ -165,33 +165,203 @@ impl MeerkatMachine {
             .collect())
     }
 
-    /// Acknowledge the process-custody evidence of `calls`, which a resumed
-    /// run's round answered as interrupted before the run ended: the round's
-    /// results told the model, so the evidence owes it nothing more. Best
-    /// effort: evidence left behind is settled at the next materialization,
-    /// where the run has ended.
-    pub async fn acknowledge_resumed_run_interrupted_tool_calls(
+    /// A response containing an image can launch tools without a first
+    /// checkpoint. Once the machine makes this run current again, read its
+    /// custody once and lend the result to this registration for one apply.
+    /// A detached job can have been admitted without a process. The dispatch
+    /// itself proves an input restart even when the snapshot is empty.
+    pub(crate) async fn bind_input_resume_evidence(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<Arc<super::InputResumeDispatch>, RuntimeDriverError> {
+        let calls = self
+            .resumed_run_interrupted_tool_calls(session_id, run_id)
+            .await?;
+        let sessions = self.sessions.read().await;
+        let entry = sessions.get(session_id).ok_or_else(|| {
+            RuntimeDriverError::Internal(format!(
+                "session {session_id} lost its registration while resuming run {run_id}"
+            ))
+        })?;
+        // A host without custody has no evidence read that checks the
+        // current run. A stale bind must never replace its live dispatch.
+        let authority = entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if super::dsl_authority::current_run_id_from_authority(&authority).as_ref() != Some(run_id)
+        {
+            return Err(RuntimeDriverError::StaleAuthority {
+                reason: format!("cannot restart inactive run {run_id} of session {session_id}"),
+            });
+        }
+        let dispatch = Arc::new(super::InputResumeDispatch {
+            id: super::InputResumeDispatchId(uuid::Uuid::new_v4()),
+            evidence: super::InputResumeEvidence(calls.into()),
+        });
+        entry
+            .interrupted_tool_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input_resume = Some((run_id.clone(), Arc::downgrade(&dispatch)));
+        Ok(dispatch)
+    }
+
+    /// Read this run's dispatch once. An ordinary run sees no evidence.
+    /// A delayed apply whose dispatch expired or whose run is no longer
+    /// current cannot start a fresh turn, even after another restart has
+    /// replaced the registration's view.
+    pub async fn input_resume_evidence(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<Option<super::InputResumeEvidence>, RuntimeDriverError> {
+        let expected = super::InputResumeDispatch::expected();
+        let stale = || RuntimeDriverError::StaleAuthority {
+            reason: format!(
+                "input restart of run {run_id} is no longer current for session {session_id}"
+            ),
+        };
+        let sessions = self.sessions.read().await;
+        let Some(entry) = sessions.get(session_id) else {
+            // A direct host apply can precede the machine registration.
+            return if expected.is_some() {
+                Err(stale())
+            } else {
+                Ok(None)
+            };
+        };
+        let slot = entry
+            .interrupted_tool_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input_resume
+            .clone();
+        let authority = entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = super::dsl_authority::current_run_id_from_authority(&authority);
+        let Some((_, dispatch)) = slot.filter(|(bound, _)| bound == run_id) else {
+            // A fresh direct apply need not have begun a machine run. A
+            // child of a resume cannot use that path after replacement.
+            if expected.is_some() || current.as_ref().is_some_and(|id| id != run_id) {
+                return Err(stale());
+            }
+            return Ok(None);
+        };
+        let dispatch = dispatch.upgrade().ok_or_else(stale)?;
+        if current.as_ref() != Some(run_id) || expected.is_some_and(|id| id != dispatch.id) {
+            return Err(stale());
+        }
+        Ok(Some(dispatch.evidence.clone()))
+    }
+
+    /// A live channel can open after the first dispatch of a suspended run.
+    /// Consult the same dispatch facts as the loop before forwarding any
+    /// text or interrupt. The registration lends its existing read here,
+    /// leaving custody and the native session's apply untouched.
+    pub async fn runtime_apply_route(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+        primitive: &meerkat_core::lifecycle::run_primitive::RunPrimitive,
+    ) -> Result<super::RuntimeApplyRoute, RuntimeDriverError> {
+        // A second interruption can leave a cursor for a run that previously
+        // resumed from inputs. Its expired input dispatch no longer applies.
+        if super::RuntimeApplyRoute::for_dispatch(primitive, false)
+            == super::RuntimeApplyRoute::NativeResume
+        {
+            return Ok(super::RuntimeApplyRoute::NativeResume);
+        }
+        let resume = self.input_resume_evidence(session_id, run_id).await?;
+        Ok(super::RuntimeApplyRoute::for_dispatch(
+            primitive,
+            resume.is_some(),
+        ))
+    }
+
+    /// The run ended under the runtime's terminal guard. An earlier attach
+    /// left this run's evidence to its resume. Keep the read owed even if
+    /// the run was stopped or refused before the executor could resume it.
+    pub(crate) async fn owe_ended_run_evidence(
         &self,
         session_id: &meerkat_core::types::SessionId,
-        calls: &[meerkat_core::tool_process::InterruptedToolCall],
+        run_id: &meerkat_core::lifecycle::RunId,
     ) {
-        if calls.is_empty() {
-            return;
-        }
-        let Some(evidence) = self.bound_interrupted_tool_evidence(session_id).await else {
-            tracing::warn!(
-                %session_id,
-                "the resumed run's interrupted-call evidence is not installed; it stays for the next materialization"
-            );
+        let sessions = self.sessions.read().await;
+        let Some(entry) = sessions.get(session_id) else {
             return;
         };
-        let entries: Vec<uuid::Uuid> = calls.iter().map(|call| call.entry_id).collect();
-        if let Err(error) = evidence.acknowledge(&entries).await {
-            tracing::warn!(
-                %session_id,
-                %error,
-                "the resumed run's interrupted-call evidence stays for the next materialization"
+        let Some(evidence) = entry
+            .canonical_runtime_bindings
+            .as_ref()
+            .and_then(|bindings| bindings.interrupted_tool_evidence().get())
+        else {
+            return;
+        };
+        let mut pending = entry
+            .interrupted_tool_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.owe_read(super::EndedRunEvidenceRead {
+            run_id: run_id.clone(),
+            evidence,
+        });
+        // A failed apply may park even when it ended a resumed run.
+        if let Some(wake) = entry.wake_sender() {
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// Read the durable records without settling processes a second time.
+    /// A failed or cancelled read leaves the same obligation at the front.
+    pub(crate) async fn prepare_ended_run_notices(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<(), meerkat_core::tool_process::InterruptedToolEvidenceError> {
+        let pending = {
+            let sessions = self.sessions.read().await;
+            let Some(entry) = sessions.get(session_id) else {
+                return Ok(());
+            };
+            Arc::clone(&entry.interrupted_tool_notices)
+        };
+        loop {
+            let next = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reads
+                .front()
+                .cloned();
+            let Some(super::EndedRunEvidenceRead { run_id, evidence }) = next else {
+                return Ok(());
+            };
+            let calls = evidence.interrupted_calls().await?;
+            let mut owed = Vec::new();
+            let mut moot = Vec::new();
+            super::InterruptedToolNotices::collect_completed_run(
+                calls.iter().filter(|call| call.run_id == run_id),
+                &mut owed,
+                &mut moot,
             );
+            if !moot.is_empty()
+                && let Err(error) = evidence.acknowledge(&moot).await
+            {
+                tracing::warn!(
+                    %session_id, %run_id, %error,
+                    "completed process markers remain for the next materialization"
+                );
+            }
+            let mut slot = pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.enqueue(super::InterruptedToolNotices {
+                evidence,
+                calls: owed,
+            });
+            let _ = slot.reads.pop_front();
         }
     }
 
@@ -767,10 +937,7 @@ impl MeerkatMachine {
             Ok(Some(cursor)) => {
                 if cursor.run_id != *run_id
                     || cursor.rebased
-                    || matches!(
-                        cursor.resume_point,
-                        meerkat_core::RunResumePoint::ToolsPending { .. }
-                    )
+                    || cursor.resume_point.staged_message().is_some()
                 {
                     return true;
                 }

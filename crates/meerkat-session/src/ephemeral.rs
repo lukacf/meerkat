@@ -4298,9 +4298,10 @@ pub(crate) struct RuntimeTurnRunContext {
     /// For a resumed run, the provisional checkpoint receipt the session was
     /// materialized from.
     pub(crate) resume_receipt: Option<meerkat_core::RunCheckpointReceipt>,
-    /// For a resumed run, the interrupted tool calls whose notices its
-    /// runtime still owes.
-    pub(crate) resume_interrupted_calls: Vec<meerkat_core::tool_process::InterruptedToolCall>,
+    /// A snapshot can be empty. Without a receipt, its presence distinguishes
+    /// an input restart from a fresh dispatch.
+    pub(crate) resume_interrupted_calls:
+        Option<Vec<meerkat_core::tool_process::InterruptedToolCall>>,
 }
 
 /// Exact noncommitting input for one already-bound durable session agent.
@@ -4590,6 +4591,21 @@ pub trait SessionAgent: Send {
     /// runtime calls it before every runtime-dispatched turn; an agent
     /// without durable round commits ignores it.
     fn set_run_start_input_ids(&mut self, _input_ids: Vec<meerkat_core::lifecycle::InputId>) {}
+
+    /// Supply an input restart, including any interrupted calls. Even an
+    /// empty snapshot requires the agent to check for legacy submissions.
+    /// A fresh run or cursor resume clears the staged restart with None.
+    fn set_run_start_interrupted_calls(
+        &mut self,
+        calls: Option<&[meerkat_core::tool_process::InterruptedToolCall]>,
+    ) -> Result<(), meerkat_core::error::AgentError> {
+        if calls.is_none() {
+            return Ok(());
+        }
+        Err(meerkat_core::error::AgentError::ConfigError(
+            "this session agent cannot restart a run from inputs".to_string(),
+        ))
+    }
 
     /// Stage skill references to resolve and inject on the next turn.
     fn set_skill_references(&mut self, refs: Option<Vec<meerkat_core::skills::SkillKey>>);
@@ -8967,7 +8983,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             run_id: Some(run_id.clone()),
             run_start_input_ids: contributing_input_ids.clone(),
             resume_receipt: None,
-            resume_interrupted_calls: Vec::new(),
+            resume_interrupted_calls: None,
         };
         let execution = self
             .start_runtime_turn_execution(id, req, run_context)
@@ -12857,6 +12873,21 @@ async fn session_task<A: SessionAgent>(
                 // a direct turn names none, which also clears the previous
                 // run's.
                 agent.set_run_start_input_ids(run_start_input_ids);
+                // A cursor resume passes its calls with the receipt.
+                // An input restart uses the same private runtime facts.
+                let interrupted = if resume_target.is_none() {
+                    resume_interrupted_calls.as_deref()
+                } else {
+                    None
+                };
+                if let Err(error) = agent.set_run_start_interrupted_calls(interrupted) {
+                    restore_deferred_turn_inputs(&deferred_turn_state, consumed_deferred_inputs);
+                    abort_admitted_turn(&control);
+                    let _ = result_tx.send(SessionTurnExecutionOutcome::without_machine_terminal(
+                        Err(error),
+                    ));
+                    continue;
+                }
                 if let Err(error) = agent.set_turn_tool_overlay(turn_tool_overlay) {
                     restore_deferred_turn_inputs(&deferred_turn_state, consumed_deferred_inputs);
                     abort_admitted_turn(&control);
@@ -13161,7 +13192,7 @@ async fn session_task<A: SessionAgent>(
                                     work_authorization,
                                     request_contexts,
                                     transcript_identity,
-                                    interrupted_calls: resume_interrupted_calls,
+                                    interrupted_calls: resume_interrupted_calls.unwrap_or_default(),
                                 },
                                 agent_event_tx.clone(),
                             )),

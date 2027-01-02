@@ -20,6 +20,7 @@ use meerkat_core::ops_lifecycle::{
     OperationLifecycleSnapshot, OperationResult, OperationSpec, OperationStatus, OpsLifecycleError,
     OpsLifecycleRegistry, StarterJobEndApplier, StarterJobEndKind,
 };
+use meerkat_core::session::ToolCallSubmissionVersion;
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
 use meerkat_jobs::{
@@ -74,6 +75,125 @@ const MONITOR_RUNNER_NAME: &str = "meerkat.monitor_script";
 const JOB_OPERATION_SOURCE: &str = "durable_shell_job";
 /// The runners whose jobs are shell processes under a mob's or realm's limit.
 const SHELL_PROCESS_RUNNERS: [&str; 2] = [SHELL_RUNNER_NAME, MONITOR_RUNNER_NAME];
+
+/// A detached call carries Core's complete round identity when it has one.
+/// Direct callers supply their own stable id. The run alone (also used for
+/// process custody) does not identify a round.
+pub(crate) enum JobCall<'a> {
+    OutsideRound(&'a str, Option<&'a meerkat_core::RunId>),
+    Round(
+        meerkat_core::ToolCallDedupeKey,
+        ToolCallSubmissionVersion,
+        Option<meerkat_core::AssistantMessageId>,
+    ),
+}
+
+impl<'a> JobCall<'a> {
+    pub(super) fn dispatched(
+        call: meerkat_core::ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+    ) -> Result<Self, ShellError> {
+        let Some(version) = context.tool_call_submission_version() else {
+            return Ok(Self::OutsideRound(call.id, context.run_id()));
+        };
+        context
+            .tool_call_dedupe_key(call)
+            .map(|key| Self::Round(key, version, context.round_assistant_message_id()))
+            .ok_or_else(|| shell_io("missing tool-call dedupe key for a bound round"))
+    }
+
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::OutsideRound(id, _) => id,
+            Self::Round(key, ..) => &key.call_id,
+        }
+    }
+
+    pub(super) fn run_id(&self) -> Option<&meerkat_core::RunId> {
+        match self {
+            Self::OutsideRound(_, run_id) => *run_id,
+            Self::Round(key, ..) => Some(&key.run_id),
+        }
+    }
+
+    pub(super) fn tool_round(&self) -> Option<meerkat_core::tool_process::ToolProcessRound> {
+        match self {
+            Self::OutsideRound(..) => None,
+            Self::Round(key, _, id) => {
+                Some(meerkat_core::tool_process::ToolProcessRound::new(key, *id))
+            }
+        }
+    }
+
+    /// A call resumed from an unversioned cursor could already have produced
+    /// a job under the old session + call id key. That key cannot prove which
+    /// round it belongs to. Only an exact round key proves a replay.
+    async fn check_prior_submission(
+        &self,
+        durable: &DurableShellJobRuntime,
+        runner: &str,
+        tool: &ToolIdentity,
+        submission_key: &JobSubmissionKey,
+    ) -> Result<(), ShellError> {
+        let Self::Round(key, ToolCallSubmissionVersion::Unversioned, _) = self else {
+            return Ok(());
+        };
+        if durable
+            .job_store
+            .get_by_submission_key(&durable.realm_id, submission_key)
+            .await
+            .map_err(shell_job_error)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let (_, old_key) = JobCall::OutsideRound(&key.call_id, None)
+            .job_keys(runner, &durable.origin_session_id)?;
+        if let Some(prior) = durable
+            .job_store
+            .get_by_submission_key(&durable.realm_id, &old_key)
+            .await
+            .map_err(shell_job_error)?
+        {
+            return Err(ShellError::AmbiguousResumedJob {
+                tool_name: tool.name().to_owned(),
+                job_id: prior.job_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn job_keys(
+        &self,
+        runner: &str,
+        session: &SessionId,
+    ) -> Result<(ExecutionIntentId, JobSubmissionKey), ShellError> {
+        let id = validate_call_identity(self.id())?;
+        // Keep the stored direct-call format. Round keys occupy a separate
+        // namespace, so no caller-supplied id can alias them. The fixed-width
+        // digest comes last to preserve even trailing spaces in a provider id.
+        let (intent, submission) = match self {
+            Self::OutsideRound(..) => (
+                format!("{runner}-call:{id}"),
+                format!("{runner}:{session}:{id}"),
+            ),
+            Self::Round(key, ..) => {
+                let identity = format!(
+                    "{}:{}:{}:{}",
+                    key.run_id, key.round, key.call_id, key.call_digest
+                );
+                (
+                    format!("{runner}-round:{identity}"),
+                    format!("{runner}-round:{session}:{identity}"),
+                )
+            }
+        };
+        Ok((
+            ExecutionIntentId::from_string(intent).map_err(shell_job_error)?,
+            JobSubmissionKey::new(submission).map_err(shell_job_error)?,
+        ))
+    }
+}
 
 /// What the limits said about one background shell job.
 enum Admission {
@@ -1852,8 +1972,7 @@ impl JobManager {
         Ok(operation_id)
     }
 
-    /// Compatibility entry point for direct callers. Agent dispatch supplies a
-    /// stable tool-call key through [`Self::spawn_job_for_call`].
+    /// Direct callers without a stable tool-call key get a new job each time.
     pub async fn spawn_job(
         &self,
         command: &str,
@@ -1900,8 +2019,7 @@ impl JobManager {
             command,
             working_dir,
             timeout_secs,
-            tool_call_id,
-            run_id,
+            JobCall::OutsideRound(tool_call_id, run_id),
             stdin,
             None,
             None,
@@ -1925,8 +2043,7 @@ impl JobManager {
         command: &str,
         working_dir: Option<&Path>,
         timeout_secs: u64,
-        tool_call_id: &str,
-        run_id: Option<&meerkat_core::RunId>,
+        call: JobCall<'_>,
         stdin: Option<&str>,
         entry: super::custody_spawn::EntryHook<'_>,
         starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
@@ -1935,8 +2052,7 @@ impl JobManager {
             command,
             working_dir,
             timeout_secs,
-            tool_call_id,
-            run_id,
+            call,
             stdin,
             None,
             None,
@@ -1962,8 +2078,7 @@ impl JobManager {
             command,
             working_dir,
             timeout_secs,
-            tool_call_id,
-            None,
+            JobCall::OutsideRound(tool_call_id, None),
             options,
             None,
             MonitorStarter::Host,
@@ -1983,8 +2098,7 @@ impl JobManager {
         command: &str,
         working_dir: Option<&Path>,
         timeout_secs: u64,
-        tool_call_id: &str,
-        run_id: Option<&meerkat_core::RunId>,
+        call: JobCall<'_>,
         options: MonitorStartOptions,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
@@ -1993,8 +2107,7 @@ impl JobManager {
             command,
             working_dir,
             timeout_secs,
-            tool_call_id,
-            run_id,
+            call,
             options,
             entry,
             MonitorStarter::SessionTool,
@@ -2008,8 +2121,7 @@ impl JobManager {
         command: &str,
         working_dir: Option<&Path>,
         timeout_secs: u64,
-        tool_call_id: &str,
-        run_id: Option<&meerkat_core::RunId>,
+        call: JobCall<'_>,
         options: MonitorStartOptions,
         entry: super::custody_spawn::EntryHook<'_>,
         starter: MonitorStarter,
@@ -2033,8 +2145,7 @@ impl JobManager {
             command,
             working_dir,
             timeout_secs,
-            tool_call_id,
-            run_id,
+            call,
             // A monitor is given no standard-input text.
             None,
             Some(MonitorRunnerSpecification {
@@ -2057,8 +2168,7 @@ impl JobManager {
         command: &str,
         working_dir: Option<&Path>,
         timeout_secs: u64,
-        tool_call_id: &str,
-        run_id: Option<&meerkat_core::RunId>,
+        call: JobCall<'_>,
         stdin: Option<&str>,
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
@@ -2133,22 +2243,15 @@ impl JobManager {
         let encoded_spec = encode_shell_artifact(&runner_spec).map_err(|error| {
             shell_io(format!("cannot encode shell runner specification: {error}"))
         })?;
-        let stable_call = validate_call_identity(tool_call_id)?;
         let runner_label = if monitor.is_some() {
             "monitor"
         } else {
             "shell"
         };
-        let execution_intent_id =
-            ExecutionIntentId::from_string(format!("{runner_label}-call:{stable_call}"))
-                .map_err(shell_job_error)?;
+        let (execution_intent_id, submission_key) =
+            call.job_keys(runner_label, &durable.origin_session_id)?;
         let interaction_lineage_id = InteractionLineageId::from_string(format!(
             "{runner_label}-session:{}",
-            durable.origin_session_id
-        ))
-        .map_err(shell_job_error)?;
-        let submission_key = JobSubmissionKey::new(format!(
-            "{runner_label}:{}:{stable_call}",
             durable.origin_session_id
         ))
         .map_err(shell_job_error)?;
@@ -2173,6 +2276,8 @@ impl JobManager {
         // anything of it is stored: a job the queue has no room for, or one
         // that may not wait, is refused with nothing written.
         let _admission = self.admission_lock.lock().await;
+        call.check_prior_submission(&durable, runner_label, &tool, &submission_key)
+            .await?;
         let queue = if monitor.is_none() {
             Some(
                 self.judge_queue_before_submit(&durable, &submission_key)
@@ -2229,7 +2334,7 @@ impl JobManager {
             runner,
             restart_class,
             canonical_arguments_hash,
-            submission_key,
+            submission_key.clone(),
         )
         .with_runner_specification_ref(spec_ref)
         // The shell projects the terminal into its own completion feed and
@@ -2383,7 +2488,6 @@ impl JobManager {
             self.declare_starter_job(&operation_id, &public_job_id, starter_work);
         }
 
-        let submission_key = format!("{runner_label}:{}:{stable_call}", durable.origin_session_id);
         let spawner = if monitor.is_some() {
             super::ToolProcessSpawner::Monitor {
                 job_id: public_job_id.to_string(),
@@ -2396,7 +2500,7 @@ impl JobManager {
         if monitor.is_some() {
             launch_environment.variables.insert(
                 "MEERKAT_MONITOR_SUBMISSION_KEY".into(),
-                submission_key.into(),
+                submission_key.as_str().into(),
             );
             if let Some(checkpoint) = &claim.resume_checkpoint {
                 launch_environment.variables.insert(
@@ -2409,8 +2513,9 @@ impl JobManager {
             &self.custody_binding(),
             super::custody_spawn::SpawnIdentity {
                 spawner,
-                tool_call_id: Some(tool_call_id),
-                run_id,
+                tool_call_id: Some(call.id()),
+                run_id: call.run_id(),
+                tool_round: call.tool_round(),
             },
             &self.confinement,
             super::custody_spawn::ShellLaunch {
@@ -3447,6 +3552,7 @@ impl JobManager {
                 },
                 tool_call_id: None,
                 run_id: None,
+                tool_round: None,
             },
             &self.confinement,
             super::custody_spawn::ShellLaunch {
@@ -3825,6 +3931,7 @@ impl JobManager {
                 },
                 tool_call_id: None,
                 run_id: None,
+                tool_round: None,
             },
             &self.confinement,
             super::custody_spawn::ShellLaunch {
@@ -6356,12 +6463,12 @@ async fn fail_shell_attempt(
         .await
 }
 
-fn validate_call_identity(value: &str) -> Result<String, ShellError> {
+fn validate_call_identity(value: &str) -> Result<&str, ShellError> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(shell_io("shell tool-call identity is invalid"));
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed)
 }
 
 async fn read_stream_with_limit<R>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>>
@@ -9129,8 +9236,7 @@ mod durable_tests {
                 "sleep 90",
                 None,
                 1,
-                "the-agents-own-call",
-                None,
+                JobCall::OutsideRound("the-agents-own-call", None),
                 None,
                 None,
                 None,
@@ -9522,8 +9628,7 @@ mod durable_tests {
                 &command,
                 None,
                 5,
-                "tool-call-monitor",
-                Some(&run_id),
+                JobCall::OutsideRound("tool-call-monitor", Some(&run_id)),
                 MonitorStartOptions::default(),
                 None,
             )
@@ -9568,11 +9673,50 @@ mod durable_tests {
             .count()
     }
 
+    #[test]
+    fn job_keys_keep_every_part_of_cores_round_key() {
+        let session = SessionId::new();
+        let run = meerkat_core::RunId::new();
+        let keys = |run, round, id: &str, args: &str| {
+            let args = serde_json::value::RawValue::from_string(args.into()).expect("args");
+            JobCall::Round(
+                meerkat_core::ToolCallDedupeKey::new(run, round, id, "shell", &args)
+                    .expect("round key"),
+                ToolCallSubmissionVersion::RoundV1,
+                None,
+            )
+            .job_keys("shell", &session)
+            .expect("job keys")
+        };
+        let first = keys(run.clone(), 0, "fc_0", r#"{"command":"true"}"#);
+        assert_eq!(
+            first,
+            keys(run.clone(), 0, "fc_0", r#"{ "command": "true" }"#)
+        );
+        for other in [
+            keys(
+                meerkat_core::RunId::new(),
+                0,
+                "fc_0",
+                r#"{"command":"true"}"#,
+            ),
+            keys(run.clone(), 1, "fc_0", r#"{"command":"true"}"#),
+            keys(run.clone(), 0, "fc_1", r#"{"command":"true"}"#),
+            keys(run, 0, "fc_0", r#"{"command":"false"}"#),
+            JobCall::OutsideRound("fc_0", None)
+                .job_keys("shell", &session)
+                .expect("direct call"),
+        ] {
+            assert_ne!(first.0, other.0);
+            assert_ne!(first.1, other.1);
+        }
+    }
+
     /// A run that resumes in the process that ran it dispatches the call that
     /// started a background job again: the resumption leaves the job, which
     /// outlives that call, to its live owner and out of the run's
     /// interrupted-run evidence. Only the job's submission key (its session
-    /// and call id) dedupes the re-dispatch: it returns the running job's id,
+    /// and Core's round key) dedupes the re-dispatch: it returns the running job's id,
     /// the job keeps its one attempt, and the job's one process is the only
     /// one that ran.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -9608,8 +9752,20 @@ mod durable_tests {
         );
         let command = format!("sleep 60; : {marker}");
 
+        let args = serde_json::value::to_raw_value(&serde_json::json!({
+            "command": command, "background": true, "timeout_secs": 60,
+        }))
+        .expect("shell arguments");
+        let call = || {
+            JobCall::Round(
+                meerkat_core::ToolCallDedupeKey::new(run_id.clone(), 2, call_id, "shell", &args)
+                    .expect("the round's key"),
+                ToolCallSubmissionVersion::RoundV1,
+                None,
+            )
+        };
         let job_id = owner
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
+            .spawn_job_for_call_in_run_entering(&command, None, 60, call(), None, None, None)
             .await
             .expect("the run starts the job");
         // The job's process exists when the spawn returns; the process table
@@ -9646,7 +9802,7 @@ mod durable_tests {
             .bind_process_custody(reopened)
             .expect("bind custody");
         let redispatched = resumed
-            .spawn_job_for_call_in_run(&command, None, 60, call_id, Some(&run_id), None)
+            .spawn_job_for_call_in_run_entering(&command, None, 60, call(), None, None, None)
             .await
             .expect("the re-dispatch joins the job");
 
@@ -9681,6 +9837,13 @@ mod durable_tests {
                 })
                 .collect();
         assert_eq!(records.len(), 1, "one custody record: {records:?}");
+        assert_eq!(records[0]["tool_call_id"], call_id);
+        assert_eq!(records[0]["run_id"], run_id.to_string());
+        assert_eq!(records[0]["tool_round"]["round"], 2);
+        assert_eq!(
+            records[0]["tool_round"]["call_digest"],
+            meerkat_core::session::tool_call_digest("shell", &args).expect("call digest")
+        );
         assert_eq!(
             records[0]["phase"], "spawned",
             "the job's custody record stays with its owner: {records:?}"
@@ -9750,8 +9913,7 @@ mod durable_tests {
                 "printf refused",
                 None,
                 5,
-                "refused-shell",
-                None,
+                JobCall::OutsideRound("refused-shell", None),
                 None,
                 Some(refuse),
                 None,
@@ -9763,8 +9925,7 @@ mod durable_tests {
                 "printf refused",
                 None,
                 5,
-                "refused-monitor",
-                None,
+                JobCall::OutsideRound("refused-monitor", None),
                 MonitorStartOptions::default(),
                 Some(refuse),
             )
@@ -9797,8 +9958,7 @@ mod durable_tests {
                 "printf allowed",
                 None,
                 5,
-                "allowed-shell",
-                None,
+                JobCall::OutsideRound("allowed-shell", None),
                 None,
                 Some(allow),
                 None,
@@ -9816,8 +9976,7 @@ mod durable_tests {
                 "printf allowed",
                 None,
                 5,
-                "allowed-monitor",
-                None,
+                JobCall::OutsideRound("allowed-monitor", None),
                 MonitorStartOptions::default(),
                 Some(allow),
             )
@@ -9977,8 +10136,7 @@ mod durable_tests {
                 "printf own",
                 None,
                 5,
-                "own-call",
-                None,
+                JobCall::OutsideRound("own-call", None),
                 None,
                 None,
                 None,
@@ -10017,8 +10175,7 @@ mod durable_tests {
                 "printf '%s\\n' '{\"type\":\"complete\"}'",
                 None,
                 5,
-                "monitor-call",
-                None,
+                JobCall::OutsideRound("monitor-call", None),
                 MonitorStartOptions::default(),
                 None,
             )
@@ -12186,6 +12343,148 @@ mod durable_tests {
         );
     }
 
+    /// A previous host subscribed the session, then stopped either side of
+    /// the attempt claim, before it could record process custody. Its durable
+    /// job still owns recovery. Redispatch must not admit a second job.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unversioned_round_cannot_duplicate_a_claimed_monitor() {
+        for claimed in [true, false] {
+            let temp = TempDir::new().expect("tempdir");
+            let session = SessionId::new();
+            let (runtime, store, config) = durable_fixture(&temp, session.clone());
+            let service = DetachedJobService::new(store.clone());
+            let command = "printf '%s\\n' '{\"type\":\"complete\"}'";
+            let mut old = test_monitor_job_spec_with_command(
+                &runtime,
+                session.clone(),
+                &format!("monitor:{session}:fc_0"),
+                command,
+            )
+            .await;
+            old.restart_class = RestartClass::Replayable;
+            old.tool =
+                ToolIdentity::new("monitor_start", SESSION_TOOL_MONITOR_VERSION).expect("tool");
+            old.execution_intent_id =
+                ExecutionIntentId::from_string("monitor-call:fc_0").expect("intent");
+            let old_id = service.submit(old).await.expect("old job").job_id;
+            service
+                .subscribe(
+                    &old_id,
+                    JobSubscription::new(
+                        JobSubscriptionId::new("monitor-origin").expect("subscriber"),
+                        session.clone(),
+                        meerkat_jobs::JobDeliveryKind::Record,
+                    ),
+                )
+                .await
+                .expect("subscribe before claim");
+            if claimed {
+                let now = unix_time_ms();
+                service
+                    .claim_attempt(
+                        &old_id,
+                        AttemptClaim::new(
+                            WorkerId::new("before-loss").expect("worker"),
+                            now,
+                            now + 60_000,
+                            RunnerHandleRef::new("before-custody").expect("handle"),
+                        ),
+                    )
+                    .await
+                    .expect("claimed before custody");
+            }
+
+            let manager = JobManager::new(config)
+                .bind_canonical_async_ops(
+                    session.clone(),
+                    Arc::new(RuntimeOpsLifecycleRegistry::new()),
+                )
+                .with_durable_job_runtime(runtime)
+                .with_monitor_tool_enabled(true);
+            let args = serde_json::value::to_raw_value(&serde_json::json!({
+                "command": command, "restart_class": "replayable", "timeout_secs": 5,
+            }))
+            .expect("args");
+            let key = meerkat_core::ToolCallDedupeKey::new(
+                meerkat_core::RunId::new(),
+                1,
+                "fc_0",
+                "monitor_start",
+                &args,
+            )
+            .expect("key");
+            let options = || MonitorStartOptions {
+                restart_class: RestartClass::Replayable,
+                ..MonitorStartOptions::default()
+            };
+            let result = manager
+                .spawn_monitor_for_call_in_run_entering(
+                    command,
+                    None,
+                    5,
+                    JobCall::Round(key.clone(), ToolCallSubmissionVersion::Unversioned, None),
+                    options(),
+                    None,
+                )
+                .await;
+            let jobs = store
+                .list_for_origin("test-realm", &session, 10)
+                .await
+                .expect("jobs");
+            assert_eq!(
+                jobs.len(),
+                1,
+                "only the original job can recover: {result:?}"
+            );
+            assert_eq!(jobs[0].job_id, old_id);
+            assert_eq!(jobs[0].machine_state.attempt_count, 1);
+            let error = result.expect_err("the old job's round is unknown");
+            let crate::builtin::BuiltinToolError::EntryRefused(error) = error.into() else {
+                panic!("the refusal must retain the typed uncertain outcome");
+            };
+            assert_eq!(error.error_code(), "outcome_uncertain");
+            assert!(
+                matches!(*error, meerkat_core::ToolError::OutcomeUncertain { name, reason }
+                if name == "monitor_start" && reason.contains(old_id.as_str()))
+            );
+            if !claimed {
+                let terminal = terminal_of(&service, &old_id, Duration::from_secs(15)).await;
+                assert!(
+                    matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+                    "the old queued job recovers: {terminal:?}"
+                );
+            }
+
+            // A fresh run can reuse that provider id. Its exact round key wins
+            // even if a later replay also has to consider the legacy key.
+            let mut admitted = None;
+            for version in [
+                ToolCallSubmissionVersion::RoundV1,
+                ToolCallSubmissionVersion::Unversioned,
+            ] {
+                let job = manager
+                    .spawn_monitor_for_call_in_run_entering(
+                        command,
+                        None,
+                        5,
+                        JobCall::Round(key.clone(), version, None),
+                        options(),
+                        None,
+                    )
+                    .await
+                    .expect("fresh call or exact replay");
+                assert_ne!(job.as_ref(), old_id.as_str());
+                assert_eq!(admitted.get_or_insert(job.clone()), &job);
+            }
+            let jobs = store
+                .list_for_origin("test-realm", &session, 10)
+                .await
+                .expect("jobs");
+            assert_eq!(jobs.len(), 2);
+        }
+    }
+
     /// A starting call whose monitor job was recorded before jobs said who
     /// started them, so as the host's route records one, joins that job when
     /// the session's tool dispatches the call again: no second job, no
@@ -12227,8 +12526,7 @@ mod durable_tests {
                 command,
                 None,
                 60,
-                call_id,
-                None,
+                JobCall::OutsideRound(call_id, None),
                 MonitorStartOptions::default(),
                 None,
             )

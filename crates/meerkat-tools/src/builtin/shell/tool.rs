@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 use tracing::{debug, info, instrument, warn};
 
+use super::JobCall;
 use super::config::{ShellConfig, ShellError};
 use super::output::{
     CapturedStream, OutputCaps, capture_bytes_for_chars, exit_status_phrase, push_streams,
@@ -259,7 +260,7 @@ impl ShellTool {
         working_dir: Option<&Path>,
         timeout_secs: u64,
     ) -> Result<ShellOutput, ShellError> {
-        self.execute_command_for_call(command, working_dir, timeout_secs, None, None, None, None)
+        self.execute_command_for_call(command, working_dir, timeout_secs, None, None, None)
             .await
     }
 
@@ -272,14 +273,12 @@ impl ShellTool {
     /// `stdin` is the text the call gave for the command's standard input:
     /// the command reads it and then end of input. Without it the command
     /// reads end of input at once.
-    #[allow(clippy::too_many_arguments)]
     async fn execute_command_for_call(
         &self,
         command: &str,
         working_dir: Option<&Path>,
         timeout_secs: u64,
-        tool_call_id: Option<&str>,
-        run_id: Option<&meerkat_core::RunId>,
+        call: Option<&JobCall<'_>>,
         stdin: Option<&str>,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<ShellOutput, ShellError> {
@@ -323,8 +322,9 @@ impl ShellTool {
             &self.job_manager.custody_binding(),
             super::custody_spawn::SpawnIdentity {
                 spawner: super::ToolProcessSpawner::ShellCall,
-                tool_call_id,
-                run_id,
+                tool_call_id: call.map(JobCall::id),
+                run_id: call.and_then(JobCall::run_id),
+                tool_round: call.and_then(JobCall::tool_round),
             },
             confinement,
             super::custody_spawn::ShellLaunch {
@@ -476,6 +476,23 @@ impl ShellTool {
         entry: super::custody_spawn::EntryHook<'_>,
         starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
     ) -> Result<ToolOutput, BuiltinToolError> {
+        self.call_with_identity(
+            args,
+            tool_call_id.map(|id| JobCall::OutsideRound(id, run_id)),
+            entry,
+            starter_work,
+        )
+        .await
+    }
+
+    async fn call_with_identity(
+        &self,
+        args: Value,
+        call: Option<JobCall<'_>>,
+        entry: super::custody_spawn::EntryHook<'_>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
+    ) -> Result<ToolOutput, BuiltinToolError> {
+        let tool_call_id = call.as_ref().map(JobCall::id);
         let input: ShellInput = serde_json::from_value(args)
             .map_err(|error| BuiltinToolError::invalid_args(error.to_string()))?;
         let timeout_secs = self
@@ -535,15 +552,14 @@ impl ShellTool {
             // its own, as `JobManager::spawn_job` gives one: no run, no entry
             // step, and its job's end starts no turn. Both carry the text
             // given on `stdin`.
-            let job_id = match tool_call_id {
-                Some(tool_call_id) => {
+            let job_id = match call {
+                Some(call) => {
                     self.job_manager
                         .spawn_job_for_call_in_run_entering(
                             &input.command,
                             working_dir.as_deref(),
                             timeout_secs,
-                            tool_call_id,
-                            run_id,
+                            call,
                             stdin,
                             entry,
                             starter_work,
@@ -592,8 +608,7 @@ impl ShellTool {
                 &input.command,
                 working_dir.as_deref(),
                 timeout_secs,
-                tool_call_id,
-                run_id,
+                call.as_ref(),
                 stdin,
                 entry,
             )
@@ -825,10 +840,9 @@ impl BuiltinTool for ShellTool {
         // its native owner recorded one (a governed run): a background job
         // started here keeps it, so its end can be asked as a resume of
         // exactly that work.
-        self.call_with_entry(
+        self.call_with_identity(
             args,
-            Some(call.id),
-            context.run_id(),
+            Some(JobCall::dispatched(call, context)?),
             Some(enter),
             context.retained_work(),
         )

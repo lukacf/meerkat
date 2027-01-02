@@ -772,7 +772,7 @@ impl StickyModelFallbackActivationProof {
 /// A malformed batch is refused as a whole, before any id-keyed operation.
 /// Provider-supplied ids and arguments stay out of diagnostics.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-enum ToolBatchIdentityError {
+pub(crate) enum ToolBatchIdentityError {
     #[error("assistant tool call has an empty id")]
     Missing,
     #[error("assistant tool calls have duplicate ids")]
@@ -783,7 +783,7 @@ enum ToolBatchIdentityError {
     DuplicateRefusal,
 }
 
-fn validate_tool_batch_identity(
+pub(crate) fn validate_tool_batch_identity(
     blocks: &[AssistantBlock],
     refusals: &[crate::RefusedToolArguments],
 ) -> Result<(), ToolBatchIdentityError> {
@@ -1117,6 +1117,14 @@ pub type CancelAfterBoundarySender = tokio::sync::mpsc::UnboundedSender<CancelAf
 #[doc(hidden)]
 pub type RoundCommitObserver = Arc<dyn Fn(&crate::SessionRunCursor) + Send + Sync>;
 
+/// Core binds and clears the dispatch identity and submission contract together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DispatchRound {
+    number: u64,
+    version: crate::session::ToolCallSubmissionVersion,
+    assistant_message_id: Option<crate::AssistantMessageId>,
+}
+
 /// Typed context supplied by the agent loop when dispatching a tool call.
 ///
 /// This is a dispatch-time projection of the already-admitted turn input. It
@@ -1140,7 +1148,7 @@ pub struct ToolDispatchContext {
     /// with the run id by the agent loop for every tool round, so a call has
     /// one dedupe key whether it runs fresh or again after a resume, and
     /// cleared once the round's calls are collected.
-    round: Option<u64>,
+    round: Option<DispatchRound>,
     streaming: Option<crate::ToolStreamingDispatchContext>,
     live_bridge_admission: Option<LiveBridgeToolDispatchAdmission>,
     work_authorization: Option<crate::WorkAuthorizationContext>,
@@ -3036,11 +3044,40 @@ impl ToolDispatchContext {
     /// Zero-based index of the run's round this dispatch belongs to, when the
     /// agent loop bound one.
     pub const fn round(&self) -> Option<u64> {
-        self.round
+        match self.round {
+            Some(round) => Some(round.number),
+            None => None,
+        }
     }
 
-    pub(crate) fn bind_round(&mut self, round: u64) {
-        self.round = Some(round);
+    /// The durable submission contract of the bound round. A tool upgrading
+    /// its key format must account for any prior submission under that
+    /// contract before admitting a new one.
+    pub const fn tool_call_submission_version(
+        &self,
+    ) -> Option<crate::session::ToolCallSubmissionVersion> {
+        match self.round {
+            Some(round) => Some(round.version),
+            None => None,
+        }
+    }
+
+    /// The assistant message whose calls this dispatch answers, when known.
+    pub fn round_assistant_message_id(&self) -> Option<crate::AssistantMessageId> {
+        self.round.and_then(|round| round.assistant_message_id)
+    }
+
+    pub(crate) fn bind_round(
+        &mut self,
+        round: u64,
+        version: crate::session::ToolCallSubmissionVersion,
+        assistant_message_id: Option<crate::AssistantMessageId>,
+    ) {
+        self.round = Some(DispatchRound {
+            number: round,
+            version,
+            assistant_message_id,
+        });
     }
 
     /// The round's calls are dispatched and their outcomes collected: a call
@@ -3177,7 +3214,7 @@ impl ToolDispatchContext {
     ) -> Option<crate::ToolCallDedupeKey> {
         crate::ToolCallDedupeKey::new(
             self.run_id.clone()?,
-            self.round?,
+            self.round()?,
             call.id,
             call.name,
             call.args,
@@ -6264,6 +6301,10 @@ where
     /// batch's contributing inputs, which bind to the run that starts. Cleared
     /// with the runtime execution kind.
     pub(crate) run_start_input_ids: Vec<crate::lifecycle::InputId>,
+    /// A run may restart from its inputs after executing a call in a round
+    /// that could not be staged. Some(empty) still denotes a restart.
+    /// Consumed when its round state is created.
+    pub(crate) run_start_interrupted_calls: Option<Vec<crate::tool_process::InterruptedToolCall>>,
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,

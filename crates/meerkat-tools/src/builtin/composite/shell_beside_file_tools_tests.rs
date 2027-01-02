@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::builtin::MemoryTaskStore;
-use crate::builtin::shell::{SecurityMode, ShellJobDeliveryProjector};
+use crate::builtin::shell::{JobCall, SecurityMode, ShellJobDeliveryProjector};
 use serde_json::json;
 use std::time::Duration;
 
@@ -748,8 +748,7 @@ async fn a_job_manager_refuses_stdin_for_a_program_not_shown_to_take_it() {
             "printf ran > with-stdin",
             None,
             5,
-            "manager-with-stdin",
-            None,
+            JobCall::OutsideRound("manager-with-stdin", None),
             Some("text\n"),
             None,
             None,
@@ -784,8 +783,7 @@ async fn a_job_manager_refuses_stdin_for_a_program_not_shown_to_take_it() {
             "printf ran > without-stdin",
             None,
             5,
-            "manager-without-stdin",
-            None,
+            JobCall::OutsideRound("manager-without-stdin", None),
             None,
             None,
             None,

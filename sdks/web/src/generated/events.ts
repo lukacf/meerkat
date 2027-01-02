@@ -1050,6 +1050,7 @@ export type SystemNoticeBlock = {
   payload?: unknown;
   type: "runtime_notice";
 } | {
+  assistant_message_id?: AssistantMessageId | null;
   cessation: ToolProcessCessation;
   disposition: InterruptedToolRunDisposition;
   run_id: RunId;

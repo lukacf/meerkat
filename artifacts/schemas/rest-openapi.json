@@ -13928,7 +13928,7 @@
             "type": "object"
           },
           {
-            "description": "The run had already completed; only the process outlived it. Nothing\nwas re-run or settled.",
+            "description": "The run has ended by the time the notice is recorded. Its inputs\nare already settled. This says nothing about the run's outcome or\nwhether it resumed before it ended.",
             "properties": {
               "kind": {
                 "const": "run_completed",
@@ -23367,8 +23367,19 @@
             "type": "object"
           },
           {
-            "description": "A tool process of an earlier run was settled by the host's\nprocess-custody recovery after the host stopped abruptly. When the run\nwas still in flight its inputs were settled as interrupted and not\nreplayed; the tool's effects may be partial or complete.",
+            "description": "Recovery settled a tool process of an earlier run. Its effects may\nbe partial or complete. The disposition records whether recovery\nalso settled the run's inputs.",
             "properties": {
+              "assistant_message_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AssistantMessageId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Identifies the issuing round when provider call ids repeat."
+              },
               "cessation": {
                 "$ref": "#/components/schemas/ToolProcessCessation"
               },

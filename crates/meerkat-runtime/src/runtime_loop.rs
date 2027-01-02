@@ -3290,8 +3290,8 @@ fn fail_closed_completion_waiters(
     );
 }
 
-use crate::meerkat_machine::RuntimeLoopTeardownFinish;
 pub(crate) use crate::meerkat_machine::RuntimeLoopTeardownUnregisterAdmission;
+use crate::meerkat_machine::{RuntimeApplyRoute, RuntimeLoopTeardownFinish};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum RuntimeLoopTeardownDisposition {
@@ -5768,6 +5768,19 @@ fn session_unavailable_teardown(error: &CoreExecutorError) -> bool {
     )
 }
 
+impl RuntimeApplyRoute {
+    /// A restart from inputs keeps its original execution kind. Even with
+    /// no process records it requires the same native dispatch and terminal
+    /// handling as a run continuing from its provisional cursor.
+    pub(crate) fn for_dispatch(primitive: &RunPrimitive, has_input_resume: bool) -> Self {
+        if has_input_resume || primitive_dispatched_as_resumed_run(primitive) {
+            Self::NativeResume
+        } else {
+            Self::LiveEligible
+        }
+    }
+}
+
 /// Whether the loop dispatches `primitive` as a resumed run: it carries the
 /// `ResumeRun` kind [`resumed_run_primitive`] stamps on a run that continues
 /// from its provisional tail. A call of such a run's committed rounds may
@@ -6262,6 +6275,36 @@ impl RuntimeLoopAuthorityBinding {
         }
     }
 
+    /// A restart from inputs has no cursor to identify its submission
+    /// contract. Its session service must see the dispatch even if the
+    /// earlier attempt started no process.
+    async fn input_resume_dispatch(
+        &self,
+        run_id: &RunId,
+        executor: &dyn meerkat_core::lifecycle::CoreExecutor,
+    ) -> Result<
+        std::sync::Arc<crate::meerkat_machine::InputResumeDispatch>,
+        crate::RuntimeDriverError,
+    > {
+        let machine = self.machine.upgrade().ok_or_else(|| {
+            crate::RuntimeDriverError::Internal(
+                "lost runtime while reading resumed process evidence".to_string(),
+            )
+        })?;
+        let dispatch = machine
+            .bind_input_resume_evidence(&self.session_id, run_id)
+            .await?;
+        executor
+            .require_input_resume(run_id)
+            .await
+            .map_err(|error| {
+                crate::RuntimeDriverError::Internal(format!(
+                    "executor cannot restart run {run_id} from inputs: {error}"
+                ))
+            })?;
+        Ok(dispatch)
+    }
+
     /// A guard that signals run-settlement waiters when the scope it spans
     /// ends, however it ends.
     fn run_settlement_publication(&self) -> RunSettlementPublication {
@@ -6390,6 +6433,16 @@ impl RuntimeLoopAuthorityBinding {
         });
     }
 
+    /// The terminal has landed and this run cannot resume again. Record
+    /// the obligation while the registration's mutation guard is held.
+    async fn owe_ended_run_evidence(&self, run_id: &RunId) {
+        if let Some(machine) = self.machine.upgrade() {
+            machine
+                .owe_ended_run_evidence(&self.session_id, run_id)
+                .await;
+        }
+    }
+
     /// Record the typed interrupted-run notices owed to this session's model
     /// in the durable transcript through the executor's transcript-notice
     /// endpoint, without a turn, then acknowledge their evidence. Called at
@@ -6399,11 +6452,25 @@ impl RuntimeLoopAuthorityBinding {
     async fn record_interrupted_tool_notices(
         &self,
         executor: &dyn meerkat_core::lifecycle::CoreExecutor,
-    ) {
+    ) -> Result<(), InterruptedNoticeHold> {
         let Some(machine) = self.machine.upgrade() else {
-            return;
+            return Ok(());
         };
-        let Some(notices) = machine
+        if machine
+            .interrupted_notice_handoff_pending(&self.session_id)
+            .await
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            machine
+                .run_runtime_loop_after_empty_interrupted_notice_check_test_hook(&self.session_id)
+                .await;
+            return Err(InterruptedNoticeHold::Publishing);
+        }
+        machine
+            .prepare_ended_run_notices(&self.session_id)
+            .await
+            .map_err(InterruptedNoticeHold::Evidence)?;
+        let Some(mut notices) = machine
             .take_interrupted_tool_notices(&self.session_id)
             .await
         else {
@@ -6411,55 +6478,55 @@ impl RuntimeLoopAuthorityBinding {
             machine
                 .run_runtime_loop_after_empty_interrupted_notice_check_test_hook(&self.session_id)
                 .await;
-            return;
+            return Ok(());
         };
         let Some(handle) = executor.transcript_notice_handle() else {
-            tracing::warn!(
-                session_id = %self.session_id,
-                "executor cannot record interrupted-run notices; they stay owed"
-            );
             machine
-                .restore_interrupted_tool_notices(&self.session_id, notices)
+                .enqueue_interrupted_tool_notices(&self.session_id, notices)
                 .await;
-            return;
+            return Err(InterruptedNoticeHold::MissingWriter);
         };
-        let mut recorded: Vec<uuid::Uuid> = Vec::new();
-        for (notice, entry_ids) in notices.run_notices() {
-            if let Err(error) = handle
-                .append_system_notice_under_turn_finalization_boundary(notice)
+        loop {
+            let mut recorded: Vec<uuid::Uuid> = Vec::new();
+            for (notice, entry_ids) in notices.run_notices() {
+                if let Err(error) = handle
+                    .append_system_notice_under_turn_finalization_boundary(notice)
+                    .await
+                {
+                    let remaining = crate::meerkat_machine::InterruptedToolNotices {
+                        evidence: std::sync::Arc::clone(&notices.evidence),
+                        calls: notices
+                            .calls
+                            .iter()
+                            .filter(|owed| !recorded.contains(&owed.call.entry_id))
+                            .cloned()
+                            .collect(),
+                    };
+                    machine
+                        .enqueue_interrupted_tool_notices(&self.session_id, remaining)
+                        .await;
+                    return Err(InterruptedNoticeHold::Append(error));
+                }
+                if let Err(error) = notices.evidence.acknowledge(&entry_ids).await {
+                    // The notice is in the transcript; a later materialization
+                    // owes the same typed notice again (the settlement and its
+                    // input count are durable), which the transcript records as a
+                    // duplicate (no-op) before acknowledging.
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        %error,
+                        "interrupted-run notice recorded; evidence acknowledgement will be retried"
+                    );
+                }
+                recorded.extend(entry_ids);
+            }
+            let Some(next) = machine
+                .take_interrupted_tool_notices(&self.session_id)
                 .await
-            {
-                tracing::warn!(
-                    session_id = %self.session_id,
-                    %error,
-                    "failed to record an interrupted-run notice; it stays owed"
-                );
-                let remaining = crate::meerkat_machine::InterruptedToolNotices {
-                    evidence: std::sync::Arc::clone(&notices.evidence),
-                    calls: notices
-                        .calls
-                        .iter()
-                        .filter(|owed| !recorded.contains(&owed.call.entry_id))
-                        .cloned()
-                        .collect(),
-                };
-                machine
-                    .restore_interrupted_tool_notices(&self.session_id, remaining)
-                    .await;
-                return;
-            }
-            if let Err(error) = notices.evidence.acknowledge(&entry_ids).await {
-                // The notice is in the transcript; a later materialization
-                // owes the same typed notice again (the settlement and its
-                // input count are durable), which the transcript records as a
-                // duplicate (no-op) before acknowledging.
-                tracing::warn!(
-                    session_id = %self.session_id,
-                    %error,
-                    "interrupted-run notice recorded; evidence acknowledgement will be retried"
-                );
-            }
-            recorded.extend(entry_ids);
+            else {
+                return Ok(());
+            };
+            notices = next;
         }
     }
 
@@ -9064,6 +9131,7 @@ async fn settle_unresumed_run(
         fail_completion_waiters(&mut completions, &abandoned, why.waiter_reason());
     }
     authority_binding.release_ended_run_tool_markers(run_id);
+    authority_binding.owe_ended_run_evidence(run_id).await;
     // The settled run never resumes, so its provisional tail is repaired as
     // an interrupted run, after the abandonment committed: its rows stay in
     // the transcript, and the session layer resynchronizes the seeded actor
@@ -9513,6 +9581,18 @@ fn mark_dispatch_resumed_from_tail(primitive: &mut RunPrimitive) {
     metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
 }
 
+#[derive(Debug, thiserror::Error)]
+enum InterruptedNoticeHold {
+    #[error("attachment is handing its interrupted process notices to the loop")]
+    Publishing,
+    #[error(transparent)]
+    Evidence(meerkat_core::tool_process::InterruptedToolEvidenceError),
+    #[error("executor has no transcript notice writer")]
+    MissingWriter,
+    #[error("interrupted process notice could not be recorded: {0}")]
+    Append(CoreExecutorError),
+}
+
 async fn process_queue(
     driver: &crate::meerkat_machine::SharedDriver,
     executor: &mut dyn meerkat_core::lifecycle::CoreExecutor,
@@ -9523,6 +9603,7 @@ async fn process_queue(
     handoff: &mut RuntimeLoopTerminalHandoff,
 ) -> bool {
     let post_commit_hooks = authority_binding.post_commit_hooks().await;
+    let mut notice_retry = FEED_HOLD_REPOLL_BASE;
     'lap: loop {
         // Each run iteration ends with its run recorded (or never started).
         let _run_settlement = authority_binding.run_settlement_publication();
@@ -9904,9 +9985,29 @@ async fn process_queue(
         // sees (an idle session gets them at attach), with no turn of their
         // own.
         if resumed_run_id.is_none() {
-            authority_binding
+            if let Err(error) = authority_binding
                 .record_interrupted_tool_notices(&*executor)
-                .await;
+                .await
+            {
+                if matches!(error, InterruptedNoticeHold::Publishing) {
+                    // The handoff always wakes this loop once it is complete.
+                    return false;
+                }
+                if matches!(error, InterruptedNoticeHold::MissingWriter) {
+                    tracing::error!(session_id = %authority_binding.session_id, %error,
+                        "leaving input unattempted for an attachment that can record notices");
+                    return true;
+                }
+                if notice_retry == FEED_HOLD_REPOLL_BASE {
+                    tracing::warn!(session_id = %authority_binding.session_id, %error,
+                        "holding input until interrupted process notices are recorded");
+                }
+                drop(turn_finalization_guard);
+                tokio::time::sleep(notice_retry).await;
+                notice_retry = notice_retry.saturating_mul(2).min(FEED_HOLD_REPOLL_CAP);
+                continue 'lap;
+            }
+            notice_retry = FEED_HOLD_REPOLL_BASE;
         }
 
         if resumed_run_id.is_none() && post_commit_hooks.has_ready_background_completions() {
@@ -10590,6 +10691,9 @@ async fn process_queue(
                         match terminalization_outcome {
                             OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                                 authority_binding.release_ended_run_tool_markers(&run_id);
+                                if resumed_run_id.is_some() {
+                                    authority_binding.owe_ended_run_evidence(&run_id).await;
+                                }
                             }
                             OwnedRuntimeLoopTerminalizationOutcome::Rejected(error) => {
                                 tracing::error!(
@@ -10687,7 +10791,34 @@ async fn process_queue(
                         }
                     }
                 };
-                let dispatched_as_resumed_run = primitive_dispatched_as_resumed_run(&primitive);
+                // A fence gap can suspend a run after an unstaged tool
+                // call. Keep the batch's own kind, but protect every input
+                // restart against ordinary failed-input replay.
+                let input_resume = if resumed_from_tail {
+                    None
+                } else {
+                    match authority_binding
+                        .input_resume_dispatch(&run_id, &*executor)
+                        .await
+                    {
+                        Ok(dispatch) => Some(dispatch),
+                        Err(error) => {
+                            drop(queue_authority_guard);
+                            return stop_runtime_loop_executor_from_dsl_effect(
+                                driver,
+                                completions,
+                                executor,
+                                format!("cannot resume run {run_id} from inputs: {error}"),
+                                handoff,
+                                turn_finalization_guard,
+                            )
+                            .await;
+                        }
+                    }
+                };
+                let dispatched_as_resumed_run =
+                    RuntimeApplyRoute::for_dispatch(&primitive, input_resume.is_some())
+                        == RuntimeApplyRoute::NativeResume;
                 let turn_start =
                     prepare_turn_state_for_primitive(driver, &run_id, &primitive).await;
                 if let Ok(crate::run_progress::TurnStartSignal::Signalled) = turn_start {
@@ -10756,6 +10887,9 @@ async fn process_queue(
                     match terminalization_outcome {
                         OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                             authority_binding.release_ended_run_tool_markers(&run_id);
+                            if dispatched_as_resumed_run {
+                                authority_binding.owe_ended_run_evidence(&run_id).await;
+                            }
                             if dispatched_as_resumed_run
                                 && close_failed_resumed_run_tail(
                                     driver,
@@ -10913,7 +11047,7 @@ async fn process_queue(
                 // input, and its caller, forever. The deadline runs from the
                 // staging instant, so the pre-apply segment counts against the
                 // same window instead of extending it.
-                let result = crate::run_progress::apply_with_execution_start_bound(
+                let apply = crate::run_progress::apply_with_execution_start_bound(
                     executor,
                     execution_progress.as_ref(),
                     run_id.clone(),
@@ -10922,8 +11056,12 @@ async fn process_queue(
                     crate::run_progress::run_execution_start_bound_for_session(
                         &authority_binding.session_id,
                     ),
-                )
-                .await;
+                );
+                let result = match input_resume.as_ref() {
+                    Some(dispatch) => dispatch.apply(apply).await,
+                    None => apply.await,
+                };
+                drop(input_resume);
                 // The window is closed: `apply` returned an outcome, whatever
                 // it is. Retire the watchdog before the terminal paths below.
                 drop(start_watchdog);
@@ -11230,6 +11368,9 @@ async fn process_queue(
                         // The run's inputs can no longer be replayed: the
                         // host may drop its completed-tool markers for it.
                         authority_binding.release_ended_run_tool_markers(&run_id);
+                        if dispatched_as_resumed_run {
+                            authority_binding.owe_ended_run_evidence(&run_id).await;
+                        }
 
                         // From here to the end of this run's finalization the
                         // session starts nothing further, and none of the
@@ -12078,6 +12219,9 @@ async fn process_queue(
                         match terminalization_outcome {
                             OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                                 authority_binding.release_ended_run_tool_markers(&run_id);
+                                if dispatched_as_resumed_run {
+                                    authority_binding.owe_ended_run_evidence(&run_id).await;
+                                }
                                 // A failed run settled in the process (a
                                 // resumed run, or an ordinary run whose tail
                                 // holds committed work): its failure is

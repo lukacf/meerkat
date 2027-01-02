@@ -16,7 +16,7 @@
 //! queues through the driver; wake signals the loop; the loop dequeues, stages,
 //! applies via `CoreExecutor`, and marks inputs consumed.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -2257,7 +2257,7 @@ struct RuntimeSessionEntry {
     /// Typed interrupted-run notices owed to the model. The runtime loop
     /// records them in the transcript at its next pre-dequeue position (no
     /// turn of their own), then acknowledges their evidence.
-    interrupted_tool_notices: Arc<std::sync::Mutex<Option<InterruptedToolNotices>>>,
+    interrupted_tool_notices: Arc<std::sync::Mutex<PendingInterruptedToolNotices>>,
     /// Retry witness installed before the final generated UnregisterSession
     /// transition. If an owned saga panics after that transition changes the
     /// live projection to Queuing/session_id=None, the next saga resumes the
@@ -3664,6 +3664,8 @@ pub struct PendingRuntimeExecutorAttachment {
     should_wake: bool,
     persist_lifecycle_on_commit: bool,
     armed: bool,
+    /// Evidence skipped while its run still had a provisional tail.
+    provisional_evidence: Option<EndedRunEvidenceRead>,
     /// Interrupted-run notices to deliver once this attachment serves.
     interrupted_tool_notices: Option<InterruptedToolNotices>,
 }
@@ -4033,7 +4035,25 @@ impl MeerkatMachine {
         self.has_native_work_authorization_host() && prepared.belongs_to(&self.shared)
     }
 
-    /// Take the interrupted-run notices owed to `session_id`'s model, if any.
+    /// A just-published loop can run before the attachment hands over
+    /// notices. It must park until that exact handoff wakes it.
+    pub(crate) async fn interrupted_notice_handoff_pending(&self, session_id: &SessionId) -> bool {
+        let sessions = self.sessions.read().await;
+        let Some(entry) = sessions.get(session_id) else {
+            return false;
+        };
+        let RuntimeLoopAttachmentSlot::Attached(attachment) = &entry.attachment_slot else {
+            return false;
+        };
+        entry
+            .interrupted_tool_notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publishing
+            == Some(attachment.id)
+    }
+
+    /// Take the next batch of interrupted-run notices owed to this model.
     pub(crate) async fn take_interrupted_tool_notices(
         &self,
         session_id: &SessionId,
@@ -4044,29 +4064,205 @@ impl MeerkatMachine {
             .interrupted_tool_notices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .batches
+            .pop_front()
     }
 
-    /// Put back interrupted-run notices that could not be recorded yet.
-    pub(crate) async fn restore_interrupted_tool_notices(
+    /// Hand notices to the session's next pre-dequeue pass.
+    pub(crate) async fn enqueue_interrupted_tool_notices(
         &self,
         session_id: &SessionId,
         notices: InterruptedToolNotices,
     ) {
         let sessions = self.sessions.read().await;
         if let Some(entry) = sessions.get(session_id) {
-            let mut slot = entry
+            entry
                 .interrupted_tool_notices
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(notices);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .enqueue(notices);
+        }
+    }
+}
+
+/// Whether an executor may project this dispatch to a live adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeApplyRoute {
+    /// The session must consume a cursor or restart from the bound inputs.
+    NativeResume,
+    /// The ordinary live-channel and input eligibility checks may run.
+    LiveEligible,
+}
+
+/// One restart from inputs, including any process evidence the machine read.
+/// An empty snapshot still identifies a restart.
+/// A snapshot carries the records without extending the dispatch lifetime.
+#[derive(Clone, Debug)]
+pub struct InputResumeEvidence(Arc<[meerkat_core::tool_process::InterruptedToolCall]>);
+
+impl InputResumeEvidence {
+    pub fn calls(&self) -> &[meerkat_core::tool_process::InterruptedToolCall] {
+        &self.0
+    }
+}
+
+/// An apply child can outlive its executor. This identity lets the machine
+/// reject a changed or lost dispatch without retaining a history of runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputResumeDispatchId(uuid::Uuid);
+
+/// Only the runtime loop owns the lifetime of this dispatch.
+pub(crate) struct InputResumeDispatch {
+    id: InputResumeDispatchId,
+    evidence: InputResumeEvidence,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+tokio::task_local! {
+    static EXPECTED_INPUT_RESUME: InputResumeDispatchId;
+}
+
+impl InputResumeDispatch {
+    fn expected() -> Option<InputResumeDispatchId> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            EXPECTED_INPUT_RESUME.try_with(|id| *id).ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    pub(crate) async fn apply<F: Future>(&self, apply: F) -> F::Output {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            EXPECTED_INPUT_RESUME.scope(self.id, apply).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            apply.await
+        }
+    }
+}
+
+impl MeerkatMachine {
+    /// Spawn a native executor's apply or promotion child. At each handoff
+    /// carry only the expected identity, never evidence or a strong guard.
+    /// A delayed child still needs a matching live dispatch on this machine.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn_runtime_apply<F>(apply: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        match InputResumeDispatch::expected() {
+            Some(id) => tokio::spawn(EXPECTED_INPUT_RESUME.scope(id, apply)),
+            None => tokio::spawn(apply),
+        }
+    }
+}
+
+/// An attachment can still owe notices for other runs when the resumed
+/// run commits. Keep each batch with its own acknowledgement handle and
+/// retain at most one pending notice per durable custody entry.
+#[derive(Default)]
+struct PendingInterruptedToolNotices {
+    // Keep the identity after the loop drops its guard. A late RPC
+    // child of that run must still distinguish expiry from a fresh turn.
+    input_resume: Option<(RunId, std::sync::Weak<InputResumeDispatch>)>,
+    publishing: Option<RuntimeLoopAttachmentId>,
+    reads: VecDeque<EndedRunEvidenceRead>,
+    batches: VecDeque<InterruptedToolNotices>,
+}
+
+/// Reserve the handoff before serving publication. Once publication
+/// succeeds, cancellation must also finish the handoff. Only the exact loop
+/// that published this batch receives its wake.
+struct InterruptedNoticeHandoff {
+    slot: Arc<StdMutex<PendingInterruptedToolNotices>>,
+    attachment: RuntimeLoopAttachmentId,
+    // A delayed handoff must not keep a retired loop alive.
+    wake: mpsc::WeakSender<()>,
+    notices: Option<InterruptedToolNotices>,
+}
+
+impl Drop for InterruptedNoticeHandoff {
+    fn drop(&mut self) {
+        let mut pending = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.publishing == Some(self.attachment) {
+            pending.publishing = None;
+        }
+        if let Some(notices) = self.notices.take() {
+            pending.enqueue(notices);
+            if let Some(wake) = self.wake.upgrade() {
+                let _ = wake.try_send(());
             }
         }
     }
 }
 
+/// A durable run terminal transfers the obligation to account for its
+/// processes to the loop. Keep the evidence handle through every retry.
+#[derive(Clone)]
+struct EndedRunEvidenceRead {
+    run_id: RunId,
+    evidence: Arc<dyn meerkat_core::tool_process::InterruptedToolEvidence>,
+}
+
+impl PendingInterruptedToolNotices {
+    fn owe_read(&mut self, read: EndedRunEvidenceRead) {
+        if !self.reads.iter().any(|owed| owed.run_id == read.run_id) {
+            self.reads.push_back(read);
+        }
+    }
+
+    fn enqueue(&mut self, mut notices: InterruptedToolNotices) {
+        let mut pending: HashSet<_> = self
+            .batches
+            .iter()
+            .flat_map(|batch| batch.calls.iter().map(|owed| owed.call.entry_id))
+            .collect();
+        notices
+            .calls
+            .retain(|owed| pending.insert(owed.call.entry_id));
+        if !notices.calls.is_empty() {
+            self.batches.push_back(notices);
+        }
+    }
+}
+
 impl InterruptedToolNotices {
+    /// A run can resume from before a foreground call, for example when
+    /// an image prevented staging its response. Even a scoped exit marker
+    /// then needs the transcript to prove the issuing call was answered.
+    fn collect_completed_run<'a>(
+        calls: impl IntoIterator<Item = &'a meerkat_core::tool_process::InterruptedToolCall>,
+        owed: &mut Vec<OwedInterruptedToolNotice>,
+        silently_moot: &mut Vec<uuid::Uuid>,
+    ) {
+        use meerkat_core::tool_process::{
+            InterruptedToolRunDisposition, ToolProcessCessation, ToolProcessSpawner,
+        };
+
+        for call in calls {
+            let foreground_call = call.tool_call_id.is_some()
+                && matches!(call.spawner, ToolProcessSpawner::ShellCall);
+            if call.cessation == ToolProcessCessation::ExitedBeforeCommit && !foreground_call {
+                silently_moot.push(call.entry_id);
+            } else {
+                owed.push(OwedInterruptedToolNotice {
+                    call: call.clone(),
+                    disposition: InterruptedToolRunDisposition::RunCompleted,
+                    requests: Vec::new(),
+                });
+            }
+        }
+    }
+
     /// Group the owed notices by interrupted run: one typed
     /// `ToolProcessRecovery` notice per run, preceded by the run's user
     /// requests, with the evidence entries it settles.
@@ -4092,6 +4288,11 @@ impl InterruptedToolNotices {
                         |owed| meerkat_core::types::SystemNoticeBlock::ToolProcessInterrupted {
                             run_id: owed.call.run_id.clone(),
                             tool_call_id: owed.call.tool_call_id.clone(),
+                            assistant_message_id: owed
+                                .call
+                                .tool_round
+                                .as_ref()
+                                .and_then(|round| round.assistant_message_id),
                             spawner: owed.call.spawner.clone(),
                             cessation: owed.call.cessation,
                             disposition: owed.disposition.clone(),
@@ -4595,6 +4796,29 @@ impl PendingRuntimeExecutorAttachment {
         Ok(adopted)
     }
 
+    /// Settlement before serving can close the run that process recovery
+    /// left to the resumed executor. In that case the executor never runs.
+    async fn account_for_closed_provisional_run(&mut self, run_id: &RunId) {
+        if self
+            .provisional_evidence
+            .as_ref()
+            .is_none_or(|read| &read.run_id != run_id)
+        {
+            return;
+        }
+        let sessions = self.machine.sessions.read().await;
+        if let Some(entry) = sessions.get(self.witness.session_id())
+            && let Some(read) = self.provisional_evidence.take()
+        {
+            entry
+                .interrupted_tool_notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .owe_read(read);
+            self.should_wake = true;
+        }
+    }
+
     /// End, before this attachment can serve, every input an earlier
     /// graceful stop kept queued for which more than that stop's max age has
     /// passed since the stop (`crate::input_state::stop_requeue_expired` at
@@ -4709,12 +4933,12 @@ impl PendingRuntimeExecutorAttachment {
             // next step). After the queued sweep, so an expired queued input
             // naming an earlier run is terminal by then and cannot hold the
             // repair.
-            if let Some(run_id) = settled_run
+            if let Some(run_id) = settled_run.as_ref()
                 && driver
-                    .repair_settled_run_tail(self.witness.session_id(), &run_id)
+                    .repair_settled_run_tail(self.witness.session_id(), run_id)
                     .await
             {
-                reload_for_run = Some(run_id);
+                reload_for_run = Some(run_id.clone());
             }
             expired
         };
@@ -4742,6 +4966,9 @@ impl PendingRuntimeExecutorAttachment {
             return Err(RuntimeDriverError::Internal(format!(
                 "{reason}; the session reloads before it serves"
             )));
+        }
+        if let Some(run_id) = settled_run {
+            self.account_for_closed_provisional_run(&run_id).await;
         }
         // The attachment serves. This runs after the runtime loop's startup
         // drain, so the carriers the settlement committed, and then the
@@ -4836,10 +5063,10 @@ impl PendingRuntimeExecutorAttachment {
         // The reason the settled run's carriers are published with: the one
         // its settlement wrote into them.
         let mut settled_run_reason = KEPT_GOVERNED_INPUT_TERMINATION_REASON;
+        let mut settled_run = None;
         let ended = {
             let mut driver = driver.lock().await;
             let mut ended = Vec::new();
-            let mut settled_run = None;
             if let Some(run_id) = driver.resumable_run_id()
                 && driver.resumed_run_first_input_lacks_controller(&run_id)
             {
@@ -4908,12 +5135,12 @@ impl PendingRuntimeExecutorAttachment {
             // The settled run never resumes, so its provisional tail is
             // repaired as an interrupted run's, after the abandonment
             // committed, as for an expired kept run.
-            if let Some(run_id) = settled_run
+            if let Some(run_id) = settled_run.as_ref()
                 && driver
-                    .repair_settled_run_tail(self.witness.session_id(), &run_id)
+                    .repair_settled_run_tail(self.witness.session_id(), run_id)
                     .await
             {
-                reload_for_run = Some(run_id);
+                reload_for_run = Some(run_id.clone());
             }
             ended
         };
@@ -4937,6 +5164,9 @@ impl PendingRuntimeExecutorAttachment {
             return Err(RuntimeDriverError::Internal(format!(
                 "{reason}; the session reloads before it serves"
             )));
+        }
+        if let Some(run_id) = settled_run {
+            self.account_for_closed_provisional_run(&run_id).await;
         }
         // Published detached, through the publisher the attachment already
         // carries, as an expired kept run's are: the session actor answers a
@@ -5020,17 +5250,15 @@ impl PendingRuntimeExecutorAttachment {
     ///    preceded by the run's user requests, which never reached the
     ///    transcript because the run never committed.
     ///
-    /// Pending evidence whose run has no recovered input is moot: the run had
-    /// completed. A process that merely completed in it (a completed-tool
-    /// marker) is acknowledged silently; any other (for example a background
-    /// job killed by recovery) is owed a notice saying the run had completed.
+    /// For a run with no recovered input, `collect_completed_run` separates
+    /// completed processes from notices still owed, including a foreground
+    /// exit that cannot be attributed to a round.
     async fn settle_interrupted_tool_evidence(
         &mut self,
         evidence: Arc<dyn meerkat_core::tool_process::InterruptedToolEvidence>,
     ) -> Result<(), RuntimeDriverError> {
         use meerkat_core::tool_process::{
             InterruptedRunInputs, InterruptedToolRunDisposition, InterruptedToolSettlement,
-            ToolProcessCessation,
         };
 
         let evidence_error = |error: meerkat_core::tool_process::InterruptedToolEvidenceError| {
@@ -5061,9 +5289,8 @@ impl PendingRuntimeExecutorAttachment {
         // or that the resumed run still holds, so its evidence is left: a
         // resumed run's round reads it itself
         // (`MeerkatMachine::resumed_run_interrupted_tool_calls`) and
-        // acknowledges it once the run has ended, and any other run's is
-        // settled at a later materialization, where the run is no longer in
-        // flight.
+        // the runtime settles its notices after the run commits. An earlier
+        // exit leaves the evidence for the next materialization.
         let provisional_run = self
             .machine
             .provisional_tail_run(self.witness.session_id())
@@ -5073,6 +5300,10 @@ impl PendingRuntimeExecutorAttachment {
         let mut settled_runs: Vec<RunId> = Vec::new();
         for run_id in &runs {
             if provisional_run.as_ref() == Some(run_id) {
+                self.provisional_evidence = Some(EndedRunEvidenceRead {
+                    run_id: run_id.clone(),
+                    evidence: Arc::clone(&evidence),
+                });
                 tracing::info!(
                     session_id = %self.witness.session_id(),
                     %run_id,
@@ -5130,25 +5361,11 @@ impl PendingRuntimeExecutorAttachment {
                         requests: settled.requests().cloned().collect(),
                     }));
                 }
-                None => {
-                    for call in run_calls {
-                        if call.cessation == ToolProcessCessation::ExitedBeforeCommit {
-                            // The run committed the tool's result normally.
-                            silently_moot.push(call.entry_id);
-                        } else {
-                            // Owed unless the transcript already answers the
-                            // call (a resumed run's round answered it before
-                            // the run ended): recording the notice leaves
-                            // such a call out, so its evidence is acknowledged
-                            // without telling the model twice.
-                            owed.push(OwedInterruptedToolNotice {
-                                call: call.clone(),
-                                disposition: InterruptedToolRunDisposition::RunCompleted,
-                                requests: Vec::new(),
-                            });
-                        }
-                    }
-                }
+                None => InterruptedToolNotices::collect_completed_run(
+                    run_calls,
+                    &mut owed,
+                    &mut silently_moot,
+                ),
             }
         }
         if !silently_moot.is_empty() {
@@ -5196,6 +5413,7 @@ impl PendingRuntimeExecutorAttachment {
             should_wake,
             persist_lifecycle_on_commit,
             armed: true,
+            provisional_evidence: None,
             interrupted_tool_notices: None,
         }
     }
@@ -5364,40 +5582,67 @@ impl PendingRuntimeExecutorAttachment {
     where
         F: FnOnce(&RuntimeExecutorAttachmentWitness) -> Result<(), RuntimeDriverError>,
     {
+        let handoff = if self.interrupted_tool_notices.is_some() {
+            let sessions = self.machine.sessions.read().await;
+            let entry =
+                sessions
+                    .get(self.witness.session_id())
+                    .ok_or(RuntimeDriverError::NotReady {
+                        state: RuntimeState::Destroyed,
+                    })?;
+            let RuntimeLoopAttachmentSlot::Pending(attachment) = &entry.attachment_slot else {
+                return Err(RuntimeDriverError::StaleAuthority {
+                    reason: "notice handoff lost its pending attachment".to_owned(),
+                });
+            };
+            if attachment.id != self.witness.attachment_id
+                || entry.epoch_id != self.witness.epoch_id
+            {
+                return Err(RuntimeDriverError::StaleAuthority {
+                    reason: "notice handoff attachment changed".to_owned(),
+                });
+            }
+            let slot = Arc::clone(&entry.interrupted_tool_notices);
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .publishing = Some(attachment.id);
+            Some(InterruptedNoticeHandoff {
+                slot,
+                attachment: attachment.id,
+                wake: attachment.wake_tx.downgrade(),
+                notices: None,
+            })
+        } else {
+            None
+        };
         let witness = self
             .try_commit_publication(on_committed, retain_mutation_guard, replaces_predecessor)
             .await?;
-        #[cfg(any(test, feature = "test-support"))]
-        if self.interrupted_tool_notices.is_some() {
+        if let Some(mut handoff) = handoff {
+            handoff.notices = self.interrupted_tool_notices.take();
+            // No suspension between disarming this pending attachment and
+            // transferring its mutation guard to the retained lease. It is
+            // still the exact pending slot, so the handoff can finish here.
+            if retain_mutation_guard {
+                return Ok(witness);
+            }
+            #[cfg(any(test, feature = "test-support"))]
             self.machine
                 .run_attachment_interrupted_notice_handoff_test_hook(witness.session_id())
                 .await;
-        }
-        if let Some(notices) = self.interrupted_tool_notices.take() {
-            // Owed to the model, recorded at the loop's next pre-dequeue
-            // position so the notice joins the next real turn's transcript
-            // without a turn of its own.
+
+            // A replacement inherits the session's obligation, without
+            // receiving the previous attachment's wake.
             let sessions = self.machine.sessions.read().await;
-            if let Some(entry) = sessions.get(witness.session_id()) {
-                *entry
+            if let Some(entry) = sessions.get(witness.session_id())
+                && !Arc::ptr_eq(&entry.interrupted_tool_notices, &handoff.slot)
+                && let Some(notices) = handoff.notices.take()
+            {
+                entry
                     .interrupted_tool_notices
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notices);
-                // The publication may have woken the loop, which runs on its
-                // own runtime and can spend that wake on a pre-dequeue check
-                // made before this hand-off, or not woken it at all: a
-                // replacement that fenced its predecessor's inputs has no
-                // queued work to wake for. Wake the exact attached loop now
-                // that the notices are in place, so an idle session records
-                // them now, not at its next input. A retained publication's
-                // slot is still pending here; its lease wakes the loop when it
-                // commits, after this hand-off.
-                if entry.epoch_id == witness.epoch_id
-                    && let RuntimeLoopAttachmentSlot::Attached(attachment) = &entry.attachment_slot
-                    && attachment.id == witness.attachment_id
-                {
-                    let _ = attachment.wake_tx.try_send(());
-                }
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .enqueue(notices);
             }
         }
         Ok(witness)
@@ -5447,16 +5692,25 @@ impl PendingRuntimeExecutorAttachment {
                     ),
                 });
             }
+            let has_pending_read = !entry
+                .interrupted_tool_notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reads
+                .is_empty();
             Some((
                 entry.driver.clone(),
                 entry.completions.clone(),
                 entry.publication_handle(),
+                has_pending_read,
             ))
         } else {
             None
         };
         let mut predecessor_terminal_publication = None;
-        if let Some((driver, completions, publication_handle)) = predecessor_request_state {
+        if let Some((driver, completions, publication_handle, has_pending_read)) =
+            predecessor_request_state
+        {
             const REPLACED_REASON: &str =
                 "executor attachment was replaced before request completion";
             let (predecessor_input_ids, directed_batches) = {
@@ -5508,7 +5762,9 @@ impl PendingRuntimeExecutorAttachment {
                     predecessor_input_ids.iter().cloned(),
                     crate::completion::CompletionWaitError::AttachmentReplaced,
                 );
-                self.should_wake = false;
+                // Fencing A's inputs does not retire B's obligation to
+                // read evidence for a run closed before publication.
+                self.should_wake = has_pending_read;
                 if !directed_batches.is_empty() {
                     predecessor_terminal_publication =
                         Some((driver, publication_handle, directed_batches));

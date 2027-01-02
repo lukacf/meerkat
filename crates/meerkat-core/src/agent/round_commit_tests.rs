@@ -10,6 +10,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use crate as meerkat_core;
+use crate::session::ToolCallSubmissionVersion;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -164,6 +165,7 @@ impl AgentLlmClient for ScriptedClient {
 struct RecordingTools {
     tools: Arc<[Arc<ToolDef>]>,
     dispatched: Mutex<Vec<(String, Option<ToolCallDedupeKey>)>>,
+    submission_versions: Mutex<Vec<Option<ToolCallSubmissionVersion>>>,
     hang_on: Option<&'static str>,
     entered: Notify,
     /// Ask the running run to cancel at its next boundary from the first
@@ -206,6 +208,7 @@ impl RecordingTools {
         Arc::new(Self {
             tools: tools.into_iter().map(Arc::new).collect(),
             dispatched: Mutex::new(Vec::new()),
+            submission_versions: Mutex::new(Vec::new()),
             hang_on,
             entered: Notify::new(),
             boundary_cancel: Mutex::new(None),
@@ -418,6 +421,10 @@ impl AgentToolDispatcher for RecordingTools {
             .lock()
             .unwrap()
             .push((call.id.to_string(), context.tool_call_dedupe_key(call)));
+        self.submission_versions
+            .lock()
+            .unwrap()
+            .push(context.tool_call_submission_version());
         let fence = self.fence_on_first_dispatch.lock().unwrap().take();
         if let Some(checkpointer) = fence {
             checkpointer.fenced.store(true, Ordering::SeqCst);
@@ -519,9 +526,8 @@ impl SessionCheckpointer for RecordingCheckpointer {
         let sequence = previous.map_or(1, |previous| previous.candidate_sequence() + 1);
         let next = receipt(session, run_id, sequence);
         if self.fence_after_first_commit
-            && cursor_of(session).is_some_and(|cursor| {
-                matches!(cursor.resume_point, RunResumePoint::ToolsPending { .. })
-            })
+            && cursor_of(session)
+                .is_some_and(|cursor| cursor.resume_point.staged_message().is_some())
         {
             self.fenced.store(true, Ordering::SeqCst);
         }
@@ -888,6 +894,436 @@ async fn a_run_resumed_at_its_first_commit_dispatches_the_staged_calls_again() {
     assert!(matches!(cursor.resume_point, RunResumePoint::AwaitingModel));
 }
 
+/// An image in round zero can prevent staging before a detached job is
+/// submitted. Regenerating the turn from inputs leaves no cursor or process
+/// record to distinguish the earlier key contract.
+#[tokio::test]
+async fn tool_call_submission_version_distinguishes_empty_input_restart_from_fresh() {
+    use crate::session::ToolCallSubmissionVersion::{RoundV1, Unversioned};
+
+    for (restart, version) in [(Some(&[][..]), Unversioned), (None, RoundV1)] {
+        let client =
+            ScriptedClient::new(vec![Step::Tools(vec![("fc_0", "probe", "{}")]), Step::Hang]);
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let checkpointer = RecordingCheckpointer::new();
+        let mut agent = build_agent(
+            fresh_session(),
+            &client,
+            &tools,
+            Some(Arc::clone(&checkpointer)),
+            true,
+            None,
+        )
+        .await;
+        agent.set_run_start_interrupted_calls(restart);
+        run_until_stopped(agent.run("start".into()), &client.hung).await;
+        assert_eq!(*tools.submission_versions.lock().unwrap(), [Some(version)]);
+        let commits = checkpointer.commits();
+        assert_eq!(commits.len(), 2);
+        for (tail, _) in commits {
+            let cursor = cursor_of(&tail).expect("stage and result both have cursors");
+            assert_eq!(cursor.loop_state.tool_call_submission_version, version);
+        }
+    }
+}
+
+/// An older cursor may be the stage of a tool call or the commit before
+/// an unstaged model response. Either can repeat a submission. A newer
+/// cursor proves the round key contract in both cases.
+#[tokio::test]
+async fn tool_call_submission_version_survives_both_resume_points() {
+    let client = ScriptedClient::new(vec![Step::Tools(vec![("fc_0", "probe", "{}")]), Step::Hang]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    run_until_stopped(agent.run("start".into()), &client.hung).await;
+    assert_eq!(
+        *tools.submission_versions.lock().unwrap(),
+        [Some(ToolCallSubmissionVersion::RoundV1)]
+    );
+    let commits = checkpointer.commits();
+    assert_eq!(commits.len(), 2);
+    for (tail, receipt) in commits {
+        for version in [
+            ToolCallSubmissionVersion::Unversioned,
+            ToolCallSubmissionVersion::RoundV1,
+        ] {
+            let mut tail = tail.clone();
+            let mut wire = serde_json::to_value(cursor_of(&tail).expect("cursor")).unwrap();
+            if version == ToolCallSubmissionVersion::Unversioned {
+                wire["loop_state"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tool_call_submission_version");
+            }
+            let cursor: SessionRunCursor = serde_json::from_value(wire).unwrap();
+            tail.set_run_cursor(&cursor).unwrap();
+            // An unversioned run may have submitted jobs beyond the
+            // first recovered round, even when the new host checkpoints it.
+            let mut script = vec![
+                Step::Tools(vec![("fc_0", "probe", "{}")]),
+                Step::Answer("done"),
+            ];
+            if matches!(cursor.resume_point, RunResumePoint::AwaitingModel) {
+                script.insert(0, Step::Tools(vec![("fc_0", "probe", "{}")]));
+            }
+            let client = ScriptedClient::new(script);
+            let tools = RecordingTools::new(RecordingTools::probes(), None);
+            let resumed = RecordingCheckpointer::new();
+            let mut agent = build_agent(
+                tail,
+                &client,
+                &tools,
+                Some(Arc::clone(&resumed)),
+                false,
+                None,
+            )
+            .await;
+            agent
+                .resume_run(cursor, receipt.clone(), None, None, Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                *tools.submission_versions.lock().unwrap(),
+                [Some(version), Some(version)]
+            );
+            for (commit, _) in resumed.commits() {
+                if let Some(cursor) = cursor_of(&commit) {
+                    assert_eq!(cursor.loop_state.tool_call_submission_version, version);
+                }
+            }
+        }
+    }
+}
+
+/// The image prevents round 1's first commit. The model answers again from
+/// round 0's AwaitingModel cursor, possibly with the very same call key.
+/// Also stop after the regenerated response stages and recover a second time.
+#[tokio::test]
+async fn regenerated_image_round_matches_process_custody_by_full_key() {
+    use crate::tool_process::{
+        InterruptedToolCall, InterruptedToolSettlement, ToolProcessCessation, ToolProcessRound,
+        ToolProcessSpawner,
+    };
+    let image = AssistantBlock::Image {
+        image_id: crate::AssistantImageId::new(uuid::Uuid::new_v4()),
+        blob_ref: crate::BlobRef {
+            blob_id: crate::BlobId::new("unstaged-image"),
+            media_type: "image/png".to_string(),
+        },
+        media_type: crate::MediaType::new("image/png"),
+        width: 8,
+        height: 8,
+        revised_prompt: crate::RevisedPromptDisposition::NotRequested,
+        meta: crate::ProviderImageMetadata::NotEmitted,
+    };
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![("seed", "probe", "{}")]),
+        Step::Response(
+            vec![image, tool_use("fc_0", "probe2", "{}")],
+            StopReason::ToolUse,
+        ),
+    ]);
+    let tools = RecordingTools::new(RecordingTools::probes(), Some("probe2"));
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    run_until_stopped(agent.run("start".into()), &tools.entered).await;
+    let (tail, receipt) = checkpointer.tail();
+    let cursor = cursor_of(&tail).unwrap();
+    assert!(matches!(cursor.resume_point, RunResumePoint::AwaitingModel));
+    assert_eq!(cursor.round, 0);
+    let key = tools.dispatched().pop().unwrap().1.unwrap();
+    assert_eq!(key.round, 1);
+    let origin = ToolProcessRound::new(&key, Some(AssistantMessageId::mint()));
+    let earlier = ToolProcessRound {
+        round: 0,
+        ..origin.clone()
+    };
+    let malformed = |call_digest| {
+        Some(ToolProcessRound {
+            call_digest,
+            ..origin.clone()
+        })
+    };
+    for (case, scope, args, blocked) in [
+        ("exact", Some(origin.clone()), "{}", true),
+        ("empty digest", malformed(String::new()), "{}", true),
+        ("truncated digest", malformed("a".repeat(63)), "{}", true),
+        ("uppercase digest", malformed("A".repeat(64)), "{}", true),
+        ("nonhex digest", malformed("g".repeat(64)), "{}", true),
+        (
+            "different digest",
+            Some(origin),
+            r#"{"changed":true}"#,
+            false,
+        ),
+        ("earlier round", Some(earlier), "{}", false),
+        ("legacy", None, "{}", true),
+    ] {
+        let evidence = |cessation| InterruptedToolCall {
+            entry_id: uuid::Uuid::new_v4(),
+            run_id: key.run_id.clone(),
+            tool_call_id: Some(key.call_id.clone()),
+            tool_round: scope.clone(),
+            spawner: ToolProcessSpawner::ShellCall,
+            cessation,
+            settlement: InterruptedToolSettlement::Pending,
+        };
+        let custody = vec![
+            evidence(ToolProcessCessation::AlreadyExited),
+            evidence(ToolProcessCessation::NeverStarted),
+        ];
+        let mut restart = (tail.clone(), receipt.clone());
+        for staged in [false, true] {
+            let (session, previous) = restart;
+            let cursor = cursor_of(&session).unwrap();
+            assert_eq!(cursor.resume_point.staged_message().is_some(), staged);
+            let mut script = vec![
+                Step::Tools(vec![("fc_0", "probe2", "{}")]),
+                Step::Answer("done"),
+            ];
+            if !staged {
+                script.insert(0, Step::Tools(vec![("fc_0", "probe2", args)]));
+            }
+            let client = ScriptedClient::new(script);
+            let tools = RecordingTools::new(RecordingTools::probes(), None);
+            let resumed = RecordingCheckpointer::new();
+            let mut agent = build_agent(
+                session,
+                &client,
+                &tools,
+                Some(Arc::clone(&resumed)),
+                false,
+                None,
+            )
+            .await;
+            agent
+                .resume_run(cursor, previous, None, None, custody.clone())
+                .await
+                .unwrap();
+            let rounds: Vec<_> = tools
+                .dispatched()
+                .into_iter()
+                .map(|(_, key)| key.unwrap().round)
+                .collect();
+            assert_eq!(
+                rounds,
+                if scope.is_none() {
+                    vec![]
+                } else if blocked {
+                    vec![2]
+                } else {
+                    vec![1, 2]
+                },
+                "{case}, staged={staged}"
+            );
+            let results: Vec<_> = tool_results(agent.session())
+                .into_iter()
+                .filter(|result| result.tool_use_id == "fc_0")
+                .collect();
+            assert_eq!(results.len(), 2);
+            assert_eq!(
+                results[0].text_content().contains("outcome_uncertain"),
+                blocked,
+                "{case}, staged={staged}"
+            );
+            assert_eq!(results[1].is_error, scope.is_none());
+            assert_eq!(
+                results[1].text_content().contains("outcome_uncertain"),
+                scope.is_none(),
+                "only a scoped witness expires as the round advances"
+            );
+            restart = resumed.commits().remove(0);
+        }
+    }
+}
+
+/// A WholeBlob checkpointer that cannot rebase stops taking round commits
+/// after the first compaction. Recovery may need to reach a later round
+/// before it encounters the call whose process the previous host started.
+async fn compacted_whole_blob_tail() -> (Session, RunCheckpointReceipt, ToolCallDedupeKey) {
+    use super::compaction_retention_tests::{EveryBoundaryCompactor, ToolLoopClient};
+
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = AgentBuilder::new()
+        .resume_session(fresh_session())
+        .with_turn_state_handle(Arc::new(
+            crate::agent::test_turn_state_handle::TestTurnStateHandle::new(),
+        ))
+        .with_runtime_execution_kind_for_test(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        )
+        .with_checkpointer(checkpointer.clone())
+        .compactor(Arc::new(EveryBoundaryCompactor))
+        .build_standalone(
+            Arc::new(ToolLoopClient::default()),
+            Arc::clone(&tools),
+            Arc::new(NoopStore),
+        )
+        .await;
+    agent.run("start".into()).await.unwrap();
+
+    // Replay the last cursor before the closing save, as if the host
+    // stopped during call-4. Neither round 2 nor round 3 has a checkpoint.
+    let (tail, receipt) = checkpointer
+        .commits()
+        .into_iter()
+        .rev()
+        .find(|(session, _)| cursor_of(session).is_some())
+        .unwrap();
+    let cursor = cursor_of(&tail).unwrap();
+    assert!(matches!(cursor.resume_point, RunResumePoint::AwaitingModel));
+    assert_eq!(cursor.round, 1);
+    let key = tools.dispatched()[3].1.clone().unwrap();
+    assert_eq!(key.round, 3);
+    assert_eq!(key.call_id, "call-4");
+    (tail, receipt, key)
+}
+
+#[tokio::test]
+async fn custody_survives_intervening_rounds_after_whole_blob_compaction() {
+    use crate::tool_process::{
+        InterruptedToolCall, InterruptedToolSettlement, ToolProcessCessation, ToolProcessRound,
+        ToolProcessSpawner,
+    };
+
+    let (tail, receipt, key) = compacted_whole_blob_tail().await;
+    let cursor = cursor_of(&tail).unwrap();
+    let evidence = InterruptedToolCall {
+        entry_id: uuid::Uuid::new_v4(),
+        run_id: key.run_id.clone(),
+        tool_call_id: Some(key.call_id.clone()),
+        tool_round: Some(ToolProcessRound::new(&key, None)),
+        spawner: ToolProcessSpawner::ShellCall,
+        cessation: ToolProcessCessation::AlreadyExited,
+        settlement: InterruptedToolSettlement::Pending,
+    };
+
+    // The model gives the same id, name and arguments in all three
+    // rounds. Only round 3 matches the process the earlier host recorded.
+    let client = ScriptedClient::new(vec![
+        Step::Tools(vec![("call-4", "probe", "{}")]),
+        Step::Tools(vec![("call-4", "probe", "{}")]),
+        Step::Tools(vec![("call-4", "probe", "{}")]),
+        Step::Answer("done"),
+    ]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let mut agent = build_agent(
+        tail,
+        &client,
+        &tools,
+        Some(RecordingCheckpointer::new()),
+        false,
+        None,
+    )
+    .await;
+    agent
+        .resume_run(cursor, receipt, None, None, vec![evidence])
+        .await
+        .unwrap();
+    let dispatched: Vec<_> = tools
+        .dispatched()
+        .into_iter()
+        .map(|(_, key)| key.unwrap().round)
+        .collect();
+    assert_eq!(dispatched, [2, 4]);
+    let results: Vec<_> = tool_results(agent.session())
+        .into_iter()
+        .filter(|result| result.tool_use_id == "call-4")
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert!(!results[0].is_error);
+    assert!(results[1].text_content().contains("outcome_uncertain"));
+    assert!(!results[2].is_error);
+}
+
+/// A released process record never named a round. An unrelated round's
+/// result cannot retire it, including when that result becomes the next
+/// restart point. A new run has its own evidence.
+#[tokio::test]
+async fn unscoped_custody_survives_compaction_and_an_intervening_restart() {
+    let (tail, receipt, key) = compacted_whole_blob_tail().await;
+    let old: crate::tool_process::InterruptedToolCall = serde_json::from_value(serde_json::json!({
+        "entry_id": uuid::Uuid::new_v4(),
+        "run_id": key.run_id,
+        "tool_call_id": key.call_id,
+        "spawner": { "kind": "shell_call" },
+        "cessation": { "kind": "already_exited" },
+        "settlement": { "settlement": "pending" }
+    }))
+    .unwrap();
+    let mut restart = (tail, receipt);
+    for previous_round in [1, 2] {
+        let (session, previous) = restart;
+        let cursor = cursor_of(&session).unwrap();
+        assert_eq!(cursor.round, previous_round);
+        assert!(matches!(cursor.resume_point, RunResumePoint::AwaitingModel));
+        let mut script = vec![
+            Step::Tools(vec![("call-4", "probe", "{}")]),
+            Step::Tools(vec![("call-4", "probe2", "{}")]),
+            Step::Answer("done"),
+            Step::Tools(vec![("call-4", "probe", "{}")]),
+            Step::Answer("new run"),
+        ];
+        if previous_round == 1 {
+            script.insert(0, Step::Tools(vec![("other", "probe", "{}")]));
+        }
+        let client = ScriptedClient::new(script);
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let resumed = RecordingCheckpointer::new();
+        let mut agent = build_agent(
+            session,
+            &client,
+            &tools,
+            Some(Arc::clone(&resumed)),
+            false,
+            None,
+        )
+        .await;
+        agent
+            .resume_run(cursor, previous, None, None, vec![old.clone()])
+            .await
+            .unwrap();
+        let dispatched = tools.dispatched();
+        assert_eq!(dispatched.len(), usize::from(previous_round == 1));
+        assert!(dispatched.iter().all(|(id, _)| id == "other"));
+        let results: Vec<_> = tool_results(agent.session())
+            .into_iter()
+            .filter(|result| result.tool_use_id == "call-4")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.text_content().contains("outcome_uncertain"))
+        );
+
+        // The second checkpoint records the intervening round's results.
+        restart = resumed.commits().remove(1);
+        agent.run("again".into()).await.unwrap();
+        let last = tools.dispatched().pop().unwrap();
+        assert_eq!(last.0, "call-4");
+        assert_ne!(last.1.unwrap().run_id, key.run_id);
+    }
+}
+
 /// A run stopped after its round's second commit resumes with its next model
 /// call, from the transcript that commit wrote: no tool runs again.
 #[tokio::test]
@@ -1070,6 +1506,7 @@ async fn a_resumed_round_answers_a_call_whose_process_may_have_run_as_interrupte
         entry_id: uuid::Uuid::new_v4(),
         run_id: stopped.cursor.run_id.clone(),
         tool_call_id: Some(call.to_string()),
+        tool_round: None,
         spawner: crate::tool_process::ToolProcessSpawner::ShellCall,
         cessation,
         settlement: crate::tool_process::InterruptedToolSettlement::Pending,
@@ -1078,6 +1515,12 @@ async fn a_resumed_round_answers_a_call_whose_process_may_have_run_as_interrupte
         evidence(
             "call-1",
             crate::tool_process::ToolProcessCessation::KilledByRecovery { members: 1 },
+        ),
+        // A later reservation of the same unscoped id cannot disprove
+        // the earlier process that recovery actually stopped.
+        evidence(
+            "call-1",
+            crate::tool_process::ToolProcessCessation::NeverStarted,
         ),
         evidence(
             "call-2",
@@ -1643,7 +2086,9 @@ async fn a_host_call_after_a_failed_round_carries_no_key() {
     agent
         .tool_dispatch_context
         .bind_run_id(round_key.run_id.clone());
-    agent.tool_dispatch_context.bind_round(0);
+    agent
+        .tool_dispatch_context
+        .bind_round(0, ToolCallSubmissionVersion::RoundV1, None);
     agent
         .dispatch_external_tool_call(meerkat_core::ToolCall::new(
             "call-1".into(),
@@ -2502,7 +2947,7 @@ fn the_dedupe_key_tells_a_reused_call_id_apart() {
         context.tool_call_dedupe_key(view(&first_args)).is_none(),
         "no key before the loop binds a round"
     );
-    context.bind_round(3);
+    context.bind_round(3, ToolCallSubmissionVersion::RoundV1, None);
     let first = context.tool_call_dedupe_key(view(&first_args)).unwrap();
     assert_eq!(first.round, 3);
     assert_eq!(
@@ -2516,6 +2961,7 @@ fn the_dedupe_key_tells_a_reused_call_id_apart() {
         "a reused call id with other arguments has another key"
     );
     context.clear_round();
+    assert_eq!(context.tool_call_submission_version(), None);
     assert!(
         context.tool_call_dedupe_key(view(&first_args)).is_none(),
         "a call dispatched between rounds carries no key"

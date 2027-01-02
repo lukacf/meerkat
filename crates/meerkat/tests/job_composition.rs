@@ -7006,6 +7006,199 @@ mod job_end_wakes_starter_rows {
         })
     }
 
+    /// A WholeBlob host unable to rebase could leave rounds 2 and 3
+    /// without a checkpoint. The upgraded host can checkpoint round 2, but
+    /// this proves nothing about a job originally submitted in round 3.
+    #[tokio::test]
+    async fn an_unversioned_run_does_not_duplicate_a_later_shell_job() {
+        use meerkat_core::{
+            RunCheckpointAuthority, RunCheckpointReceipt, RunId, RunResumePoint,
+            SessionCheckpointer, SessionRunCursor, WholeBlobProvisionalTailAuthority,
+        };
+
+        struct Checkpoints;
+
+        #[async_trait::async_trait]
+        impl SessionCheckpointer for Checkpoints {
+            async fn checkpoint_run(
+                &self,
+                session: &mut Session,
+                run_id: &RunId,
+                previous: Option<&RunCheckpointReceipt>,
+            ) -> Result<Option<RunCheckpointReceipt>, meerkat_core::AgentError> {
+                let sequence = previous.map_or(1, |prior| prior.candidate_sequence() + 1);
+                let authority = WholeBlobProvisionalTailAuthority::issued(
+                    session.id().clone(),
+                    1,
+                    "base".to_owned(),
+                    run_id.clone(),
+                    format!("candidate-{sequence}"),
+                    sequence,
+                )
+                .expect("contiguous tail");
+                Ok(Some(
+                    RunCheckpointReceipt::issued(
+                        RunCheckpointAuthority::WholeBlob(authority),
+                        format!("digest-{sequence}"),
+                        session.messages().len() as u64,
+                    )
+                    .expect("receipt"),
+                ))
+            }
+        }
+
+        let host = Host::open("legacy-submission").await;
+        let mut build = meerkat::AgentBuildConfig::new(session_request().model);
+        build.realm_id = Some(meerkat_core::RealmId::parse(REALM).expect("realm"));
+        build.llm_client_override = Some(host.stand_in.clone());
+        build.checkpointer = Some(Arc::new(Checkpoints));
+        build.detached_job_store_override = Some(host.job_store.clone());
+        build.blob_store_override = Some(host.blob_store.clone());
+        build.shell_job_delivery_projector_override =
+            Some(Arc::new(meerkat::JobOutboxProjector::new_for_realm(
+                host.job_store.clone(),
+                host.runtime_inbox.clone(),
+                REALM.to_owned(),
+            )));
+        let mut config = Config::default();
+        config.shell = host.shell.clone();
+        let mut agent = AgentFactory::new(host.temp.path().join("upgrade"))
+            .shell(true)
+            .build_agent(build, &config)
+            .await
+            .expect("standalone agent with durable jobs");
+        let session = agent.session().id().clone();
+
+        // Direct dispatch uses the released session + call id key. Seed a
+        // real completed job in that namespace without a process marker.
+        let args = serde_json::json!({"command":"true", "background":true, "timeout_secs":30});
+        let old = agent
+            .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                "fc_0".to_owned(),
+                "shell".to_owned(),
+                args.clone(),
+            ))
+            .await
+            .expect("seed earlier submission");
+        assert!(!old.result.is_error, "{:?}", old.result);
+        let old_id = job_id_in(&old.result.text_content()).expect("legacy job id");
+        assert!(matches!(
+            host.durable_terminal_within(&old_id, JOB_END_BOUND).await,
+            Some(meerkat::JobTerminalResult::Succeeded { .. })
+        ));
+
+        let run = RunId::new();
+        let cursor = SessionRunCursor::new(run.clone(), vec![], 1, RunResumePoint::AwaitingModel);
+        agent
+            .session_mut()
+            .push(Message::User(meerkat_core::types::UserMessage::text(
+                START_PROMPT,
+            )));
+        agent
+            .session_mut()
+            .set_run_cursor(&cursor)
+            .expect("legacy cursor");
+        let previous = Checkpoints
+            .checkpoint_run(agent.session_mut(), &run, None)
+            .await
+            .expect("checkpoint")
+            .expect("receipt");
+        host.stand_in
+            .push("earlier", "shell", serde_json::json!({"command":"true"}));
+        host.stand_in.push("fc_0", "shell", args.clone());
+        agent
+            .resume_run(cursor, previous, None, None, Vec::new())
+            .await
+            .expect("resume");
+        let answer = host
+            .stand_in
+            .answer("fc_0")
+            .expect("later call was answered");
+        assert!(
+            answer.contains("outcome_uncertain") && answer.contains(&old_id),
+            "{answer}"
+        );
+        let jobs = host
+            .job_store
+            .list_for_origin(REALM, &session, 10)
+            .await
+            .expect("jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id.as_str(), old_id);
+        assert_eq!(jobs[0].machine_state.attempt_count, 1);
+
+        // A new run on the same session may reuse the provider id.
+        host.stand_in.push("fc_0", "shell", args);
+        agent.run(START_PROMPT.into()).await.expect("fresh run");
+        let jobs = host
+            .job_store
+            .list_for_origin(REALM, &session, 10)
+            .await
+            .expect("fresh jobs");
+        assert_eq!(jobs.len(), 2);
+        let new = jobs
+            .iter()
+            .find(|job| job.job_id.as_str() != old_id)
+            .expect("fresh job id");
+        assert!(matches!(
+            host.durable_terminal_within(new.job_id.as_str(), JOB_END_BOUND)
+                .await,
+            Some(meerkat::JobTerminalResult::Succeeded { .. })
+        ));
+    }
+
+    /// A provider can number calls from zero on every response. Even an
+    /// identical command in a later round is a new submission. A changed
+    /// command must not conflict with an earlier round's submission either.
+    async fn jobs_for_reused_call_id(tool: &'static str, args: serde_json::Value) {
+        let host = Host::open(tool).await;
+        let agent = host.agent().await;
+        let mut changed = args.clone();
+        changed["timeout_secs"] = serde_json::json!(60);
+        for call in [args.clone(), args, changed] {
+            host.stand_in.push("fc_0", tool, call);
+        }
+        assert_eq!(agent.host_prompt(START_PROMPT).await, "completed");
+
+        let jobs = host
+            .job_store
+            .list_for_origin(REALM, &agent.session_id, 10)
+            .await
+            .expect("read the session's durable jobs");
+        assert_eq!(jobs.len(), 3, "one {tool} job per round");
+        for job in jobs {
+            assert_eq!(job.spec.tool.name(), tool);
+            let result = host
+                .durable_terminal_within(job.job_id.as_str(), JOB_END_BOUND)
+                .await;
+            assert!(
+                matches!(result, Some(meerkat::JobTerminalResult::Succeeded { .. })),
+                "the {tool} job should succeed: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reused_call_id_across_rounds_starts_each_background_shell_job() {
+        jobs_for_reused_call_id(
+            "shell",
+            serde_json::json!({"command": "true", "background": true, "timeout_secs": 30}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reused_call_id_across_rounds_starts_each_monitor() {
+        jobs_for_reused_call_id(
+            "monitor_start",
+            serde_json::json!({
+                "command": "printf '%s\\n' '{\"type\":\"complete\"}'",
+                "timeout_secs": 30,
+            }),
+        )
+        .await;
+    }
+
     /// The acceptance row. The agent starts a background job in its own turn
     /// and goes idle; the job's end, and nothing else, gives it one run; the
     /// agent's observed next action in that run is derived from the matched

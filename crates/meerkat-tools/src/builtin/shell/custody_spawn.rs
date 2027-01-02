@@ -78,6 +78,7 @@ pub(super) struct SpawnIdentity<'a> {
     pub(super) spawner: ToolProcessSpawner,
     pub(super) tool_call_id: Option<&'a str>,
     pub(super) run_id: Option<&'a meerkat_core::RunId>,
+    pub(super) tool_round: Option<meerkat_core::tool_process::ToolProcessRound>,
 }
 
 /// A process spawned in custody, with its group guard.
@@ -437,11 +438,7 @@ pub(super) async fn spawn_in_custody(
                 };
                 if let Some(custody) = binding.custody.as_ref() {
                     let gate = custody
-                        .prepare_gated_spawn(
-                            identity.spawner,
-                            identity.tool_call_id,
-                            identity.run_id,
-                        )
+                        .prepare_gated_for_identity(identity)
                         .await
                         .map_err(std::io::Error::other)?;
                     let mut child = gate.spawn_confined_with_io(prepared, streams)?;
@@ -466,13 +463,7 @@ pub(super) async fn spawn_in_custody(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(custody) = binding.custody.as_ref() {
                 let (gate, mut command) = custody
-                    .prepare_spawn(
-                        identity.spawner,
-                        identity.tool_call_id,
-                        identity.run_id,
-                        program,
-                        args,
-                    )
+                    .prepare_spawn_for_identity(identity, program, args)
                     .await
                     .map_err(std::io::Error::other)?;
                 configure_trusted(

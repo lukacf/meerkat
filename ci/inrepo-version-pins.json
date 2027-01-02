@@ -284,6 +284,24 @@
     },
     {
       "path": "meta/docs/forge/standalone.mdx",
+      "match": "^lukacf/meerkat release meta\\-installer\\-v0\\.3\\.2$",
+      "context": "\\[Meta installer 0\\.3\\.2\\]\\(https://github\\.com/lukacf/meerkat/releases/tag/meta-installer-v0\\.3\\.2\\)",
+      "reason": "The Linux standalone installer table links to the historical release that shipped the application builder."
+    },
+    {
+      "path": "meta/docs/forge/standalone.mdx",
+      "match": "^meta-installer-0\\.3\\.2$",
+      "context": "archive=meta-installer-0\\.3\\.2-linux-x86_64\\.zip workflow=meta-installer-release\\.yml source_sha=07baa1e767ead14f6dbb8bf5777ce2845e353848",
+      "reason": "The verification example identifies the exact standalone ZIP built from 07baa1e767ea."
+    },
+    {
+      "path": "meta/docs/forge/reference.mdx",
+      "match": "^meta-installer-0\\.3\\.2$",
+      "context": "`meta-installer-0\\.3\\.2-linux-x86_64\\.zip` records \\[runtime pairing\\]\\(#version-and-runtimes\\) in `standalone-manifest\\.json`\\.",
+      "reason": "The standalone reference identifies the historical Linux ZIP whose manifest records runtime pairing."
+    },
+    {
+      "path": "meta/docs/forge/standalone.mdx",
       "match": "release forge-v0\\.3\\.0$|^meta-forge-0\\.3\\.0$",
       "reason": "Forge's install page downloads Forge 0.3.0 from the standalone repository; Forge 0.3.1 is released here as meta-installer-v0.3.1.",
       "removed_by": "the change that points Forge's install docs at its meta-installer releases in this repository"

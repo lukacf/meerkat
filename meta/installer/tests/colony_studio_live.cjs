@@ -2,6 +2,7 @@
 // Billable Guide and workflow calls. This runs model-authored HTML on a
 // disposable loopback player. Never print URLs, prompts, outputs or errors.
 'use strict';
+const { linuxDesktop } = require('./colony_linux_desktop.cjs');
 
 const fs = require('node:fs');
 const { join, resolve, isAbsolute } = require('node:path');
@@ -41,22 +42,6 @@ async function portNumber() {
   const { port } = server.address();
   await new Promise(done => server.close(done));
   return port;
-}
-
-// GIO delivers the real single-use handoff to the private test home.
-function desktop(root) {
-  const env = { HOME: root, PATH: process.env.PATH, USER: process.env.USER,
-    LANG: 'C.UTF-8', XDG_DATA_HOME: join(root, 'data'), XDG_CONFIG_HOME: join(root, 'config'),
-    PYTHON_BIN: process.env.PYTHON_BIN };
-  fs.mkdirSync(join(env.XDG_DATA_HOME, 'applications'), { recursive: true });
-  fs.mkdirSync(env.XDG_CONFIG_HOME);
-  fs.writeFileSync(join(env.XDG_CONFIG_HOME, 'mimeapps.list'),
-    '[Default Applications]\ntext/html=Studio.desktop;\n');
-  fs.writeFileSync(join(env.XDG_DATA_HOME, 'applications/Studio.desktop'),
-    '[Desktop Entry]\nType=Application\nName=Studio\nMimeType=text/html;\nExec=' + root + '/receive %u\n');
-  fs.writeFileSync(join(root, 'receive'),
-    '#!/bin/sh\nset -eu\nprintf %s "$1" > "$HOME/next"\nmv "$HOME/next" "$HOME/open"\n', { mode: 0o700 });
-  return env;
 }
 
 async function enter(browser, root, home, port, child) {
@@ -586,7 +571,7 @@ async function exercise(browser, binary, root) {
   const args = ['serve', '--colony', '--port', String(port), '--home', home];
   if (config) args.push('--guide-host', process.env.COLONY_GUIDE_CONFIG || config, provider, model,
     process.env.COLONY_GUIDE_BINDING || 'global:live', '--colony-config', config);
-  const child = spawn(binary, args, { cwd: root, env: desktop(root), stdio: 'ignore' });
+  const child = spawn(binary, args, { cwd: root, env: await linuxDesktop(root), stdio: 'ignore' });
   const exited = once(child, 'exit').then(([code]) => code, () => -1);
   try {
     step('Open the packaged Forge browser in a private Linux desktop');
@@ -663,7 +648,7 @@ async function cleanup(root) {
 async function main() {
   const [flag, binary] = process.argv.slice(2);
   check(process.argv.length === 4 && flag === '--paid' && isAbsolute(binary));
-  check(process.platform === 'linux' && fs.existsSync('/usr/bin/gio') && !fs.existsSync('/usr/bin/xdg-open'));
+  check(process.platform === 'linux' && fs.existsSync('/usr/bin/gio'));
   check(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.NODE_DEBUG && !process.env.PLAYWRIGHT_TRACE);
   check(['openai', 'anthropic'].includes(provider) && /^[A-Za-z0-9._:/-]{1,100}$/.test(model));
   check(config ? isAbsolute(config) && isAbsolute(process.env.COLONY_GUIDE_CONFIG || config)

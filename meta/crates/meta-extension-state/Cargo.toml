@@ -1,7 +1,7 @@
 [package]
 name = "meta-extension-state"
 description = "Provider-owned extension documents with atomic access control and retries"
-version = "0.9.43"
+version = "0.9.44"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -11,9 +11,8 @@ documentation = "https://docs.rkat.ai/meta/introduction"
 rust-version.workspace = true
 
 [package.metadata.release]
-# Core's `cargo release` (shared version, tag v{{version}}) must never bump
-# this crate: its product releases on a version line of its own
-# (ci/products.json).
+# Product tooling sets the shared release version explicitly for this crate.
+# Keep it outside Core's `cargo release` bump (ci/products.json).
 release = false
 
 [lints.rust]

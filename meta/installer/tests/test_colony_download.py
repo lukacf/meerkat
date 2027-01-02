@@ -582,6 +582,31 @@ def test_smoke_checks_arch_before_launch(builder, tmp_path, monkeypatch, host, m
         assert inspected == signed == (tools if host == "darwin" else set())
 
 
+@pytest.mark.parametrize("wrong", ["connect", "forge", "dependency", None])
+def test_download_version_matches_products(builder, tmp_path, monkeypatch, wrong):
+    monkeypatch.setattr(builder, "ROOT", tmp_path)
+    monkeypatch.setattr(builder, "SDK", tmp_path / "sdk")
+    monkeypatch.setattr(builder, "FORGE", tmp_path / "forge")
+    monkeypatch.setattr(builder.guide_sdk, "SELECTED_VERSION", "1.2.3")
+    def selected(key):
+        return "1.2.2" if key == wrong else "1.2.3"
+
+    for path, body in {
+        "Cargo.toml": '[workspace.package]\nversion = "1.2.3"',
+        "sdk/pyproject.toml": '[project]\nversion = "1.2.3"',
+        "connect/crates/meerkat-connect/Cargo.toml": f'[package]\nversion = "{selected("connect")}"',
+        "forge/pyproject.toml": (f'[project]\nversion = "{selected("forge")}"\n'
+                                 f'dependencies = ["meerkat-meta=={selected("dependency")}"]'),
+    }.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(body)
+    if wrong:
+        with pytest.raises(ValueError, match="share one version"):
+            builder.version()
+    else:
+        assert builder.version() == "1.2.3"
+
+
 @pytest.mark.parametrize("missing", ["browser-models", "browser-plan", "browser-host", "browser-control", "agent", None])
 def test_staging_requires_the_native_browser_commands_before_packaging(builder, tmp_path, monkeypatch, missing):
     bundle = tmp_path / "download"
@@ -593,7 +618,13 @@ def test_staging_requires_the_native_browser_commands_before_packaging(builder, 
     monkeypatch.setenv("OPENAI_API_KEY", "unused")
     seen = []
 
+    monkeypatch.setattr(builder, "version", lambda: "1.2.3")
+
     def probe(command, **options):
+        if command == [bundle / "bin/meerkat-connect", "--version"]:
+            assert options["check"] and options["timeout"] == 30 and "OPENAI_API_KEY" not in options["env"]
+            seen.append("version")
+            return subprocess.CompletedProcess(command, 0, b"meerkat-connect 1.2.3\n")
         tool, action, flag = command
         assert tool == bundle / "bin" / ("meerkat-connect" if action == "agent" else "meerkat-colony")
         assert tool.read_bytes() == b"inert"
@@ -611,7 +642,7 @@ def test_staging_requires_the_native_browser_commands_before_packaging(builder, 
 
     monkeypatch.setattr(builder.subprocess, "run", probe)
     monkeypatch.setattr(builder, "tracked", next_stage)
-    commands = ["browser-models", "browser-plan", "browser-host", "browser-control", "agent"]
+    commands = ["version", "browser-models", "browser-plan", "browser-host", "browser-control", "agent"]
     if missing is None:
         with pytest.raises(ToolsReady):
             builder.stage(tmp_path, bundle, binaries, {"target": "linux-x86_64"})
@@ -623,8 +654,12 @@ def test_staging_requires_the_native_browser_commands_before_packaging(builder, 
         assert seen == commands[:commands.index(missing) + 1]
 
 
-@pytest.mark.parametrize("target", [*TARGETS.values(), "signing-failure"])
-def test_stage_hashes_the_final_native_copies(builder, tmp_path, monkeypatch, target):
+@pytest.mark.parametrize("target, signing_fails", [
+    *((target, False) for target in TARGETS.values()),
+    ("macos-arm64", True),
+    ("macos-x86_64", True),
+])
+def test_stage_hashes_the_final_native_copies(builder, tmp_path, monkeypatch, target, signing_fails):
     # Stand in for the web and wheel builds. Exercise real copies and hashes.
     dist = tmp_path / "web/dist"
     (dist / "assets").mkdir(parents=True)
@@ -646,22 +681,22 @@ def test_stage_hashes_the_final_native_copies(builder, tmp_path, monkeypatch, ta
         tool = cmd[-1]
         assert cmd[:-1] == ["/usr/bin/codesign", "--force", "--sign", "-"]
         assert check and timeout > 0 and tool.parent == bundle / "bin"
-        if target == "signing-failure":
+        if signing_fails:
             raise subprocess.CalledProcessError(1, cmd)
         signed.append(tool.name)
         tool.write_bytes(b"signed")
 
     monkeypatch.setattr(builder.subprocess, "run", sign)
-    if target == "signing-failure":
+    if signing_fails:
         with pytest.raises(subprocess.CalledProcessError):
-            builder.stage(tmp_path, bundle, binaries, {"target": "macos-x86_64", "version": "1"})
+            builder.stage(tmp_path, bundle, binaries, {"target": target, "version": "1"})
         assert not (bundle / "manifest.json").exists()
         return
     builder.stage(tmp_path, bundle, binaries, {"target": target, "version": "1"})
     files = json.loads((bundle / "manifest.json").read_text())["files"]
-    intel = target == "macos-x86_64"
-    assert sorted(signed) == (sorted(binaries) if intel else [])
-    expected = b"signed" if intel else b"original"
+    mac = target in ("macos-arm64", "macos-x86_64")
+    assert sorted(signed) == (sorted(binaries) if mac else [])
+    expected = b"signed" if mac else b"original"
     for name, path in binaries.items():
         assert path.read_bytes() == b"original"
         assert files[f"bin/{name}"] == {"sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected)}

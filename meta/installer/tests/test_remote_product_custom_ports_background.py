@@ -8,6 +8,7 @@ command/native receipt/proc/cgroup/tunnel/HTTP edges are explicitly inert. No
 real service, runtime, authentication, useful job or cloud deployment is proven.
 """
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import json
 import os
@@ -222,7 +223,7 @@ async def test_nonsecret_port_changes_during_custom_http_revoke_owned_forward(ex
 
 
 @pytest.fixture
-async def background_owner(port_configuration, monkeypatch, tmp_path):
+async def restored_owner(port_configuration, monkeypatch, tmp_path):
     c, f = port_configuration, port_configuration.f
     manager = f.service.service_manager
     assert type(manager) is services.UserServiceManager and not f.service.tasks and not f.service.processes
@@ -361,6 +362,13 @@ async def background_owner(port_configuration, monkeypatch, tmp_path):
             c.native_commands.extend(await finalize_original_destination(f, inputs, monkeypatch))
             async with service.lock:
                 await inputs.factory.continue_application_startup(service, c.gid, c.did)
+        if envelope['request']['action'] == 'start-background':
+            # Every start first reads the stopped setup on its own request UUID.
+            # Check that real observation before the running status replaces it.
+            probe = c.calls[-2]
+            assert probe['action'] == 'status' and probe['operation_id'] == c.background_id
+            setup = read_receipt(c.directory)['product_control']['setup_status']
+            assert setup['available'] and setup['kind'] == 'restore'
         return await original_dispatch(service, inputs, context, root, owner,
             operation_id, record, envelope, current, ops=ops)
     monkeypatch.setattr(control, '_dispatch_control_request', completed_dispatch)
@@ -376,8 +384,12 @@ async def background_owner(port_configuration, monkeypatch, tmp_path):
     settings = await c.remote.settings_options(c.gid, c.did, product_owner=c.selection)
     assert settings['source_verified'] and settings['supported'] and settings['deployment_id'] == c.did
     assert f.factory._view()['kind'] == 'restore' and len(c.native_commands) == 2
-    setup = await c.remote.application_setup(c.gid, c.did, product_owner=c.selection)
-    assert setup['available'] and setup['kind'] == 'restore' and f.factory._view()['kind'] == 'restore'
+    return c
+
+
+@asynccontextmanager
+async def running_background(c):
+    f, manager = c.f, c.manager
     assert len(f.inventory_calls) == 1 and len(c.native_commands) == 2
     c.background_id = str(uuid4())
     started = await action(c, 'start-background', c.background_id)
@@ -404,6 +416,23 @@ async def background_owner(port_configuration, monkeypatch, tmp_path):
         assert not c.owner.done() and f.parent is c.owner
 
 
+@pytest.fixture
+async def background_owner(restored_owner):
+    async with running_background(restored_owner) as c:
+        yield c
+
+
+@pytest.fixture
+async def reviewed_background_owner(restored_owner):
+    # Exercise the separate setup UI read once. Each failure case starts from
+    # its own Restore selection and still verifies the mandatory read above.
+    c = restored_owner
+    setup = await c.remote.application_setup(c.gid, c.did, product_owner=c.selection)
+    assert setup['available'] and setup['kind'] == 'restore' and c.f.factory._view()['kind'] == 'restore'
+    async with running_background(c):
+        yield c
+
+
 def assert_background_original(c):
     f = c.f
     assert f.parent is c.owner and not c.owner.done() and f.service.service_manager is c.manager
@@ -415,8 +444,8 @@ def assert_background_original(c):
     assert services.service_binding(services.verify_service(f.directory, canonical)) == c.selected_service
 
 
-async def test_original_restore_service_manager_projects_and_opens_exact_custom_port(background_owner):
-    c = background_owner
+async def test_original_restore_service_manager_projects_and_opens_exact_custom_port(reviewed_background_owner):
+    c = reviewed_background_owner
     actual = c.observed['product_control']['factory_status']
     assert actual['execution_mode'] == 'background' and actual['service_instance_id'] == c.background_instance
     assert actual['service']['manager'] == 'systemd-user' and c.observed['service'] == {}

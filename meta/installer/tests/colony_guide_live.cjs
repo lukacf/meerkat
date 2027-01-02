@@ -2,6 +2,7 @@
 // The first home saves a dummy value without sending a message. The second uses
 // the operator's real Guide binding for one paid turn. Neither deploys a colony.
 'use strict';
+const { linuxDesktop } = require('./colony_linux_desktop.cjs');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
@@ -26,19 +27,6 @@ async function choosePort() {
   const { port } = server.address();
   await new Promise(done => server.close(done));
   return port;
-}
-
-function desktop(home) {
-  // Let GIO hand off the temporary file to this browser, never the user's.
-  const data = join(home, 'data'), config = join(home, 'config');
-  fs.mkdirSync(join(data, 'applications'), { recursive: true });
-  fs.mkdirSync(config);
-  fs.writeFileSync(join(config, 'mimeapps.list'), '[Default Applications]\ntext/html=GuideCheck.desktop;\n');
-  fs.writeFileSync(join(data, 'applications/GuideCheck.desktop'),
-    '[Desktop Entry]\nType=Application\nName=Guide check\nMimeType=text/html;\nExec=' + home + '/receive %u\n');
-  fs.writeFileSync(join(home, 'receive'), '#!/bin/sh\nset -eu\nprintf %s "$1" > "$HOME/next"\nmv "$HOME/next" "$HOME/open"\n', { mode: 0o700 });
-  return { HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: data, PATH: process.env.PATH,
-    LANG: 'C.UTF-8', USER: process.env.USER, ...(process.env.PYTHON_BIN && { PYTHON_BIN: process.env.PYTHON_BIN }) };
 }
 
 async function open(page, home, port, child) {
@@ -77,7 +65,7 @@ async function exercise(browser, binary, host) {
   let context, child, reopen;
   try {
     const port = await choosePort();
-    const env = desktop(home);
+    const env = await linuxDesktop(home);
     const args = ['serve', '--colony', '--port', String(port), ...host];
     const start = () => spawn(binary, args, { env, cwd: home, stdio: 'ignore' });
     const posts = [];
@@ -196,8 +184,8 @@ async function main() {
     process.exitCode = 2;
     return;
   }
-  if (process.platform !== 'linux' || !fs.existsSync('/usr/bin/gio') || fs.existsSync('/usr/bin/xdg-open')) {
-    console.error('Use a Linux test environment with /usr/bin/gio and without /usr/bin/xdg-open.');
+  if (process.platform !== 'linux' || !fs.existsSync('/usr/bin/gio')) {
+    console.error('Use a Linux test environment with /usr/bin/gio.');
     process.exitCode = 2;
     return;
   }

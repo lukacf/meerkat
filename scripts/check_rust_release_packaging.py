@@ -57,9 +57,8 @@ def main() -> int:
     expected_order = sys.argv[2:]
     expected = set(expected_order)
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
-    # The other products (ci/products.json) publish their own crates on their
-    # own version lines: their publishable members are checked against their
-    # own publish order, and their requirements against their own versions.
+    # Check each product's publish order and exact member requirements
+    # separately even when the products ship the same release version.
     product_orders = product_publish_orders(root)
 
     paths: list[pathlib.Path] = []
@@ -292,8 +291,8 @@ def internal_path_dependency_count(workspace: dict) -> int:
     """
 
     dependencies = workspace.get("workspace", {}).get("dependencies", {})
-    # Core's: an entry whose path lies under another product's root
-    # (ci/products.json) tracks that product's version line instead.
+    # Each product's tooling updates the entries under its root (ci/products.json).
+    # Count only Core entries here.
     roots = tuple(f"{product_root}/" for product_root in PRODUCT_ROOTS)
     return sum(
         1

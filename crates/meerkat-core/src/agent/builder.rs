@@ -837,7 +837,7 @@ impl AgentBuilder {
             latest_run_checkpoint_receipt: None,
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
-            run_start_interrupted_calls: Vec::new(),
+            run_start_interrupted_calls: None,
             pending_resumed_round: None,
             pending_resumed_no_action: None,
             tool_application_observations: Default::default(),

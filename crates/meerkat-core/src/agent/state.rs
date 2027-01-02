@@ -2279,17 +2279,26 @@ where
         // is the last thing the session holds: this run comes after it.
         self.session.clear_no_action_record();
         let commits_enabled = self.round_commits_enabled();
+        // A restart from inputs has no cursor to prove which submission
+        // contract an earlier dispatch used. Even without custody records,
+        // that dispatch may have admitted a detached job.
+        let restart = self.run_start_interrupted_calls.take();
         self.round_commits = RunRoundCommits {
             run_id: Some(run_id.clone()),
-            tool_call_submission_version: crate::session::ToolCallSubmissionVersion::RoundV1,
+            tool_call_submission_version: if restart.is_some() {
+                crate::session::ToolCallSubmissionVersion::Unversioned
+            } else {
+                crate::session::ToolCallSubmissionVersion::RoundV1
+            },
             commits_enabled,
             ..RunRoundCommits::default()
         };
         for input_id in std::mem::take(&mut self.run_start_input_ids) {
             self.round_commits.bind_input(input_id);
         }
-        let custody = std::mem::take(&mut self.run_start_interrupted_calls);
-        self.restore_process_evidence(run_id, custody);
+        if let Some(custody) = restart {
+            self.restore_process_evidence(run_id, custody);
+        }
     }
 
     /// Index from the first round the model may regenerate. A skipped

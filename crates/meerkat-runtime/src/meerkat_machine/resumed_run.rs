@@ -168,23 +168,34 @@ impl MeerkatMachine {
     /// A response containing an image can launch tools without a first
     /// checkpoint. Once the machine makes this run current again, read its
     /// custody once and lend the result to this registration for one apply.
+    /// A detached job can have been admitted without a process. The dispatch
+    /// itself proves an input restart even when the snapshot is empty.
     pub(crate) async fn bind_input_resume_evidence(
         &self,
         session_id: &meerkat_core::SessionId,
         run_id: &meerkat_core::RunId,
-    ) -> Result<Option<Arc<super::InputResumeDispatch>>, RuntimeDriverError> {
+    ) -> Result<Arc<super::InputResumeDispatch>, RuntimeDriverError> {
         let calls = self
             .resumed_run_interrupted_tool_calls(session_id, run_id)
             .await?;
-        if calls.is_empty() {
-            return Ok(None);
-        }
         let sessions = self.sessions.read().await;
         let entry = sessions.get(session_id).ok_or_else(|| {
             RuntimeDriverError::Internal(format!(
                 "session {session_id} lost its registration while resuming run {run_id}"
             ))
         })?;
+        // A host without custody has no evidence read that checks the
+        // current run. A stale bind must never replace its live dispatch.
+        let authority = entry
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if super::dsl_authority::current_run_id_from_authority(&authority).as_ref() != Some(run_id)
+        {
+            return Err(RuntimeDriverError::StaleAuthority {
+                reason: format!("cannot restart inactive run {run_id} of session {session_id}"),
+            });
+        }
         let dispatch = Arc::new(super::InputResumeDispatch {
             id: super::InputResumeDispatchId(uuid::Uuid::new_v4()),
             evidence: super::InputResumeEvidence(calls.into()),
@@ -194,7 +205,7 @@ impl MeerkatMachine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .input_resume = Some((run_id.clone(), Arc::downgrade(&dispatch)));
-        Ok(Some(dispatch))
+        Ok(dispatch)
     }
 
     /// Read this run's dispatch once. An ordinary run sees no evidence.

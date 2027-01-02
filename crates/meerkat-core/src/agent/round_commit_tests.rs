@@ -894,6 +894,39 @@ async fn a_run_resumed_at_its_first_commit_dispatches_the_staged_calls_again() {
     assert!(matches!(cursor.resume_point, RunResumePoint::AwaitingModel));
 }
 
+/// An image in round zero can prevent staging before a detached job is
+/// submitted. Regenerating the turn from inputs leaves no cursor or process
+/// record to distinguish the earlier key contract.
+#[tokio::test]
+async fn tool_call_submission_version_distinguishes_empty_input_restart_from_fresh() {
+    use crate::session::ToolCallSubmissionVersion::{RoundV1, Unversioned};
+
+    for (restart, version) in [(Some(&[][..]), Unversioned), (None, RoundV1)] {
+        let client =
+            ScriptedClient::new(vec![Step::Tools(vec![("fc_0", "probe", "{}")]), Step::Hang]);
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let checkpointer = RecordingCheckpointer::new();
+        let mut agent = build_agent(
+            fresh_session(),
+            &client,
+            &tools,
+            Some(Arc::clone(&checkpointer)),
+            true,
+            None,
+        )
+        .await;
+        agent.set_run_start_interrupted_calls(restart);
+        run_until_stopped(agent.run("start".into()), &client.hung).await;
+        assert_eq!(*tools.submission_versions.lock().unwrap(), [Some(version)]);
+        let commits = checkpointer.commits();
+        assert_eq!(commits.len(), 2);
+        for (tail, _) in commits {
+            let cursor = cursor_of(&tail).expect("stage and result both have cursors");
+            assert_eq!(cursor.loop_state.tool_call_submission_version, version);
+        }
+    }
+}
+
 /// An older cursor may be the stage of a tool call or the commit before
 /// an unstaged model response. Either can repeat a submission. A newer
 /// cursor proves the round key contract in both cases.

@@ -4088,13 +4088,14 @@ impl MeerkatMachine {
 /// Whether an executor may project this dispatch to a live adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeApplyRoute {
-    /// The session must consume a cursor or interrupted process evidence.
+    /// The session must consume a cursor or restart from the bound inputs.
     NativeResume,
     /// The ordinary live-channel and input eligibility checks may run.
     LiveEligible,
 }
 
-/// Process evidence read by the machine for one restart from inputs.
+/// One restart from inputs, including any process evidence the machine read.
+/// An empty snapshot still identifies a restart.
 /// A snapshot carries the records without extending the dispatch lifetime.
 #[derive(Clone, Debug)]
 pub struct InputResumeEvidence(Arc<[meerkat_core::tool_process::InterruptedToolCall]>);

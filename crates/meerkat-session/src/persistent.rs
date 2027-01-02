@@ -18809,8 +18809,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
-    /// Confirm that this service can supply the current run's process
-    /// evidence through its private turn context, before executor apply.
+    /// Confirm that this service can supply the current run's restart
+    /// identity and any process evidence through its private turn context.
     pub async fn require_input_resume(
         &self,
         id: &SessionId,
@@ -18866,16 +18866,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             self.input_resume_evidence(id, run_id)
                 .await?
                 .map(|snapshot| snapshot.calls().to_vec())
-                .unwrap_or_default()
         } else if let Some(adapter) = self.runtime_owner() {
-            adapter
+            let calls = adapter
                 .resumed_run_interrupted_tool_calls(id, run_id)
                 .await
                 .map_err(|error| SessionError::runtime_executor_stopped(format!(
                     "resumed run {run_id} of session {id} is held: its tool-process custody evidence cannot be read: {error}; the run is repaired at the next start"
-                )))?
+                )))?;
+            Some(calls)
         } else {
-            Vec::new()
+            None
         };
         Ok(RuntimeTurnRunContext {
             run_id: Some(run_id.clone()),

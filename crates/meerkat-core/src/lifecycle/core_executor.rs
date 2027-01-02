@@ -2267,9 +2267,9 @@ pub trait CoreExecutor: Send + Sync {
         let _ = (run_id, first_dispatch);
     }
 
-    /// Require the upcoming apply to honor process evidence of this run
-    /// when restarting from its inputs. Only an executor whose actual turn
-    /// owner supplies that evidence may accept. A decorator forwards this
+    /// Require the upcoming apply to preserve an input restart, even if
+    /// process custody is empty. Only an executor whose actual turn owner
+    /// supplies that evidence may accept. A decorator forwards this
     /// to the same executor that applies the run.
     async fn require_input_resume(&self, _run_id: &RunId) -> Result<(), CoreExecutorError> {
         Err(CoreExecutorError::Stopped)

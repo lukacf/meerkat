@@ -5769,9 +5769,9 @@ fn session_unavailable_teardown(error: &CoreExecutorError) -> bool {
 }
 
 impl RuntimeApplyRoute {
-    /// A restart from inputs keeps its original execution kind. Its process
-    /// evidence requires the same native dispatch and terminal handling as
-    /// the provisional cursor of a run continuing from its tail.
+    /// A restart from inputs keeps its original execution kind. Even with
+    /// no process records it requires the same native dispatch and terminal
+    /// handling as a run continuing from its provisional cursor.
     pub(crate) fn for_dispatch(primitive: &RunPrimitive, has_input_resume: bool) -> Self {
         if has_input_resume || primitive_dispatched_as_resumed_run(primitive) {
             Self::NativeResume
@@ -6275,15 +6275,15 @@ impl RuntimeLoopAuthorityBinding {
         }
     }
 
-    /// A run restarting from inputs can carry process evidence even when
-    /// it has no cursor. The executor's actual session service must see
-    /// this same dispatch before we let it run.
+    /// A restart from inputs has no cursor to identify its submission
+    /// contract. Its session service must see the dispatch even if the
+    /// earlier attempt started no process.
     async fn input_resume_dispatch(
         &self,
         run_id: &RunId,
         executor: &dyn meerkat_core::lifecycle::CoreExecutor,
     ) -> Result<
-        Option<std::sync::Arc<crate::meerkat_machine::InputResumeDispatch>>,
+        std::sync::Arc<crate::meerkat_machine::InputResumeDispatch>,
         crate::RuntimeDriverError,
     > {
         let machine = self.machine.upgrade().ok_or_else(|| {
@@ -6294,16 +6294,14 @@ impl RuntimeLoopAuthorityBinding {
         let dispatch = machine
             .bind_input_resume_evidence(&self.session_id, run_id)
             .await?;
-        if dispatch.is_some() {
-            executor
-                .require_input_resume(run_id)
-                .await
-                .map_err(|error| {
-                    crate::RuntimeDriverError::Internal(format!(
-                        "executor cannot account for interrupted processes of run {run_id}: {error}"
-                    ))
-                })?;
-        }
+        executor
+            .require_input_resume(run_id)
+            .await
+            .map_err(|error| {
+                crate::RuntimeDriverError::Internal(format!(
+                    "executor cannot restart run {run_id} from inputs: {error}"
+                ))
+            })?;
         Ok(dispatch)
     }
 
@@ -10794,8 +10792,8 @@ async fn process_queue(
                     }
                 };
                 // A fence gap can suspend a run after an unstaged tool
-                // call. Keep the batch's own kind, but protect a run with
-                // process evidence against ordinary failed-input replay.
+                // call. Keep the batch's own kind, but protect every input
+                // restart against ordinary failed-input replay.
                 let input_resume = if resumed_from_tail {
                     None
                 } else {
@@ -10803,7 +10801,7 @@ async fn process_queue(
                         .input_resume_dispatch(&run_id, &*executor)
                         .await
                     {
-                        Ok(dispatch) => dispatch,
+                        Ok(dispatch) => Some(dispatch),
                         Err(error) => {
                             drop(queue_authority_guard);
                             return stop_runtime_loop_executor_from_dsl_effect(

@@ -6302,8 +6302,9 @@ where
     /// with the runtime execution kind.
     pub(crate) run_start_input_ids: Vec<crate::lifecycle::InputId>,
     /// A run may restart from its inputs after executing a call in a round
-    /// that could not be staged. Consumed when its round state is created.
-    pub(crate) run_start_interrupted_calls: Vec<crate::tool_process::InterruptedToolCall>,
+    /// that could not be staged. Some(empty) still denotes a restart.
+    /// Consumed when its round state is created.
+    pub(crate) run_start_interrupted_calls: Option<Vec<crate::tool_process::InterruptedToolCall>>,
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,

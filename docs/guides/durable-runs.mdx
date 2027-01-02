@@ -740,11 +740,18 @@ not say how the process ended.
 Meerkat does not provide exactly-once external effects. A tool whose effect
 must not happen twice deduplicates on the key above.
 
-**Upgrading an open run.** An older host may have submitted jobs in
-several rounds after its last checkpoint. For the rest of that run, Core
-checks for older jobs under the same session and call id. If it finds one
-without an exact round-key match, the call returns `outcome_uncertain` with
-the existing job id. A new run uses round-specific keys from the start.
+**Upgrading an open run.** A detached shell command or monitor may
+already have started under an older job key. When the same run resumes
+without a checkpoint that identifies the key format, Core checks for an
+older job under the same session and call id. This also applies when a
+store fence interrupts the run before its first checkpoint and there are
+no process records. If Core finds an older job without an exact match for
+the round, the call returns `outcome_uncertain` with the existing job id.
+
+If the host process dies before the first checkpoint, recovery can queue
+the input as a new run. That run has a different key. For effects that
+must survive a change of run id, have the receiving system deduplicate
+the operation using an identifier from the request.
 
 **Before rolling back to a release that predates round-specific job keys,**
 let open runs and jobs finish and allow pending process notices to settle.

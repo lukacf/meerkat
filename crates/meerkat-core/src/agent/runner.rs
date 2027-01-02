@@ -675,14 +675,13 @@ where
         self.run_start_input_ids = input_ids;
     }
 
-    /// Stage custody evidence for a run restarting from its bound inputs.
-    /// The round owner selects only records belonging to that run.
+    /// Stage a restart from bound inputs, including an empty snapshot if
+    /// there are no interrupted processes. None clears any pending restart.
     pub fn set_run_start_interrupted_calls(
         &mut self,
-        calls: &[crate::tool_process::InterruptedToolCall],
+        calls: Option<&[crate::tool_process::InterruptedToolCall]>,
     ) {
-        self.run_start_interrupted_calls.clear();
-        self.run_start_interrupted_calls.extend_from_slice(calls);
+        self.run_start_interrupted_calls = calls.map(<[_]>::to_vec);
     }
 
     pub fn set_active_transcript_identity(
@@ -723,7 +722,7 @@ where
         self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
-        self.run_start_interrupted_calls.clear();
+        self.run_start_interrupted_calls = None;
         self.pending_resumed_round = None;
         self.pending_resumed_no_action = None;
         self.round_commits = Default::default();
@@ -2720,6 +2719,7 @@ where
         let saved_unconcluded_run_start_instructions =
             self.unconcluded_run_start_instructions.take();
         let saved_run_start_reserved_run_id = self.run_start_reserved_run_id.take();
+        let saved_input_restart = self.run_start_interrupted_calls.take();
         let saved_runtime_terminal_failure_witness = self.runtime_terminal_failure_witness.take();
         let saved_active_transcript_identity = self.active_transcript_identity.take();
         let saved_active_turn_request_contexts =
@@ -2816,6 +2816,7 @@ where
         self.run_started_fresh = saved_run_started_fresh;
         self.unconcluded_run_start_instructions = saved_unconcluded_run_start_instructions;
         self.run_start_reserved_run_id = saved_run_start_reserved_run_id;
+        self.run_start_interrupted_calls = saved_input_restart;
         self.runtime_terminal_failure_witness = saved_runtime_terminal_failure_witness;
         self.active_transcript_identity = saved_active_transcript_identity;
         self.active_turn_request_contexts = saved_active_turn_request_contexts;
@@ -4138,7 +4139,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             latest_run_checkpoint_receipt: None,
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
-            run_start_interrupted_calls: Vec::new(),
+            run_start_interrupted_calls: None,
             pending_resumed_round: None,
             pending_resumed_no_action: None,
             tool_application_observations: Default::default(),

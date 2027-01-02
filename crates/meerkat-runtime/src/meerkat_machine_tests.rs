@@ -50508,7 +50508,6 @@ async fn input_resume_children_require_their_dispatch_but_direct_applies_do_not(
     let dispatch = machine
         .bind_input_resume_evidence(&session, &run)
         .await
-        .unwrap()
         .unwrap();
     // Do not even start the inner task until the test releases the promotion.
     let promotion = || {
@@ -50541,7 +50540,6 @@ async fn input_resume_children_require_their_dispatch_but_direct_applies_do_not(
     let rebound = machine
         .bind_input_resume_evidence(&session, &run)
         .await
-        .unwrap()
         .unwrap();
     release_rebound.send(()).unwrap();
     assert!(matches!(
@@ -50579,10 +50577,6 @@ async fn input_resume_evidence_lasts_one_dispatch_and_settles_custody_once() {
     let machine = MeerkatMachine::ephemeral();
     let session_id = SessionId::new();
     let bindings = machine.prepare_bindings(session_id.clone()).await.unwrap();
-    let evidence = Arc::new(ResumeRecordingEvidence::default());
-    bindings
-        .interrupted_tool_evidence()
-        .install(evidence.clone());
     let driver = machine
         .sessions
         .read()
@@ -50633,10 +50627,48 @@ async fn input_resume_evidence_lasts_one_dispatch_and_settles_custody_once() {
             .unwrap(),
         RuntimeApplyRoute::LiveEligible
     );
+    // An unstaged detached job can leave no process custody. A native
+    // restart still has to check for legacy submissions, and its delayed
+    // children must fail after the same dispatch boundary.
+    let empty = machine
+        .bind_input_resume_evidence(&session_id, &run)
+        .await
+        .unwrap();
+    assert!(matches!(
+        machine
+            .bind_input_resume_evidence(&session_id, &RunId::new())
+            .await,
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+    assert_eq!(
+        empty
+            .apply(machine.runtime_apply_route(&session_id, &run, &text))
+            .await
+            .unwrap(),
+        RuntimeApplyRoute::NativeResume
+    );
+    assert!(
+        machine
+            .input_resume_evidence(&session_id, &run)
+            .await
+            .unwrap()
+            .expect("restart survives an empty custody snapshot")
+            .calls()
+            .is_empty()
+    );
+    drop(empty);
+    assert!(matches!(
+        machine.runtime_apply_route(&session_id, &run, &text).await,
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+
+    let evidence = Arc::new(ResumeRecordingEvidence::default());
+    bindings
+        .interrupted_tool_evidence()
+        .install(evidence.clone());
     let dispatch = machine
         .bind_input_resume_evidence(&session_id, &run)
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(
         dispatch
@@ -50692,7 +50724,6 @@ async fn input_resume_evidence_lasts_one_dispatch_and_settles_custody_once() {
     let rebound = machine
         .bind_input_resume_evidence(&session_id, &run)
         .await
-        .unwrap()
         .unwrap();
     let reread = machine
         .input_resume_evidence(&session_id, &run)
@@ -50728,7 +50759,6 @@ async fn input_resume_evidence_lasts_one_dispatch_and_settles_custody_once() {
     let next = machine
         .bind_input_resume_evidence(&session_id, &successor)
         .await
-        .unwrap()
         .unwrap();
     assert!(matches!(
         machine.input_resume_evidence(&session_id, &run).await,

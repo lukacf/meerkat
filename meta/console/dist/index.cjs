@@ -75637,34 +75637,41 @@ async function readWorkGraphPanel(read3, options) {
     return readPanel(read3, options);
   }
   let first = true;
-  let shown = false;
+  let shown = 0;
   let mark2;
   const clear = () => {
     if (shown) preview3(null);
-    shown = false;
+    shown = 0;
+    mark2 = void 0;
+  };
+  const show = (page) => {
+    const items = page.items?.filter((item) => FINISHED.has(item.status ?? ""));
+    if (!items || items.length <= shown) return;
+    shown = items.length;
+    preview3({ items, capturedAt: page.captured_at ?? null });
   };
   try {
     return await readPanel(async (params) => {
-      const page = await read3(params);
       const opening = first;
       first = false;
-      if (!page?.operational || !sameScope(scope, page) || page.changed_since_anchor || !Number.isSafeInteger(page.event_high_water_mark) || page.anchor_event_seq !== page.event_high_water_mark || !Number.isFinite(Date.parse(page.captured_at ?? "")) || !opening && page.event_high_water_mark !== mark2) {
+      if (!opening && params.include_terminal && !params.cursor && !params.statuses) clear();
+      const page = await read3(params);
+      if (!page?.operational || !sameScope(scope, page) || page.changed_since_anchor || !Number.isSafeInteger(page.event_high_water_mark) || page.anchor_event_seq !== page.event_high_water_mark || !Number.isFinite(Date.parse(page.captured_at ?? "")) || !opening && page.event_high_water_mark !== mark2 || params.include_terminal && (!page.items?.length || page.items.some((item) => item.realm_id !== scope.realm_id || item.namespace !== scope.namespace))) {
         clear();
-      } else if (opening && page.truncated && page.next_cursor && page.items?.length && page.total_items != null && page.total_items > page.items.length && idsOf(page.items).size === page.items.length && page.items.every((item) => item.realm_id === scope.realm_id && item.namespace === scope.namespace)) {
-        const items = page.items.filter((item) => FINISHED.has(item.status ?? ""));
-        if (items.length) {
-          mark2 = page.event_high_water_mark ?? void 0;
-          shown = true;
-          preview3({ items, capturedAt: page.captured_at ?? null });
-        }
+      } else if (opening && page.truncated && page.next_cursor && page.items?.length && page.total_items != null && page.total_items > page.items.length && idsOf(page.items).size === page.items.length) {
+        mark2 = page.event_high_water_mark ?? void 0;
+        show(page);
       }
       return page;
-    }, options);
+    }, options, (window2) => {
+      if (window2.moved) clear();
+      else if (mark2 != null && window2.prefix?.visited.size === 1) show(window2.prefix.result);
+    });
   } finally {
     clear();
   }
 }
-async function readPanel(read3, options) {
+async function readPanel(read3, options, onHistoryWindow) {
   const { finished, limit, maxPages = WORKGRAPH_INITIAL_PAGES } = options;
   const saved = options.extend && options.counts === "changed" ? options.previous?.prefix : void 0;
   const window2 = await snapshotWindow(
@@ -75677,6 +75684,7 @@ async function readPanel(read3, options) {
   );
   const prefix2 = window2.prefix && { ...window2.prefix, finished, limit };
   if (finished) {
+    onHistoryWindow?.(window2);
     const history = await ledgerFrom(window2, read3, limit, maxPages);
     const { ledger: ledger2, finishedCounts } = await readOlderFailures(read3, history.ledger, options, history.counts);
     const held = await keepItems(ledger2, options);
@@ -129936,7 +129944,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "6064e9c88a24".trim() : "";
+  const named = true ? "9ed93a5012da".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

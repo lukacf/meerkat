@@ -68,7 +68,7 @@ export interface WorkGraphLedgerRead {
   moved?: boolean;
 }
 
-// Read-only finished rows from a single authorized response. They never
+// Read-only finished rows from an authorized History prefix. They never
 // enter the held ledger, cursor memory, or any action or activity view.
 export type HistoryPreview = Pick<WorkGraphLedgerRead, "items" | "capturedAt">;
 
@@ -705,34 +705,48 @@ export async function readWorkGraphPanel(
     return readPanel(read, options);
   }
   let first = true;
-  let shown = false;
+  let shown = 0;
   let mark: number | undefined;
   const clear = () => {
     if (shown) preview(null);
-    shown = false;
+    shown = 0;
+    mark = undefined;
+  };
+  const show = (page: WorkGraphSnapshotResult) => {
+    const items = page.items?.filter(item => FINISHED.has(item.status ?? ""));
+    if (!items || items.length <= shown) return;
+    shown = items.length;
+    preview({ items, capturedAt: page.captured_at ?? null });
   };
   try {
     return await readPanel(async params => {
-      const page = await read(params);
       const opening = first;
       first = false;
+      // A time boundary forced a restart. Withdraw the old rows even
+      // while the new request is in flight.
+      if (!opening && params.include_terminal && !params.cursor && !params.statuses) clear();
+      const page = await read(params);
       if (!page?.operational || !sameScope(scope, page) || page.changed_since_anchor
         || !Number.isSafeInteger(page.event_high_water_mark) || page.anchor_event_seq !== page.event_high_water_mark
-        || !Number.isFinite(Date.parse(page.captured_at ?? "")) || (!opening && page.event_high_water_mark !== mark)) {
+        || !Number.isFinite(Date.parse(page.captured_at ?? "")) || (!opening && page.event_high_water_mark !== mark)
+        || (params.include_terminal && (!page.items?.length
+          || page.items.some(item => item.realm_id !== scope.realm_id || item.namespace !== scope.namespace)))) {
         clear();
       } else if (opening && page.truncated && page.next_cursor && page.items?.length
           && page.total_items != null && page.total_items > page.items.length
-          && idsOf(page.items).size === page.items.length
-          && page.items.every(item => item.realm_id === scope.realm_id && item.namespace === scope.namespace)) {
-        const items = page.items.filter(item => FINISHED.has(item.status ?? ""));
-        if (items.length) {
-          mark = page.event_high_water_mark ?? undefined;
-          shown = true;
-          preview({ items, capturedAt: page.captured_at ?? null });
-        }
+          && idsOf(page.items).size === page.items.length) {
+        mark = page.event_high_water_mark ?? undefined;
+        show(page);
       }
       return page;
-    }, options);
+    }, options, window => {
+      // Publish the rest of the verified History window while the live
+      // working set loads. Raw cursor replies can be stale or overlap.
+      if (window.moved) clear();
+      // A prior Load more can grow a visit's page budget. Don't render
+      // an unbounded intermediate copy on a subsequent refresh.
+      else if (mark != null && window.prefix?.visited.size === 1) show(window.prefix.result);
+    });
   } finally {
     clear();
   }
@@ -740,6 +754,7 @@ export async function readWorkGraphPanel(
 
 async function readPanel(
   read: WorkGraphSnapshotReader, options: WorkGraphPanelReadOptions,
+  onHistoryWindow?: (window: SnapshotWindow) => void,
 ): Promise<WorkGraphPanelRead> {
   const { finished, limit, maxPages = WORKGRAPH_INITIAL_PAGES } = options;
   const saved = options.extend && options.counts === "changed" ? options.previous?.prefix : undefined;
@@ -752,6 +767,7 @@ async function readPanel(
   );
   const prefix = window.prefix && { ...window.prefix, finished, limit };
   if (finished) {
+    onHistoryWindow?.(window);
     const history = await ledgerFrom(window, read, limit, maxPages);
     const { ledger, finishedCounts } = await readOlderFailures(read, history.ledger, options, history.counts);
     const held = await keepItems(ledger, options);

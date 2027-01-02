@@ -10943,6 +10943,9 @@ pub trait RuntimeStore: Send + Sync {
     /// current, return it without another physical write. Any other current
     /// authority conflicts. Stores must not decode the Session or reconstruct
     /// rewrite semantics; those proofs are sealed before this mechanical CAS.
+    /// Under that same lock or transaction, refuse any change to a base
+    /// pinned by a provisional tail. Only [`Self::commit_prepared_whole_blob_run_rebase`]
+    /// can advance the base and restart the tail together.
     /// Exact successor compaction intents must match already-committed,
     /// non-finalized outbox rows inside the same lock or transaction.
     async fn commit_prepared_whole_blob_rewrite_boundary(

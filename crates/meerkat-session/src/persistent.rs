@@ -68487,6 +68487,80 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn prune_preserves_a_dormant_runs_whole_blob_checkpoint() {
+            let (service, store, _builds) = whole_blob_service();
+            let id = seeded_session(&service, store.as_ref()).await;
+            service.discard_live_session_unfenced(&id).await.unwrap();
+            let runtime_id = LogicalRuntimeId::for_session(&id);
+            let committed = store
+                .load_committed_whole_blob_snapshot(&runtime_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let remove = system_row(committed.session().messages(), 0);
+
+            // A restart has left an input and its run cursor in the store,
+            // with no live actor to report an active turn to the pruner.
+            let run_id = RunId::new();
+            let prompt = "What is on the calendar tomorrow?";
+            let input =
+                meerkat_runtime::Input::Prompt(meerkat_runtime::PromptInput::new(prompt, None));
+            let input_id = input.id().clone();
+            let mut row = StoredInputState::accepted_for_test(&input).unwrap();
+            row.state.durability = Some(input.header().durability);
+            row.state.persisted_input = Some(input);
+            row.seed.phase = InputLifecycleState::Staged;
+            row.seed.last_run_id = Some(run_id.clone());
+            let record = InputStatePersistenceRecord::stored_row_for_test(row).unwrap();
+            store
+                .persist_input_state(&runtime_id, &record)
+                .await
+                .unwrap();
+            let mut candidate = committed.session().clone();
+            candidate.push(user_message(prompt));
+            candidate
+                .set_run_cursor(&meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    vec![input_id.clone()],
+                    0,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                ))
+                .unwrap();
+            let prepared =
+                meerkat_runtime::store::PreparedWholeBlobProvisionalTail::prepare_from_session(
+                    committed.authority().clone(),
+                    run_id.clone(),
+                    1,
+                    &candidate,
+                )
+                .unwrap();
+            let tail = store
+                .write_prepared_whole_blob_provisional_tail(&runtime_id, prepared)
+                .await
+                .unwrap();
+
+            service
+                .prune_system_rows(&id, request(vec![remove]))
+                .await
+                .expect_err("a dormant run still needs its committed base");
+            let resumed = meerkat_runtime::recovery::observe_resumable_run(store.as_ref(), &id)
+                .await
+                .expect("the tail still names the exact committed base")
+                .expect("the interrupted run can resume");
+            assert_eq!(resumed.run_id, run_id);
+            assert_eq!(resumed.bound_input_ids, vec![input_id]);
+            assert_eq!(
+                store
+                    .load_whole_blob_provisional_tail(&runtime_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .authority(),
+                &tail
+            );
+        }
+
+        #[tokio::test]
         async fn prune_removes_named_rows_of_a_dormant_session_without_waking_whole_blob() {
             let (service, runtime_store, builds) = whole_blob_service();
             prune_removes_named_rows_of_a_dormant_session_without_waking(

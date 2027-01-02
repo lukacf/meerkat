@@ -2102,6 +2102,38 @@ async fn a_run_rebase_lands_as_one_batch_and_survives_a_reopen() {
         "one batch carries the successor, its outbox rows and the new tail"
     );
     let reopened = reopen(&host, opened).await;
+    // Even after reopening the store, an ordinary rewrite must not
+    // advance the base under the restarted tail or send a host batch.
+    let snapshot = reopened
+        .1
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let payload =
+        crate::store::VerifiedCommittedWholeBlobPayload::from_committed(original.id(), snapshot)
+            .unwrap();
+    let mut edited = payload.session().clone();
+    let edit = edited
+        .commit_transcript_rewrite(
+            meerkat_core::TranscriptRewriteSelection::MessageRange { start: 1, end: 2 },
+            vec![Message::User(UserMessage::text("edited"))],
+            meerkat_core::TranscriptRewriteReason::new("edit"),
+            None,
+            None,
+        )
+        .unwrap();
+    let rewrite =
+        crate::store::PreparedWholeBlobRewriteBoundary::prepare(payload, edited, &[edit]).unwrap();
+    let before = host.commit_count();
+    assert!(matches!(
+        reopened
+            .1
+            .commit_prepared_whole_blob_rewrite_boundary(&runtime_id, rewrite.store_parts())
+            .await,
+        Err(RuntimeStoreError::SessionPersistenceAuthorityConflict { .. })
+    ));
+    assert_eq!(host.commit_count(), before);
     let loaded_tail = reopened
         .1
         .load_whole_blob_provisional_tail(&runtime_id)

@@ -4,7 +4,9 @@ set -eu
 cd -P "$(dirname "$0")"
 image='__IMAGE__'
 case "${1:-}" in
-  ""|--prepare|--stdin|--start|--upgrade) ;;
+  ""|--stdin) ;;
+  # Keep Compose from consuming the rest of a script streamed over SSH.
+  --prepare|--start|--upgrade) exec </dev/null ;;
   *) echo 'Usage: sh deploy.sh [--prepare | --stdin | --start | --upgrade]' >&2; exit 2 ;;
 esac
 docker compose version >/dev/null

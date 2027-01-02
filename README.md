@@ -336,7 +336,7 @@ published version](https://docs.rkat.ai/rust/overview#choose-a-published-version
 for all Meerkat crates and use the examples from that release.
 
 ```toml
-meerkat = { version = "=0.9.43", features = ["sqlite-store", "session-store"] }
+meerkat = { version = "=0.9.44", features = ["sqlite-store", "session-store"] }
 ```
 
 ### Architecture

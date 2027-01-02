@@ -1,6 +1,6 @@
 """The Guide runs the workspace's own Meta release.
 
-Meta and Core share a release version. Connect has its own version line.
+Meta, Core, Connect and Forge share a release version.
 SELECTED_VERSION is that version: the Guide runs Meta of it with Core of the
 same version, never an older, separately pinned release.
 
@@ -22,7 +22,7 @@ import re
 import zipfile
 import zlib
 
-SELECTED_VERSION = "0.9.43"
+SELECTED_VERSION = "0.9.44"
 DISTRIBUTION = "meerkat-meta"
 MAX_WHEEL_BYTES = 32 * 1024 * 1024
 # The largest dist-info entry verify() reads, METADATA or WHEEL. The client

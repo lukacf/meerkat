@@ -1200,7 +1200,7 @@ def selection(args):
 def release_notes(manifest):
     targets = ", ".join(package["target"] for package in manifest["packages"])
     return (
-        f"Meta installer {manifest['version']} developer alpha ({targets}), built from {manifest['source_sha']}. "
+        f"Meta installer {manifest['version']} ({targets}), built from {manifest['source_sha']}. "
         "Unpack a package into a new folder and run `bash start.sh` there. "
         "Each package has a .sha256 file and a GitHub build attestation: "
         f"`gh attestation verify <package> --repo {rc.repository()} "

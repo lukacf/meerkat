@@ -1,6 +1,6 @@
 [package]
 name = "forge-windows"
-version = "0.9.17"
+version = "0.9.44"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

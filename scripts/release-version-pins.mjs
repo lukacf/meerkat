@@ -20,8 +20,8 @@
 // Markdown and MDX prose, scripts/ (its release-tooling tests run in every
 // plan's format + governance lane), .claude/ and .github/, and the roots of
 // the repository's other products (ci/products.json at --revision: meta/,
-// connect/), which release on version lines of their own and may spell
-// their own or Core's versions.
+// connect/). Their product tools update explicit versions and Core pins
+// as part of the same release.
 //
 // usage: release-version-pins.mjs --from X.Y.Z --to X.Y.Z [--revision REV]
 // Exit 0 when clean, 1 on any pin, 2 on an error.

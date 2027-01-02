@@ -38,10 +38,13 @@ def revision():
 def version():
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     sdk = tomllib.loads((SDK / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    deps = tomllib.loads((FORGE / "pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    forge = tomllib.loads((FORGE / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    manifest = ROOT / "connect/crates/meerkat-connect/Cargo.toml"
+    connect = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
     if (workspace != guide_sdk.declared_core_version() or sdk != workspace
-            or f"meerkat-meta=={sdk}" not in deps):
-        raise ValueError("Core, the Guide, and the Meta Python SDK must share one version.")
+            or connect != workspace or forge["version"] != workspace
+            or f"meerkat-meta=={sdk}" not in forge["dependencies"]):
+        raise ValueError("Core, Connect, Forge, the Guide and the Meta Python SDK must share one version.")
     return workspace
 
 
@@ -126,6 +129,15 @@ def check_browser_commands(bundle, *, windows=False):
         ("meerkat-connect", ("agent",)),
     )
     env = child_environment(os.environ, inherit_provider=False)
+    connect = bundle / "bin" / ("meerkat-connect.exe" if windows else "meerkat-connect")
+    expected = f"meerkat-connect {version()}".encode("ascii")
+    try:
+        result = subprocess.run([connect, "--version"], cwd=bundle, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Cannot read the staged meerkat-connect version.") from None
+    if result.stdout.splitlines() != [expected]:
+        raise ValueError("The staged meerkat-connect version differs from the selected release.")
     for name, commands in checks:
         executable = bundle / "bin" / (name + ".exe" if windows else name)
         for command in commands:
@@ -143,9 +155,9 @@ def stage(work, bundle, binaries, identity):
     for name, path in binaries.items():
         tool = bundle / "bin" / name
         copy(path, tool, executable=True)
-        if identity["target"] == "macos-x86_64":
-            # Intel linkers need not ad hoc sign. Sign only the staged copy
-            # before hashing it. Smoke verifies the extracted bytes.
+        if identity["target"] in ("macos-arm64", "macos-x86_64"):
+            # Match rkat on both Mac architectures. Sign the staged copy
+            # before probing and hashing it. Smoke verifies the extracted bytes.
             subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", tool],
                            check=True, timeout=60)
     check_browser_commands(bundle)

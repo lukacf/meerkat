@@ -1233,9 +1233,10 @@ for changed exports, destination files and existing state.
 ## Check the first Guide turn in a Linux download
 
 This optional developer check runs against an unpacked companion on a Linux
-x86-64 test environment with `/usr/bin/gio` and no `/usr/bin/xdg-open`.
-Forge prefers xdg-open when installed, so this check exits early on those
-desktops to keep the browser handoff inside the test environment.
+x86-64 test environment with `/usr/bin/gio`. The check opens a harmless HTML
+file through `xdg-open` when installed, or directly through GIO otherwise.
+It stops before launching Forge if the private test browser handler does
+not receive that file.
 [Verify the download](release/colony/README.md#verify-and-unpack)
 before running it. Use the matching source checkout, CPython 3.12 and the
 Console’s Playwright installation with Chromium. Set `CHROME` to an absolute

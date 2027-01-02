@@ -6,6 +6,7 @@
 // global:live. The host alone interprets those files and resolves credentials.
 // Never record URLs, request bodies, page text, screenshots or exception data.
 'use strict';
+const { linuxDesktop } = require('./colony_linux_desktop.cjs');
 
 const fs = require('node:fs');
 const { join, resolve, isAbsolute } = require('node:path');
@@ -66,27 +67,6 @@ async function choosePort() {
   const { port } = server.address();
   await new Promise(done => server.close(done));
   return port;
-}
-
-function desktop(root) {
-  const env = { HOME: root, PATH: process.env.PATH, USER: process.env.USER,
-    PYTHON_BIN: process.env.PYTHON_BIN, LANG: 'en_US.UTF-8' };
-  if (mac) {
-    check(process.arch === 'arm64' && process.env.GITHUB_ACTIONS === 'true');
-    return { env, opened: join(process.env.RUNNER_TEMP, 'colony-opener/open') };
-  }
-  check(process.platform === 'linux');
-  env.XDG_DATA_HOME = join(root, 'data');
-  env.XDG_CONFIG_HOME = join(root, 'config');
-  fs.mkdirSync(join(env.XDG_DATA_HOME, 'applications'), { recursive: true });
-  fs.mkdirSync(env.XDG_CONFIG_HOME);
-  fs.writeFileSync(join(env.XDG_CONFIG_HOME, 'mimeapps.list'),
-    '[Default Applications]\ntext/html=Colony.desktop;\n');
-  fs.writeFileSync(join(env.XDG_DATA_HOME, 'applications/Colony.desktop'),
-    '[Desktop Entry]\nType=Application\nName=Colony\nMimeType=text/html;\nExec=' + root + '/receive %u\n');
-  fs.writeFileSync(join(root, 'receive'),
-    '#!/bin/sh\nset -eu\nprintf %s "$1" > "$HOME/next"\nmv "$HOME/next" "$HOME/open"\n', { mode: 0o700 });
-  return { env, opened: join(root, 'open') };
 }
 
 async function enter(browser, home, port, opened, child) {
@@ -491,7 +471,10 @@ async function shutdown(page, exited) {
 
 async function exercise(browser, binary, root) {
   const home = join(root, 'forge');
-  const { env, opened } = desktop(root);
+  if (mac) check(process.arch === 'arm64' && process.env.GITHUB_ACTIONS === 'true');
+  const env = mac ? { HOME: root, PATH: process.env.PATH, USER: process.env.USER,
+    PYTHON_BIN: process.env.PYTHON_BIN, LANG: 'en_US.UTF-8' } : await linuxDesktop(root);
+  const opened = mac ? join(process.env.RUNNER_TEMP, 'colony-opener/open') : join(root, 'open');
   const port = await choosePort();
   const args = ['serve', '--colony', '--port', String(port), '--home', home];
   if (config) {

@@ -7,7 +7,7 @@
   "source_docs_path": "connect/docs/site",
   "source_docs_tree": "9e1d0dd856d4a616a9abc315e757e04756cc4bb1",
   "connect_source_state": "monorepo_sync",
-  "connect_source_version": "0.9.17",
+  "connect_source_version": "0.9.44",
   "existing_products_unchanged": true,
   "static_validation": "pass",
   "mirror_adjustments": [

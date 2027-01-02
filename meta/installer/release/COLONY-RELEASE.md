@@ -1,19 +1,17 @@
 # Release the Connect and Forge companion
 
-The release owner publishes this optional bundle on `colony-vVERSION`. It
-pairs the native Connect CLI, colony host, Meta gateway, Python SDK and Forge
-with one Core and Meta release commit. It has its own GitHub release, never
-latest. Leave the assets and inventories of Core, Meta, standalone Connect
-and the Forge installer untouched. Their version numbers and publish commands
-belong to their respective releases. The commands below are for the companion
-only.
+From 0.9.44 onward, ship Connect and Forge with every Core and Meta
+release. Use one version and one source commit across all four products.
+Publish the companion assets on the matching non-latest GitHub release
+under `colony-vVERSION`. Keep the existing Core and Meta asset inventories
+and the prior releases intact.
 
 [Build and sign](../../../.github/workflows/connect-forge-downloads.yml)
 produces candidates. A green PR, an Actions artifact and a published
 download are three different things. The
 [verifier](../../scripts/verify-colony-release.py) makes no changes to GitHub
-or the checkout. Its JSON records which check passed. The owner decides
-whether to publish, which platforms to include and when to announce them.
+or the checkout. Its JSON records which check passed. The release owner verifies the complete set
+of downloads and install links before announcing availability.
 
 ## Find the candidate
 
@@ -257,6 +255,9 @@ applications menu. Check that the
 browser shows the first setup screen without sending a prompt. Close the
 tab and open the shortcut again. Record the result and any system prompt.
 Check the packaged `bin/meerkat-connect agent --help` separately.
+Compare the installed Connect CLI and Forge launcher `--version` output
+with the selected release, including the Windows executables and launch
+command in the download guide. Stop on any mismatch.
 
 On Mac, keep the browser's download protections in place. If the system
 refuses to open a program, record which step failed and stop. The package
@@ -276,5 +277,7 @@ gh release view "$tag" --repo "$repo" --json url,isDraft,tagName,assets
 
 Verify the public link and smoke-test each advertised download as a user
 with [the download guide](colony/README.md). Only then send the verified
-URL to the owner of the paired release notes. Retain the accepted digests,
+URL to the owner of the paired release notes. Check the rendered
+installation pages and mirrors against those public URLs, the release
+version and the corresponding verification instructions. Retain the accepted digests,
 source, run and attempt IDs and readback results with the release evidence.

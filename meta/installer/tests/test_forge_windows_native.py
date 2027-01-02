@@ -81,7 +81,7 @@ def test_release_build_selects_one_locked_toolset(native, tmp_path, monkeypatch,
     assert report["observed_sha256"].keys() == native.source.TARGETS.keys()
 
 
-@pytest.mark.parametrize("missing", [None, "browser-control", "agent", "rpc_gateway"])
+@pytest.mark.parametrize("missing", [None, "browser-control", "agent", "rpc_gateway", "meerkat-connect"])
 def test_windows_commands_only_run_on_held_staged_exes(native, tmp_path, monkeypatch, missing):
     folder = tmp_path / "new scratch"
     pins = {}
@@ -103,6 +103,12 @@ def test_windows_commands_only_run_on_held_staged_exes(native, tmp_path, monkeyp
             held.pop()
 
     def run(command, *, env, cwd, stdin, timeout, check, **_):
+        if command == [folder / "bin/meerkat-connect.exe", "--version"]:
+            assert held == [folder / "bin"] and cwd == folder
+            assert "OPENAI_API_KEY" not in env and check and timeout == 30 and stdin == subprocess.DEVNULL
+            checked.append("meerkat-connect")
+            version = b"1.2.2" if missing == "meerkat-connect" else b"1.2.3"
+            return subprocess.CompletedProcess(command, 0, b"meerkat-connect " + version + b"\r\n")
         if command[1] == "--version":
             assert held == [folder / "bin"] and command == [folder / "bin/rpc_gateway.exe", "--version"]
             assert "OPENAI_API_KEY" not in env and check and timeout == 30 and stdin == subprocess.DEVNULL
@@ -129,5 +135,5 @@ def test_windows_commands_only_run_on_held_staged_exes(native, tmp_path, monkeyp
             native.rehearse(tmp_path, pins, folder)
     else:
         native.rehearse(tmp_path, pins, folder)
-        assert checked == ["rpc_gateway", "browser-models", "browser-plan", "browser-host", "browser-control", "agent"]
+        assert checked == ["rpc_gateway", "meerkat-connect", "browser-models", "browser-plan", "browser-host", "browser-control", "agent"]
     assert not held

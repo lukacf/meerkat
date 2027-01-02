@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.44] - 2027-01-02
+
+### Added
+
+- Forge walks you through planning a team, reviewing the services it
+  needs and deploying it. You can reopen a saved plan and review it
+  without a live Guide connection. The [illustrated walkthrough](https://docs.rkat.ai/meta/forge/quickstart)
+  shows how to resume after an interruption. (#4259, #4265)
+- For a new server colony, choose **Download Docker deployment** in
+  Forge. The ZIP includes the team configuration, a Compose file and
+  `deploy.sh`. Teams can reuse one Linux image while keeping settings,
+  state, data and workspaces in separate volumes. (#4286)
+
+### Changed
+
+- WorkGraph History can show rows and search matches from the first two
+  pages while the rest of the queue loads. The Console reuses unchanged
+  transcript pages and does less work to refresh the roster and topology.
+  (#4259, #4301, #4304)
+- `meta/workgraph/snapshot` can return `finished_counts` from the same
+  snapshot. Clients can request totals separately when the field is
+  absent. (#4300)
+
+### Fixed
+
+- Switching tabs no longer leaves pending Console updates waiting for a
+  suspended animation frame. (#4304)
+- Running `deploy.sh --prepare`, `--start` or `--upgrade` over SSH leaves
+  the rest of the caller’s input available for subsequent commands.
+- Meta marks an MCP delivery as unconfirmed when the text receipt gives
+  conflicting values for `status`, even if the last value agrees with the
+  structured result. (#4287)
+
+### Upgrade notes
+
+- Connect and Forge use the same release number as Core and Meta.
+  The desktop package adds Windows x64 support. See the
+  [upgrade guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-44)
+  for the matching release tags and the files to verify.
+
 ## [0.9.43] - 2027-01-01
 
 ### Breaking

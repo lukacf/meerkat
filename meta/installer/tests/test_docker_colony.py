@@ -76,6 +76,25 @@ def test_reuse_is_bound_to_image_inputs():
     assert original != docker_colony._image_name({"a": "first", "b": "changed"})
 
 
+@pytest.mark.skipif(os.name != "posix", reason="The Docker host script uses a POSIX shell")
+def test_unattended_commands_leave_the_callers_input_alone(tmp_path):
+    for name, data in export(plan()).items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    # Compose can read stdin even with -T. In an SSH script this is the next command.
+    stub = tmp_path / "docker"
+    stub.write_text('#!/bin/sh\ncase "$*" in "compose run "*) cat >>received ;; esac\n')
+    stub.chmod(0o700)
+    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+    for mode in ("--start", "--upgrade"):
+        subprocess.run(["sh", "deploy.sh", mode], cwd=tmp_path, env=env,
+                       input=b"echo deployment-ready\n", check=True)
+        assert (tmp_path / "received").read_bytes() == b""
+    subprocess.run(["sh", "deploy.sh", "--stdin"], cwd=tmp_path, env=env, input=b"{}", check=True)
+    assert (tmp_path / "received").read_bytes() == b"{}"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="The Docker host script uses POSIX permissions")
 def test_prepare_from_owner_only_export(tmp_path):
     files = export(plan())

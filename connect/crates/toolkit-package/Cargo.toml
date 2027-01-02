@@ -1,15 +1,14 @@
 [package]
 name = "toolkit-package"
-version = "0.9.17"
+version = "0.9.44"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
 
 [package.metadata.release]
-# Core's `cargo release` (shared version, tag v{{version}}) must never bump
-# this crate: its product releases on a version line of its own
-# (ci/products.json).
+# Product tooling sets the shared release version explicitly for this crate.
+# Keep it outside Core's `cargo release` bump (ci/products.json).
 release = false
 
 [lints.rust]

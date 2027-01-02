@@ -6,6 +6,8 @@ import argparse
 import hashlib
 import json
 import re
+from pathlib import Path
+import tomllib
 
 import httpx
 import pytest
@@ -30,7 +32,7 @@ LEAVES = {
     "installation open", "installation settings show", "installation export",
 }
 SECRET_OPTION = re.compile(r"secret|passw|passphrase|token|credential|api.?key|^--key$|^--keys?$|private", re.I)
-VERSION = "0.3.2"
+VERSION = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]["version"]
 
 
 def parsers(parser, path=()):

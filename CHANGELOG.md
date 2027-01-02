@@ -35,6 +35,55 @@ them.
 
 ## [Unreleased]
 
+## [0.9.44] - 2027-01-02
+
+### Breaking
+
+- **Schedule recovery.** When a dispatch acknowledgement is missing inside
+  the catch-up window, `skip_if_running` now checks whether the busy target
+  accepted the original input. An accepted input keeps its outcome. Only
+  confirmed absence permits a skip. Custom `ScheduleTargetDelivery` adapters
+  should handle `ExistingDelivery::UnprovenBusy` by looking up the original
+  key without submitting work. Return `ExistingDeliveryAnswer::NotAdmittedWhileBusy`
+  only for confirmed absence. The default implementation defers the lookup.
+  (#4288)
+- **Rust occurrence lifecycle.** Update exhaustive matches in
+  `meerkat-schedule`, `meerkat-machine-schema` and the generated
+  `occurrence_lifecycle` kernel. `OccurrenceLifecycleInput`,
+  `OccurrenceLifecycleInputVariant`, `Input` and `InputKind` add
+  `ResolveBusyNotAdmitted`. `OccurrenceLifecycleEffect`,
+  `OccurrenceLifecycleEffectVariant`, `Effect` and `EffectKind` add
+  `CheckBusyAdmission`. `ClaimRedelivery` adds `BusyLookup`. `TransitionId`
+  adds `TargetProbeBusyCheckAdmission`, `BusyNotAdmittedFromDispatching`
+  and `BusyNotAdmittedAfterSupersession`. Include `unproven_in_window`
+  and `busy_lookup_only` in `OccurrenceLifecycleMachineState` and `State`
+  literals. Both start as `false`. (#4288)
+
+### Added
+
+- Homebrew users can install individual Meerkat binaries or keep the
+  existing `rkat` bundle. Choose one installation for each executable.
+  (#4262, #4263)
+
+### Changed
+
+- Session lists filter and page results before building summaries. SQLite
+  reads recent direct messages without copying the whole batch. (#4297)
+- Restoring sessions and reopening mobs reuse more saved history, member
+  state and connections. Starting an agent also takes fewer repeated
+  scans of skills and less work to prepare model requests. (#4259, #4298, #4299)
+- WorkGraph can return History totals with the working set and reuse
+  rows when loading related targets. (#4300)
+- Connect and Forge now share the Core and Meta release number. Follow
+  the [upgrade guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-44)
+  to choose the matching download for your computer.
+
+### Fixed
+
+- MCP tool results retain text containing duplicate JSON keys, even when
+  the last value matches the structured result. Callers can now detect
+  conflicting values in that text. (#4287)
+
 ## [0.9.43] - 2027-01-01
 
 ### Breaking
@@ -65066,7 +65115,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.43...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.44...HEAD
+[0.9.44]: https://github.com/lukacf/meerkat/compare/v0.9.43...v0.9.44
 [0.9.43]: https://github.com/lukacf/meerkat/compare/v0.9.42...v0.9.43
 [0.9.42]: https://github.com/lukacf/meerkat/compare/v0.9.41...v0.9.42
 [0.9.41]: https://github.com/lukacf/meerkat/compare/v0.9.40...v0.9.41

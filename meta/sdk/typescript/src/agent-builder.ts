@@ -106,13 +106,12 @@ interface RegisteredJobRunner {
 
 interface ActiveJobAttempt {
   readonly runner: DetachedJobHandler;
-  cancelDelivery?: Promise<void>;
+  cancelAccepted: boolean;
   readonly authority: DetachedJobAuthority;
   readonly runnerKey: string;
   readonly runnerHandle: string;
   readonly controller: AbortController;
-  task: Promise<void> | null;
-  adopted: boolean;
+  ownership: "local" | "awaitingRenewal" | "adopted";
   superseded: boolean;
 }
 
@@ -820,7 +819,7 @@ export class CallbackDispatcher {
         sameJobAuthority(active.authority, authority) &&
         active.runnerKey === runnerKey &&
         active.runnerHandle === runnerHandle &&
-        (active.adopted || active.task !== null)
+        active.ownership !== "awaitingRenewal"
       ) {
         return { accepted: true, runner_handle: runnerHandle };
       }
@@ -864,13 +863,12 @@ export class CallbackDispatcher {
       runnerKey,
       runnerHandle,
       controller,
-      task: null,
-      adopted: false,
+      ownership: "local",
+      cancelAccepted: false,
       superseded: false,
     };
     this._installJobAttempt(attempt);
     const task = this._runJob(attempt, context, reporter);
-    attempt.task = task;
     this._jobTasks.add(task);
     void task.finally(() => this._jobTasks.delete(task));
     return { accepted: true, runner_handle: runnerHandle };
@@ -879,12 +877,14 @@ export class CallbackDispatcher {
   private _installJobAttempt(attempt: ActiveJobAttempt): void {
     const { jobId, fence } = attempt.authority;
     const previous = this._jobAttempts.get(jobId);
+    // Abort listeners can synchronously call back into the dispatcher.
+    // Publish the new claim before they can address either attempt.
+    this._jobHighestFence.set(jobId, fence);
+    this._jobAttempts.set(jobId, attempt);
     if (previous !== undefined) {
       previous.superseded = true;
       previous.controller.abort();
     }
-    this._jobHighestFence.set(jobId, fence);
-    this._jobAttempts.set(jobId, attempt);
   }
 
   private async _runJob(
@@ -894,9 +894,12 @@ export class CallbackDispatcher {
   ): Promise<void> {
     const { runner } = attempt;
     try {
-      const result = typeof runner === "function"
-        ? await runner(context)
-        : await runner.run(context);
+      let result: unknown;
+      if (!context.signal.aborted) {
+        result = typeof runner === "function"
+          ? await runner(context)
+          : await runner.run(context);
+      }
       if (attempt.superseded) return;
       if (context.signal.aborted) {
         await reporter.cancelAck();
@@ -925,7 +928,7 @@ export class CallbackDispatcher {
       }
     } finally {
       const current = this._jobAttempts.get(attempt.authority.jobId);
-      if (current === attempt && !attempt.adopted) {
+      if (current === attempt) {
         this._jobAttempts.delete(attempt.authority.jobId);
       }
     }
@@ -1012,11 +1015,12 @@ export class CallbackDispatcher {
         runnerKey,
         runnerHandle,
         controller: new AbortController(),
-        task: null,
-        adopted: true,
+        ownership: "awaitingRenewal",
+        cancelAccepted: false,
         superseded: false,
       };
       this._installJobAttempt(attempt);
+      if (attempt.controller.signal.aborted) return false;
     }
 
     // A cancellation or completion may have raced the heartbeat. Keep a
@@ -1028,7 +1032,11 @@ export class CallbackDispatcher {
     ) {
       return false;
     }
-    if (!renewed && attempt !== active) this._jobAttempts.delete(jobId);
+    // A failed first renewal leaves the adopter pinned. A later offer
+    // retries the heartbeat without invoking a replacement registration.
+    if (renewed && attempt.ownership === "awaitingRenewal") {
+      attempt.ownership = "adopted";
+    }
     return renewed;
   }
 
@@ -1043,22 +1051,19 @@ export class CallbackDispatcher {
     ) {
       return { accepted: false };
     }
-    // An accepted start can repeat a cancellation that crossed its reply.
-    // Pin the original runner and share a successful delivery for this attempt.
-    if (active.cancelDelivery === undefined) {
-      const runner = active.runner;
-      active.cancelDelivery = Promise.resolve().then(async () => {
-        if (typeof runner === "object" && runner !== null) {
-          await runner.cancel?.(jobAuthorityToDict(authority));
-        }
-      });
-      active.controller.abort();
-    }
-    const delivery = active.cancelDelivery;
+    // The hook can itself await a cancellation through the gateway. An
+    // exact repeat accepts the request already in progress without waiting
+    // for the hook or reporting a worker acknowledgement.
+    if (active.cancelAccepted) return { accepted: true };
+    active.cancelAccepted = true;
     try {
-      await delivery;
+      active.controller.abort();
+      const runner = active.runner;
+      if (typeof runner === "object" && runner !== null) {
+        await runner.cancel?.(jobAuthorityToDict(authority));
+      }
     } catch (error) {
-      if (active.cancelDelivery === delivery) delete active.cancelDelivery;
+      active.cancelAccepted = false;
       throw error;
     }
     return { accepted: true };

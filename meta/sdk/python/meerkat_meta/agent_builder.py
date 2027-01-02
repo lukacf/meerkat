@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import inspect
 import logging
 import time
@@ -52,10 +52,11 @@ class _ActiveJobAttempt:
     cancellation: asyncio.Event
     task: asyncio.Task[None] | None
     runner: Any
-    cancel_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cancel_in_progress: bool = False
     cancel_delivered: bool = False
     running_handler: bool = False
     adopted: bool = False
+    awaiting_first_renewal: bool = False
     superseded: bool = False
 
     def interrupt_handler(self) -> None:
@@ -617,6 +618,7 @@ class CallbackDispatcher:
                 and active.authority == authority
                 and active.runner_key == runner_key
                 and active.runner_handle == runner_handle
+                and not active.awaiting_first_renewal
                 and (active.task is None or not active.task.done())
             ):
                 return {"accepted": True, "runner_handle": runner_handle}
@@ -815,6 +817,7 @@ class CallbackDispatcher:
                 task=None,
                 runner=runner,
                 adopted=True,
+                awaiting_first_renewal=True,
             )
             self._install_job_attempt(attempt)
 
@@ -826,8 +829,10 @@ class CallbackDispatcher:
             or attempt.cancellation.is_set()
         ):
             return False
-        if not renewed and attempt is not active:
-            self._job_attempts.pop(authority.job_id, None)
+        # Adoption pins the runner even if the first heartbeat failed. Later
+        # offers retry renewal on this attempt, keeping its cancellation route.
+        if renewed:
+            attempt.awaiting_first_renewal = False
         return renewed
 
     async def _cancel_job(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -838,13 +843,14 @@ class CallbackDispatcher:
         active = self._job_attempts.get(authority.job_id)
         if active is None or active.authority != authority:
             return {"accepted": False}
-        # An accepted start can repeat a cancellation that crossed its reply.
-        # Only a successful delivery to this exact runner suppresses a retry.
-        async with active.cancel_lock:
-            if self._job_attempts.get(authority.job_id) is not active:
-                return {"accepted": False}
-            if active.cancel_delivered:
-                return {"accepted": True}
+        # A hook can await another cancel through the gateway. Accept the
+        # same in-flight request without waiting for the hook to finish.
+        # Only the worker reports cancel_ack, and only hook success skips
+        # later retries. Set the guard before the first possible suspension.
+        if active.cancel_in_progress or active.cancel_delivered:
+            return {"accepted": True}
+        active.cancel_in_progress = True
+        try:
             active.cancellation.set()
             cancel = getattr(active.runner, "cancel", None)
             if callable(cancel):
@@ -854,6 +860,8 @@ class CallbackDispatcher:
             active.interrupt_handler()
             active.cancel_delivered = True
             return {"accepted": True}
+        finally:
+            active.cancel_in_progress = False
 
     # --- Provider dispatch helpers ---
 

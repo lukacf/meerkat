@@ -431,6 +431,109 @@ describe("detached callback jobs", () => {
     );
   });
 
+  it("publishes the successor before a predecessor's abort listener can cancel", async () => {
+    for (const adopt of [false, true]) {
+      const dispatcher = new CallbackDispatcher();
+      const reports: [string, unknown][] = [];
+      const runs: number[] = [];
+      const cancellations: unknown[] = [];
+      const replies: Promise<unknown>[] = [];
+      dispatcher.registerJobRpc(async (method, params) => {
+        reports.push([method, params.authority]);
+        return null;
+      });
+      dispatcher.registerJobCredentialResolver(async () => ({}));
+      await register(dispatcher, {
+        async run(context) {
+          runs.push(context.authority.fence);
+          if (context.authority.fence !== AUTHORITY_1.fence) return;
+          await new Promise<void>((resolve) => {
+            context.signal.addEventListener("abort", () => {
+              for (const authority of [AUTHORITY_1, AUTHORITY_2]) {
+                replies.push(dispatcher.handleCallback("callback/job/cancel", { authority }));
+              }
+              resolve();
+            }, { once: true });
+          });
+        },
+        reconcile() { return true; },
+        cancel(authority) { cancellations.push(authority); },
+      });
+      await dispatcher.handleCallback("callback/job/start", startParams());
+      const next = startParams(AUTHORITY_2, "callback:job-1:attempt:2");
+      if (adopt) {
+        assert.deepEqual(await dispatcher.handleCallback("callback/job/reconcile", {
+          attempts: [{ ...next, restart_class: "adoptable", lease_expires_at_ms: 999 }],
+        }), { live_attempts: [] });
+      } else {
+        await dispatcher.handleCallback("callback/job/start", next);
+      }
+      assert.deepEqual(await Promise.all(replies), [{ accepted: false }, { accepted: true }]);
+      await dispatcher.waitForJobTasks();
+      assert.deepEqual(runs, [AUTHORITY_1.fence]);
+      assert.deepEqual(cancellations, [AUTHORITY_2]);
+      assert.deepEqual(reports, adopt ? [] : [["meta/jobs/cancel_ack", AUTHORITY_2]]);
+    }
+  });
+
+  it("keeps the original adopter through a failed heartbeat without accepting a start", async () => {
+    const dispatcher = new CallbackDispatcher();
+    const hooks: string[] = [];
+    let renewals = 0;
+    dispatcher.registerJobRpc(async () => {
+      if (++renewals === 1) throw new Error("heartbeat unavailable");
+      return null;
+    });
+    const runner = (name: string) => ({
+      run() { hooks.push("run " + name); },
+      reconcile() { hooks.push("adopt " + name); return true; },
+      cancel() { hooks.push("cancel " + name); },
+    });
+    const reconcile = () => dispatcher.handleCallback("callback/job/reconcile", {
+      attempts: [adoptableAttempt()],
+    });
+    const start = () => dispatcher.handleCallback("callback/job/start", startParams());
+    await register(dispatcher, runner("first"));
+    assert.deepEqual(await reconcile(), { live_attempts: [] });
+    await register(dispatcher, runner("second"), "network", "build-2");
+    const runner_handle = "callback:job-1:attempt:1";
+    assert.deepEqual(await start(), { accepted: false, runner_handle });
+    assert.deepEqual(await reconcile(), { live_attempts: [AUTHORITY_1] });
+    assert.deepEqual(await start(), { accepted: true, runner_handle });
+    await dispatcher.handleCallback("callback/job/cancel", { authority: AUTHORITY_1 });
+    assert.deepEqual(hooks, ["adopt first", "cancel first"]);
+    assert.equal(renewals, 2);
+  });
+
+  it("accepts nested cancel without blocking and retries failed hooks", { timeout: 5000 }, async () => {
+    const dispatcher = new CallbackDispatcher();
+    const cancel = () => dispatcher.handleCallback("callback/job/cancel", {
+      authority: AUTHORITY_1,
+    });
+    const reports: string[] = [];
+    dispatcher.registerJobRpc(async (method) => { reports.push(method); return null; });
+    let calls = 0;
+    await register(dispatcher, {
+      run() { throw new Error("adoption must not start work"); },
+      reconcile() { return true; },
+      async cancel() {
+        calls += 1;
+        // A request routed through the gateway can return on a later turn.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(await cancel(), { accepted: true });
+        if (calls === 1) throw new Error("temporary refusal");
+      },
+    });
+    await dispatcher.handleCallback("callback/job/reconcile", {
+      attempts: [adoptableAttempt()],
+    });
+    await assert.rejects(cancel(), /temporary refusal/);
+    assert.deepEqual(await cancel(), { accepted: true });
+    assert.deepEqual(await cancel(), { accepted: true });
+    assert.equal(calls, 2);
+    assert.deepEqual(reports, ["meta/jobs/heartbeat"]);
+  });
+
   it("coalesces successful cancels on the original runner and retries a failure", async () => {
     const calls: Record<string, unknown>[] = [];
     const dispatcher = new CallbackDispatcher();

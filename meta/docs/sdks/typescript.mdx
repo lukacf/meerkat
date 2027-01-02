@@ -1404,9 +1404,13 @@ of the run that submitted the job (see below), recorded with the job, or
 
 **Cancelling a job.** The SDK sends cancellation to the runner that started
 or adopted the active attempt, even if you registered a different runner
-under the same name. If the cancel hook succeeds, repeated requests for
-that attempt skip the hook. If it raises an error, the SDK can try again
-on the next request.
+under the same name. If the first lease renewal fails after adoption,
+the SDK keeps that runner and waits for a successful renewal before
+reporting the attempt as live.
+
+Repeated requests during a cancel hook return immediately. If the hook
+succeeds, the SDK skips it on future requests for that attempt. A failed
+hook can run again on the next request.
 
 If you implement a custom host, match the job ID, attempt ID and fence
 before acting on `callback/job/cancel`. Make repeated requests safe.

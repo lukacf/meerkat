@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import Context
 from typing import Any
 
 import pytest
@@ -538,6 +539,103 @@ async def test_cancel_during_adoption_heartbeat_preserves_delivery(renewal_fails
     assert await reconcile == {"live_attempts": []}
     assert await dispatcher.handle_callback("callback/job/cancel", request) == {"accepted": True}
     assert calls == ["adopt", "cancel"]
+
+
+@pytest.mark.asyncio
+async def test_reentrant_cancel_accepts_request_but_hook_failure_remains_retryable() -> None:
+    dispatcher = CallbackDispatcher()
+    request = {"authority": AUTHORITY_1}
+    reports: list[str] = []
+    deliveries = 0
+
+    async def rpc(method: str, _params: dict[str, Any]) -> None:
+        reports.append(method)
+
+    async def cancel() -> Any:
+        return await dispatcher.handle_callback("callback/job/cancel", request)
+
+    class Runner:
+        async def run(self, _context: DetachedJobContext) -> None:
+            raise AssertionError("reconcile must not start work")
+
+        async def reconcile(self, _attempt: dict[str, Any]) -> bool:
+            return True
+
+        async def cancel(self, authority: dict[str, Any]) -> None:
+            nonlocal deliveries
+            assert authority == AUTHORITY_1
+            deliveries += 1
+            if deliveries == 1:
+                assert await cancel() == {"accepted": True}
+                # A gateway round trip dispatches a separate callback with
+                # none of the hook's local task context.
+                nested = Context().run(asyncio.create_task, cancel())
+                assert await nested == {"accepted": True}
+                raise RuntimeError("hook failed after nested cancellation")
+
+    dispatcher.register_job_rpc(rpc)
+    await register(dispatcher, Runner())
+    offered = {**start_params(), "restart_class": "adoptable"}
+    await dispatcher.handle_callback("callback/job/reconcile", {"attempts": [offered]})
+    with pytest.raises(RuntimeError, match="hook failed after nested cancellation"):
+        await asyncio.wait_for(cancel(), timeout=1)
+    assert deliveries == 1
+    assert await cancel() == {"accepted": True}
+    assert await cancel() == {"accepted": True}
+    assert deliveries == 2
+    assert reports == ["meta/jobs/heartbeat"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_renewal", [False, True])
+async def test_failed_first_renewal_keeps_runner_for_cancel_and_retry(
+    retry_renewal: bool,
+) -> None:
+    calls: list[str] = []
+    heartbeats = 0
+
+    async def rpc(method: str, params: dict[str, Any]) -> None:
+        nonlocal heartbeats
+        assert method == "meta/jobs/heartbeat"
+        assert params["authority"] == AUTHORITY_1
+        heartbeats += 1
+        if heartbeats == 1:
+            raise RuntimeError("renewal failed")
+
+    class Runner:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def run(self, _context: DetachedJobContext) -> None:
+            calls.append(f"run {self.name}")
+
+        async def reconcile(self, _attempt: dict[str, Any]) -> bool:
+            calls.append(f"adopt {self.name}")
+            return True
+
+        async def cancel(self, _authority: dict[str, Any]) -> None:
+            calls.append(f"cancel {self.name}")
+
+    dispatcher = CallbackDispatcher()
+    dispatcher.register_job_rpc(rpc)
+    await register(dispatcher, Runner("original"))
+    offered = {**start_params(), "restart_class": "adoptable"}
+    offer = {"attempts": [offered]}
+    assert await dispatcher.handle_callback("callback/job/reconcile", offer) == {
+        "live_attempts": []
+    }
+    await register(dispatcher, Runner("replacement"), scope_id="build-2")
+    assert not (await dispatcher.handle_callback("callback/job/start", offered))["accepted"]
+    if retry_renewal:
+        assert await dispatcher.handle_callback("callback/job/reconcile", offer) == {
+            "live_attempts": [AUTHORITY_1]
+        }
+        assert (await dispatcher.handle_callback("callback/job/start", offered))["accepted"]
+    assert await dispatcher.handle_callback(
+        "callback/job/cancel", {"authority": AUTHORITY_1}
+    ) == {"accepted": True}
+    assert heartbeats == (2 if retry_renewal else 1)
+    assert calls == ["adopt original", "cancel original"]
 
 
 @pytest.mark.asyncio

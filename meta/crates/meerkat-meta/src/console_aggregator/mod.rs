@@ -149,7 +149,7 @@ pub use types::{
     ConsoleTimelineWindowQuery, ConsoleTurnOrigin, ConsoleVisibility, IdentityFirstReservation,
     NewConsoleFrame,
 };
-pub(crate) use types::{ConsoleHumanAttribution, ConsoleSendWaiter};
+pub(crate) use types::{ConsoleHumanAttribution, ConsoleSendWaiter, ScheduledSendLane};
 
 /// The file owner evaluates both parties' rights against the actual
 /// member the lane will use. No grant travels on a Console frame.
@@ -769,6 +769,7 @@ struct ClassicResend<'a> {
     content: &'a ContentInput,
     skill_references: Vec<meerkat_core::skills::SkillKey>,
     handling_mode: HandlingMode,
+    waiter: ConsoleSendWaiter,
 }
 
 impl ClassicResend<'_> {
@@ -797,24 +798,30 @@ impl ClassicResend<'_> {
     /// to the session the send recorded: the member is a durable identity's
     /// local session (the identity runtime route of
     /// [`dispatch_message_to_resolved_member`], which carries the send's
-    /// delivery identity and expected session). An externally bound or
-    /// mob-routed member is never dispatched again: its delivery may carry no
-    /// key, so a second submission could duplicate it.
+    /// delivery identity and expected session). For a scheduled send,
+    /// send_console_human_on_mob also enforces both pins and refuses
+    /// a switch to unkeyed remote delivery.
     async fn keyed_and_pinned(&self, frame: &ConsoleFrame) -> bool {
         if frame.session_id.is_none() {
             return false;
         }
-        let Some(identity_runtime) = self.resolved.identity_runtime() else {
+        let scheduled = self.waiter == ConsoleSendWaiter::NoOne;
+        if scheduled && ScheduledSendLane::recorded(frame) != Some(ScheduledSendLane::Local) {
             return false;
+        }
+        let Some(identity_runtime) = self.resolved.identity_runtime() else {
+            return scheduled;
         };
         // A name the runtime refuses (Core holds it for an identity the
         // runtime has not registered, or its entry could not be read) is no
         // keyed identity delivery: never dispatched again.
-        let Ok(Some(identity)) = identity_runtime
+        let identity = match identity_runtime
             .identity_for_member_mutation(&self.resolved.runtime_identity)
             .await
-        else {
-            return false;
+        {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return scheduled,
+            Err(_) => return false,
         };
         identity_runtime
             .console_human_delivery_is_keyed(&identity)
@@ -4743,6 +4750,7 @@ impl MetaConsoleAggregator {
             content: &content,
             skill_references: request.selected_skill_keys(),
             handling_mode,
+            waiter: ConsoleSendWaiter::of_origin_kind(request.origin_kind),
         };
         if let Some(existing) = self
             .inner
@@ -4781,6 +4789,23 @@ impl MetaConsoleAggregator {
         }
 
         resend.check_image_input().await?;
+        // Record the selected route before the first possible dispatch.
+        // A bridge-backed external peer can also have a session. Only a
+        // recorded, enforced local route can be replayed after a crash.
+        let scheduled_lane = if resend.waiter == ConsoleSendWaiter::NoOne {
+            let status = crate::member_status_observation::observe_member_status_until(
+                &resolved.handle,
+                &resolved.member.agent_identity,
+                tokio::time::Instant::now() + INTERACTIVE_SEND_READ_BOUND,
+            )
+            .await
+            .map_err(|error| ConsoleSendError::Dispatch(error.to_string()))?;
+            Some(ScheduledSendLane::for_local(
+                status.external_member.is_none(),
+            ))
+        } else {
+            None
+        };
         // The dispatch claim is taken before the frame exists, so a
         // concurrent identical send finds the frame owned.
         let frame_id = stable_frame_id(&dedupe_key);
@@ -4881,6 +4906,9 @@ impl MetaConsoleAggregator {
             caused_by_frame_id: None,
         };
         redact_frame(host_policy.as_ref(), &mut new_frame);
+        if let Some(lane) = scheduled_lane {
+            lane.record(&mut new_frame.payload);
+        }
         // A notice's frame records its mark, kept over a redacted payload:
         // the dispatch below, and every redispatch, reads it there.
         if let Some(mark) = operator_notice {
@@ -4925,6 +4953,7 @@ impl MetaConsoleAggregator {
             (resolved, host_policy),
             (content, request.selected_skill_keys()),
             handling_mode,
+            ConsoleSendWaiter::of_origin_kind(request.origin_kind),
             (dispatching, claim),
             interaction_id,
         );
@@ -4963,6 +4992,7 @@ impl MetaConsoleAggregator {
                     (resend.resolved.clone(), resend.host_policy.clone()),
                     (resend.content.clone(), resend.skill_references),
                     resend.handling_mode,
+                    resend.waiter,
                     (dispatching, claim),
                     interaction_id,
                 );
@@ -5087,6 +5117,49 @@ impl MetaConsoleAggregator {
             .send_admission_override
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reader);
+    }
+
+    /// Join a scheduled send to the decision of its ConsoleSendMachine.
+    /// Both send lanes return an acceptance before their tasks have delivered
+    /// anything. A claim ending only wakes this read. It can also mean the
+    /// dispatch task stopped without writing a decision.
+    pub(crate) async fn scheduled_send_state(
+        &self,
+        accepted: &ConsoleInteractionAccepted,
+    ) -> Result<SendState, ConsoleSendError> {
+        if let Some(state) = SendState::from_send_frame_status(accepted.status)
+            && !state.is_unsettled()
+        {
+            return Ok(state);
+        }
+        self.inner
+            .send_dispatch_claims
+            .wait_for_release(&accepted.input_frame_id)
+            .await;
+        // Console schedules are served by the default mob alone. Never
+        // re-resolve the member name or move the receipt to a new session.
+        let frame = self
+            .inner
+            .store
+            .send_frame_by_interaction(&accepted.interaction_id)
+            .await
+            .map_err(ConsoleSendError::Log)?
+            .ok_or(ConsoleSendError::State(
+                "scheduled send receipt unavailable",
+            ))?;
+        if frame.mob_id.is_some()
+            || frame.id != accepted.input_frame_id
+            || frame.interaction_id.as_ref() != Some(&accepted.interaction_id)
+            || frame.identity != accepted.identity
+            || frame.session_id != accepted.session_id
+        {
+            return Err(ConsoleSendError::State(
+                "scheduled send receipt changed identity",
+            ));
+        }
+        SendState::from_send_frame_status(frame.status).ok_or(ConsoleSendError::State(
+            "unrecognized scheduled send receipt",
+        ))
     }
 
     /// What the runtime holding `frame`'s recorded session has admitted
@@ -5646,9 +5719,9 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(
-            self.reserve_identity_first_send(request, None, session_id, scope, sender, false, None),
-        )
+        Box::pin(self.reserve_identity_first_send(
+            request, None, session_id, scope, sender, false, None, None,
+        ))
         .await
     }
 
@@ -5668,9 +5741,9 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(
-            self.reserve_identity_first_send(request, None, session_id, scope, sender, true, None),
-        )
+        Box::pin(self.reserve_identity_first_send(
+            request, None, session_id, scope, sender, true, None, None,
+        ))
         .await
     }
 
@@ -5693,9 +5766,31 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
-        Box::pin(
-            self.reserve_identity_first_send(request, mob, session_id, scope, sender, false, None),
-        )
+        Box::pin(self.reserve_identity_first_send(
+            request, mob, session_id, scope, sender, false, None, None,
+        ))
+        .await
+    }
+
+    pub(crate) async fn reserve_scheduled_interaction_for_mob(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        session_id: Option<&str>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        lane: ScheduledSendLane,
+    ) -> Result<ScopedReservation, ConsoleSendError> {
+        Box::pin(self.reserve_identity_first_send(
+            request,
+            mob,
+            session_id,
+            scope,
+            sender,
+            false,
+            None,
+            Some(lane),
+        ))
         .await
     }
 
@@ -5721,6 +5816,7 @@ impl MetaConsoleAggregator {
             sender,
             false,
             Some(mark),
+            None,
         ))
         .await
     }
@@ -5737,7 +5833,9 @@ impl MetaConsoleAggregator {
         sender: Option<&ConsoleSender>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
         Box::pin(
-            self.reserve_identity_first_send(request, mob, session_id, scope, sender, true, None),
+            self.reserve_identity_first_send(
+                request, mob, session_id, scope, sender, true, None, None,
+            ),
         )
         .await
     }
@@ -5893,6 +5991,7 @@ impl MetaConsoleAggregator {
         sender: Option<&ConsoleSender>,
         governed: bool,
         operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+        scheduled_lane: Option<ScheduledSendLane>,
     ) -> Result<ScopedReservation, ConsoleSendError> {
         validate_send_request(&request)?;
         // A notice is for the member's next turn, and a governed send
@@ -6059,6 +6158,9 @@ impl MetaConsoleAggregator {
             caused_by_frame_id: None,
         };
         redact_frame(host_policy.as_ref(), &mut new_frame);
+        if let Some(lane) = scheduled_lane {
+            lane.record(&mut new_frame.payload);
+        }
         // A governed send's frame records that this Console reserved it as
         // governed, kept over a redacted payload: its every submission is
         // recorded first, so while unsettled with no owner it submitted
@@ -8496,6 +8598,7 @@ fn spawn_console_send_dispatch(
     producer: (ResolvedConsoleMember, Arc<dyn ConsoleVisibilityPolicy>),
     turn: (ContentInput, Vec<meerkat_core::skills::SkillKey>),
     handling_mode: meerkat_core::types::HandlingMode,
+    waiter: ConsoleSendWaiter,
     owned: (ConsoleFrame, SendDispatchClaim),
     interaction_id: String,
 ) {
@@ -8510,16 +8613,24 @@ fn spawn_console_send_dispatch(
         // So does its notice mark: a frame whose recorded notice this
         // build cannot read is never dispatched as ordinary work.
         let dispatched = match ConsoleHumanAttribution::of_frame_payload(&user_frame.payload) {
-            Ok(attribution) => dispatch_message_to_resolved_member(
-                &resolved,
-                content,
-                &skill_references,
-                handling_mode,
-                &accepted_from_frame(&user_frame),
-                &attribution,
-            )
-            .await
-            .map(drop),
+            Ok(mut attribution) => {
+                // The send fingerprint checks the typed origin on a
+                // replay, even when the host redacted the stored payload.
+                attribution.waiter = waiter;
+                if waiter == ConsoleSendWaiter::NoOne {
+                    attribution.scheduled_lane = ScheduledSendLane::recorded(&user_frame);
+                }
+                dispatch_message_to_resolved_member(
+                    &resolved,
+                    content,
+                    &skill_references,
+                    handling_mode,
+                    &accepted_from_frame(&user_frame),
+                    &attribution,
+                )
+                .await
+                .map(drop)
+            }
             Err(refusal) => Err(ConsoleSendError::InvalidRequest(refusal)),
         };
         match dispatched {
@@ -8549,6 +8660,14 @@ fn spawn_console_send_dispatch(
                 }
             }
             Err(err) => {
+                if waiter == ConsoleSendWaiter::NoOne
+                    && matches!(&err, ConsoleSendError::RuntimeOperation(error)
+                        if error.scheduled_admission_unobserved(ScheduledSendLane::recorded(&user_frame)))
+                {
+                    tracing::warn!(frame_id = %user_frame.id, error = %err,
+                        "scheduled send lost its admission reply, awaiting evidence");
+                    return;
+                }
                 let mut failure_frame = NewConsoleFrame {
                     mob_id: user_frame.mob_id.clone(),
                     id: None,

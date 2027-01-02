@@ -52,12 +52,20 @@ pub(crate) const INTERACTIVE_SEND_READ_BOUND: Duration = Duration::from_secs(45)
 pub(crate) struct SendDispatchClaims {
     // Reserved before the insert. Bind to the actual stored revision
     // as soon as the insert or the replay read completes.
-    live: Mutex<BTreeMap<String, Option<u64>>>,
+    live: Mutex<BTreeMap<String, LiveDispatch>>,
     /// Sends whose submission's native admission answered unresolved in
     /// this process: their input may still be admitted here, so an absent
     /// read of it is not final here (the absence rule). A later process
     /// starts with none.
     unresolved: Mutex<BTreeSet<String>>,
+}
+
+#[derive(Debug, Default)]
+struct LiveDispatch {
+    revision: Option<u64>,
+    // Allocated only when a scheduled fire joins an active dispatch.
+    // Dropping the sender wakes waiters. Only the store says how it ended.
+    release: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl SendDispatchClaims {
@@ -71,11 +79,29 @@ impl SendDispatchClaims {
         let Entry::Vacant(slot) = live.entry(frame_id.to_owned()) else {
             return None;
         };
-        slot.insert(None);
+        slot.insert(LiveDispatch::default());
         Some(SendDispatchClaim {
             claims: Arc::clone(self),
             frame_id: frame_id.to_owned(),
         })
+    }
+
+    /// Subscribe under the claim lock so even a dispatch that finishes
+    /// between reservation and the first poll cannot leave the caller asleep.
+    pub(super) async fn wait_for_release(&self, id: &str) {
+        let released = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(id)
+            .map(|slot| {
+                slot.release
+                    .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+                    .subscribe()
+            });
+        if let Some(mut released) = released {
+            let _ = released.changed().await;
+        }
     }
 
     /// The compare token last observed by the current dispatch owner.
@@ -85,8 +111,7 @@ impl SendDispatchClaims {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
-            .copied()
-            .flatten()
+            .and_then(|slot| slot.revision)
     }
 
     pub(super) fn remember(&self, id: &str, revision: u64) {
@@ -96,7 +121,7 @@ impl SendDispatchClaims {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(id)
         {
-            *slot = Some(slot.unwrap_or_default().max(revision));
+            slot.revision = Some(slot.revision.unwrap_or_default().max(revision));
         }
     }
 

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::console_aggregator::{
-    AllowAllConsoleVisibilityPolicy, ConsoleFrameStatus, ConsoleTimelineQuery,
+    AllowAllConsoleVisibilityPolicy, ConsoleFrameStatus, ConsoleTimelineQuery, ScheduledSendLane,
 };
 use crate::console_schedules::{
     CONSOLE_SCHEDULE_RUNNABLE, ConsoleScheduleDoorSlot, ConsoleScheduleSender,
@@ -1516,6 +1516,338 @@ async fn delivered(fixture: &Fixture, identity: &str, key: &str) -> bool {
     .is_ok()
 }
 
+/// Leave the same durable reservation an interrupted scheduled send leaves.
+/// Its live claim lets a test hold the delivery exactly before admission.
+async fn reserve_scheduled_send(
+    fixture: &Fixture,
+    key: &str,
+    session: Option<&str>,
+    lane: ScheduledSendLane,
+) -> (
+    crate::console_aggregator::ConsoleInteractionAccepted,
+    crate::console_aggregator::SendDispatchClaim,
+) {
+    let request = ConsoleSendRequest {
+        identity: "alpha".into(),
+        content: create_params("alpha")["content"].clone(),
+        origin: "console:schedule".into(),
+        idempotency_key: key.to_string(),
+        handling_mode: None,
+        origin_kind: Some(crate::console_aggregator::ConsoleTurnOrigin::Scheduler),
+        skill_refs: Vec::new(),
+    };
+    match fixture
+        .aggregator
+        .reserve_scheduled_interaction_for_mob(
+            request,
+            None,
+            session,
+            &Caller::human(ERIN).scope(),
+            None,
+            lane,
+        )
+        .await
+        .unwrap()
+    {
+        ScopedReservation::Fresh(accepted, Some(claim)) => (accepted, claim),
+        other => panic!("expected a fresh scoped send: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_admission_joins_live_owner_and_propagates_refusal() -> TestResult {
+    let fixture = identity_first_fixture("scheduled-admission-join").await?;
+    let schedule = create_as(&fixture, Caller::human(ERIN)).await?;
+    let door = doors(
+        &fixture,
+        open_decisions(false),
+        None,
+        crate::auth::session_fence::ConsoleSessionFences::detached(),
+        ungoverned(),
+    );
+    let key = format!("schedule:{schedule}:occurrence:1");
+    let (accepted, claim) =
+        reserve_scheduled_send(&fixture, &key, None, ScheduledSendLane::Local).await;
+    let mut joined = Box::pin(fire(&fixture, &door, &schedule, &key));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut joined)
+            .await
+            .is_err(),
+        "a concurrent replay must wait for the admission decision"
+    );
+    fixture
+        .aggregator
+        .mark_interaction_delivery_failed(&accepted.input_frame_id)
+        .await?;
+    drop(claim);
+    let result = tokio::time::timeout(Duration::from_secs(10), joined).await?;
+    assert!(
+        matches!(result, Err(meerkat::HostRunnableError::Failed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(sends_under(&fixture, "alpha", &key).await.len(), 1);
+    drop(door);
+    fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_admission_lost_owner_with_no_evidence_is_not_success() -> TestResult {
+    let fixture = identity_first_fixture("scheduled-admission-unsettled").await?;
+    let schedule = create_as(&fixture, Caller::human(ERIN)).await?;
+    let door = doors(
+        &fixture,
+        open_decisions(false),
+        None,
+        crate::auth::session_fence::ConsoleSessionFences::detached(),
+        ungoverned(),
+    );
+    let key = format!("schedule:{schedule}:occurrence:1");
+    let (accepted, claim) =
+        reserve_scheduled_send(&fixture, &key, None, ScheduledSendLane::Local).await;
+    drop(claim);
+    let result = fire(&fixture, &door, &schedule, &key).await;
+    assert!(
+        matches!(
+            result,
+            Err(meerkat::HostRunnableError::DeliveryRepairDeferred { .. })
+        ),
+        "a sessionless send has no admission evidence"
+    );
+    let frames = sends_under(&fixture, "alpha", &key).await;
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].id, accepted.input_frame_id);
+    assert_eq!(frames[0].status, ConsoleFrameStatus::Accepted);
+    drop(door);
+    fixture.stop().await;
+    Ok(())
+}
+
+#[test]
+fn scheduled_admission_a_lost_actor_reply_is_not_a_refusal() {
+    let lost = |cause| {
+        crate::identity_first::IdentityRuntimeError::HostHumanInput(
+            crate::identity_first::bridge::HostHumanInputError::Mob(Box::new(cause)),
+        )
+        .scheduled_admission_unobserved(Some(ScheduledSendLane::Local))
+    };
+    assert!(lost(meerkat_mob::MobError::ActorReplyChannelClosed));
+    assert!(lost(meerkat_mob::MobError::ActorCommandTimedOut {
+        command_kind: "SubmitWork",
+        stage: "actor_command_reply",
+    }));
+    assert!(!lost(meerkat_mob::MobError::ActorCommandChannelClosed));
+}
+
+#[test]
+fn scheduled_admission_external_bridge_needs_typed_admission_evidence() {
+    use crate::identity_first::{
+        IdentityRuntimeError,
+        bridge::{BridgeError, BridgeTurnError},
+        runtime::admitted_schedule_turn_error,
+    };
+    let resolved_late = BridgeError::PostAdmissionResolutionFailed("member moved".into());
+    assert!(matches!(
+        admitted_schedule_turn_error(&resolved_late),
+        Some(BridgeTurnError::PostAdmissionResolutionFailed(_))
+    ));
+    assert!(matches!(
+        admitted_schedule_turn_error(&BridgeError::CompletionFailed("turn failed".into())),
+        Some(BridgeTurnError::CompletionFailed(_))
+    ));
+    let opaque = BridgeError::Mob(resolved_late.to_string());
+    assert!(admitted_schedule_turn_error(&opaque).is_none());
+    let unknown = IdentityRuntimeError::Internal(opaque.to_string());
+    assert!(unknown.scheduled_admission_unobserved(Some(ScheduledSendLane::External)));
+    assert!(!unknown.scheduled_admission_unobserved(Some(ScheduledSendLane::Local)));
+}
+
+/// Responses at the two crash boundaries, before and after native admission.
+/// Verify that a replay only asks about the reservation's original session
+/// and keyed input, even if the member now has a different session.
+struct ScheduledEvidence {
+    session: String,
+    frame_id: String,
+    admitted: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::console_aggregator::SendAdmissionReader for ScheduledEvidence {
+    async fn admitted_input(
+        &self,
+        session: &meerkat_core::types::SessionId,
+        key: &str,
+    ) -> Result<Option<crate::console_aggregator::AdmittedInput>, String> {
+        assert_eq!(session.to_string(), self.session);
+        assert_eq!(key, self.frame_id);
+        Ok(self
+            .admitted
+            .then(|| crate::console_aggregator::AdmittedInput {
+                input_id: "already-queued".into(),
+                phase: Some("queued".into()),
+            }))
+    }
+
+    async fn admitted_input_by_id(
+        &self,
+        session: &meerkat_core::types::SessionId,
+        _input: &meerkat_core::lifecycle::InputId,
+    ) -> Result<Option<crate::console_aggregator::AdmittedInput>, String> {
+        assert_eq!(session.to_string(), self.session);
+        Ok(None)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_admission_reconciles_the_pinned_send_on_both_lanes() -> TestResult {
+    struct Redact(bool);
+    impl crate::console_aggregator::ConsoleVisibilityPolicy for Redact {
+        fn redact_payload(
+            &self,
+            frame: &crate::console_aggregator::NewConsoleFrame,
+        ) -> Option<Value> {
+            (frame.kind == "user_input").then(|| {
+                if self.0 {
+                    Value::Null
+                } else {
+                    json!({"redacted": true})
+                }
+            })
+        }
+    }
+    for classic in [true, false] {
+        let fixture = if classic {
+            delivering_fixture("scheduled-recovery-classic").await?
+        } else {
+            identity_first_fixture("scheduled-recovery-identity").await?
+        };
+        let schedule = create_as(&fixture, Caller::human(ERIN)).await?;
+        // The reservation helper looks up an identity-runtime registration
+        // to choose the log namespace. Seed the classic host's interrupted
+        // frames with an empty identity registry under the same runtime key.
+        // Remove it before replay, so the member lane alone can deliver.
+        let reservation_runtime = match &fixture.identity_runtime {
+            Some(runtime) => runtime.clone(),
+            None => {
+                use crate::identity_first::{
+                    DurabilityPolicy, IdentityRuntime, IdentityRuntimeConfig, LocalContinuityStore,
+                    LocalLeaseProvider,
+                };
+                Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+                    continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
+                    lease_provider: Arc::new(LocalLeaseProvider::new()),
+                    runtime_instance_id: "scheduled-reservation".into(),
+                    has_runtime_store: true,
+                    durability_policy: DurabilityPolicy::SyncWriteThrough,
+                    bridge: None,
+                    default_timeout: None,
+                }))
+            }
+        };
+        fixture.aggregator.register_runtime_handles_with_policy(
+            "default",
+            "",
+            fixture.runtime.clone(),
+            Some(reservation_runtime),
+            fixture.events.clone(),
+            Arc::new(Redact(classic)),
+        );
+        let door = doors(
+            &fixture,
+            open_decisions(false),
+            None,
+            crate::auth::session_fence::ConsoleSessionFences::detached(),
+            ungoverned(),
+        );
+        let session = if let Some(runtime) = &fixture.identity_runtime {
+            let identity = crate::identity_first::AgentIdentity::parse("alpha").unwrap();
+            runtime.status(&identity).await.unwrap().session_id
+        } else {
+            fixture
+                .runtime
+                .handle()
+                .resolve_bridge_session_id_observation(&meerkat_mob::AgentIdentity::from("alpha"))
+                .await
+        }
+        .expect("fixture member has a live session")
+        .to_string();
+
+        let mut reservations = Vec::new();
+        for (index, moved, admitted, lane) in [
+            (1, false, false, ScheduledSendLane::Local),
+            (2, true, true, ScheduledSendLane::Local),
+            (3, true, false, ScheduledSendLane::Local),
+            // A bridge session is no proof of local admission. Even a
+            // local member with that session cannot take this replay.
+            (4, false, false, ScheduledSendLane::External),
+        ] {
+            let key = format!("schedule:{schedule}:occurrence:{index}");
+            let recorded = if moved {
+                meerkat_core::types::SessionId::new().to_string()
+            } else {
+                session.clone()
+            };
+            let (accepted, claim) =
+                reserve_scheduled_send(&fixture, &key, Some(&recorded), lane).await;
+            drop(claim);
+            reservations.push((key, recorded, accepted, moved, admitted, lane));
+        }
+        if classic {
+            fixture.aggregator.register_runtime_handles_with_policy(
+                "default",
+                "",
+                fixture.runtime.clone(),
+                None,
+                fixture.events.clone(),
+                Arc::new(Redact(classic)),
+            );
+        }
+        for (key, recorded, accepted, moved, admitted, lane) in reservations {
+            fixture
+                .aggregator
+                .read_send_admission_from(Arc::new(ScheduledEvidence {
+                    session: recorded.clone(),
+                    frame_id: accepted.input_frame_id.clone(),
+                    admitted,
+                }));
+            let result = fire(&fixture, &door, &schedule, &key).await;
+            let expected = if lane == ScheduledSendLane::External {
+                assert!(
+                    matches!(
+                        result,
+                        Err(meerkat::HostRunnableError::DeliveryRepairDeferred { .. })
+                    ),
+                    "{result:?}"
+                );
+                ConsoleFrameStatus::Redacted
+            } else if moved && !admitted {
+                assert!(
+                    matches!(result, Err(meerkat::HostRunnableError::Failed { .. })),
+                    "{result:?}"
+                );
+                ConsoleFrameStatus::DeliveryFailed
+            } else {
+                result?;
+                ConsoleFrameStatus::Delivered
+            };
+            let frame = fixture
+                .aggregator
+                .store()
+                .send_frame_by_interaction(&accepted.interaction_id)
+                .await?
+                .unwrap();
+            assert!(frame.payload.get("content").is_none());
+            assert_eq!(ScheduledSendLane::recorded(&frame), Some(lane));
+            assert_eq!(frame.id, accepted.input_frame_id);
+            assert_eq!(frame.session_id.as_ref(), Some(&recorded));
+            assert_eq!(frame.status, expected);
+        }
+        drop(door);
+        fixture.stop().await;
+    }
+    Ok(())
+}
+
 /// A fire is a console send by the schedule's sender through the Console's
 /// own send path: deduplicated in the sender's send scope under the
 /// occurrence's delivery key (a redelivered occurrence sends once), labelled
@@ -1559,6 +1891,11 @@ async fn a_fire_sends_as_its_sender_through_the_console_send_gate() -> TestResul
     let sent = sends_under(&fixture, "alpha", &key).await;
     assert_eq!(sent.len(), 1, "{sent:#?}");
     let frame = &sent[0];
+    assert_eq!(
+        frame.status,
+        ConsoleFrameStatus::Delivered,
+        "the member lane must settle before the occurrence completes"
+    );
     assert_eq!(frame.payload["content"], json!("Post the morning summary."));
     assert_eq!(frame.payload["origin"], json!("console:schedule"));
     assert_eq!(frame.payload["origin_kind"], json!("scheduler"));
@@ -1972,6 +2309,11 @@ async fn a_fire_takes_the_identity_first_send_and_its_governance() -> TestResult
     fire(&fixture, &open, &schedule_id, &key).await?;
     let sent = sends_under(&fixture, "alpha", &key).await;
     assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(
+        sent[0].status,
+        ConsoleFrameStatus::Delivered,
+        "the identity lane must settle before the occurrence completes"
+    );
     assert_eq!(sent[0].payload["origin"], json!("console:schedule"));
     assert_eq!(sent[0].payload["origin_kind"], json!("scheduler"));
     assert!(

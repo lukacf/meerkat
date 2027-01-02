@@ -18074,6 +18074,15 @@ pub(crate) async fn send_console_human_on_mob(
         deadline,
     )
     .await?;
+    if attribution.scheduled_lane.is_some_and(|lane| {
+        lane != crate::console_aggregator::ScheduledSendLane::for_local(
+            status.external_member.is_none(),
+        )
+    }) {
+        return Err(MobRuntimeError::HostHumanInput(
+            crate::identity_first::bridge::HostHumanInputError::BindingChanged,
+        ));
+    }
     if status.external_member.is_some() {
         // Remote work cannot carry the operator's urgent notice to the
         // member's admission: refuse it instead of delivering the content as

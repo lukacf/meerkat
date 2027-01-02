@@ -79,6 +79,11 @@ pub enum HostRunnableError {
     /// The runnable executed and reported a failure.
     #[error("host runnable invocation failed: {detail}")]
     Failed { detail: String },
+
+    /// A keyed invocation has no terminal evidence yet. Stop renewing this
+    /// claim so the schedule owner can recover the same durable effect.
+    #[error("host runnable delivery awaits reconciliation: {detail}")]
+    DeliveryRepairDeferred { detail: String },
 }
 
 /// Typed error for [`HostRunnableRegistry::register`].
@@ -101,8 +106,10 @@ pub trait HostRunnable: Send + Sync {
     /// non-idempotent external effect it must durably claim or deduplicate
     /// `invocation.delivery_idempotency_key`. Returning `Ok` acknowledges
     /// that stable identity, including an exact replay of earlier completed
-    /// work. Returning `Err` is allowed only before admission, or after a
-    /// durable terminal failure for that same key has been recorded.
+    /// work. A terminal error is allowed only before admission or after a
+    /// durable terminal failure for that same key has been recorded. Use
+    /// [`HostRunnableError::DeliveryRepairDeferred`] for an unresolved
+    /// invocation whose effect can be reconciled under the same key.
     async fn run(
         &self,
         invocation: HostRunnableInvocation,

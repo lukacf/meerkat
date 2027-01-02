@@ -2971,8 +2971,9 @@ impl SharedScheduleTargetAdapter {
     /// Failure mapping for an in-process callback (deliberate decision):
     /// - unregistered runnable or no configured registry → `TargetMissing`
     ///   (the named target does not exist on this host);
-    /// - a `HostRunnableError` returned by the callback → `RuntimeRejected`
-    ///   (the executing runtime refused or failed the work);
+    /// - a callback's `Failed` → `RuntimeRejected`
+    /// - `DeliveryRepairDeferred` leaves the occurrence open for recovery
+    ///   under the same delivery key.
     /// - `TransportError` is deliberately NOT reachable: there is no
     ///   transport hop in an in-process invocation, so no outcome can
     ///   honestly be a transport fault. (Counter-precedent: mob targets own
@@ -3032,6 +3033,9 @@ impl SharedScheduleTargetAdapter {
             Box::pin(async move {
                 Ok(match runnable_host.run_occurrence(invocation).await {
                     Ok(_) => DeliveryTerminal::completed(None),
+                    Err(meerkat_schedule::HostRunnableError::DeliveryRepairDeferred { detail }) => {
+                        return Err(ScheduleDomainError::DeliveryRepairDeferred { detail });
+                    }
                     // Unregistered is the same semantic condition the probe
                     // reports as Unknown: one condition, one terminal class,
                     // regardless of where it is detected.
@@ -3041,10 +3045,12 @@ impl SharedScheduleTargetAdapter {
                             DeliveryFailureReason::TargetMissing,
                         )
                     }
-                    Err(error) => DeliveryTerminal::delivery_failed(
-                        error.to_string(),
-                        DeliveryFailureReason::RuntimeRejected,
-                    ),
+                    Err(error @ meerkat_schedule::HostRunnableError::Failed { .. }) => {
+                        DeliveryTerminal::delivery_failed(
+                            error.to_string(),
+                            DeliveryFailureReason::RuntimeRejected,
+                        )
+                    }
                 })
             }),
         )
@@ -12475,6 +12481,39 @@ mod tests {
                 .map(serde_json::value::RawValue::get),
             Some(r#"{"depth":3}"#)
         );
+    }
+
+    #[tokio::test]
+    async fn host_runnable_delivery_missing_evidence_defers_to_occurrence_recovery() {
+        struct Deferred;
+
+        #[async_trait]
+        impl HostRunnable for Deferred {
+            async fn run(
+                &self,
+                _invocation: HostRunnableInvocation,
+            ) -> Result<HostRunnableOutcome, HostRunnableError> {
+                Err(HostRunnableError::DeliveryRepairDeferred {
+                    detail: "awaiting admission".into(),
+                })
+            }
+        }
+
+        let adapter = host_runnable_adapter(
+            ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new())),
+            Some(registry_with("nightly-report", Arc::new(Deferred))),
+        );
+        let mut occurrence = sample_occurrence();
+        occurrence.target_snapshot = host_runnable_target("nightly-report", None);
+        let delivery_identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &delivery_identity)
+            .await
+            .expect("delivery dispatch");
+        assert!(matches!(
+            dispatch.completion.await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { detail }) if detail == "awaiting admission"
+        ));
     }
 
     #[tokio::test]

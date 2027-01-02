@@ -48,8 +48,8 @@ use crate::console_schedules::{
     AttachedConsoleSchedules, ConsoleScheduleSender, ConsoleScheduledSend,
 };
 use meerkat::{
-    CreateScheduleRequest, OccurrenceFilter, Schedule, ScheduleDomainError, ScheduleId,
-    SchedulePhase, ScheduleRevision, ScheduleService, ScheduleStoreError, TriggerSpec,
+    CreateScheduleRequest, HostRunnableError, OccurrenceFilter, Schedule, ScheduleDomainError,
+    ScheduleId, SchedulePhase, ScheduleRevision, ScheduleService, ScheduleStoreError, TriggerSpec,
     UpdateScheduleRequest,
 };
 
@@ -1262,7 +1262,7 @@ impl crate::console_schedules::ConsoleScheduleDoor for ConsoleSendDoor {
         send: &'life1 ConsoleScheduledSend,
         delivery_key: &'life2 str,
         fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> BoxedSend<'async_trait, Result<(), String>>
+    ) -> BoxedSend<'async_trait, Result<(), HostRunnableError>>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -1288,8 +1288,10 @@ impl ConsoleSendDoor {
         send: &'a ConsoleScheduledSend,
         delivery_key: &'a str,
         fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> BoxedSend<'a, Result<(), String>> {
+    ) -> BoxedSend<'a, Result<(), HostRunnableError>> {
         Box::pin(async move {
+            use crate::console_aggregator::SendState;
+            let refused = |detail| HostRunnableError::Failed { detail };
             // This send path reaches the agents of its runtime's mob. A send to
             // an agent of another mob is never delivered to the agent of the
             // same name here. The door's runtime is the launch mob's wrapper
@@ -1298,16 +1300,18 @@ impl ConsoleSendDoor {
             let served = self.runtime.handle().mob_id().clone();
             let default_mob = crate::member_key::DefaultMob::new(served.clone());
             if send.mob(&default_mob) != served {
-                return Err(format!(
+                return Err(refused(format!(
                     "the Console refused the scheduled send: its agent is a member of mob {}, \
                      which this Console send path does not reach",
                     send.mob(&default_mob)
-                ));
+                )));
             }
             let sender = &send.sender;
             sender
                 .admitted_now(&self.decisions, &self.session_fences, send.defined_at)
-                .map_err(|refusal| format!("the Console refused the scheduled send: {refusal}"))?;
+                .map_err(|refusal| {
+                    refused(format!("the Console refused the scheduled send: {refusal}"))
+                })?;
             // The sender's agent audience, as its live request would hold it:
             // a person owns the agents private to them.
             let private_owner_key = super::private_owner_key_of_send_scope(&sender.scope());
@@ -1363,10 +1367,28 @@ impl ConsoleSendDoor {
             // A fire its lane's read did not let through was not sent: the
             // answer is what that read said, whatever the lane answered with.
             if let Some(why) = fire.as_ref().and_then(|fire| fire.not_sent()) {
-                return Err(why);
+                return Err(refused(why));
             }
-            sent.map(|_accepted| ())
-                .map_err(|error| scheduled_send_failure(&error))
+            let accepted = sent.map_err(|error| scheduled_send_failure(&error))?;
+            // A timeout only ends this wait. The dispatch keeps its claim
+            // and the driver can recover under the original occurrence key.
+            match tokio::time::timeout(
+                INTERACTIVE_SEND_READ_BOUND,
+                self.aggregator.scheduled_send_state(&accepted),
+            )
+            .await
+            {
+                Ok(Ok(SendState::Delivered)) => Ok(()),
+                Ok(Ok(SendState::DeliveryFailed)) => Err(refused(
+                    "the Console recorded delivery failure for the scheduled send".to_string(),
+                )),
+                _ => Err(HostRunnableError::DeliveryRepairDeferred {
+                    detail: format!(
+                        "scheduled send {} awaits admission evidence",
+                        accepted.input_frame_id
+                    ),
+                }),
+            }
         })
     }
 }
@@ -1418,27 +1440,30 @@ fn scheduled_sender(
     }
 }
 
-/// The occurrence failure detail of a scheduled send the Console did not
-/// accept. A send whose admission it could not observe (a timeout, a failed
-/// probe) may still have been admitted: the detail says so, and a
-/// redelivery under the same key would not send it twice.
-fn scheduled_send_failure(error: &AdmittedConsoleSendError) -> String {
+/// The response can be lost after reservation or while reading a previous
+/// attempt. Keep that occurrence recoverable under the same key.
+fn scheduled_send_failure(error: &AdmittedConsoleSendError) -> HostRunnableError {
     let unobserved = matches!(
         error,
         AdmittedConsoleSendError::Send(
-            ConsoleSendError::AdmissionTimeout { .. } | ConsoleSendError::ActorProbe(_)
+            ConsoleSendError::AdmissionTimeout { .. }
+                | ConsoleSendError::ActorProbe(_)
+                | ConsoleSendError::Log(_)
         )
     );
     if unobserved {
-        format!(
-            "the Console could not observe whether the scheduled send was admitted, so it may \
-             have been: {}",
-            error.public_message()
-        )
+        HostRunnableError::DeliveryRepairDeferred {
+            detail: format!(
+                "the Console could not confirm scheduled admission: {}",
+                error.public_message()
+            ),
+        }
     } else {
-        format!(
-            "the Console refused the scheduled send: {}",
-            error.public_message()
-        )
+        HostRunnableError::Failed {
+            detail: format!(
+                "the Console refused the scheduled send: {}",
+                error.public_message()
+            ),
+        }
     }
 }

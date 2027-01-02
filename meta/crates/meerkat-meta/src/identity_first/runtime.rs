@@ -676,6 +676,7 @@ struct ConsoleHumanSend<'a> {
     /// fire (only on the local host-human lane; every other lane delivers
     /// the content as it does without it).
     waiter: crate::console_aggregator::ConsoleSendWaiter,
+    scheduled_lane: Option<crate::console_aggregator::ScheduledSendLane>,
 }
 
 enum DeliveryPreparation<'a> {
@@ -1051,6 +1052,20 @@ struct RefusedRotation {
     retiring: Option<lifecycle_projection::PreparedRetirement>,
     asked_after: Option<u64>,
     first: lifecycle_projection::StepFirstFact,
+}
+
+/// Only the bridge's two terminal turn errors prove an admission when a
+/// scheduled ingress returned no session.
+pub(crate) fn admitted_schedule_turn_error(error: &BridgeError) -> Option<BridgeTurnError> {
+    match error {
+        BridgeError::PostAdmissionResolutionFailed(detail) => Some(
+            BridgeTurnError::PostAdmissionResolutionFailed(detail.clone()),
+        ),
+        BridgeError::CompletionFailed(detail) => {
+            Some(BridgeTurnError::CompletionFailed(detail.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// Map the terminal edge of an admitted turn. Pre-admission outcomes are
@@ -2269,6 +2284,39 @@ fn carries_legacy_identity_mark(binding: &meerkat_mob::MemberBinding) -> bool {
 }
 
 impl IdentityRuntimeError {
+    /// An interrupted actor reply cannot settle a scheduled send. Both
+    /// Console dispatch lanes must leave that frame for native evidence.
+    pub(crate) fn scheduled_admission_unobserved(
+        &self,
+        lane: Option<crate::console_aggregator::ScheduledSendLane>,
+    ) -> bool {
+        use super::bridge::{ActorCallObservation, HostHumanInputError};
+        match self {
+            Self::ActorAdmissionTimeout { .. }
+            | Self::ActorLoopStalled {
+                observation: ActorCallObservation::InFlight,
+                ..
+            }
+            | Self::ActorTerminated {
+                observation: ActorCallObservation::InFlight,
+                ..
+            } => true,
+            Self::HostHumanInput(HostHumanInputError::Mob(error)) => {
+                matches!(
+                    error.as_ref(),
+                    meerkat_mob::MobError::ActorCommandTimedOut { .. }
+                        | meerkat_mob::MobError::ActorReplyChannelClosed
+                )
+            }
+            // The unkeyed external bridge can erase a lost actor reply
+            // into an opaque delivery error. This proves no refusal.
+            Self::Internal(_) => {
+                lane == Some(crate::console_aggregator::ScheduledSendLane::External)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the refusal clears on its own: Core's history or wake could
     /// not answer now, a first-boot row or a held completion is still
     /// owed, the admission backlog is full, Core refused the wake
@@ -13507,6 +13555,7 @@ impl IdentityRuntime {
                             sender_label: attribution.sender_label.as_ref(),
                             operator_notice: attribution.operator_notice,
                             waiter: attribution.waiter,
+                            scheduled_lane: attribution.scheduled_lane,
                         }),
                         expected_spec_digest: None,
                         sender: None,
@@ -13797,11 +13846,13 @@ impl IdentityRuntime {
                 ),
             ));
         }
-        if local_human
-            && let Some(expected_session) = console_human
-                .as_ref()
-                .and_then(|human| human.expected_session)
-            && human_session.as_ref().map(ToString::to_string).as_deref() != Some(expected_session)
+        if let Some(human) = &console_human
+            && (human.scheduled_lane.is_some_and(|lane| {
+                lane != crate::console_aggregator::ScheduledSendLane::for_local(local_human)
+            }) || (local_human
+                && human.expected_session.is_some_and(|expected| {
+                    human_session.as_ref().map(ToString::to_string).as_deref() != Some(expected)
+                })))
         {
             return Err(IdentityRuntimeError::HostHumanInput(
                 super::bridge::HostHumanInputError::BindingChanged,
@@ -14098,6 +14149,27 @@ impl IdentityRuntime {
                                 )
                                 .await
                         };
+                        // A scheduled send acknowledges admission, not
+                        // the turn outcome. An external bridge can report
+                        // a terminal turn error without a session to
+                        // reconcile. Keep the diagnostic for operators.
+                        if let Err(error) = &attempt
+                            && console_human.as_ref().is_some_and(|human| {
+                                human.waiter == crate::console_aggregator::ConsoleSendWaiter::NoOne
+                            })
+                            && let Some(terminal) = admitted_schedule_turn_error(error)
+                        {
+                            self.record_delivery_error(
+                                identity,
+                                &turn_phase_error(identity, terminal),
+                            )
+                            .await;
+                            return Ok(SendCoreOutcome {
+                                token,
+                                completion_baseline,
+                                turn: turn_tracking,
+                            });
+                        }
                         if let Err(error) = &attempt
                             && self
                                 .door_retries(identity, &mut door_retried, door_refusal_of(error))

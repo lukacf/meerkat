@@ -1,10 +1,19 @@
-// Builder's push-only cargo check does not read Meta MDX or the mirror stamp.
+// Builder's push-only cargo check does not read these Meta and Connect guides.
 // This proof applies only to that check, never to tests, releases or readers
 // of docs/. The workflow runs the copy already on main before the push.
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const green = (item) => item.status === "completed" && item.conclusion === "success";
+
+function builderDocument(path) {
+  return path === "connect/BUILDING.md" ||
+    path === "docs/connect/_source.json" ||
+    path === "docs/meta/_source.json" ||
+    path === "meta/docs/forge/guide.css" ||
+    path === "docs/meta/forge/guide.css" ||
+    /^(?:docs\/(?:meta|connect)|meta\/docs|connect\/docs\/site)\/(?:[\w-]+\/)*[\w-]+\.mdx$/.test(path);
+}
 
 // Only an explicitly skipped compile is a reason to keep walking.
 // Missing, mismatched or unsuccessful evidence keeps today's build.
@@ -42,7 +51,7 @@ export async function builderBase({ repository, head, cwd, api = publicApi }) {
     if (fields.pop() !== "" || !fields.length || fields.length % 2) return false;
     for (let i = 0; i < fields.length; i += 2) {
       if (!/^:100644 100644 [a-f0-9]{40} [a-f0-9]{40} M$/.test(fields[i]) ||
-          !/^(?:docs\/meta\/_source\.json|(?:docs\/meta|meta\/docs)\/(?:[\w-]+\/)*[\w-]+\.mdx)$/.test(fields[i + 1])) return false;
+          !builderDocument(fields[i + 1])) return false;
     }
     return true;
   };

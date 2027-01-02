@@ -1322,17 +1322,20 @@ class WorkflowShapeTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("yaml"), "PyYAML is not installed")
     def test_forge_pull_request_paths_and_the_release_binding_agree(self):
-        """A path forge.yml's filters select starts Forge's suite on a pull
-        request, and a release binds a run that tested the same inputs. Each
-        path is an evidence tree, an evidence file or a root file named as
-        unbound, and each evidence tree and file is a path the filters
-        select."""
+        """The PR suite covers the release inputs except the operator guide.
+        Dispatch evidence still binds the entire installer tree."""
         import yaml
 
         workflow = yaml.safe_load(text(FORGE_CI))
         # Repository paths on both sides: the root workflow names Meta's paths
         # under meta/ and itself by its root path, as the release's evidence does.
         paths = workflow.get("on", workflow.get(True))["pull_request"]["paths"]
+        guide = "meta/installer/release/COLONY-RELEASE.md"
+        self.assertEqual([path for path in paths if path.startswith("!") or path == "meta/installer/**"],
+                         ["meta/installer/**", "!" + guide])
+        self.assertIn("meta/installer", forge.EVIDENCE_TREES)
+        self.assertNotIn(guide, forge.EVIDENCE_FILES)
+        paths.remove("!" + guide)
         self.assertIn(forge.INSTALLER_CI, paths)
         trees = {path[:-3] for path in paths if path.endswith("/**")}
         unbound = [path for path in paths if not (path.endswith("/**") and path[:-3] in forge.EVIDENCE_TREES)
@@ -2148,6 +2151,11 @@ class EvidenceTests(unittest.TestCase):
                     self.evidence(github)
                 self.assertIn(member, str(refusal.exception))
                 self.assertIn("Dispatch meta-installer.yml", str(refusal.exception))
+
+    def test_the_pr_guide_exclusion_does_not_allow_release_evidence_reuse(self):
+        path = M + "installer/release/COLONY-RELEASE.md"
+        with self.assertRaisesRegex(forge.ProtocolError, "trees:meta/installer"):
+            self.evidence(self.github(run_files={**BASE_TREE, path: "previous guide"}))
 
     def test_a_run_that_tested_another_gateway_source_is_not_reused(self):
         """installer/tests/test_gateway_shutdown_horizon.py pins the shutdown

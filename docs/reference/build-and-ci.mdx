@@ -444,10 +444,19 @@ compiles the library and binary targets of each product (Core, Meta, Connect)
 with `cargo check`, one job per product, so a change that breaks the build
 shows as a failed run on `main` after its merge. That compile takes 30 to 50
 minutes on the hosted runners, which is why a pull request does not wait for
-it. For changes confined to existing `.mdx` pages and `_source.json` under
-`docs/meta/` or existing MDX pages under `meta/docs/`, each job can reuse a
-successful main push where all three products actually compiled. It checks
-every intervening change, including pushes that never ran. Missing history or evidence keeps the full build.
+it. Each job can reuse a successful main push where all three products
+compiled if every intervening change only edited existing files in this list.
+
+- Meta pages (`.mdx`) under `meta/docs/` or `docs/meta/`
+- Connect pages (`.mdx`) under `connect/docs/site/` or `docs/connect/`, and `connect/BUILDING.md`
+- The Forge guide stylesheet at `meta/docs/forge/guide.css` and its mirror at `docs/meta/forge/guide.css`
+- The mirror records at `docs/meta/_source.json` and `docs/connect/_source.json`
+
+If an earlier push reused a build, Builder looks back to the push that actually
+compiled all three products. It checks every intervening change, even when a
+push never ran. Missing history or incomplete build evidence keeps the full
+build. Tests that read the guides still run under their own CI rules.
+
 On a pull request the job that runs workflow lint and formatting reports
 `Builder check` directly. It needs one runner. On a main push the
 `Format` and compile jobs run in parallel. Their summary reports

@@ -40,7 +40,7 @@ import {
   flowLayout,
   fingerprint,
   request,
-  normalizeError,
+  requestBlob,
 } from "./state.mjs";
 
 const paths = {
@@ -399,6 +399,7 @@ function Workbench({ onQuit }) {
         }
       } catch { setDraftStorageAvailable(false); }
       activeReview.current = null;
+      setValidating(false);
       setValidation(null);
     }
   }, [bp]);
@@ -541,37 +542,46 @@ function Workbench({ onQuit }) {
     setSelected(copy.id);
     setInspector(true);
   }
-  async function validate(isCurrent) {
+  async function validate(archive = null) {
     const owner = advancedOwner.current;
-    const ownsSelection = () => advancedOwner.current === owner &&
-      (typeof isCurrent !== "function" || isCurrent());
-    if (!owner || !ownsSelection()) return null;
-    const review = { owner, blueprint: bp };
+    if (!owner || latest.current !== bp || activeReview.current?.busy) return;
+    // Retire the whole export on an edit, even if Undo restores the same bytes.
+    const review = { owner, blueprint: bp, busy: true };
     activeReview.current = review;
+    const current = () => startup.current.mounted && advancedOwner.current === owner &&
+      activeReview.current === review && latest.current === bp;
+    const options = { method: "POST", body: bp, timeoutMs: 60000, stillCurrent: current };
     setValidation(null);
     setValidating(true);
     setError("");
-    const snapshot = JSON.stringify(bp);
+    setToast("");
     try {
-      const result = await request("/api/blueprint/validate", {
-        method: "POST",
-        body: bp,
-      });
+      const result = await request("/api/blueprint/validate", options);
+      if (!current()) return;
+      if (result?.valid !== true) throw new Error("Forge could not validate this blueprint. Review it before downloading.");
       const file = await verifiedPortableTeam(bp, result);
-      if (!ownsSelection()) return null;
-      if (activeReview.current !== review || JSON.stringify(latest.current) !== snapshot)
-        throw new Error(
-          "The blueprint changed during validation. Review the current package again.",
-        );
+      if (!current()) return;
       review.result = result;
       review.file = file;
       setValidation(result);
-      return result;
+      if (!archive || result.package_availability?.available === false) return;
+
+      const docker = archive === "docker";
+      const blob = await requestBlob(docker ? "/api/blueprint/docker" : "/api/blueprint/package", options);
+      if (!current()) return;
+      if (!await deploymentZip(blob))
+        throw new Error("Forge did not return a deployment ZIP. Check your connection and try again.");
+      if (!current()) return;
+      downloadBlob(blob, `${bp.project.slug}${docker ? "-docker" : ""}.zip`);
+      notify(docker ? "Your Docker deployment is ready. Unzip it and run sh deploy.sh on the destination."
+        : "Your deployment package is ready.");
     } catch (e) {
-      if (ownsSelection()) setError(e.message);
-      return null;
+      if (current()) setError(e.message);
     } finally {
-      if (advancedOwner.current === owner) setValidating(false);
+      if (current()) {
+        review.busy = false;
+        setValidating(false);
+      }
     }
   }
   function saveReviewedFile(kind) {
@@ -584,28 +594,6 @@ function Workbench({ onQuit }) {
       return;
     }
     if (kind === "team" && review.file) savePortableTeam(bp, review.file);
-  }
-  async function download(docker = false) {
-    const owner = advancedOwner.current, selected = bp, snapshot = JSON.stringify(selected);
-    const current = () => advancedOwner.current === owner && JSON.stringify(latest.current) === snapshot;
-    if (!owner || !current()) return;
-    const result = await validate(current);
-    if (!result || !current() || result.package_availability?.available === false) return;
-    try {
-      const response = await fetch(docker ? "/api/blueprint/docker" : "/api/blueprint/package", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: snapshot,
-      });
-      if (!current()) return;
-      if (!response.ok) throw new Error(normalizeError(await response.json()));
-      const blob = await response.blob();
-      if (!current()) return;
-      downloadBlob(blob, `${selected.project.slug}${docker ? "-docker" : ""}.zip`);
-      notify("Your deployment package is ready.");
-    } catch (e) {
-      if (current()) setError(e.message);
-    }
   }
   async function importBlueprint(source, apply, reportError) {
     const owner = advancedOwner.current, draft = latest.current;
@@ -967,7 +955,6 @@ function Workbench({ onQuit }) {
           validation={validation}
           validating={validating}
           validate={validate}
-          download={download}
           saveReviewedFile={saveReviewedFile}
           portable={activeReview.current?.blueprint === bp && activeReview.current.result === validation && activeReview.current.file}
         />
@@ -1541,6 +1528,13 @@ function messageEntry(role, text) {
       presentation: role === "system" ? "system" : role,
     },
   };
+}
+// Both Forge exporters return a nonempty ZIP without an archive comment.
+// Check its boundaries so an empty, redirected or truncated reply is not saved.
+async function deploymentZip(blob) {
+  return blob.type === "application/zip" && blob.size > 22 &&
+    await blob.slice(0, 4).text() === "PK\x03\x04" &&
+    await blob.slice(-22, -18).text() === "PK\x05\x06";
 }
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -3140,7 +3134,6 @@ function Deployment({
   validation,
   validating,
   validate,
-  download,
   saveReviewedFile,
   portable,
 }) {
@@ -3158,7 +3151,7 @@ function Deployment({
         title={declared ? "Review your team and its requirements." : "From blueprint to running team."}
         description={declared
           ? "Check which services the team needs at startup and which it can request later. You can save eligible teams as JSON."
-          : "Choose where your system lives. Inspect the exact package, then run the installer on your machine."}
+          : "Choose a destination for the native installer or download a Docker deployment for a compatible host."}
       />
       <div className="deployment-targets">
         {[
@@ -3352,25 +3345,25 @@ function Deployment({
         </div>}
       </div>
       {!declared && !unavailable && <DockerDeployment plan={bp} disabled={validating}
-        download={() => download(true)} Icon={Icon} />}
+        download={() => validate("docker")} Icon={Icon} />}
       <div className="build-bar">
         <div>
           <strong>{declared ? "Review your team definition" : "Ready to make it real?"}</strong>
           <p>{declared
             ? "Check whether this plan can be saved for a compatible host."
-            : "Validate the complete blueprint and inspect every generated file."}</p>
+            : "Review the files and startup commands for the native installer."}</p>
         </div>
         <div className="button-row">
-          <Button icon="code" disabled={validating} onClick={validate}>
-            {validating ? "Validating..." : "Review package"}
+          <Button icon="code" disabled={validating} onClick={() => validate()}>
+            {validating ? "Preparing package…" : "Review package"}
           </Button>
           <Button
             icon="download"
             tone={preferDocker(bp) ? "secondary" : "primary"}
             disabled={validating || unavailable || declared}
-            onClick={() => download()}
+            onClick={() => validate("native")}
           >
-            Download deployment
+            Download native deployment
           </Button>
         </div>
       </div>
@@ -3410,7 +3403,7 @@ function Deployment({
       {validation && !unavailable && (
         <section className="package-preview">
           <div className="subheading">
-            <h2>Deployment package</h2>
+            <h2>Native installation package</h2>
             <Badge tone="green">Validated</Badge>
             <span>{files.length} files</span>
           </div>
@@ -3455,7 +3448,7 @@ function Deployment({
             </div>
           </div>
           <div className="run-command">
-            <span>After downloading and unzipping</span>
+            <span>After unzipping the native installation package</span>
             <code>
               {bp.target === "gcp"
                 ? "bash deploy/deploy-gcp.sh"

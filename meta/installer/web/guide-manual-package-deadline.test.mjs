@@ -271,7 +271,7 @@ async function manualExportRecovery(kind, scenario = null) {
       if (url === packageUrl) {
         assert.equal(method, checkedApplication ? 'GET' : 'POST', 'Native export remains an exact-plan POST and checked application remains GET-only');
         packageReads++;
-        if (docker) return { ok: true, status: 200, blob: async () => new Blob([finalContent]) };
+        if (docker) return hold('body', options);
         if (kind !== 'native-validation' && packageReads <= 2) return hold(kind === 'native-headers' ? 'headers' : 'body', options);
         assert.equal(packageReads, kind === 'native-validation' ? 1 : 3, 'Only explicit retries may obtain another ZIP');
         return { ok: true, status: 200, blob: async () => new Blob([finalContent]) };
@@ -355,8 +355,25 @@ async function manualExportRecovery(kind, scenario = null) {
         assert.ok(buttons[0].classList.contains('primary'));
         assert.ok(!buttons[0].closest('details:not([open])'), 'The server default must be visible before expanding extra options');
         assert.ok(buttons[0].compareDocumentPosition(entry) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
+        const actions = buttons[0].closest('.setup-server-actions');
+        assert.ok(actions.contains(entry));
+        const instructions = actions.nextElementSibling;
+        assert.ok(instructions.matches('details:not([open])'));
+        assert.match(instructions.querySelector('summary').textContent, /existing Docker host/);
+        assert.match(entry.textContent, /on this computer/);
+        assert.match(instructions.textContent, /localhost refers to the container/);
+        assert.match(instructions.textContent, /sh deploy.sh/);
         await click(buttons[0]);
-        for (let attempt = 0; attempt < 30 && downloads.length === 0; attempt++) await act(settle);
+        await observeRead(0);
+        assert.equal(named('Preparing Docker deployment…').disabled, true);
+        assert.equal(named('Connect services or manage colony').disabled, true);
+        assert.equal(named('Download agent team package').disabled, true);
+        assert.doesNotMatch(document.body.textContent, /Preparing package|Docker download started/);
+        await finish(held[0], finalContent);
+        assert.equal(named('Download Docker deployment').disabled, false);
+        assert.equal(named('Connect services or manage colony').disabled, false);
+        assert.match(actions.querySelector('[role="status"]').textContent, /Docker download started/);
+        assert.doesNotMatch(manual().textContent, /Package download started/);
         assert.deepEqual(downloads.map(item => item.filename), ['workshop-a-docker.zip']);
         assert.deepEqual(calls.filter(call => call.method !== 'GET').map(call => call.url), [validationUrl, packageUrl]);
         assert.ok(named('Connect services or manage colony'));

@@ -39,6 +39,19 @@
   overflow: auto;
   border-bottom: 1px solid var(--setup-line);
 }
+/* Keep both destinations visible. The shell already scrolls on short screens. */
+.setup-journey-now:has(.setup-server-entry) { max-height: none; }
+.setup-server-entry { display: grid; gap: 6px; font-size: 13px; line-height: 1.5; }
+.setup-server-entry h2 { margin: 0; font-size: 14px; }
+.setup-server-entry summary { cursor: pointer; color: var(--setup-accent-dark); }
+.setup-server-entry p { margin: 4px 0; }
+.setup-server-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 6px 10px;
+}
+.setup-server-actions p { color: var(--setup-muted); font-size: 12px; margin-bottom: 0; }
+.setup-server-actions .setup-action { width: 100%; min-height: 44px; padding: 8px; font-size: 13px; }
 .setup-journey-content { min-width: 0; overflow-wrap: anywhere; }
 .setup-journey-question {
   display: flex;

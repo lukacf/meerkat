@@ -313,10 +313,10 @@ impl WorkGraphService {
         &self,
         filter: WorkGraphSnapshotFilter,
     ) -> Result<WorkGraphSnapshotView, WorkGraphError> {
-        let (snapshot, targets) = self
+        let read = self
             .read_snapshot(filter, ItemTargetsRead::WithItems)
             .await?;
-        Ok(WorkGraphSnapshotView::new(snapshot, targets))
+        Ok(WorkGraphSnapshotView::new(read.snapshot, read.targets))
     }
 
     /// [`Self::create`] with the targets the new item starts with.

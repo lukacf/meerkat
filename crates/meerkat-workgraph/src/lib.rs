@@ -246,8 +246,9 @@ pub use service::disposition::{
     WorkDispositionResult,
 };
 pub use service::operational::{
-    WorkClaimState, WorkOperationalPage, WorkOperationalRow, WorkOperationalState,
-    WorkRunObservation, WorkRuntimeObservation, WorkRuntimeReader, WorkWaitReason,
+    WorkClaimState, WorkFinishedCounts, WorkOperationalPage, WorkOperationalRow,
+    WorkOperationalSnapshot, WorkOperationalState, WorkRunObservation, WorkRuntimeObservation,
+    WorkRuntimeReader, WorkWaitReason,
 };
 pub use service::{
     AttentionTargetRealmResolver, AttentionTurnResolvedNotice, WorkExecutionBridge,

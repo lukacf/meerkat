@@ -8856,7 +8856,7 @@ TypeScript. Both return the updated `WorkGraphItem`.
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `meta/workgraph/snapshot` | `{namespace?, all_namespaces?, statuses?: string[], labels?: string[], include_terminal?, limit?, cursor?}` | `WorkGraphSnapshot` (`items`, `edges`, `attention`, `ready_item_ids`, `event_high_water_mark`, `captured_at`, `total_items`, `truncated`, `next_cursor?`, `anchor_event_seq?`, `changed_since_anchor`); items most recently updated first |
+| `meta/workgraph/snapshot` | `{namespace?, all_namespaces?, statuses?: string[], labels?: string[], include_terminal?, limit?, cursor?}` | `WorkGraphSnapshot` (`items`, `edges`, `attention`, `ready_item_ids`, `event_high_water_mark`, `captured_at`, `total_items`, `truncated`, `next_cursor?`, `anchor_event_seq?`, `changed_since_anchor`, `finished_counts?`); items most recently updated first |
 | `meta/workgraph/list` | same filter | `{items: WorkItem[], total_items, truncated, next_cursor?, anchor_event_seq?, changed_since_anchor}`; items most recently updated first |
 | `meta/workgraph/get` | `{id, namespace?}` | `{item: WorkItem}` |
 | `meta/workgraph/ready` | `{namespace?, labels?, limit?, cursor?}` | `{items: WorkItem[], total_items, truncated, next_cursor?, anchor_event_seq?, changed_since_anchor}`; `total_items` counts the ready items |
@@ -8864,6 +8864,13 @@ TypeScript. Both return the updated `WorkGraphItem`.
 | `meta/workgraph/facts` | `{after_seq?, limit?}` (default 256, clamped to 1..=1000) | `{facts, next_after_seq?, more_may_be_pending, events_without_seq}`; the cursor-tail projection behind the SSE wake stream |
 | `meta/workgraph/attention/list` | `{namespace?, status?}`; `status` accepts `active`, `paused`, `superseded`, `stopped`, or the tagged `{state}` form | `{attention: WorkAttentionBinding[]}` |
 | `meta/workgraph/goal/status` | `{binding_id, namespace?}` | `{item, attention, attention_weighing?, attention_turn_starts?, attention_continuity?, attention_start_pass?}` |
+
+A working-set snapshot can also include `finished_counts` for the same
+anchor. Its `total` counts completed, cancelled and failed items, and
+`failed` counts just the failed items. These totals use the same WorkGraph
+audience as `total_items`. They can include items whose member or session
+details the Console withholds. Clients should request separate totals
+when the field is absent, including on filtered or changed pages.
 
 A list, ready or snapshot page that ended early has `truncated: true` and a
 `next_cursor`; pass it back as `cursor` (same method) for the next page. A

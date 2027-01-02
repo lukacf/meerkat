@@ -310,6 +310,25 @@ impl WorkOperationalPage {
     }
 }
 
+/// History totals for the same reader and observation as the working set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct WorkFinishedCounts {
+    /// Completed, cancelled and failed items.
+    pub total: usize,
+    /// Failed items included in the total.
+    pub failed: usize,
+}
+
+/// One operational page with any history counts known from that same read.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct WorkOperationalSnapshot {
+    pub snapshot: WorkGraphSnapshotView,
+    pub rows: Vec<WorkOperationalRow>,
+    pub finished_counts: Option<WorkFinishedCounts>,
+}
+
 impl WorkGraphService {
     /// Read one normal snapshot page and optionally observe its current runs.
     /// A binding read is bounded to the service's collection limit. A row
@@ -331,14 +350,54 @@ impl WorkGraphService {
         filter: WorkGraphSnapshotFilter,
         runtime: Option<&dyn WorkRuntimeReader>,
     ) -> Result<(WorkGraphSnapshotView, Vec<WorkOperationalRow>), WorkGraphError> {
-        let (snapshot, targets) = self
+        let page = self
+            .read_operational_snapshot(filter, runtime, false)
+            .await?;
+        Ok((page.snapshot, page.rows))
+    }
+
+    /// As [Self::operational_snapshot_views], with audience-scoped totals
+    /// on unfiltered, nonempty-limit working-set reads at their anchor.
+    pub async fn operational_snapshot_with_counts(
+        &self,
+        filter: WorkGraphSnapshotFilter,
+        runtime: Option<&dyn WorkRuntimeReader>,
+    ) -> Result<WorkOperationalSnapshot, WorkGraphError> {
+        self.read_operational_snapshot(filter, runtime, true).await
+    }
+
+    async fn read_operational_snapshot(
+        &self,
+        filter: WorkGraphSnapshotFilter,
+        runtime: Option<&dyn WorkRuntimeReader>,
+        with_counts: bool,
+    ) -> Result<WorkOperationalSnapshot, WorkGraphError> {
+        let mut read = self
             .read_snapshot(filter, ItemTargetsRead::WithItems)
             .await?;
-        let page = self.observe_operations(snapshot, runtime).await?;
-        Ok((
-            WorkGraphSnapshotView::new(page.snapshot, targets),
-            page.rows,
-        ))
+        // A judged reader's first mark precedes the namespace read. If
+        // its visible ledger moved, the totals cannot be attributed to
+        // the anchor. Keep the original mark and cursor for recovery.
+        if with_counts && read.finished_counts.is_some() && read.separate_reader_mark {
+            let snapshot = &mut read.snapshot;
+            let namespace = snapshot
+                .namespace
+                .as_ref()
+                .unwrap_or(&self.default_namespace);
+            let after = self
+                .ledger_high_water_mark(&snapshot.realm_id, namespace)
+                .await?;
+            if after != snapshot.event_high_water_mark {
+                read.finished_counts = None;
+                snapshot.changed_since_anchor = Some(true);
+            }
+        }
+        let page = self.observe_operations(read.snapshot, runtime).await?;
+        Ok(WorkOperationalSnapshot {
+            snapshot: WorkGraphSnapshotView::new(page.snapshot, read.targets),
+            rows: page.rows,
+            finished_counts: read.finished_counts,
+        })
     }
 
     async fn observe_operations(

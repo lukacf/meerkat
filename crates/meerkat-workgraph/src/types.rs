@@ -1222,8 +1222,65 @@ pub struct WorkItem {
     pub evidence_refs: Vec<WorkEvidenceRef>,
 }
 
-#[derive(Deserialize)]
-struct WorkItemWire {
+// Chrono writes UTC timestamps in RFC 3339. Use its dedicated parser
+// for the SQLite row. Escaped strings and other spellings fall back to
+// the regular item and target readers in row_item_with_targets.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+    DateTime::parse_from_rfc3339(<&str>::deserialize(d)?)
+        .map(|dt| dt.to_utc())
+        .map_err(serde::de::Error::custom)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn optional_stored_time<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DateTime<Utc>>, D::Error> {
+    Option::<&str>::deserialize(d)?
+        .map(DateTime::parse_from_rfc3339)
+        .transpose()
+        .map(|dt| dt.map(|dt| dt.to_utc()))
+        .map_err(serde::de::Error::custom)
+}
+
+// The SQLite row carries the item's fields and its targets side by side.
+// Give serde a flat field list for each reader so it can stream the row
+// directly into the typed fields without buffering every value for flatten.
+// The bare WorkItem reader still ignores targets, even invalid ones.
+macro_rules! work_item_wire {
+    ($($(#[$attr:meta])* $field:ident: $ty:ty $(=> $stored_reader:literal)?,)*) => {
+        #[derive(Deserialize)]
+        struct WorkItemWire {
+            $($(#[$attr])* $field: $ty,)*
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[derive(Deserialize)]
+        pub(crate) struct StoredWorkItemWire {
+            $($(#[$attr])* $(#[serde(deserialize_with = $stored_reader)])? $field: $ty,)*
+            #[serde(default, deserialize_with = "optional_stored_time")]
+            finish_by: Option<DateTime<Utc>>,
+            #[serde(default)]
+            wait_note: Option<crate::targets::WorkWaitNote>,
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        impl StoredWorkItemWire {
+            pub(crate) fn into_parts<E: serde::de::Error>(
+                self,
+            ) -> Result<(WorkItem, crate::targets::WorkItemTargets), E> {
+                let wire = WorkItemWire { $($field: self.$field,)* };
+                let targets = crate::targets::WorkItemTargets {
+                    finish_by: self.finish_by,
+                    wait_note: self.wait_note,
+                };
+                Ok((WorkItem::from_wire(wire)?, targets))
+            }
+        }
+    };
+}
+
+work_item_wire! {
     id: WorkItemId,
     realm_id: String,
     namespace: WorkNamespace,
@@ -1248,15 +1305,15 @@ struct WorkItemWire {
     machine_state: Option<WorkGraphMachineState>,
     revision: u64,
     #[serde(default)]
-    due_at: Option<DateTime<Utc>>,
+    due_at: Option<DateTime<Utc>> => "optional_stored_time",
     #[serde(default)]
-    not_before: Option<DateTime<Utc>>,
+    not_before: Option<DateTime<Utc>> => "optional_stored_time",
     #[serde(default)]
-    snoozed_until: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    snoozed_until: Option<DateTime<Utc>> => "optional_stored_time",
+    created_at: DateTime<Utc> => "stored_time",
+    updated_at: DateTime<Utc> => "stored_time",
     #[serde(default)]
-    terminal_at: Option<DateTime<Utc>>,
+    terminal_at: Option<DateTime<Utc>> => "optional_stored_time",
     #[serde(default)]
     external_refs: Vec<ExternalWorkRef>,
     #[serde(default)]
@@ -1268,7 +1325,12 @@ impl<'de> Deserialize<'de> for WorkItem {
     where
         D: serde::Deserializer<'de>,
     {
-        let mut wire = WorkItemWire::deserialize(deserializer)?;
+        Self::from_wire(WorkItemWire::deserialize(deserializer)?)
+    }
+}
+
+impl WorkItem {
+    fn from_wire<E: serde::de::Error>(mut wire: WorkItemWire) -> Result<Self, E> {
         let machine_state = wire.machine_state.take().ok_or_else(|| {
             serde::de::Error::custom(
                 "WorkItem is missing `machine_state`: lifecycle/revision authority is machine-owned \

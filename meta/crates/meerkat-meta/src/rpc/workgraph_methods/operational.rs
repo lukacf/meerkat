@@ -95,8 +95,8 @@ pub(super) async fn snapshot(
     let runtime = caller
         .as_ref()
         .map(|(handle, authority)| WorkGraphFlowObserver::new(service, handle, authority.clone()));
-    let (snapshot, rows) = service
-        .operational_snapshot_views(
+    let page = service
+        .operational_snapshot_with_counts(
             filter,
             runtime
                 .as_ref()
@@ -104,7 +104,11 @@ pub(super) async fn snapshot(
         )
         .await
         .map_err(workgraph_error_to_rpc)?;
-    let mut answer = to_result_value(&snapshot);
+    let mut answer = to_result_value(&page.snapshot);
+    let rows = page.rows;
+    if let Some(counts) = page.finished_counts {
+        answer["finished_counts"] = json!(counts);
+    }
     let items = answer
         .get_mut("items")
         .and_then(Value::as_array_mut)

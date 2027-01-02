@@ -1071,3 +1071,134 @@ async fn wait_instructions_survive_sqlite_reopen_and_event_rebuild() {
     assert_eq!(updated.targets.finish_by, Some(deadline));
     assert_eq!(updated.item.status, WorkStatus::Blocked);
 }
+
+#[tokio::test]
+async fn working_page_counts_only_visible_history_before_the_cut() {
+    let service =
+        WorkGraphService::new(Arc::new(MemoryWorkGraphStore::opted_into_named_audiences()));
+    let audience = WorkAudience::new("team").expect("audience");
+    let host = service
+        .clone()
+        .with_audience_grant(WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+    for (name, status) in [
+        ("hidden", WorkStatus::Failed),
+        ("done", WorkStatus::Completed),
+        ("stopped", WorkStatus::Cancelled),
+        ("error", WorkStatus::Failed),
+    ] {
+        let item = if name == "hidden" {
+            host.create_with_audience(request(name), audience.clone())
+                .await
+        } else {
+            host.create(request(name)).await
+        }
+        .expect("create");
+        host.close(CloseWorkItemRequest {
+            realm_id: None,
+            namespace: None,
+            id: item.id,
+            expected_revision: item.revision,
+            status,
+        })
+        .await
+        .expect("close");
+    }
+    service.create(request("a")).await.expect("first");
+    service.create(request("b")).await.expect("second");
+    let first = WorkGraphSnapshotFilter {
+        limit: Some(1),
+        ..Default::default()
+    };
+    for (reader, total, failed) in [(&service, 3, 1), (&host, 4, 2)] {
+        let page = reader
+            .operational_snapshot_with_counts(first.clone(), None)
+            .await
+            .expect("page");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.snapshot.total_items, Some(2));
+        let counts = page.finished_counts.expect("counts");
+        assert_eq!(json!(counts), json!({"total": total, "failed":failed}));
+        let cursor = page.snapshot.next_cursor.expect("cursor");
+        let next = reader
+            .operational_snapshot_with_counts(
+                WorkGraphSnapshotFilter {
+                    cursor: Some(cursor),
+                    ..first.clone()
+                },
+                None,
+            )
+            .await
+            .expect("continuation");
+        assert_eq!(next.finished_counts, Some(counts));
+        for (statuses, expected) in [(vec![], total + 2), (vec![WorkStatus::Failed], failed)] {
+            let check = reader
+                .operational_snapshot_with_counts(
+                    WorkGraphSnapshotFilter {
+                        include_terminal: true,
+                        limit: Some(0),
+                        statuses,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect("legacy count");
+            assert_eq!(check.snapshot.total_items, Some(expected));
+            assert!(check.finished_counts.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn changed_walk_and_filtered_pages_omit_counts() {
+    let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+    service.create(request("one")).await.expect("one");
+    service.create(request("two")).await.expect("two");
+    let first = service
+        .operational_snapshot_with_counts(
+            WorkGraphSnapshotFilter {
+                limit: Some(1),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("first");
+    assert_eq!(
+        first.finished_counts,
+        Some(WorkFinishedCounts {
+            total: 0,
+            failed: 0
+        })
+    );
+    let cursor = first.snapshot.next_cursor.expect("cursor");
+    service.create(request("three")).await.expect("three");
+    for filter in [
+        WorkGraphSnapshotFilter {
+            cursor: Some(cursor),
+            ..Default::default()
+        },
+        WorkGraphSnapshotFilter {
+            labels: vec!["work".into()],
+            ..Default::default()
+        },
+        WorkGraphSnapshotFilter {
+            statuses: vec![WorkStatus::Open],
+            ..Default::default()
+        },
+        WorkGraphSnapshotFilter {
+            include_terminal: true,
+            ..Default::default()
+        },
+        WorkGraphSnapshotFilter {
+            limit: Some(0),
+            ..Default::default()
+        },
+    ] {
+        let page = service
+            .operational_snapshot_with_counts(filter, None)
+            .await
+            .expect("filtered");
+        assert!(page.finished_counts.is_none());
+    }
+}

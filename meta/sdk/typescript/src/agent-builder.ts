@@ -34,7 +34,6 @@ import {
   type DetachedJobAuthority,
   type DetachedJobHandler,
   type DetachedJobRpc,
-  type DetachedJobRunner,
   type JobCredentialResolver,
 } from "./jobs.js";
 import {
@@ -106,6 +105,8 @@ interface RegisteredJobRunner {
 }
 
 interface ActiveJobAttempt {
+  readonly runner: DetachedJobHandler;
+  cancelDelivery?: Promise<void>;
   readonly authority: DetachedJobAuthority;
   readonly runnerKey: string;
   readonly runnerHandle: string;
@@ -817,8 +818,9 @@ export class CallbackDispatcher {
       if (
         active !== undefined &&
         sameJobAuthority(active.authority, authority) &&
+        active.runnerKey === runnerKey &&
         active.runnerHandle === runnerHandle &&
-        active.task !== null
+        (active.adopted || active.task !== null)
       ) {
         return { accepted: true, runner_handle: runnerHandle };
       }
@@ -842,11 +844,6 @@ export class CallbackDispatcher {
       return { accepted: false, runner_handle: runnerHandle };
     }
 
-    if (active !== undefined) {
-      active.superseded = true;
-      active.controller.abort();
-    }
-
     const controller = new AbortController();
     const reporter = new DetachedJobReporter(authority, this._jobRpc);
     const context = new DetachedJobContext(
@@ -862,6 +859,7 @@ export class CallbackDispatcher {
       parseToolCallRequester(params.requester),
     );
     const attempt: ActiveJobAttempt = {
+      runner: registration.execution.handler,
       authority,
       runnerKey,
       runnerHandle,
@@ -870,26 +868,31 @@ export class CallbackDispatcher {
       adopted: false,
       superseded: false,
     };
-    this._jobHighestFence.set(authority.jobId, authority.fence);
-    this._jobAttempts.set(authority.jobId, attempt);
-    const task = this._runJob(
-      attempt,
-      registration.execution.handler,
-      context,
-      reporter,
-    );
+    this._installJobAttempt(attempt);
+    const task = this._runJob(attempt, context, reporter);
     attempt.task = task;
     this._jobTasks.add(task);
     void task.finally(() => this._jobTasks.delete(task));
     return { accepted: true, runner_handle: runnerHandle };
   }
 
+  private _installJobAttempt(attempt: ActiveJobAttempt): void {
+    const { jobId, fence } = attempt.authority;
+    const previous = this._jobAttempts.get(jobId);
+    if (previous !== undefined) {
+      previous.superseded = true;
+      previous.controller.abort();
+    }
+    this._jobHighestFence.set(jobId, fence);
+    this._jobAttempts.set(jobId, attempt);
+  }
+
   private async _runJob(
     attempt: ActiveJobAttempt,
-    runner: DetachedJobHandler,
     context: DetachedJobContext,
     reporter: DetachedJobReporter,
   ): Promise<void> {
+    const { runner } = attempt;
     try {
       const result = typeof runner === "function"
         ? await runner(context)
@@ -957,46 +960,54 @@ export class CallbackDispatcher {
       }
       const raw = candidate as Record<string, unknown>;
       const authority = parseDetachedJobAuthority(raw.authority);
-      const runnerKey = CallbackDispatcher._runnerKey(raw);
-      const runnerHandle = raw.runner_handle;
-      if (typeof runnerHandle !== "string" || runnerHandle === "") {
-        throw new Error("reconcile attempt requires runner_handle");
-      }
-      const active = this._jobAttempts.get(authority.jobId);
-      if (
-        active !== undefined &&
-        sameJobAuthority(active.authority, authority) &&
-        active.runnerKey === runnerKey &&
-        active.runnerHandle === runnerHandle
-      ) {
-        if (
-          !active.controller.signal.aborted &&
-          (active.adopted || active.task !== null) &&
-          await this._renewReconciledAttempt(authority)
-        ) {
-          live.push(jobAuthorityToDict(authority));
-        }
-        continue;
-      }
+      const renewed = await this._withJobMutation(
+        authority.jobId,
+        () => this._reconcileJobLocked(raw, authority),
+      );
+      if (renewed) live.push(jobAuthorityToDict(authority));
+    }
+    return { live_attempts: live };
+  }
 
-      const registration = this._jobRunners.get(runnerKey);
-      if (raw.restart_class !== "adoptable") {
-        // A reconstruction hook may adopt only work whose generated lifecycle
-        // declaration permits adoption. Replay/resume requires a later
-        // machine-authorized claim.
-        continue;
+  // Keep adoption and start in the same per-job queue. A second offer at
+  // the same fence must preserve the runner and its cancellation delivery.
+  private async _reconcileJobLocked(
+    raw: Record<string, unknown>,
+    authority: DetachedJobAuthority,
+  ): Promise<boolean> {
+    const runnerKey = CallbackDispatcher._runnerKey(raw);
+    const runnerHandle = raw.runner_handle;
+    if (typeof runnerHandle !== "string" || runnerHandle === "") {
+      throw new Error("reconcile attempt requires runner_handle");
+    }
+    const { jobId, fence } = authority;
+    const highest = this._jobHighestFence.get(jobId);
+    if (highest !== undefined && fence < highest) return false;
+
+    const active = this._jobAttempts.get(jobId);
+    let attempt: ActiveJobAttempt;
+    if (active !== undefined && active.authority.fence === fence) {
+      if (
+        !sameJobAuthority(active.authority, authority) ||
+        active.runnerKey !== runnerKey ||
+        active.runnerHandle !== runnerHandle ||
+        active.controller.signal.aborted
+      ) {
+        return false;
       }
-      const runner = registration?.execution.handler;
-      const reconcile = typeof runner === "object" && runner !== null
-        ? (runner as DetachedJobRunner).reconcile
-        : undefined;
-      if (reconcile === undefined || await reconcile.call(runner, raw) !== true) {
-        continue;
+      attempt = active;
+    } else {
+      // Replay and resume require a later machine-authorized claim.
+      if (raw.restart_class !== "adoptable") return false;
+      const runner = this._jobRunners.get(runnerKey)?.execution.handler;
+      if (
+        typeof runner !== "object" || runner === null ||
+        await runner.reconcile?.(raw) !== true
+      ) {
+        return false;
       }
-      const highest = this._jobHighestFence.get(authority.jobId);
-      if (highest !== undefined && authority.fence < highest) continue;
-      this._jobHighestFence.set(authority.jobId, authority.fence);
-      this._jobAttempts.set(authority.jobId, {
+      attempt = {
+        runner,
         authority,
         runnerKey,
         runnerHandle,
@@ -1004,20 +1015,21 @@ export class CallbackDispatcher {
         task: null,
         adopted: true,
         superseded: false,
-      });
-      if (!await this._renewReconciledAttempt(authority)) {
-        const current = this._jobAttempts.get(authority.jobId);
-        if (
-          current !== undefined &&
-          sameJobAuthority(current.authority, authority)
-        ) {
-          this._jobAttempts.delete(authority.jobId);
-        }
-        continue;
-      }
-      live.push(jobAuthorityToDict(authority));
+      };
+      this._installJobAttempt(attempt);
     }
-    return { live_attempts: live };
+
+    // A cancellation or completion may have raced the heartbeat. Keep a
+    // cancellation's delivery marker and never report that attempt as live.
+    const renewed = await this._renewReconciledAttempt(authority);
+    if (
+      this._jobAttempts.get(jobId) !== attempt ||
+      attempt.controller.signal.aborted
+    ) {
+      return false;
+    }
+    if (!renewed && attempt !== active) this._jobAttempts.delete(jobId);
+    return renewed;
   }
 
   private async _cancelJob(
@@ -1031,13 +1043,23 @@ export class CallbackDispatcher {
     ) {
       return { accepted: false };
     }
-    active.controller.abort();
-    const runner = this._jobRunners.get(active.runnerKey)?.execution.handler;
-    const cancel = typeof runner === "object" && runner !== null
-      ? (runner as DetachedJobRunner).cancel
-      : undefined;
-    if (cancel !== undefined) {
-      await cancel.call(runner, jobAuthorityToDict(authority));
+    // An accepted start can repeat a cancellation that crossed its reply.
+    // Pin the original runner and share a successful delivery for this attempt.
+    if (active.cancelDelivery === undefined) {
+      const runner = active.runner;
+      active.cancelDelivery = Promise.resolve().then(async () => {
+        if (typeof runner === "object" && runner !== null) {
+          await runner.cancel?.(jobAuthorityToDict(authority));
+        }
+      });
+      active.controller.abort();
+    }
+    const delivery = active.cancelDelivery;
+    try {
+      await delivery;
+    } catch (error) {
+      if (active.cancelDelivery === delivery) delete active.cancelDelivery;
+      throw error;
     }
     return { accepted: true };
   }

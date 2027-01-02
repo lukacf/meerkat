@@ -28,6 +28,16 @@ function startParams(
   };
 }
 
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  return { open, opened };
+}
+
+function adoptableAttempt() {
+  return { ...startParams(), restart_class: "adoptable", lease_expires_at_ms: 999 };
+}
+
 async function register(
   dispatcher: CallbackDispatcher,
   runner: DetachedJobHandler,
@@ -228,6 +238,135 @@ describe("detached callback jobs", () => {
     await dispatcher.waitForJobTasks();
   });
 
+  it("keeps one runner across concurrent adoptions and an exact start", async () => {
+    const entered = gate();
+    const release = gate();
+    const hooks: string[] = [];
+    const dispatcher = new CallbackDispatcher();
+    dispatcher.registerJobRpc(async () => null);
+    const runner = (name: string) => ({
+      run() { hooks.push("run " + name); },
+      async reconcile() {
+        hooks.push("adopt " + name);
+        entered.open();
+        await release.opened;
+        return true;
+      },
+      cancel() { hooks.push("cancel " + name); },
+    });
+    await register(dispatcher, runner("first"));
+    const reconcile = (attempt = adoptableAttempt()) =>
+      dispatcher.handleCallback("callback/job/reconcile", { attempts: [attempt] });
+    const first = reconcile();
+    await entered.opened;
+    await register(dispatcher, runner("second"), "network", "build-2");
+    const second = reconcile();
+    const start = dispatcher.handleCallback("callback/job/start", startParams());
+    release.open();
+    assert.deepEqual(await first, { live_attempts: [AUTHORITY_1] });
+    assert.deepEqual(await second, { live_attempts: [AUTHORITY_1] });
+    assert.deepEqual(await start, {
+      accepted: true, runner_handle: "callback:job-1:attempt:1",
+    });
+    const cancel = () => dispatcher.handleCallback("callback/job/cancel", {
+      authority: AUTHORITY_1,
+    });
+    assert.deepEqual(await cancel(), { accepted: true });
+    for (const change of [
+      { runner_handle: "other" },
+      { authority: { ...AUTHORITY_1, attempt_id: "other" } },
+      {},
+    ]) {
+      assert.deepEqual(await reconcile({ ...adoptableAttempt(), ...change }), {
+        live_attempts: [],
+      });
+    }
+    assert.deepEqual(await cancel(), { accepted: true });
+    assert.deepEqual(hooks, ["adopt first", "cancel first"]);
+  });
+
+  it("keeps cancellation prompt while a start resolves credentials and a reconcile waits", async () => {
+    const entered = gate();
+    const release = gate();
+    const reports: [string, unknown][] = [];
+    const dispatcher = new CallbackDispatcher();
+    dispatcher.registerJobRpc(async (method, params) => {
+      reports.push([method, params.authority]);
+      return null;
+    });
+    dispatcher.registerJobCredentialResolver(async () => {
+      entered.open();
+      await release.opened;
+      return {};
+    });
+    let adoptions = 0;
+    let cancellations = 0;
+    await register(dispatcher, {
+      async run(context) {
+        await new Promise<void>((resolve) => {
+          context.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      reconcile() { adoptions += 1; return true; },
+      cancel() { cancellations += 1; },
+    });
+    const start = dispatcher.handleCallback("callback/job/start", startParams());
+    await entered.opened;
+    const reconcile = dispatcher.handleCallback("callback/job/reconcile", {
+      attempts: [adoptableAttempt()],
+    });
+    const cancel = () => dispatcher.handleCallback("callback/job/cancel", {
+      authority: AUTHORITY_1,
+    });
+    // No worker exists yet. The gateway repeats the request after acceptance.
+    assert.deepEqual(await cancel(), { accepted: false });
+    release.open();
+    assert.deepEqual(await start, {
+      accepted: true, runner_handle: "callback:job-1:attempt:1",
+    });
+    assert.deepEqual(await reconcile, { live_attempts: [AUTHORITY_1] });
+    assert.deepEqual(await cancel(), { accepted: true });
+    await dispatcher.waitForJobTasks();
+    assert.equal(adoptions, 0);
+    assert.equal(cancellations, 1);
+    assert.deepEqual(reports, [
+      ["meta/jobs/heartbeat", AUTHORITY_1],
+      ["meta/jobs/cancel_ack", AUTHORITY_1],
+    ]);
+  });
+
+  it("keeps an acknowledged cancel when adoption renewal finishes late", async () => {
+    for (const fail of [false, true]) {
+      const entered = gate();
+      const release = gate();
+      const dispatcher = new CallbackDispatcher();
+      dispatcher.registerJobRpc(async () => {
+        entered.open();
+        await release.opened;
+        if (fail) throw new Error("renewal failed");
+        return null;
+      });
+      let cancellations = 0;
+      await register(dispatcher, {
+        run() { throw new Error("adoption must not run the job"); },
+        reconcile() { return true; },
+        cancel() { cancellations += 1; },
+      });
+      const reconcile = dispatcher.handleCallback("callback/job/reconcile", {
+        attempts: [adoptableAttempt()],
+      });
+      await entered.opened;
+      const cancel = () => dispatcher.handleCallback("callback/job/cancel", {
+        authority: AUTHORITY_1,
+      });
+      assert.deepEqual(await cancel(), { accepted: true });
+      release.open();
+      assert.deepEqual(await reconcile, { live_attempts: [] });
+      assert.deepEqual(await cancel(), { accepted: true });
+      assert.equal(cancellations, 1);
+    }
+  });
+
   it("reconciles only exact live or runner-adopted attempts without starting work", async () => {
     let runs = 0;
     const rpcCalls: Array<[string, Record<string, unknown>]> = [];
@@ -290,6 +429,47 @@ describe("detached callback jobs", () => {
       }),
       { accepted: true },
     );
+  });
+
+  it("coalesces successful cancels on the original runner and retries a failure", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const dispatcher = new CallbackDispatcher();
+    dispatcher.registerJobRpc(async () => null);
+    await register(dispatcher, {
+      async run(): Promise<void> {
+        throw new Error("reconciliation must not start work");
+      },
+      async reconcile(): Promise<boolean> {
+        return true;
+      },
+      async cancel(authority: Record<string, unknown>): Promise<void> {
+        calls.push(authority);
+        await Promise.resolve();
+        if (calls.length === 1) throw new Error("temporary refusal");
+      },
+    });
+    await dispatcher.handleCallback("callback/job/reconcile", {
+      attempts: [{
+        ...startParams(),
+        restart_class: "adoptable",
+        lease_expires_at_ms: 999,
+      }],
+    });
+
+    // A later build reuses the runner key. The original attempt keeps its hook.
+    await register(dispatcher, async () => {
+      throw new Error("replacement must not run");
+    }, "network", "build-2");
+    const cancel = () => dispatcher.handleCallback("callback/job/cancel", {
+      authority: AUTHORITY_1,
+    });
+    await assert.rejects(cancel(), /temporary refusal/);
+    assert.deepEqual(await Promise.all([cancel(), cancel()]), [
+      { accepted: true },
+      { accepted: true },
+    ]);
+    assert.deepEqual(await cancel(), { accepted: true });
+    assert.deepEqual(calls, [AUTHORITY_1, AUTHORITY_1]);
   });
 
   it("re-resolves credentials per attempt and rejects runner/profile ambiguity", async () => {

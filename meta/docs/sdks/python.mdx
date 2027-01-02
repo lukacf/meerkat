@@ -141,6 +141,17 @@ Resolved credentials are attempt-local and never enter durable job state.
 [Who a tool call serves](#who-a-tool-call-serves)), recorded with the job, or
 `None` when that run had none.
 
+**Cancelling a job.** The SDK sends cancellation to the runner that started
+or adopted the active attempt, even if you registered a different runner
+under the same name. If the cancel hook succeeds, repeated requests for
+that attempt skip the hook. If it raises an error, the SDK can try again
+on the next request.
+
+If you implement a custom host, match the job ID, attempt ID and fence
+before acting on `callback/job/cancel`. Make repeated requests safe.
+Accepting cancellation leaves the job pending until the runtime records
+the outcome.
+
 ## Callback tools behind discovery
 
 The gateway sends the definition of every callback tool (its name,

@@ -747,7 +747,10 @@ describe("manual memory detail refresh", () => {
 
       detailError = true;
       fireEvent.click(view.getByTestId("memory-refresh"));
-      await waitFor(() => expect(view.getByTestId("memory-error")).toHaveTextContent("record refresh unavailable"));
+      const failure = await view.findByTestId("memory-detail-error");
+      expect(failure).toHaveTextContent("record refresh unavailable");
+      expect(view.getByTestId("memory-detail")).toContainElement(failure);
+      expect(view.queryByTestId("memory-error")).toBeNull();
       expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 1.*recalled 1/);
       expect(view.getByRole("combobox", { name: "Memory team" })).toHaveValue("alpha");
 
@@ -755,6 +758,7 @@ describe("manual memory detail refresh", () => {
       count = 2;
       fireEvent.click(view.getByTestId("memory-refresh"));
       await waitFor(() => expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 2.*recalled 2/));
+      expect(view.queryByTestId("memory-detail-error")).toBeNull();
       expect(view.queryByTestId("memory-error")).toBeNull();
 
       count = 3;
@@ -782,6 +786,7 @@ describe("manual memory detail refresh", () => {
       fireEvent.click(view.getByTestId("memory-detail-back"));
       await act(async () => releaseDetail?.());
       expect(view.queryByTestId("memory-detail")).toBeNull();
+      expect(view.queryByTestId("memory-detail-error")).toBeNull();
       const beforeListRefresh = listQueries;
       fireEvent.click(view.getByTestId("memory-refresh"));
       await waitFor(() => expect(listQueries).toBeGreaterThan(beforeListRefresh));

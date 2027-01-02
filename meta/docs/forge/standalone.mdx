@@ -207,6 +207,37 @@ application code. The agent team package does not implement them.
    start**, or **Install application** followed by **Prepare application
    setup** and **Set up and start application** when they are offered.
 
+## Deploy a team to a Docker host
+
+For a new server colony, choose **Download Docker deployment** on the
+server setup screen. Forge puts the roster, instructions, tool grants and
+connections in `team/`. Two different teams can use the same prepared Linux image. Each
+installation keeps its private settings, state, data and workspace in its own
+Docker volumes.
+
+Extract the ZIP into a private directory on a Linux Docker host or Docker
+Desktop in Linux container mode. Keep the files in `team/` readable by the
+container user (UID 10001). Review `team/` and `compose.yaml`, then run
+
+```sh
+sh deploy.sh
+```
+
+Enter your provider settings and choose a Console password. The command
+builds the image if necessary, checks the configuration and waits for the
+agents to be ready. Sign in as `forge-operator` at the printed loopback URL.
+For a remote server, forward its Console port over SSH. The download itself
+leaves your server and any existing installation unchanged.
+
+For repeated deployments, prepare the image once with
+`sh deploy.sh --prepare`. The package README explains how to move that
+image to another host, supply settings privately through standard input,
+choose separate project names, back up state and upgrade a stopped team.
+
+Use the native installation for managed host credentials, local knowledge
+or a local MCP command. This export covers the agent team. Custom application
+code follows the separate application build above.
+
 ## Install an agent team package yourself
 
 **Download agent team package** gives you a ZIP to install yourself, for

@@ -553,7 +553,7 @@ function PackageInstallSteps({ plan }) {
 }
 
 export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onInstall, Icon, targetRef, downloadedKey,
-  deploymentObservation = "known", onRevise, optionalExport = false }) {
+  deploymentObservation = "known", onRevise, optionalExport = false, dockerAtEntry = false }) {
   const plan = nativeTeamPackagePlan(state);
   if (!plan) return null;
   const proposed = state.status !== "ready" || !!state.proposal;
@@ -570,7 +570,7 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
         onClick={() => onRevise(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></GuideRequestButton>}
     </div> : <><p>Use the Console with your agents, configured tools and permitted notes. Download this package without waiting for a custom application build.</p>
     {proposed && <p>This exports the current proposal, including its proposed defaults. Downloading does not accept the plan.</p>}</>}
-    {!packageReason && <DockerDeployment plan={plan} Icon={Icon} disabled={blocked || packageBusy}
+    {!dockerAtEntry && !packageReason && <DockerDeployment plan={plan} Icon={Icon} disabled={blocked || packageBusy}
       download={() => onPackage(true, "docker", state)} />}
     {nativeTeamCanInstall(state) && onInstall && <button className={preferDocker(plan) ? "setup-action" : "setup-action primary"} disabled={blocked}
       onClick={() => onInstall(state)}>{installationKnown ? "Install agent team" : "Review installation status"} <Icon name="arrow" size={16} /></button>}
@@ -2638,17 +2638,24 @@ export function GuidedSetup({
     build_id: implementation.build_id, source_digest: implementation.source_digest,
     actions: progress.actions,
   } : null;
-  const statusText = colonyPrimary ? "Plan saved. Connect services or manage an existing colony on this computer."
+  const dockerAtEntry = !!(colonyPrimary && agentTeamAvailable && preferDocker(toolsPlan) &&
+    !packagePreparationReason(state, toolsPlan));
+  const statusText = dockerAtEntry ? "Plan saved. Download the Docker deployment for your server or manage a colony on this computer."
+    : colonyPrimary ? "Plan saved. Connect services or manage an existing colony on this computer."
     : guideStatusText({ state, error, appError, busy, ready, review, question, progress: primaryProgress, agentTeamAvailable });
-  const browserEntry = browserColony && setupColony && <section className="setup-current-status" aria-label="Local colony setup">
-    <div className="setup-current-status-copy">
-      <h2>{toolsPlan.project.name}</h2>
-      <p>Review access or reopen Meta Console.</p>
-    </div>
-    <button type="button" disabled={blocked || !active} onClick={setupColony}>
-      {packageBusy ? "Checking plan…" : "Connect services or manage colony"} <Icon name="arrow" size={14} />
-    </button>
-  </section>;
+  const browserEntry = browserColony && setupColony && <>
+    {dockerAtEntry && <DockerDeployment plan={toolsPlan} Icon={Icon} disabled={blocked || !active}
+      download={() => inspectPackage(true, "docker", state)} />}
+    <section className="setup-current-status" aria-label="Local colony setup">
+      <div className="setup-current-status-copy">
+        <h2>{toolsPlan.project.name}</h2>
+        <p>Review access or reopen Meta Console.</p>
+      </div>
+      <button type="button" disabled={blocked || !active} onClick={setupColony}>
+        {packageBusy ? "Checking plan…" : "Connect services or manage colony"} <Icon name="arrow" size={14} />
+      </button>
+    </section>
+  </>;
   const file =
     validation?.files?.find((f) => f.path === selectedFile) ||
     validation?.files?.[0];
@@ -3195,7 +3202,7 @@ export function GuidedSetup({
                 </div>
               </AgentMessage>
             )}
-            {agentTeamAvailable && (state.proposal || state.blueprint) && !busy && <NativeTeamPackage optionalExport={browserColony} state={state} packageBusy={packageBusy} blocked={blocked}
+            {agentTeamAvailable && (state.proposal || state.blueprint) && !busy && <NativeTeamPackage optionalExport={browserColony} dockerAtEntry={dockerAtEntry} state={state} packageBusy={packageBusy} blocked={blocked}
               deploymentObservation={deploymentObservation}
               onInstall={(displayed) => navigateInstallation("native-team", displayed)}
               onPackage={inspectPackage} Icon={Icon} targetRef={teamPackageRef} downloadedKey={nativeDownloadedKey} onRevise={revisePackagePlan} />}

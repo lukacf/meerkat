@@ -211,13 +211,13 @@ application code. The agent team package does not implement them.
 
 For a new server colony, choose **Download Docker deployment** on the
 server setup screen. Forge puts the roster, instructions, tool grants and
-connections in `team/`. Two different teams can use the same prepared Linux image. Each
-installation keeps its private settings, state, data and workspace in its own
-Docker volumes.
+connections in `team/`. Two different teams can use the same prepared Linux
+image. Each installation keeps its private settings, state, data and workspace
+in its own Docker volumes.
 
-Extract the ZIP into a private directory on a Linux Docker host or Docker
-Desktop in Linux container mode. Keep the files in `team/` readable by the
-container user (UID 10001). Review `team/` and `compose.yaml`, then run
+Extract the ZIP into a fresh private directory on the Docker host. Use Linux
+or Docker Desktop in Linux container mode. Review `team/` and `compose.yaml`,
+then run this command from the extracted directory.
 
 ```sh
 sh deploy.sh

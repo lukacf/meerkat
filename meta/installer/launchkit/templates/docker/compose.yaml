@@ -17,13 +17,13 @@ services:
       - /tmp:mode=1777
     volumes:
       - type: bind
-        source: ./team/deployment.json
+        source: ./.forge-inputs/deployment.json
         target: /srv/colony/deployment.json
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ./team/config
+        source: ./.forge-inputs/config
         target: /srv/colony/config
         read_only: true
         bind:

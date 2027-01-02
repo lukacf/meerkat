@@ -54,6 +54,10 @@ def run_smoke():
                 archive.extractall(directory)
 
             project = Path(directory, slug + "-docker")
+            if index == 0:
+                # Linux bind mounts preserve owner-only ZIP extraction permissions.
+                for entry in (project / "team").rglob("*"):
+                    entry.chmod(0o700 if entry.is_dir() else 0o600)
             env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
             env["COMPOSE_PROJECT_NAME"] = "forge-" + slug
 
@@ -66,6 +70,8 @@ def run_smoke():
 
             cleanup.callback(run, "docker", "compose", "down", "--volumes", "--timeout", "90")
             run("sh", "deploy.sh", "--prepare")
+            if index == 0:
+                assert (project / "team/deployment.json").stat().st_mode & 0o777 == 0o600
             password = secrets.token_urlsafe(32)
             settings = json.dumps({"CONSOLE_LOGIN_PASSWORD": password,
                                    "OPENAI_API_KEY": "offline-smoke-placeholder"})

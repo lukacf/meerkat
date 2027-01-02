@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -73,6 +74,46 @@ def test_reuse_is_bound_to_image_inputs():
     original = docker_colony._image_name({"a": "first", "b": "second"})
     assert original == docker_colony._image_name({"b": "second", "a": "first"})
     assert original != docker_colony._image_name({"a": "first", "b": "changed"})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The Docker host script uses POSIX permissions")
+def test_prepare_from_owner_only_export(tmp_path):
+    files = export(plan())
+    for name, data in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o600)
+    team = tmp_path / "team"
+    (team / "config").chmod(0o700)
+    (team / "config/unrelated").write_text("not a deployment input")
+    # Exercise the exported host script without requiring a daemon in unit CI.
+    stub = tmp_path / "docker"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o700)
+
+    def prepare():
+        return subprocess.run(["sh", "deploy.sh", "--prepare"], cwd=tmp_path, umask=0o077,
+                              env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+                              capture_output=True, text=True)
+
+    stage = tmp_path / ".forge-inputs"
+    stage.symlink_to(team, target_is_directory=True)
+    assert prepare().returncode != 0
+    stage.unlink()
+    for _ in range(2):
+        assert prepare().returncode == 0
+        assert stage.stat().st_mode & 0o777 == 0o700
+        assert (stage / "config").stat().st_mode & 0o777 == 0o755
+        expected = {name[5:] for name in files if name.startswith("team/") and name != "team/blueprint.json"}
+        assert {str(p.relative_to(stage)) for p in stage.rglob("*") if p.is_file()} == expected
+        for name in expected:
+            assert (stage / name).read_bytes() == files["team/" + name]
+            assert (stage / name).stat().st_mode & 0o777 == 0o444
+            assert (team / name).stat().st_mode & 0o777 == 0o600
+    (team / "deployment.json").write_text("changed")
+    assert prepare().returncode != 0
+    assert (stage / "deployment.json").read_bytes() == files["team/deployment.json"]
 
 
 @pytest.mark.parametrize("feature, reason", [

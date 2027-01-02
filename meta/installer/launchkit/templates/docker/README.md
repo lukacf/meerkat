@@ -2,14 +2,19 @@
 
 Use a Linux Docker host (x86-64 or ARM64), or Docker Desktop in Linux container mode.
 Use Docker Engine 28 or later and Compose 2.20.2 or later. Extract the ZIP in
-a private directory on the Docker host. Keep the files under `team/` readable
-by the container user (UID 10001). Review the agents, granted tools, endpoints
+a fresh private directory on the Docker host with POSIX file permissions.
+Review the agents, granted tools, endpoints
 and ports in `team/` and `compose.yaml`. Check the extracted files with
 `sha256sum -c SHA256SUMS` on Linux.
 
 ```sh
 sh deploy.sh
 ```
+
+The script stages the deployment and configuration under `.forge-inputs/`,
+accessible only to your account on the host. The container reads those copies
+through read-only mounts. Keep the directory in place for restarts. To update
+the team, use a fresh export. Original file permissions stay unchanged.
 
 The first deploy builds the shared image if needed, asks privately for the
 settings, checks the configuration, then waits for each planned identity
@@ -68,6 +73,7 @@ Replace the example volume ID with the recorded name and check it exists.
 export COMPOSE_PROJECT_NAME=forge-__SLUG__-restored
 backup=RECORDED_VOLUME_ID
 docker volume inspect "$backup" >/dev/null &&
+  sh deploy.sh --prepare &&
   docker compose run --rm -T --entrypoint tar -v "$backup:/srv/colony/recovery:ro" colony -xf recovery/volumes.tar &&
   sh deploy.sh --start
 ```

@@ -238,7 +238,7 @@ test('failed validation and invalid ZIP replies show an error, allow retry and n
     await click(document, 'Download Docker deployment');
     assert.match(alerts(document), /could not validate/);
     assert.equal(state.calls.some(call => call.url === '/api/blueprint/docker'), false);
-    assert.equal(document.querySelector('.package-preview'), null);
+    assert.equal(document.querySelector('.package-preview') === null, true);
     state.validationReply(validation);
     for (const reply of [new Response(null, { status: 204 }),
       new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } }),
@@ -246,7 +246,7 @@ test('failed validation and invalid ZIP replies show an error, allow retry and n
       state.packageReply(() => reply);
       await click(document, 'Download Docker deployment');
       assert.match(alerts(document), /deployment ZIP/);
-      assert.equal(document.querySelector('.toast'), null);
+      assert.equal(document.querySelector('.toast') === null, true);
       assert.equal(state.downloads.length, 0);
     }
     state.packageReply(packageResponse);

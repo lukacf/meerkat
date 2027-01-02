@@ -366,6 +366,7 @@ name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
 [dev-dependencies]
+meerkat-mob-mcp = { workspace = true, features = ["test-support"] }
 # Rendering models is a test dependency only.
 meerkat-machine-codegen.workspace = true
 syn = { version = "2", features = ["full", "visit"] }

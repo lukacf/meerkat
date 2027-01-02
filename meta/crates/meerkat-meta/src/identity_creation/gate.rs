@@ -4491,10 +4491,16 @@ impl OwnedMobs for HostedOwnedMobs {
         // the owner cannot destroy. A mob whose store is quarantined is told
         // apart, with the class of its quarantine: the seam decides by the
         // class whether the agent's own destroy reaches the mob.
+        // The same exemptions apply while the create holds the id. Only
+        // after publication can the agent be asked to destroy the mob.
+        let blocks_archive = |destroys: bool, implicit: bool| destroys && !implicit;
         let mut ending_with_archive = Vec::new();
         let mut quarantined = Vec::new();
         for owned in read.owned {
-            if !owned.destroys_at_owner_archive() || owned.owner.implicit_delegation_mob {
+            if !blocks_archive(
+                owned.destroys_at_owner_archive(),
+                owned.owner.implicit_delegation_mob,
+            ) {
                 continue;
             }
             match owned.quarantined {
@@ -4505,16 +4511,25 @@ impl OwnedMobs for HostedOwnedMobs {
         let not_known = read
             .not_known
             .into_iter()
-            .map(|unread| {
+            .filter_map(|unread| {
                 use meerkat_mob_mcp::OwnerNotKnownCause;
                 let cause = match unread.cause {
+                    OwnerNotKnownCause::Creating {
+                        destroys_at_owner_archive,
+                        implicit_delegation_mob,
+                    } => {
+                        if !blocks_archive(destroys_at_owner_archive, implicit_delegation_mob) {
+                            return None;
+                        }
+                        OwnedMobNotKnownCause::Creating
+                    }
                     OwnerNotKnownCause::Quarantined { class } => {
                         OwnedMobNotKnownCause::Quarantined { class }
                     }
                     OwnerNotKnownCause::ForeignSchema => OwnedMobNotKnownCause::ForeignSchema,
                     _ => OwnedMobNotKnownCause::ReadFailed,
                 };
-                OwnedMobNotKnown::new(unread.mob_id, cause)
+                Some(OwnedMobNotKnown::new(unread.mob_id, cause))
             })
             .collect();
         Ok(

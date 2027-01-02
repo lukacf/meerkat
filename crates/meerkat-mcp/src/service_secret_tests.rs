@@ -809,7 +809,7 @@ async fn direct_clean_launch_keeps_only_explicit_test_values() {
             .env(mcp_test_server::FIXTURE_ENV, &fixture)
             .env(KEY, "ambient-test-input")
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(60), host.output())
+        let output = tokio::time::timeout(Duration::from_mins(1), host.output())
             .await
             .expect("isolated test timed out")
             .expect("start isolated test");

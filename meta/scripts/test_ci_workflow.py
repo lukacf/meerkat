@@ -3455,7 +3455,7 @@ class InstallerWorkflowTests(unittest.TestCase):
         # Forge imports the workbook encoder. Its tests check the recording
         # workflow and read Connect fixtures. Changes outside meta/ count too.
         self.assertCountEqual(
-            [path for path in paths if not path.startswith(ci_changes.MONOREPO_ROOT)],
+            [path for path in paths if not path.removeprefix("!").startswith(ci_changes.MONOREPO_ROOT)],
             [
                 "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs",
                 "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",

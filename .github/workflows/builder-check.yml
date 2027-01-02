@@ -10,7 +10,7 @@ name: Builder check
 # toolkit-mobkit 9.5, meerkat-mob 7 to 8). The builder compiles and tests its
 # change before it pushes.
 #
-# A push to main checks every product. Only Meta documentation edits
+# A push to main checks every product. Only selected documentation edits
 # can reuse a verified full main build. Release candidates still
 # get the whole plan from ci.yml, and release.yml refuses a tag without that
 # run.
@@ -123,7 +123,7 @@ jobs:
         with:
           fetch-depth: 16
 
-      - name: Check for a full main build before Meta documentation edits
+      - name: Check for a full main build before documentation edits
         id: mirror
         env:
           BEFORE: ${{ github.event.before }}
@@ -136,7 +136,7 @@ jobs:
             && git show "${BEFORE}:scripts/ci-builder-docs.mjs" > "$proof" \
             && found="$(node "$proof")" \
             && [[ "$found" =~ ^[0-9a-f]{40}\ [0-9]+\ [0-9]+$ ]]; then
-            echo "Meta documentation edits only. Reusing Builder commit, run and attempt $found"
+            echo "Eligible documentation edits only. Reusing Builder commit, run and attempt $found"
             echo "reuse=true" >> "$GITHUB_OUTPUT"
           fi
 

@@ -11,6 +11,9 @@ on:
   pull_request:
     paths:
       - 'meta/installer/**'
+      # Only this operator guide is outside the suite. Release dispatch
+      # still binds the full installer tree, including the guide.
+      - '!meta/installer/release/COLONY-RELEASE.md'
       # Shared launcher used by the macOS and Slack installer harnesses.
       - 'meta/scripts/colony-macos-live.py'
       # test_colony_download imports the native download builder.

@@ -260,7 +260,23 @@ process.exit(5);
         return commit(cwd, text);
       };
       const page = "docs/meta/api/rest.mdx";
-      mkdirSync(join(cwd, "meta/docs"), { recursive: true });
+      const sourceStyle = "meta/docs/forge/guide.css";
+      const mirrorStyle = "docs/meta/forge/guide.css";
+      const sibling = "docs/meta/forge/app.css";
+      const connectDocs = [
+        "connect/BUILDING.md", "docs/connect/_source.json",
+        ...["connect/docs/site", "docs/connect"].flatMap((root) =>
+          ["availability", "quickstart", "library/local-install", "sdks/python", "sdks/typescript"]
+            .map((page) => `${root}/${page}.mdx`)),
+      ];
+      const neighbors = [
+        "connect/README.md", "connect/docs/other.mdx", "connect/docs/site/config.json",
+        "docs/connect/other.json", "docs/connect/app.css", "connect/crates/tool/src/help.mdx",
+      ];
+      for (const file of [sourceStyle, mirrorStyle, sibling, ...connectDocs, ...neighbors]) {
+        mkdirSync(dirname(join(cwd, file)), { recursive: true });
+        writeFileSync(join(cwd, file), "old");
+      }
       edit("meta/docs/guide.mdx", "source");
       edit(page, "old");
       const base = edit("docs/meta/_source.json", "{}");
@@ -300,6 +316,52 @@ process.exit(5);
       const shallowBuilder = join(scratch, "builder-shallow");
       git(scratch, "clone", "-q", "--depth", "1", `file://${cwd}`, shallowBuilder);
       assert.equal(await builderBase({ repository: REPO, cwd: shallowBuilder, head, api: assert.fail }), null);
+      // A Forge source change, its mirror and a Connect guide update can
+      // all reuse the same full build. Neither skip is itself that build.
+      git(cwd, "checkout", "-q", "--detach", base);
+      const source = push(12, edit(sourceStyle, "new style"));
+      assert.equal(await check(source.head_sha), full);
+      writeFileSync(join(cwd, mirrorStyle), "new style");
+      const published = edit("docs/meta/_source.json", '{"version":2}');
+      const mirror = push(13, published);
+      assert.equal(await check(published), full);
+      for (const file of connectDocs) writeFileSync(join(cwd, file), "updated");
+      const guides = commit(cwd, "publish Connect installation guides");
+      const lookups = [];
+      const reusedBase = await builderBase({
+        repository: REPO, cwd, head: guides, api(path) {
+          const runs = [mirror, source, full];
+          if (path.startsWith(`${REPO}/actions/workflows/builder-check.yml/runs?`)) return { workflow_runs: runs };
+          const run = runs.find((r) => path === `${REPO}/actions/runs/${r.id}/attempts/2/jobs?per_page=100`);
+          assert.ok(run, path);
+          lookups.push(run.id);
+          return { jobs: jobs(run, run === full ? "success" : "skipped"), total_count: 3 };
+        },
+      });
+      assert.equal(reusedBase, full);
+      assert.deepEqual(lookups, [mirror.id, source.id, full.id]);
+      assert.equal(await check(guides, full, rows.slice(1)), null);
+      for (const file of neighbors) {
+        git(cwd, "checkout", "-q", "--detach", guides);
+        assert.equal(await check(edit(file, "also edit " + file)), null, file);
+      }
+      git(cwd, "checkout", "-q", "--detach", guides);
+      assert.equal(await check(edit("connect/docs/site/new.mdx", "new page")), null);
+      git(cwd, "checkout", "-q", "--detach", guides);
+      writeFileSync(join(cwd, "connect/BUILDING.md"), "another edit");
+      assert.equal(await check(edit("build.rs", "mixed change")), null);
+      git(cwd, "rm", "-q", "build.rs");
+      assert.equal(await check(commit(cwd, "undo build input")), null, "check each intervening diff");
+      git(cwd, "checkout", "-q", "--detach", published);
+      assert.equal(await check(edit(sibling, "different stylesheet")), null);
+      git(cwd, "checkout", "-q", "--detach", published);
+      writeFileSync(join(cwd, sourceStyle), "another style");
+      assert.equal(await check(edit("build.rs", "mixed change")), null);
+      git(cwd, "checkout", "-q", "--detach", published);
+      git(cwd, "rm", "-q", mirrorStyle);
+      assert.equal(await check(commit(cwd, "remove stylesheet")), null);
+      assert.equal(await check(edit(mirrorStyle, "reintroduce stylesheet")), null);
+      git(cwd, "checkout", "-q", "--detach", published);
       git(cwd, "update-index", "--chmod=+x", page);
       git(cwd, "commit", "-q", "-m", "mode change");
       assert.equal(await check(git(cwd, "rev-parse", "HEAD")), null);

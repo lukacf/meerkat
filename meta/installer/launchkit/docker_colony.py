@@ -47,6 +47,10 @@ def docker_package(value):
         raise ValueError("This team needs credentials on its managed host. Use its native installation.")
     if any(connection.transport == "stdio" for connection in spec.connections):
         raise ValueError("This team needs a local MCP command. Choose HTTP connections or the native package.")
+    # Docker supplies its own workspace. Check service inputs before the
+    # compiler merges fields with the same name into one setup prompt.
+    if any(field["key"] == "FILES_ROOT" for field in compiler.environment_fields(spec, include_workspace=False)):
+        raise ValueError("Docker reserves FILES_ROOT for the workspace. Rename the connection or knowledge setting.")
     files = {f.path: f.content for f in compiler.generate_package(spec, public_runtime=True)}
     runtime = _runtime(files)
     team = {name: files[name] for name in ("blueprint.json", "deployment.json",

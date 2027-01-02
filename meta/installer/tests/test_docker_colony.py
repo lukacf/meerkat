@@ -149,6 +149,38 @@ def test_tool_inputs_cannot_reconfigure_host(key):
     assert "reserves this host setting" in response.json()["detail"]
 
 
+@pytest.mark.parametrize("source", ["required_environment", "header", "token_env", "space_env"])
+def test_docker_workspace_name_is_not_a_service_input(source):
+    value = plan()
+    if source in ("token_env", "space_env"):
+        value["knowledge"].update(mode="remote", url="https://example.com/mcp/agent")
+        value["knowledge"][source] = "FILES_ROOT"
+        value["agent_classes"][0]["tools"]["knowledge"] = True
+    else:
+        connection = {"id": "remote", "name": "Remote", "transport": "http", "url": "https://example.com/mcp"}
+        if source == "header":
+            connection["headers"] = {"X-Space": "${FILES_ROOT}"}
+        else:
+            connection["required_environment"] = ["FILES_ROOT"]
+        value["connections"] = [connection]
+        value["agent_classes"][0]["tools"]["mcp"] = [{"connection_id": "remote"}]
+    response = TestClient(app).post("/api/blueprint/docker", json=value)
+    assert response.status_code == 422
+    assert "FILES_ROOT" in response.json()["detail"]
+
+
+def test_docker_workspace_keeps_its_default_with_a_distinct_service_input():
+    value = plan()
+    value["agent_classes"][0]["tools"]["workspace"] = True
+    value["agent_classes"][0]["tools"]["knowledge"] = True
+    value["knowledge"].update(mode="remote", url="https://example.com/mcp/agent", space_env="SERVICE_SPACE")
+    files = export(value)
+    settings = json.loads(files["settings.example.json"])
+    assert "FILES_ROOT" not in settings and "SERVICE_SPACE" in settings
+    fields = {f["key"]: f for f in json.loads(files["team/deployment.json"])["environment"]}
+    assert not fields["FILES_ROOT"]["required"] and fields["SERVICE_SPACE"]["required"]
+
+
 def test_exported_setup_and_stopped_upgrade_guards(tmp_path):
     # Import the exported files in isolation, without a service or Docker daemon.
     files = export(plan())

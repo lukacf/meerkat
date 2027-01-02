@@ -298,8 +298,8 @@ pub struct UnifiedRuntimeShutdownReport {
     /// unreportable in exactly the case it exists for.
     pub retired_supervisor_cleanup: RetiredSupervisorCleanupOutcome,
     /// What the mob actor's terminal teardown after the mob stop reported.
-    /// Best-effort, as before: it frees the mob's supervisor route, so it is
-    /// not part of `cleanup_completed()`, and a refusal is logged loudly.
+    /// Cleanup requires a clean member report and the root actor's return.
+    /// A pending unregister or an actor still exiting can keep the store in use.
     pub mob_terminal_shutdown: MobTerminalShutdownOutcome,
     /// Durable child mobs. Part of `cleanup_completed()`: a runtime with
     /// durable child mobs attests complete cleanup only when their
@@ -323,10 +323,13 @@ pub enum MobTerminalShutdownOutcome {
     /// The mob stop did not quiesce members, so terminal teardown was not
     /// attempted.
     SkippedMobStopFailed,
-    /// The mob actor shut down and reported each member; see
-    /// [`meerkat_mob::MobShutdownReport::is_clean`].
+    /// The actor returned. Its member report can still contain outstanding work.
     Completed(meerkat_mob::MobShutdownReport),
-    /// The mob actor had already shut down: its command channel was closed.
+    /// The actor replied but had not returned by the end of the wait.
+    ActorExitPending(meerkat_mob::MobShutdownReport),
+    /// The actor replied but its task ended without returning.
+    ActorTaskLost(meerkat_mob::MobShutdownReport),
+    /// A closed channel left this call without a member report.
     /// (A teardown that meets a Shutdown still draining joins it and reports
     /// that Shutdown's result instead.)
     AlreadyShutDown,
@@ -336,12 +339,19 @@ pub enum MobTerminalShutdownOutcome {
 }
 
 impl MobTerminalShutdownOutcome {
+    /// Core confirmed both the actor's return and every member's settlement.
+    fn is_clean(&self) -> bool {
+        matches!(self, Self::Completed(report) if report.is_clean())
+    }
+
     /// The outcome's kind, for a log line: no member, no error text.
     pub(crate) fn diagnostic_label(&self) -> &'static str {
         match self {
             Self::SkippedMobStopFailed => "skipped_mob_stop_failed",
             Self::Completed(members) if members.is_clean() => "completed",
             Self::Completed(_) => "completed_with_unsettled_members",
+            Self::ActorExitPending(_) => "actor_exit_pending",
+            Self::ActorTaskLost(_) => "actor_task_lost",
             Self::AlreadyShutDown => "already_shut_down",
             Self::Refused { .. } => "refused",
         }
@@ -522,6 +532,9 @@ impl UnifiedRuntimeShutdownReport {
         ) {
             phases.push("identity_authority_release");
         }
+        if !self.mob_terminal_shutdown.is_clean() {
+            phases.push("mob_terminal_shutdown");
+        }
         if !self.module_shutdown.delivery_settlement.is_drained() {
             phases.push("delivery_settlement");
         }
@@ -555,6 +568,7 @@ impl UnifiedRuntimeShutdownReport {
                 IdentityAuthorityReleaseOutcome::NotConfigured
                     | IdentityAuthorityReleaseOutcome::Released { .. }
             )
+            && self.mob_terminal_shutdown.is_clean()
             && self.module_shutdown.delivery_settlement.is_drained()
             && self.module_shutdown.orphan_processes == 0
             && self.module_shutdown.physical_cleanup.phase
@@ -1305,7 +1319,7 @@ mod tests {
             mob_stop: Ok(()),
             identity_authority_release: IdentityAuthorityReleaseOutcome::NotConfigured,
             retired_supervisor_cleanup: RetiredSupervisorCleanupOutcome::NothingPending,
-            mob_terminal_shutdown: super::MobTerminalShutdownOutcome::AlreadyShutDown,
+            mob_terminal_shutdown: super::MobTerminalShutdownOutcome::Completed(Default::default()),
             child_mob_stand_down: crate::child_mob_storage::ChildMobStandDownOutcome::NotConfigured,
             member_mcp_settlement: MemberMcpSettlement::NothingOwned,
         }

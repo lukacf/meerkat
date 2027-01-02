@@ -563,9 +563,8 @@ impl UnifiedRuntime {
         // route displacement, so a same-process cold replacement for this mob
         // id must observe the name actually freed. Drive the mob's own
         // terminal teardown (which retires the supervisor route) only AFTER
-        // identity authority is detached. Best-effort: a refusal leaves the
-        // route registered and is reported loudly rather than failing the
-        // report.
+        // identity authority is detached. Core reports which member bindings
+        // remain outstanding. Its actor must also return to release its store.
         let mob_terminal_shutdown = if mob_stop.is_ok() {
             self.shutdown_mob_actor(root_budget).await
         } else {
@@ -789,8 +788,8 @@ impl UnifiedRuntime {
     /// Core's execution custody of the runtime store among it
     /// (`MobHandle::actor_task_watch`). A teardown that completed, or found
     /// the actor already ended, waits within the same budget for the actor's
-    /// task to return: once shutdown returns, the actor holds nothing of the
-    /// mob, so after a teardown that settled every member the runtime's own
+    /// task to return. Once the actor returns it holds nothing of the mob,
+    /// so after a teardown that settled every member the runtime's own
     /// drop releases that custody and a successor that composes on the same
     /// state directory in this process is not refused as in use. A member
     /// unregister the teardown reports pending, and an actor still exiting at
@@ -800,7 +799,7 @@ impl UnifiedRuntime {
         // The watch holds no store handle and reports the task's end
         // whenever it is taken.
         let mut actor_task = self.mob_handle().actor_task_watch();
-        let outcome = match self
+        match self
             .mob_handle()
             .shutdown_with_report(
                 self.default_mob()
@@ -818,17 +817,26 @@ impl UnifiedRuntime {
                          within its budget"
                     );
                 }
-                MobTerminalShutdownOutcome::Completed(report)
+                match Self::await_mob_actor_exit(&mut actor_task, deadline).await {
+                    meerkat_mob::MobActorTaskWait::Returned => {
+                        MobTerminalShutdownOutcome::Completed(report)
+                    }
+                    meerkat_mob::MobActorTaskWait::Lost => {
+                        MobTerminalShutdownOutcome::ActorTaskLost(report)
+                    }
+                    _ => MobTerminalShutdownOutcome::ActorExitPending(report),
+                }
             }
-            // A closed command channel means the actor task has ended: the
-            // mob is already shut down, not failing. A Shutdown sent while
-            // another one drains joins it and gets that Shutdown's result,
-            // so this call never sees `ShutdownInProgress` (meerkat answers
-            // only other requests with it during a drain).
+            // Concurrent shutdowns join the draining actor and get its report.
+            // A closed channel gives no evidence of member settlement, even
+            // when the actor has since returned.
             Err(
                 meerkat_mob::MobError::ActorCommandChannelClosed
                 | meerkat_mob::MobError::ActorReplyChannelClosed,
-            ) => MobTerminalShutdownOutcome::AlreadyShutDown,
+            ) => {
+                let _ = Self::await_mob_actor_exit(&mut actor_task, deadline).await;
+                MobTerminalShutdownOutcome::AlreadyShutDown
+            }
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -839,36 +847,30 @@ impl UnifiedRuntime {
                     error: error.to_string(),
                 }
             }
-        };
-        if matches!(
-            outcome,
-            MobTerminalShutdownOutcome::Completed(_) | MobTerminalShutdownOutcome::AlreadyShutDown
-        ) {
-            Self::await_mob_actor_exit(&mut actor_task, deadline).await;
         }
-        outcome
     }
 
-    /// Wait until `deadline` for the mob actor's task to return after its
-    /// terminal Shutdown: it has then dropped every store handle it owned.
-    /// An actor still exiting at the deadline, or a task that ended without
-    /// returning, is logged, and shutdown goes on.
+    /// Only a normal return confirms the actor dropped its store handles.
     async fn await_mob_actor_exit(
         actor_task: &mut meerkat_mob::MobActorTaskWatch,
         deadline: std::time::Instant,
-    ) {
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), actor_task.wait())
-            .await
-        {
-            Ok(meerkat_mob::MobActorTaskWait::Returned) => {}
-            Ok(meerkat_mob::MobActorTaskWait::Lost) => tracing::warn!(
+    ) -> meerkat_mob::MobActorTaskWait {
+        use meerkat_mob::MobActorTaskWait;
+        let exit =
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), actor_task.wait())
+                .await
+                .unwrap_or(MobActorTaskWait::Pending);
+        match exit {
+            MobActorTaskWait::Returned => {}
+            MobActorTaskWait::Lost => tracing::warn!(
                 "the mob actor's task ended without returning; what it held is not attested"
             ),
-            Ok(_) | Err(_) => tracing::warn!(
+            _ => tracing::warn!(
                 "the mob actor was still exiting when its terminal teardown budget ran out; \
                  it keeps the runtime store's execution custody until it has exited"
             ),
         }
+        exit
     }
 
     /// Stop the mob for teardown: [`MobStopOutcome::Stopped`], or the stop's
@@ -2081,7 +2083,7 @@ comms = true
     }
 
     /// The words a gateway's closing line prints for the phases a shutdown
-    /// did not complete: one fixed word for each of the eight phases that
+    /// did not complete: one fixed word for each of the phases that
     /// complete cleanup requires, in the order the shutdown runs them. A
     /// phase short of its boundary, in every variant of its outcome, says
     /// its word and no other; a phase at its boundary, in every variant,
@@ -2096,7 +2098,7 @@ comms = true
         // For each phase, in the order the shutdown runs them: its word, the
         // forms in which it is short of its boundary, and the forms in which
         // it reached it.
-        let phases: [(&str, &[Set], &[Set]); 8] = [
+        let phases: [(&str, &[Set], &[Set]); 9] = [
             (
                 "event_drain",
                 &[|report| report.drain.timed_out = true],
@@ -2141,6 +2143,22 @@ comms = true
                             IdentityAuthorityReleaseOutcome::NotConfigured;
                     },
                 ],
+            ),
+            (
+                "mob_terminal_shutdown",
+                &[
+                    |report| {
+                        report.mob_terminal_shutdown =
+                            MobTerminalShutdownOutcome::SkippedMobStopFailed;
+                    },
+                    |report| {
+                        report.mob_terminal_shutdown = MobTerminalShutdownOutcome::AlreadyShutDown;
+                    },
+                ],
+                &[|report| {
+                    report.mob_terminal_shutdown =
+                        MobTerminalShutdownOutcome::Completed(Default::default());
+                }],
             ),
             (
                 "delivery_settlement",
@@ -2289,7 +2307,7 @@ comms = true
         }
 
         // Every phase short at once, set from the last to the first: the
-        // seven words, in the order the shutdown runs the phases.
+        // words appear in the order the shutdown runs the phases.
         for (_, short, _) in phases.iter().rev() {
             short[0](&mut report);
         }
@@ -2299,6 +2317,7 @@ comms = true
                 "event_drain",
                 "mob_stop",
                 "identity_authority_release",
+                "mob_terminal_shutdown",
                 "delivery_settlement",
                 "module_shutdown",
                 "retired_supervisor_cleanup",

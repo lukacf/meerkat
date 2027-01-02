@@ -203,6 +203,7 @@ async fn a_root_teardown_slower_than_five_seconds_still_unregisters_every_member
         "the member's unregister settles within the terminal budget: {terminal:?}"
     );
     assert!(terminal.is_clean(), "{terminal:?}");
+    assert!(report.cleanup_completed(), "{report:?}");
     assert!(
         adapter
             .current_session_registration_witness(&session)
@@ -221,9 +222,8 @@ async fn a_root_teardown_slower_than_five_seconds_still_unregisters_every_member
 /// admission close, its workers unregister, and the root is released for a
 /// successor in the same process.
 ///
-/// The root's held member is still pending when shutdown returns, and the
-/// report still attests cleanup: `cleanup_completed()` does not gate on the
-/// root's terminal report. A change to that gate must update this row.
+/// The child root can be released independently. The incomplete root
+/// teardown must still withhold the whole runtime's cleanup attestation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_root_that_spends_its_whole_budget_leaves_the_child_root_its_own_window() {
     let dir = tempfile::tempdir().expect("state dir");
@@ -242,7 +242,8 @@ async fn a_root_that_spends_its_whole_budget_leaves_the_child_root_its_own_windo
         ChildMobStandDownOutcome::Released { child_mobs: 1 },
         "the child root stands down in its own window: {report:?}"
     );
-    assert!(report.cleanup_completed(), "{report:?}");
+    assert!(!report.cleanup_completed(), "{report:?}");
+    assert_eq!(report.phases_not_completed(), ["mob_terminal_shutdown"]);
     ChildMobRootClaim::acquire(&child_mob_root(dir.path()))
         .expect("the released root is claimable in the same process");
     tokio::time::timeout(RELEASE_BOUND, released)
@@ -254,33 +255,64 @@ async fn a_root_that_spends_its_whole_budget_leaves_the_child_root_its_own_windo
 /// The same slow root with a durable child root that holds no child mobs, the
 /// shape a production shutdown hit: the child root is released.
 ///
-/// GREEN-only row. Before the child stand-down had its own window this shape
-/// raced the root actor's exit (a close sent while the actor was still
-/// dropping its command channel went unanswered under the expired deadline),
-/// so it is not a RED; the one-child row above pins the window.
+/// Hold the exact registration through the observation. Releasing the
+/// child root must not imply that the coordinator has unregistered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_root_that_spends_its_whole_budget_releases_an_empty_child_root() {
     let dir = tempfile::tempdir().expect("state dir");
     let (runtime, adapter) = persistent_runtime(dir.path(), true).await;
-    let _ = coordinator(&runtime).await;
-    let released = hold_next_unregister(&adapter, Duration::from_secs(2));
+    let (member, session) = coordinator(&runtime).await;
+    let (entered, release) = adapter.test_hold_next_unregister_saga();
 
-    let report = runtime
-        .shutdown_with_root_budget(Duration::from_secs(1))
-        .await;
+    let report = tokio::time::timeout(
+        RELEASE_BOUND,
+        runtime.shutdown_with_root_budget(Duration::from_secs(1)),
+    )
+    .await
+    .expect("shutdown returns while the unregister is held");
+    tokio::time::timeout(RELEASE_BOUND, entered)
+        .await
+        .expect("the coordinator unregister reached its hold")
+        .expect("the hold reported its entry");
+    assert!(
+        adapter
+            .current_session_registration_witness(&session)
+            .await
+            .is_some(),
+        "Core still holds the coordinator registration"
+    );
 
     assert_eq!(
         report.child_mob_stand_down,
         ChildMobStandDownOutcome::Released { child_mobs: 0 },
         "{report:?}"
     );
-    assert!(report.cleanup_completed(), "{report:?}");
+    assert!(!report.cleanup_completed(), "{report:?}");
+    assert_eq!(report.phases_not_completed(), ["mob_terminal_shutdown"]);
     ChildMobRootClaim::acquire(&child_mob_root(dir.path()))
         .expect("the released root is claimable in the same process");
-    tokio::time::timeout(RELEASE_BOUND, released)
-        .await
-        .expect("the held saga is released")
-        .expect("the release task");
+    let native = match &report.mob_terminal_shutdown {
+        MobTerminalShutdownOutcome::Completed(native)
+        | MobTerminalShutdownOutcome::ActorExitPending(native) => native,
+        other => panic!("expected the root's native member report, got {other:?}"),
+    };
+    let Some(meerkat_mob::MemberShutdownOutcome::UnregisterPending { settlement, .. }) =
+        native.members.get(&member)
+    else {
+        panic!("the held coordinator unregister is pending: {native:?}");
+    };
+    let mut settlement = settlement.clone();
+    assert_eq!(
+        settlement.try_state(),
+        meerkat_mob::MemberUnregisterState::Pending
+    );
+    release.send(()).expect("release the unregister");
+    assert_eq!(
+        settlement
+            .settle_within(std::time::Instant::now() + RELEASE_BOUND)
+            .await,
+        meerkat_mob::MemberUnregisterState::Settled,
+    );
 }
 
 /// The persistent composition of mob `mob_id` over `dir`, its child mobs
@@ -415,20 +447,10 @@ async fn an_idle_persistent_runtime_shuts_down_with_this_report() {
     drop(runtime);
 }
 
-/// A host that shuts a runtime down, drops it and composes a successor on
-/// the same state directory in this process at once is not refused as in
-/// use. The root mob's actor answers its terminal Shutdown first and drops
-/// what it owns after, Core's execution custody of `runtime.sqlite` among
-/// it: shutdown returns only once that actor has exited, so the runtime's
-/// own drop leaves nothing holding the custody. Held in its exit, the actor
-/// keeps shutdown from returning; let go, the successor composes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_waits_for_the_root_actor_so_a_successor_composes_at_once() {
-    let dir = tempfile::tempdir().expect("state dir");
-    let mob_id = unique("terminal-successor");
+async fn runtime_with_exit_gate(dir: &Path, mob_id: &str) -> (UnifiedRuntime, Arc<ExitGate>) {
     let gate = Arc::new(ExitGate::default());
     let hold = ActorExitHold(Arc::clone(&gate));
-    let mut spec = process_bound_spec(dir.path(), &mob_id)
+    let mut spec = process_bound_spec(dir, mob_id)
         .await
         .expect("compose the runtime")
         .with_default_external_tools_provider(Arc::new(move || hold.no_tools()));
@@ -450,6 +472,53 @@ async fn shutdown_waits_for_the_root_actor_so_a_successor_composes_at_once() {
     .await
     .expect("build the runtime");
 
+    (runtime, gate)
+}
+
+/// Even with no members, the actor still holds the store while its exit is
+/// blocked. Its reply alone cannot authorize a clean shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_actor_still_exiting_at_the_deadline_withholds_cleanup() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let (runtime, gate) = runtime_with_exit_gate(dir.path(), &unique("held-exit")).await;
+    let mut actor = runtime.mob_handle().actor_task_watch();
+    let (reached, release) = gate.arm();
+    let report = tokio::time::timeout(
+        RELEASE_BOUND,
+        runtime.shutdown_with_root_budget(Duration::from_secs(1)),
+    )
+    .await
+    .expect("the actor exit wait is bounded");
+    tokio::time::timeout(RELEASE_BOUND, reached)
+        .await
+        .expect("the actor reaches its exit")
+        .expect("the exit hold is armed");
+    assert!(!actor.has_ended());
+    assert!(
+        matches!(
+            &report.mob_terminal_shutdown,
+            MobTerminalShutdownOutcome::ActorExitPending(native) if native.is_clean()
+        ),
+        "{report:?}"
+    );
+    assert!(!report.cleanup_completed(), "{report:?}");
+    assert_eq!(report.phases_not_completed(), ["mob_terminal_shutdown"]);
+    release.send(()).expect("release the actor");
+    assert_eq!(actor.wait().await, meerkat_mob::MobActorTaskWait::Returned);
+}
+
+/// A host that shuts a runtime down, drops it and composes a successor on
+/// the same state directory in this process at once is not refused as in
+/// use. The root mob's actor answers its terminal Shutdown first and drops
+/// what it owns after, Core's execution custody of `runtime.sqlite` among
+/// it: shutdown returns only once that actor has exited, so the runtime's
+/// own drop leaves nothing holding the custody. Held in its exit, the actor
+/// keeps shutdown from returning; let go, the successor composes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_the_root_actor_so_a_successor_composes_at_once() {
+    let dir = tempfile::tempdir().expect("state dir");
+    let mob_id = unique("terminal-successor");
+    let (runtime, gate) = runtime_with_exit_gate(dir.path(), &mob_id).await;
     let (reached, release) = gate.arm();
     let (returned_tx, mut returned) = oneshot::channel();
     let shutdown = tokio::spawn(async move {
@@ -571,6 +640,14 @@ fn the_terminal_teardown_outcome_is_said_in_one_fixed_word_for_each_kind() {
         (
             MobTerminalShutdownOutcome::SkippedMobStopFailed,
             "skipped_mob_stop_failed",
+        ),
+        (
+            MobTerminalShutdownOutcome::ActorExitPending(clean.clone()),
+            "actor_exit_pending",
+        ),
+        (
+            MobTerminalShutdownOutcome::ActorTaskLost(clean.clone()),
+            "actor_task_lost",
         ),
         (MobTerminalShutdownOutcome::Completed(clean), "completed"),
         (

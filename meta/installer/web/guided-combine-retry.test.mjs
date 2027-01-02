@@ -586,7 +586,8 @@ function packageOptions(downloads) {
   return { downloads, allowedPosts: ['/api/blueprint/validate', '/api/blueprint/package'],
     schedule: (callback, delay, ...args) => delay === 10000 ? 0 : schedule(callback, delay, ...args) };
 }
-const teamDownload = document => document.querySelector('.setup-team-package button');
+const teamDownload = document => [...document.querySelectorAll('.setup-team-package button')]
+  .find(button => button.textContent.startsWith('Download agent team package'));
 async function waitPackage(predicate) {
   for (let attempt = 0; attempt < 60 && !predicate(); attempt++) await act(async () => { await settle(); });
   assert.ok(predicate(), 'The exact offline package request reached the expected boundary');

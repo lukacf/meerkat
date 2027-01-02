@@ -816,7 +816,7 @@ def _oidc_discovery_checked(document, issuer):
     return endpoints
 
 
-def health_headers(root):
+def health_headers(root, *, settings_path=None):
     """Host-owned read-only probe credentials. Never load application Python code."""
     try:
         from .application_configuration import application_fields
@@ -825,7 +825,7 @@ def health_headers(root):
     root = Path(root)
     if not console_configuration(root, application_fields(root)):
         return {}
-    path = root / ".env"
+    path = root / ".env" if settings_path is None else settings_path
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(descriptor) as channel:
         info = os.fstat(channel.fileno())
@@ -916,6 +916,10 @@ class ConsoleFront:
     The /host/availability header and 405 contract covers routed methods only.
     Unrouted methods (such as TRACE) receive Starlette's 405 without no-store.
     """
+
+    # Only the Docker host changes the authenticated listener inside its own
+    # network namespace. The browser origin and native gateway stay on loopback.
+    listen_host = "127.0.0.1"
 
     def __init__(self, root, port, principal, password, on_input=None, *, transport=None, connect_factory=None,
                  console_assets=None, document_transform=None, controller_review_factory=None,
@@ -1084,13 +1088,12 @@ class ConsoleFront:
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             # A stopped front can leave accepted connections in TIME_WAIT.
-            # Reuse its loopback address without allowing a second live listener.
+            # Reuse its address without allowing a second live listener.
             self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.listener.bind(("127.0.0.1", self.port))
+            self.listener.bind((self.listen_host, self.port))
             self.listener.listen(128)
             self.listener.setblocking(False)
-            # The listener is loopback only, so a forwarded-for header is
-            # whatever the client chose: the client is the connection's peer.
+            # The client controls forwarded headers. Use the connection's peer.
             self.server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", lifespan="off",
                                                         proxy_headers=False))
             # The generated app owns signals and shutdown, including its native process.

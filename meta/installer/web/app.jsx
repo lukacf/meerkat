@@ -14,6 +14,7 @@ import "./styles.css";
 import { guideModel, startColonySession } from "./colony-session.mjs";
 import { ForgeStopped } from "./quit-forge.jsx";
 import { GuidedSetup } from "./guided.jsx";
+import { DockerDeployment, preferDocker } from "./docker-deployment.jsx";
 import { CapabilityRequirements, PortableTeamReview } from "./capability-requirements.jsx";
 import { changeReadRequirement, connectionSummary, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
@@ -584,14 +585,14 @@ function Workbench({ onQuit }) {
     }
     if (kind === "team" && review.file) savePortableTeam(bp, review.file);
   }
-  async function download() {
+  async function download(docker = false) {
     const owner = advancedOwner.current, selected = bp, snapshot = JSON.stringify(selected);
     const current = () => advancedOwner.current === owner && JSON.stringify(latest.current) === snapshot;
     if (!owner || !current()) return;
     const result = await validate(current);
     if (!result || !current() || result.package_availability?.available === false) return;
     try {
-      const response = await fetch("/api/blueprint/package", {
+      const response = await fetch(docker ? "/api/blueprint/docker" : "/api/blueprint/package", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: snapshot,
@@ -600,7 +601,7 @@ function Workbench({ onQuit }) {
       if (!response.ok) throw new Error(normalizeError(await response.json()));
       const blob = await response.blob();
       if (!current()) return;
-      downloadBlob(blob, `${selected.project.slug}.zip`);
+      downloadBlob(blob, `${selected.project.slug}${docker ? "-docker" : ""}.zip`);
       notify("Your deployment package is ready.");
     } catch (e) {
       if (current()) setError(e.message);
@@ -3350,6 +3351,8 @@ function Deployment({
           ))}
         </div>}
       </div>
+      {!declared && !unavailable && <DockerDeployment plan={bp} disabled={validating}
+        download={() => download(true)} Icon={Icon} />}
       <div className="build-bar">
         <div>
           <strong>{declared ? "Review your team definition" : "Ready to make it real?"}</strong>
@@ -3363,9 +3366,9 @@ function Deployment({
           </Button>
           <Button
             icon="download"
-            tone="primary"
+            tone={preferDocker(bp) ? "secondary" : "primary"}
             disabled={validating || unavailable || declared}
-            onClick={download}
+            onClick={() => download()}
           >
             Download deployment
           </Button>

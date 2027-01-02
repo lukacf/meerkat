@@ -170,6 +170,25 @@ test('selected fresh builder shows reason, prevents admission, and preserves the
   });
 });
 
+test('server teams lead with a Docker export and retain the explicit native path', async()=>{
+  const {state,plan} = fixture(false);
+  plan.target = 'linux';
+  bind(state, false);
+  const exports = [];
+  const render = () => React.createElement(NativeTeamPackage, {state,Icon,onPackage:(...args)=>exports.push(args),onInstall:()=>{}});
+  await mounted(render(),readControls(state),async document=>{
+    const button=byText(document,'Download Docker deployment');
+    assert.ok(button.classList.contains('primary'));
+    assert.ok(byText(document,'Download agent team package'));
+    await act(async()=>button.click());
+    assert.deepEqual(exports,[[true,'docker',state]]);
+  });
+  plan.knowledge.mode='local';
+  bind(state,false);
+  const html=renderToStaticMarkup(render());
+  assert.ok(html.includes('Local knowledge') && !html.includes('Download Docker deployment'));
+});
+
 test('default unselected plan still offers package/install and admits its builder once',async()=>{
   const {state,plan}=fixture(false);let posts=0;
   assert.equal(nativeTeamCanInstall(state),true);

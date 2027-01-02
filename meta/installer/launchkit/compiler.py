@@ -1248,10 +1248,14 @@ def package_preview(value):
 def build_archive(value):
     """The agent-team download: the public Meta package that Install agent team installs."""
     spec = _spec(value)
+    return package_archive(spec.project.slug, generate_package(spec, public_runtime=True))
+
+
+def package_archive(folder, files):
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for item in generate_package(spec, public_runtime=True):
-            info = zipfile.ZipInfo(f"{spec.project.slug}/{item.path}")
+        for item in files:
+            info = zipfile.ZipInfo(f"{folder}/{item.path}")
             info.create_system = 3
             info.external_attr = (0o100000 | item.mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED

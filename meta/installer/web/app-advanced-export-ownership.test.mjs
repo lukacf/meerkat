@@ -93,7 +93,7 @@ function fixture() {
     if (method === 'POST' && url === '/api/blueprint/import')
       return importReply ? importReply(options, body) : jsonResponse({ blueprint: body });
     if (method === 'POST' && url === '/api/blueprint/validate') return await validationReply();
-    if (method === 'POST' && url === '/api/blueprint/package') return await packageReply();
+    if (method === 'POST' && ['/api/blueprint/package', '/api/blueprint/docker'].includes(url)) return await packageReply();
     if (method !== 'GET') { unexpected.push(call); throw Error(`Unexpected inert mutation: ${method} ${url}`); }
     if (url === '/api/workbench') return jsonResponse({ blueprint: plan(), capabilities: {}, architect: { available: false, busy: false, model: 'gpt-6.1-sol' } });
     if (url === `/api/guide/${guideId}`) return jsonResponse({
@@ -155,7 +155,7 @@ async function mountedApp(t, state, verify) {
     await verify({ document: dom.window.document, finish });
     assert.deepEqual(state.unexpected, [], 'Only explicitly mocked reads/import/preview/package requests are allowed');
     assert.ok(state.calls.filter(call => call.method !== 'GET').every(call =>
-      ['/api/blueprint/import', '/api/blueprint/validate', '/api/blueprint/package'].includes(call.url)),
+      ['/api/blueprint/import', '/api/blueprint/validate', '/api/blueprint/package', '/api/blueprint/docker'].includes(call.url)),
       'Export never starts a guide, model, provider, installation or native operation');
   } finally {
     if (root) await act(async () => root.unmount());
@@ -185,6 +185,25 @@ const success = document => [...document.querySelectorAll('.toast')].some(node =
 
 // One mounted journey exercises the same existing selection owner across all
 // three awaits, including a replacement owner with byte-identical blueprint.
+test('Docker exports the displayed blueprint and discards responses from a previous editor', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.parse('2026-10-09T08:00:00Z') });
+  const state = fixture();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    const waiting = deferred();
+    state.packageReply(() => waiting.promise);
+    await click(document, 'Download Docker deployment');
+    assert.deepEqual(state.calls.find(call => call.url === '/api/blueprint/docker').body, plan());
+    await newIdenticalOwner(document);
+    await finish(waiting, packageResponse());
+    assert.equal(state.downloads.length, 0);
+    state.packageReply(packageResponse);
+    await click(document, 'Download Docker deployment');
+    assert.deepEqual(state.downloads.map(item => item.name), ['owned-export-draft-docker.zip']);
+    assert.ok(!state.calls.some(call => call.url === '/api/blueprint/package'));
+  });
+});
+
 test('Advanced export belongs to its exact editor and blueprint through preview, response and body awaits', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.parse('2026-10-09T08:00:00Z') });
   for (const scenario of ['response-owner', 'body-blueprint', 'validation-owner', 'package-error-owner', 'review-error-owner', 'current']) {

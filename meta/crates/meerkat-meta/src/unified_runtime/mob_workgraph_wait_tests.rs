@@ -3063,8 +3063,8 @@ struct Redeliveries {
 
 impl Redeliveries {
     /// A lane keeps the redelivery of what it delivers itself to its own mob
-    /// (a late unproven one is not delivered, an admitted one is delivered
-    /// through the lane again). The wrapped host answers for a mob the host
+    /// (a late unproven one is not delivered, an admitted one is recovered
+    /// through the lane). The wrapped host answers for a mob the host
     /// does not serve, for a target of the lane's own mob that the lane does
     /// not deliver itself, and (`with_a_name_alone`, the rows of an identity
     /// target) for an identity that names no member of a mob.
@@ -3123,20 +3123,37 @@ async fn mob_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliveries
         lanes.under.handed_on().1,
         lanes.model.sent_after(mark, QUIET_FOR).await.len(),
     );
-    let admitted_own = redeliver(
-        a_word_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB),
-        meerkat::ExistingDelivery::Admitted,
-    )
-    .await;
-    let admitted_for_its_own_mob = (
-        admitted_own,
-        lanes.under.handed_on().1,
-        lanes
-            .model
-            .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
-            .await
-            .is_some(),
+    let binding = a_word_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB);
+    let (occurrence, identity) =
+        an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+    let first = lanes
+        .mob_host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await
+        .expect("the original desk admits the send");
+    assert_eq!(
+        first.receipt.runtime_outcome,
+        Some(meerkat_schedule::RuntimeDeliveryOutcome::AdmissionAccepted)
     );
+    // The driver persisted acceptance, then died before polling completion.
+    drop(first);
+    let received = lanes
+        .model
+        .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
+        .await
+        .is_some();
+    let admitted_own = Redelivered::of_a_mob_target(
+        lanes
+            .mob_host
+            .deliver_existing_mob_target(
+                &occurrence,
+                &identity,
+                &binding,
+                meerkat::ExistingDelivery::Admitted,
+            )
+            .await,
+    );
+    let admitted_for_its_own_mob = (admitted_own, lanes.under.handed_on().1, received);
     let late_and_unproven_for_no_mob_of_the_host = (
         redeliver(
             a_word_for_the_desk_of(&lanes.of_no_mob, LATE_FOR_NO_MOB),
@@ -3171,8 +3188,8 @@ async fn mob_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliveries
 /// The launch mob's lane keeps the redelivery of a message for its own desk:
 /// a late one nothing proves was admitted is answered as never admitted, the
 /// wrapped host is not asked, and the members' model is sent no request in
-/// the quiet window after it; an admitted one is delivered through the lane
-/// again, and the desk is sent its words. A redelivery for the desk of a mob
+/// the quiet window after it. An admitted one is recovered after the desk
+/// received its words. A redelivery for the desk of a mob
 /// the host does not serve is the wrapped host's, late or admitted: its own
 /// record is what can prove an earlier admission. So is the late redelivery
 /// of a flow's run of the lane's own mob: the wrapped host delivers a flow,
@@ -3196,6 +3213,279 @@ async fn a_served_mobs_lane_keeps_its_own_mob_targets_redelivery_and_hands_on_an
         "a served mob's lane redelivers its own desk's message through the wrapped host, or \
          keeps another mob's target or its own mob's flow from it"
     );
+}
+
+/// Exercise both production wrappers over a spy whose ordinary member
+/// delivery fails. Replaying an admitted send must neither submit to a new
+/// session nor ask the spy for a fresh send after the desk has retired.
+async fn admitted_member_recovery(slug: &str, lane: Lane) {
+    use meerkat::{ExistingDelivery, ExistingDeliveryAnswer, ScheduleDomainError};
+    use meerkat_schedule::RuntimeDeliveryOutcome;
+    let lanes = TwoLanes::over(slug, lane).await;
+    let host = &lanes.launch.host;
+    let own = lanes.own.to_string();
+    let binding = a_word_for_the_desk_of(&own, ADMITTED_FOR_ITS_OWN_MOB);
+    let (occurrence, identity) =
+        an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+    let recover = || {
+        lanes.mob_host.deliver_existing_mob_target(
+            &occurrence,
+            &identity,
+            &binding,
+            ExistingDelivery::Admitted,
+        )
+    };
+
+    let late_lookup = || {
+        lanes.mob_host.deliver_existing_mob_target(
+            &occurrence,
+            &identity,
+            &binding,
+            ExistingDelivery::UnprovenLate,
+        )
+    };
+    // With only DispatchStarted and no member record, nothing ran.
+    assert!(matches!(
+        late_lookup().await,
+        Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline)
+    ));
+
+    // An admitted occurrence whose target evidence has been lost is no
+    // authority for a new send, even with a seated desk.
+    assert!(matches!(
+        recover().await,
+        Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+    ));
+    let original = session_of(host, &lanes.own, "desk").await;
+    let first = lanes
+        .mob_host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await
+        .expect("send to the original desk");
+    assert_eq!(
+        first.receipt.runtime_outcome,
+        Some(RuntimeDeliveryOutcome::AdmissionAccepted)
+    );
+    drop(first);
+    assert!(
+        lanes
+            .model
+            .first_showing(ADMITTED_FOR_ITS_OWN_MOB)
+            .await
+            .is_some()
+    );
+
+    // A crash after the mob committed completion but before the driver
+    // wrote DispatchAccepted leaves the same late lookup to recover it.
+    let mark = lanes.model.count();
+    let ExistingDeliveryAnswer::Dispatch(replayed) =
+        late_lookup().await.expect("read the completed send")
+    else {
+        panic!("a completed member send must not misfire");
+    };
+    assert_eq!(
+        replayed.receipt.runtime_outcome,
+        Some(RuntimeDeliveryOutcome::AdmissionDeduplicated)
+    );
+    assert_eq!(
+        replayed.completion.await.expect("original outcome").phase,
+        meerkat::OccurrencePhase::Completed
+    );
+    assert!(lanes.model.sent_after(mark, QUIET_FOR).await.is_empty());
+    assert_eq!(lanes.under.handed_on().1, 0);
+    assert_eq!(lanes.under.asked_to_deliver().0, 0);
+
+    let different = a_word_for_the_desk_of(&own, "a different action under the same key");
+    assert!(matches!(
+        lanes
+            .mob_host
+            .deliver_existing_mob_target(
+                &occurrence,
+                &identity,
+                &different,
+                ExistingDelivery::Admitted
+            )
+            .await,
+        Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+    ));
+
+    // The actor accepted this second send, then the host died before
+    // recording completion or publishing DispatchAccepted. The next claim
+    // takes the ordinary path. Neither that claim nor an admitted replay
+    // may treat the ambiguous Begin as permission to submit again.
+    let handle = set_of(host).handle_for(&lanes.own).await.expect("the mob");
+    let entry = handle
+        .get_member(&meerkat_mob::AgentIdentity::from("desk"))
+        .await
+        .expect("read the desk")
+        .expect("a seated desk");
+    let word = "the last send before the host stopped";
+    let interrupted = a_word_for_the_desk_of(&own, word);
+    let (pending, pending_id) =
+        an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(interrupted.clone())));
+    let intent = meerkat_mob::MobExternalDeliveryIntent::new(
+        lanes.own.clone(),
+        meerkat_mob::MobDeliveryIdentity::new(
+            pending_id.idempotency_key.clone(),
+            pending_id.correlation_id.clone(),
+        )
+        .expect("valid identity"),
+        meerkat_mob::MobExternalDeliveryTargetKind::InternalMemberSend,
+        interrupted.stable_key().expect("member key").as_bytes(),
+    )
+    .expect("internal intent");
+    let spec = meerkat_mob::WorkSpec::new(word, meerkat_mob::WorkOrigin::Internal)
+        .with_internal_member_intent(intent.clone());
+    handle
+        .submit_work_with_mode_and_delivery_identity(
+            entry.agent_runtime_id.clone(),
+            entry.fence_token,
+            spec.clone(),
+            meerkat_core::types::HandlingMode::Queue,
+            intent.identity.clone(),
+        )
+        .await
+        .expect("ingress accepted");
+    assert!(lanes.model.first_showing(word).await.is_some());
+    assert!(matches!(
+        handle
+            .load_external_delivery(&pending_id.idempotency_key)
+            .await
+            .expect("read pending send")
+            .map(|record| record.phase),
+        Some(meerkat_mob::MobExternalDeliveryPhase::Begun { .. })
+    ));
+    assert!(matches!(
+        lanes
+            .mob_host
+            .deliver_existing_mob_target(
+                &pending,
+                &pending_id,
+                &interrupted,
+                ExistingDelivery::UnprovenLate
+            )
+            .await,
+        Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+    ));
+    let replacement = respawned(host, &lanes.own, "desk").await;
+    assert_ne!(replacement, original);
+    let mark = lanes.model.count();
+    // Even a caller racing the host's lookup cannot reserve the key twice.
+    let entry = handle
+        .get_member(&meerkat_mob::AgentIdentity::from("desk"))
+        .await
+        .expect("read the desk")
+        .expect("the replacement desk");
+    assert!(matches!(
+        handle
+            .submit_work_with_mode_and_delivery_identity(
+                entry.agent_runtime_id.clone(),
+                entry.fence_token,
+                spec,
+                meerkat_core::types::HandlingMode::Queue,
+                intent.identity.clone()
+            )
+            .await,
+        Err(meerkat_mob::MobError::StorageError(_))
+    ));
+    for retired in [false, true] {
+        if retired {
+            assert!(retire_and_wait(host, &lanes.own, "desk").await);
+        }
+        assert!(matches!(
+            lanes
+                .mob_host
+                .deliver_mob_target(&pending, &pending_id, &interrupted)
+                .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert!(matches!(
+            lanes
+                .mob_host
+                .deliver_existing_mob_target(
+                    &pending,
+                    &pending_id,
+                    &interrupted,
+                    ExistingDelivery::Admitted
+                )
+                .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        let ExistingDeliveryAnswer::Dispatch(replayed) =
+            recover().await.expect("recover the earlier admission")
+        else {
+            panic!("the original desk already admitted this send");
+        };
+        assert_eq!(
+            replayed.receipt.runtime_outcome,
+            Some(RuntimeDeliveryOutcome::AdmissionDeduplicated)
+        );
+        assert_eq!(
+            replayed.receipt.correlation_id.as_ref(),
+            Some(&identity.correlation_id)
+        );
+        assert_eq!(
+            replayed.completion.await.expect("recovered terminal").phase,
+            meerkat::OccurrencePhase::Completed
+        );
+    }
+    assert_eq!(lanes.under.asked_to_deliver().0, 0);
+    assert_eq!(lanes.under.handed_on().1, 0);
+    assert!(lanes.model.sent_after(mark, QUIET_FOR).await.is_empty());
+
+    // If a first delivery fell through the lane and the wrapped host owns
+    // the key, only its existing-only method is asked, even for the launch mob.
+    let (other, other_id) =
+        an_occurrence_of(meerkat::TargetBinding::Mob(Box::new(binding.clone())));
+    let intent = meerkat_mob::MobExternalDeliveryIntent::new(
+        lanes.own.clone(),
+        meerkat_mob::MobDeliveryIdentity::new(
+            other_id.idempotency_key.clone(),
+            other_id.correlation_id.clone(),
+        )
+        .expect("valid identity"),
+        meerkat_mob::MobExternalDeliveryTargetKind::MemberSend,
+        binding.stable_key().expect("member key").as_bytes(),
+    )
+    .expect("wrapped host intent");
+    handle
+        .begin_external_delivery(&intent)
+        .await
+        .expect("wrapped host admission");
+    assert!(matches!(
+        lanes
+            .mob_host
+            .deliver_existing_mob_target(
+                &other,
+                &other_id,
+                &binding,
+                ExistingDelivery::UnprovenLate
+            )
+            .await,
+        Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+    ));
+    assert_eq!(lanes.under.handed_on().1, 0);
+    assert!(matches!(
+        lanes
+            .mob_host
+            .deliver_existing_mob_target(&other, &other_id, &binding, ExistingDelivery::Admitted)
+            .await,
+        Ok(ExistingDeliveryAnswer::Dispatch(_))
+    ));
+    assert_eq!(lanes.under.handed_on().1, 1);
+    assert_eq!(lanes.under.asked_to_deliver().0, 0);
+    drop(handle);
+    lanes.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_launch_mobs_lane_recovers_a_member_send_after_replacement_and_retirement() {
+    admitted_member_recovery("lane-recover-desk", Lane::OfTheLaunchMob).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_mobs_lane_recovers_a_member_send_after_replacement_and_retirement() {
+    admitted_member_recovery("lanes-recover-desk", Lane::OfAServedMob).await;
 }
 
 /// Ask the launch's schedule mob host, through `lane`, to redeliver seven
@@ -3296,8 +3586,8 @@ async fn identity_target_redeliveries_through(slug: &str, lane: Lane) -> Redeliv
 /// desk's identity: a late one nothing proves was admitted is answered as
 /// never admitted, by the lane itself and without a word of the wrapped host,
 /// which may not know the mob, and the members' model is sent no request in
-/// the quiet window after it; an admitted one is delivered through the lane
-/// again, and the desk is sent its words. A redelivery for the desk of a mob
+/// the quiet window after it. An admitted one is recovered after the desk
+/// received its words. A redelivery for the desk of a mob
 /// the host does not serve is the wrapped host's, late or admitted. So is the
 /// late redelivery of a prompt for the lane's own desk that brings its own
 /// system prompt (the wrapped host delivers that one), and so are both
@@ -4351,6 +4641,10 @@ async fn a_member_whose_life_ended_and_the_session_it_had(
     name: &str,
 ) -> (bool, meerkat_core::types::SessionId) {
     let session = seat(host, mob_id, name).await;
+    (retire_and_wait(host, mob_id, name).await, session)
+}
+
+async fn retire_and_wait(host: &UnifiedRuntime, mob_id: &MobId, name: &str) -> bool {
     let identity = meerkat_mob::AgentIdentity::from(name);
     set_of(host)
         .mob_retire(mob_id, identity.clone())
@@ -4369,7 +4663,7 @@ async fn a_member_whose_life_ended_and_the_session_it_had(
             .is_none()
             && handle.member_life_ended(&identity).unwrap_or(false);
         if ended || tokio::time::Instant::now() >= until {
-            return (ended, session);
+            return ended;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

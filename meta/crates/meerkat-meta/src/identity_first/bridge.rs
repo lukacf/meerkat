@@ -2657,6 +2657,7 @@ struct InternalBridgeWork<'a> {
     /// stable across lease-expiry reclaim, so a crash redelivery of the
     /// same identity resolves to the SAME work instead of a duplicate turn.
     delivery_identity: Option<&'a meerkat_mob::MobDeliveryIdentity>,
+    internal_member_intent: Option<&'a meerkat_mob::MobExternalDeliveryIntent>,
     /// The leased local session, present only on the explicit human lane.
     host_human_session: Option<&'a meerkat_core::SessionId>,
     /// Selected skills for the explicit human lane, resolved natively by
@@ -2876,6 +2877,9 @@ async fn submit_internal_bridge_work(
         work.injected_context,
         work.interaction_id,
     );
+    if let Some(intent) = work.internal_member_intent {
+        spec = spec.with_internal_member_intent(intent.clone());
+    }
     // The original requester and the sender label ride only the explicit
     // human lane (refused on every other lane before this), onto the
     // member's admitted input.
@@ -4332,6 +4336,9 @@ pub struct BridgeDelivery {
     pub interaction_id: Option<String>,
     /// Internal-lane dedup identity (see the struct docs).
     pub delivery_identity: Option<meerkat_mob::MobDeliveryIdentity>,
+    /// The internal schedule key to reserve at Core ingress. A bridge
+    /// that cannot carry it must refuse before submitting work.
+    pub internal_member_intent: Option<meerkat_mob::MobExternalDeliveryIntent>,
     /// Selected skills for this exact turn. Only the explicit local
     /// host-human lane carries them (as native member-turn skill
     /// references); every other lane refuses a nonempty selection typed
@@ -4365,6 +4372,7 @@ impl BridgeDelivery {
             system_prompt: None,
             injected_context: Vec::new(),
             interaction_id: None,
+            internal_member_intent: None,
             delivery_identity: None,
             skill_references: Vec::new(),
             requester: None,
@@ -13068,6 +13076,7 @@ impl MobSessionBridge {
                 system_prompt,
                 injected_context,
                 interaction_id,
+                internal_member_intent: delivery.internal_member_intent.as_ref(),
                 delivery_identity,
                 host_human_session,
                 skill_references,

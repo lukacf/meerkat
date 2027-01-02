@@ -325,6 +325,107 @@ async fn a_fire_whose_member_is_replaced_before_its_submit_is_read_again_and_del
     launch.finish().await;
 }
 
+/// The mob stops after the driver probes the member and the internal lane
+/// reads its generation. Core refuses the submit while stopped. Resuming
+/// inside the window must deliver that very occurrence once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_stopped_between_member_read_and_submit_runs_once_on_resume() {
+    use meerkat::OccurrencePhase;
+
+    const NAME: &str = "desk";
+    const TEXT: &str = "one-shot across a temporary mob stop";
+    let launch = boot("in-hand-stopped").await;
+    assert!(seat_shared(&launch, NAME).await);
+    let handle = launch.mob().handle();
+    let member = AgentIdentity::from(NAME);
+    let before = generation_of(&handle, &member)
+        .await
+        .expect("seated member");
+    let owners = launch.mob().private_owners().clone();
+    owners.stand_the_next_fire_read_in_hand_still_in_tests();
+    let target = meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: launch.mob_id.clone(),
+            role: "worker".to_owned(),
+            member: NAME.to_owned(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: ContentInput::Text(TEXT.to_owned()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    );
+    let service = &launch.attached.service;
+    let schedule = service
+        .create(meerkat::CreateScheduleRequest {
+            name: Some("temporary stop".to_owned()),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: chrono::Utc::now(),
+            },
+            target: meerkat::TargetBinding::identity(target),
+            misfire_policy: meerkat::MisfirePolicy::CatchUpWithin {
+                window_seconds: 600,
+            },
+            overlap_policy: meerkat::OverlapPolicy::default(),
+            missing_target_policy: meerkat::MissingTargetPolicy::default(),
+            labels: Default::default(),
+            planning_horizon_days: None,
+            planning_horizon_occurrences: None,
+        })
+        .await
+        .expect("store the one-shot");
+    let fire = owners
+        .a_fire_read_in_hand_stands_still_in_tests(NEVER)
+        .await
+        .expect("the fire reached the member's lane");
+    handle.stop().await.expect("stop before submit");
+    owners.end_the_standstill_of_the_fire_read_in_hand_in_tests();
+    assert!(
+        owners
+            .the_fire_read_in_hand_is_answered_in_tests(NEVER)
+            .await
+    );
+    assert!(!crate::schedule_wiring::a_lane_delivered_in_tests(&fire));
+    handle.resume().await.expect("resume the same mob");
+    assert_eq!(generation_of(&handle, &member).await, Some(before));
+
+    let occurrence = eventually(|| async {
+        service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("read the one-shot")
+            .into_iter()
+            .find(|occurrence| occurrence.phase.action_clock().is_none())
+    })
+    .await
+    .expect("the one-shot settles after resume");
+    assert_eq!(occurrence.occurrence_id.to_string(), fire);
+    assert_eq!(
+        occurrence.phase,
+        OccurrencePhase::Completed,
+        "{occurrence:?}"
+    );
+    assert!(
+        comes("the resumed member sees the one-shot", || text_since(
+            &launch, 0, TEXT
+        ))
+        .await
+    );
+    assert_eq!(
+        launch
+            .seen
+            .all()
+            .iter()
+            .filter(|request| request.last_user_text.contains(TEXT))
+            .count(),
+        1
+    );
+    launch.finish().await;
+}
+
 /// A Console caller's scheduled send to the agent `name` of the launch's
 /// mob, written through the launch's schedule service as the Console stores
 /// one: `text` every `every` seconds from now, sent as the Console's shared
@@ -1348,15 +1449,10 @@ async fn a_fire_for_a_name_last_noted_under_a_shared_member_ends_an_unread_priva
     launch.finish().await;
 }
 
-/// What stays by name. A member private to no one held a name, and a
-/// schedule was made for it. The member has ended. The delivery of a fire
-/// of the schedule is asked for while no member holds the name, and before
-/// anything is delivered another member private to no one is seated under
-/// the name.
-///
-/// The fire is handed on as before, to Meerkat's own mob schedule host,
-/// which delivers by name: it reaches the member that holds the name when
-/// that host sends. The schedule stays stored.
+/// A shared name is vacant before the host can capture a member for
+/// admission. The original send can retry under the same key once another
+/// shared member holds the name. Recovery of an admitted send would need
+/// the original receipt and cannot start a send to the new member.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fire_for_a_shared_members_name_that_no_member_holds_is_handed_on_by_name() {
     const NAME: &str = "desk";
@@ -1395,36 +1491,132 @@ async fn a_fire_for_a_shared_members_name_that_no_member_holds_is_handed_on_by_n
     let asked = host
         .deliver_mob_target(&occurrence, &identity, &binding)
         .await;
-    let kept = kept_by_its_read(&asked);
-    let answer = said(&asked);
+    launch.expect(
+        matches!(
+            &asked,
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ) && !kept_by_its_read(&asked),
+        format!(
+            "the host defers the unheld shared name after the guard lets it through, got {}",
+            said(&asked)
+        ),
+    );
+    let handle = launch.mob().handle();
+    launch.expect(
+        matches!(
+            handle
+                .load_external_delivery(&identity.idempotency_key)
+                .await,
+            Ok(None)
+        ),
+        "the host has no member to bind to a durable Begin",
+    );
 
-    // Before anything is delivered, another shared member takes the name.
     launch.expect(
         seat_shared(&launch, NAME).await,
         "another shared member is seated under the name",
     );
-    let delivered = delivered_once_run(asked).await;
+    let recovery = host
+        .deliver_existing_mob_target(
+            &occurrence,
+            &identity,
+            &binding,
+            meerkat::ExistingDelivery::Admitted,
+        )
+        .await;
+    launch.expect(
+        matches!(
+            &recovery,
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ) && !kept_by_its_read(&recovery)
+            && matches!(
+                handle
+                    .load_external_delivery(&identity.idempotency_key)
+                    .await,
+                Ok(None)
+            )
+            && !text_since(&launch, since, TEXT),
+        "without a receipt, recovery cannot start a send to the new member",
+    );
+
+    // The same evidence at the Mob has a different meaning when an old
+    // scheduler recorded DispatchStarted and the next claim is ordinary
+    // (inside the catch-up window). Exercise the ordinary host entry point.
+    {
+        use meerkat_schedule::{AdmissionEvidence, OccurrenceLifecycleInput as Input};
+        let due = occurrence.due_at_utc;
+        let retry_at = due + chrono::Duration::seconds(2);
+        let mut row = occurrence.clone();
+        for (at, evidence) in [
+            (due, AdmissionEvidence::None),
+            (retry_at, AdmissionEvidence::Started),
+        ] {
+            row = row
+                .apply(Input::Claim {
+                    owner_id: "scheduled".into(),
+                    at_utc: at,
+                    lease_expires_at_utc: at + chrono::Duration::seconds(1),
+                    claim_token: uuid::Uuid::now_v7(),
+                    admission_evidence: evidence,
+                })
+                .expect("claim")
+                .occurrence()
+                .clone();
+            row = row
+                .apply(Input::DispatchStarted {
+                    correlation_id: Some(identity.correlation_id.clone()),
+                    at_utc: at,
+                })
+                .expect("start")
+                .occurrence()
+                .clone();
+            if at == due {
+                let mut legacy = serde_json::to_value(&row).expect("encode");
+                legacy["machine_state"]
+                    .as_object_mut()
+                    .expect("state")
+                    .remove("member_begin_permitted");
+                row = serde_json::from_value::<meerkat::Occurrence>(legacy)
+                    .expect("old dispatch")
+                    .apply(Input::LeaseExpired { at_utc: retry_at })
+                    .expect("lose driver")
+                    .occurrence()
+                    .clone();
+            }
+        }
+        let legacy = host.deliver_mob_target(&row, &identity, &binding).await;
+        launch.expect(
+            matches!(
+                &legacy,
+                Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { .. })
+            ) && matches!(
+                handle
+                    .load_external_delivery(&identity.idempotency_key)
+                    .await,
+                Ok(None)
+            ) && !text_since(&launch, since, TEXT),
+            "a legacy dispatch without a reservation cannot reach the replacement",
+        );
+    }
+
+    // The driver retries a deferred original send while its window is open.
+    let retry = host
+        .deliver_mob_target(&occurrence, &identity, &binding)
+        .await;
+    let delivered = delivered_once_run(retry).await;
     let reached = delivered
         && comes("the delivered fire's text reaches a model request", || {
             text_since(&launch, since, TEXT)
         })
         .await;
     println!(
-        "ROW: asked for while no member held a shared member's name, the fire's delivery was \
-         answered: {answer}; a read of the fire kept it: {kept}; what was handed back, run once \
-         another member held the name, delivered the fire: {delivered}; its text reached a model \
-         request made since the name was taken: {reached}; the schedule is {:?}",
-        launch.phase(&schedule).await
-    );
-    launch.expect(
-        !kept,
-        "a fire for a name a member private to no one held is not kept where no member holds \
-         the name: it is handed on",
+        "ROW: the original send for the vacant name returned {}. Once the name was held, \
+         the retry delivered the fire ({delivered}) and reached a model request ({reached}).",
+        said(&asked)
     );
     launch.expect(
         delivered && reached,
-        "handed on, the fire is delivered by name to the member that holds the name when \
-         Meerkat's own host sends it",
+        "retrying the original send under the same key reaches the new shared member",
     );
     launch.expect(
         launch.phase(&schedule).await == Some(SchedulePhase::Active),

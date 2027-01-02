@@ -1790,6 +1790,20 @@ impl Occurrence {
         )
     }
 
+    /// At an empty Mob ledger, may this occurrence start a direct member
+    /// send? A legacy attempt could have reached a different session
+    /// without first reserving its delivery key. A matching existing
+    /// record can still be recovered regardless of this permission.
+    pub fn require_member_begin(&self) -> Result<(), crate::ScheduleDomainError> {
+        if self.machine_state.member_begin_permitted {
+            Ok(())
+        } else {
+            Err(crate::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "an earlier member delivery may have started without a Mob receipt".into(),
+            })
+        }
+    }
+
     /// Ask whether a deferred delivery may repeat in its original mode.
     /// A preflight answer can avoid renewing a claim unnecessarily. Only
     /// the answer on the renewal's successor and clock authorizes delivery.
@@ -2036,6 +2050,11 @@ fn superseding_occurrence_from_dsl(
         })
 }
 
+fn is_direct_member(target: &TargetBinding) -> bool {
+    matches!(target, TargetBinding::Mob(binding)
+        if matches!(binding.as_ref(), crate::MobTargetBinding::Member { .. }))
+}
+
 /// Convert domain input to DSL input.
 fn convert_occurrence_input(
     input: &OccurrenceLifecycleInput,
@@ -2054,6 +2073,7 @@ fn convert_occurrence_input(
             missing_target_policy,
             due_at_utc,
         } => occ_dsl::OccurrenceLifecycleInput::PlanOccurrence {
+            direct_mob_member: is_direct_member(target_snapshot),
             occurrence_id: occ_dsl::OccurrenceId(occurrence_id.0.to_string()),
             schedule_id: occ_dsl::ScheduleId(schedule_id.0.to_string()),
             schedule_revision: schedule_revision.0,
@@ -2128,6 +2148,7 @@ fn convert_occurrence_input(
             claim_token,
             admission_evidence,
         } => occ_dsl::OccurrenceLifecycleInput::Claim {
+            direct_mob_member: is_direct_member(target),
             owner_id: owner_id.clone().into(),
             at_utc_ms: occurrence_datetime_to_millis(*at_utc, "at_utc")?,
             lease_expires_at_utc_ms: occurrence_datetime_to_millis(
@@ -2198,6 +2219,7 @@ fn convert_occurrence_input(
             // lookup or the presence of a session pin on a legacy row.
             resident_identity: matches!(target, TargetBinding::Identity(binding)
                 if binding.identity().starts_with(crate::types::MOB_MEMBER_IDENTITY_TARGET_PREFIX)),
+            direct_mob_member: is_direct_member(target),
             outcome: to_dsl_occurrence_target_probe_outcome(*outcome),
             redelivery: to_dsl_claim_redelivery(*redelivery),
             detail: detail.clone(),
@@ -2253,11 +2275,13 @@ fn convert_occurrence_input(
         },
         OccurrenceLifecycleInput::LeaseExpired { at_utc } => {
             occ_dsl::OccurrenceLifecycleInput::LeaseExpired {
+                direct_mob_member: is_direct_member(target),
                 at_utc_ms: occurrence_datetime_to_millis(*at_utc, "at_utc")?,
             }
         }
         OccurrenceLifecycleInput::ReleaseLeaseForPausedSchedule { at_utc } => {
             occ_dsl::OccurrenceLifecycleInput::ReleaseLeaseForPausedSchedule {
+                direct_mob_member: is_direct_member(target),
                 at_utc_ms: occurrence_datetime_to_millis(*at_utc, "at_utc")?,
             }
         }
@@ -2265,6 +2289,7 @@ fn convert_occurrence_input(
             admission_evidence,
             at_utc,
         } => occ_dsl::OccurrenceLifecycleInput::ReleaseClaimBeforeDispatch {
+            direct_mob_member: is_direct_member(target),
             admission_evidence: to_dsl_admission_evidence(*admission_evidence),
             at_utc_ms: occurrence_datetime_to_millis(*at_utc, "at_utc")?,
         },
@@ -4765,6 +4790,7 @@ mod tests {
         occ_dsl::OccurrenceLifecycleMachineMutator::apply(
             &mut authority,
             occ_dsl::OccurrenceLifecycleInput::Claim {
+                direct_mob_member: false,
                 owner_id: "count-row".to_string().into(),
                 at_utc_ms: now_ms,
                 lease_expires_at_utc_ms: now_ms + 30_000,
@@ -7976,6 +8002,181 @@ mod tests {
                 ),
                 "a missing target keeps the missing-target policy for {existing:?}"
             );
+        }
+    }
+
+    #[test]
+    fn legacy_member_dispatch_cannot_gain_a_begin_on_reclaim() {
+        let pending = pending_with_target(TargetBinding::Mob(Box::new(
+            crate::MobTargetBinding::Member {
+                mob_id: "ops".into(),
+                member_id: "desk".into(),
+                action: crate::ScheduledMobAction::Send {
+                    content: ContentInput::from("check"),
+                    render_metadata: None,
+                },
+            },
+        )));
+        let due = pending.due_at_utc;
+        let reopen = |row: &Occurrence, old_writer: bool| {
+            let mut wire = serde_json::to_value(row).expect("encode");
+            if old_writer {
+                wire["machine_state"]
+                    .as_object_mut()
+                    .expect("state")
+                    .remove("member_begin_permitted");
+            }
+            serde_json::from_value::<Occurrence>(wire).expect("reopen")
+        };
+        let claim = |row: Occurrence, at, evidence| {
+            row.claim_standing_for(
+                "driver".into(),
+                at,
+                at + Duration::seconds(1),
+                Uuid::now_v7(),
+                evidence,
+                None,
+            )
+            .expect("claim")
+            .into_occurrence()
+        };
+        let dispatch = |row: Occurrence, at, evidence| {
+            claim(row, at, evidence)
+                .apply(OccurrenceLifecycleInput::DispatchStarted {
+                    correlation_id: Some("corr".into()),
+                    at_utc: at,
+                })
+                .expect("dispatch")
+                .into_occurrence()
+        };
+        // Even an old plan can take its first claim under the new protocol.
+        let fresh = dispatch(reopen(&pending, true), due, AdmissionEvidence::None);
+        fresh.require_member_begin().expect("fresh");
+        // Upgrade after claiming but before dispatch. A second claim
+        // following an old dispatch can look identical after receipt
+        // eviction, except for the attempt count.
+        let first = reopen(&claim(pending, due, AdmissionEvidence::None), true);
+        let retry_at = due + Duration::seconds(2);
+        let after_dispatch = reopen(&fresh, true)
+            .apply(OccurrenceLifecycleInput::LeaseExpired { at_utc: retry_at })
+            .expect("expire dispatch")
+            .into_occurrence();
+        let second = claim(after_dispatch, retry_at, AdmissionEvidence::None);
+        for (claimed, expected, at_utc) in [
+            (first, true, retry_at),
+            (second, false, retry_at + Duration::seconds(2)),
+        ] {
+            for release in [
+                OccurrenceLifecycleInput::LeaseExpired { at_utc },
+                OccurrenceLifecycleInput::ReleaseLeaseForPausedSchedule { at_utc },
+                OccurrenceLifecycleInput::ReleaseClaimBeforeDispatch {
+                    admission_evidence: AdmissionEvidence::None,
+                    at_utc,
+                },
+            ] {
+                let released = claimed
+                    .clone()
+                    .apply(release)
+                    .expect("release")
+                    .into_occurrence();
+                let retried = dispatch(reopen(&released, false), at_utc, AdmissionEvidence::None);
+                assert_eq!(retried.require_member_begin().is_ok(), expected);
+                // Upgrade *after* an old release cannot recover the phase
+                // from which the old host returned to Pending.
+                let ambiguous = dispatch(reopen(&released, true), at_utc, AdmissionEvidence::None);
+                assert!(ambiguous.require_member_begin().is_err());
+            }
+        }
+        // The old host did not reserve the delivery. No later lease,
+        // receipt eviction or rewrite by a new host can change that fact.
+        for old_writer in [false, true] {
+            let mut started = reopen(&fresh, old_writer);
+            for (offset, evidence) in [
+                (2, AdmissionEvidence::Started),
+                (4, AdmissionEvidence::None),
+            ] {
+                let at = due + Duration::seconds(offset);
+                let released = started
+                    .apply(OccurrenceLifecycleInput::LeaseExpired { at_utc: at })
+                    .expect("expire")
+                    .into_occurrence();
+                let retried = dispatch(reopen(&released, false), at, evidence);
+                started = reopen(&retried, false);
+                assert_eq!(started.require_member_begin().is_ok(), !old_writer);
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_direct_member_keeps_only_a_recorded_admission_claimed() {
+        use crate::ExistingDelivery::{Admitted, UnprovenLate};
+        let pending = pending_with_target(TargetBinding::Mob(Box::new(
+            crate::MobTargetBinding::Member {
+                mob_id: "ops".into(),
+                member_id: "deploy-monitor".into(),
+                action: crate::ScheduledMobAction::Send {
+                    content: ContentInput::from("Check deploy state."),
+                    render_metadata: None,
+                },
+            },
+        )));
+        let due = pending.due_at_utc;
+        let inside = due + Duration::seconds(2);
+        let past = due + Duration::seconds(45);
+        let expired = pending
+            .clone()
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "first".into(),
+                at_utc: due,
+                lease_expires_at_utc: due + Duration::seconds(1),
+                claim_token: Uuid::now_v7(),
+                admission_evidence: AdmissionEvidence::None,
+            })
+            .expect("first claim")
+            .into_occurrence()
+            .apply(OccurrenceLifecycleInput::LeaseExpired {
+                at_utc: due + Duration::seconds(1),
+            })
+            .expect("first lease lapses")
+            .into_occurrence();
+        for (row, at, evidence, redelivery) in [
+            (&pending, due, AdmissionEvidence::None, None),
+            (&expired, inside, AdmissionEvidence::Started, None),
+            (
+                &expired,
+                past,
+                AdmissionEvidence::Started,
+                Some(UnprovenLate),
+            ),
+            (
+                &expired,
+                inside,
+                AdmissionEvidence::Accepted,
+                Some(Admitted),
+            ),
+            (&expired, past, AdmissionEvidence::Accepted, Some(Admitted)),
+        ] {
+            let claimed = reclaim(row, at, evidence).expect("claim").into_occurrence();
+            let resolution = claimed
+                .clone()
+                .apply(OccurrenceLifecycleInput::ResolveTargetProbe {
+                    outcome: OccurrenceTargetProbeOutcome::Missing,
+                    redelivery,
+                    detail: Some("member retired".into()),
+                    at_utc: at,
+                })
+                .expect("resolve the current roster's answer");
+            if evidence == AdmissionEvidence::Accepted {
+                assert!(resolution.effects().is_empty());
+                assert_eq!(resolution.into_occurrence(), claimed);
+            } else {
+                let skipped = resolution.into_occurrence();
+                assert_eq!(skipped.phase, OccurrencePhase::Skipped);
+                assert_eq!(
+                    skipped.failure_class,
+                    Some(OccurrenceFailureClass::TargetMissing)
+                );
+            }
         }
     }
 

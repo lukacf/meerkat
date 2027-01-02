@@ -18,8 +18,8 @@ use meerkat::{
 use meerkat_core::lifecycle::run_primitive::TurnRequestContext;
 use meerkat_core::types::{ContentInput, HandlingMode, RenderMetadata, SessionId};
 use meerkat_mob::{
-    AgentIdentity, FlowId, ForkContext, HelperOptions, MobBackendKind, MobError,
-    MobExternalDeliveryBeginOutcome, MobExternalDeliveryCompleteOutcome,
+    AgentIdentity, FlowId, ForkContext, HelperOptions, MemberDeliveryScope, MobBackendKind,
+    MobError, MobExternalDeliveryBeginOutcome, MobExternalDeliveryCompleteOutcome,
     MobExternalDeliveryIdentity, MobExternalDeliveryIntent, MobExternalDeliveryRecord,
     MobExternalDeliveryRepairOutcome, MobExternalDeliveryRepairState,
     MobExternalDeliveryTargetKind, MobExternalDeliveryTerminal, MobFailureClass,
@@ -676,6 +676,22 @@ pub(crate) trait ScheduleMobRuntime: Send + Sync {
 
     async fn flow_exists(&self, mob_id: &MobId, flow_id: &FlowId) -> Result<bool, MobError>;
 
+    async fn capture_member_scope(
+        &self,
+        mob_id: &MobId,
+        member: &AgentIdentity,
+    ) -> Result<MemberDeliveryScope, MobError>;
+
+    async fn member_send_at_scope(
+        &self,
+        mob_id: &MobId,
+        scope: &MemberDeliveryScope,
+        content: ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: MobExternalDeliveryIdentity,
+        context: Option<TurnRequestContext>,
+    ) -> Result<(), MobError>;
+
     async fn member_send(
         &self,
         mob_id: &MobId,
@@ -862,6 +878,38 @@ impl ScheduleMobRuntime for MobMcpState {
             .list_flows()
             .into_iter()
             .any(|candidate| candidate == *flow_id))
+    }
+
+    async fn capture_member_scope(
+        &self,
+        mob_id: &MobId,
+        member: &AgentIdentity,
+    ) -> Result<MemberDeliveryScope, MobError> {
+        self.handle_for_work(mob_id)
+            .await?
+            .capture_scheduled_member_scope(member)
+            .await
+    }
+
+    async fn member_send_at_scope(
+        &self,
+        mob_id: &MobId,
+        scope: &MemberDeliveryScope,
+        content: ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: MobExternalDeliveryIdentity,
+        context: Option<TurnRequestContext>,
+    ) -> Result<(), MobError> {
+        self.admitted_handle_for_work(mob_id, crate::ControlScope::SendCommand)
+            .await?
+            .submit_scheduled_member_send_at_scope(
+                scope,
+                content,
+                render_metadata,
+                delivery_identity,
+                context,
+            )
+            .await
     }
 
     async fn member_send(
@@ -1171,11 +1219,15 @@ impl MobMcpScheduleHost {
         mob_id: &MobId,
         member: &AgentIdentity,
         wake: Option<&ScheduledWake<'_>>,
+        pinned_session: Option<&SessionId>,
     ) -> Result<Option<TurnRequestContext>, ScheduleDomainError> {
         let Some(wake) = wake else {
             return Ok(None);
         };
-        let mut session = self.member_session_now(mob_id, member).await;
+        let mut session = match pinned_session {
+            Some(session) => Some(session.clone()),
+            None => self.member_session_now(mob_id, member).await,
+        };
         if let Some(bound) = session.as_ref()
             && wake.reads_a_work_item().await
             && !self.runtime.member_session_is_live(bound).await
@@ -1186,7 +1238,10 @@ impl MobMcpScheduleHost {
             {
                 // No entry of an owner in this process names the session.
                 None => {}
-                Some(Ok(_)) => session = self.member_session_now(mob_id, member).await,
+                Some(Ok(_)) if pinned_session.is_none() => {
+                    session = self.member_session_now(mob_id, member).await
+                }
+                Some(Ok(_)) => {}
                 Some(Err(error)) => tracing::info!(
                     %mob_id,
                     %member,
@@ -1208,22 +1263,13 @@ impl MobMcpScheduleHost {
     ) -> Result<DeliveryDispatch, ScheduleDomainError> {
         let mob_id = MobId::from(mob_binding_mob_id(binding));
         validate_mob_delivery_binding(binding)?;
-        // Composed before the delivery is begun: a wake that cannot be
-        // composed fails here, with nothing recorded.
-        let wake_context = match binding {
-            MobTargetBinding::Member { member_id, .. } => {
-                self.member_wake_context(&mob_id, &AgentIdentity::from(member_id.as_str()), wake)
-                    .await?
-            }
-            _ => None,
-        };
         let target_kind = match binding {
             MobTargetBinding::Member { .. } => MobExternalDeliveryTargetKind::MemberSend,
             MobTargetBinding::Flow { .. } => MobExternalDeliveryTargetKind::Flow,
             MobTargetBinding::SpawnHelper { .. } => MobExternalDeliveryTargetKind::SpawnHelper,
             MobTargetBinding::ForkHelper { .. } => MobExternalDeliveryTargetKind::ForkHelper,
         };
-        let (delivery_identity, delivery_intent) = mob_delivery_intent(
+        let (delivery_identity, mut delivery_intent) = mob_delivery_intent(
             mob_id.clone(),
             schedule_identity,
             target_kind,
@@ -1231,6 +1277,46 @@ impl MobMcpScheduleHost {
                 .stable_key()
                 .map_err(ScheduleDomainError::InvalidSchedule)?,
         )?;
+        // A crash can precede the schedule's acceptance receipt. Read the
+        // original Begin on ordinary retries too. Only the absence of a
+        // durable record allows selecting the current member. The store
+        // compares the complete intent if another Begin wins the race.
+        let mut recorded = recorded;
+        let mut wake_context = None;
+        if let MobTargetBinding::Member { member_id, .. } = binding {
+            let member = AgentIdentity::from(member_id.as_str());
+            if recorded.is_none() {
+                recorded = self
+                    .runtime
+                    .load_external_delivery(&mob_id, &delivery_identity.idempotency_key)
+                    .await
+                    .map_err(Self::begin_unavailable)?;
+            }
+            if recorded.is_none() {
+                occurrence.require_member_begin()?;
+            }
+            delivery_intent.member_scope = match &recorded {
+                Some(record) => record.intent.member_scope.clone(),
+                None => Some(
+                    self.runtime
+                        .capture_member_scope(&mob_id, &member)
+                        .await
+                        .map_err(Self::begin_unavailable)?,
+                ),
+            };
+            if let Some(scope) = &delivery_intent.member_scope {
+                if scope.agent_identity() != &member {
+                    return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                        detail: "the stored delivery scope names another member".into(),
+                    });
+                }
+                if recorded.is_none() {
+                    wake_context = self
+                        .member_wake_context(&mob_id, &member, wake, Some(scope.session_id()))
+                        .await?;
+                }
+            }
+        }
         let (admission_outcome, repair_state) = match self
             .admission(&delivery_intent, recorded)
             .await?
@@ -1325,7 +1411,6 @@ impl MobMcpScheduleHost {
 
         match binding {
             MobTargetBinding::Member {
-                member_id,
                 action:
                     ScheduledMobAction::Send {
                         content,
@@ -1338,7 +1423,26 @@ impl MobMcpScheduleHost {
                 let repair_runtime = Arc::clone(&runtime);
                 let effect_intent = delivery_intent.clone();
                 let mob_id = mob_id.clone();
-                let member_id = AgentIdentity::from(member_id.as_str());
+                // A legacy terminal has already answered above. A legacy
+                // Begin has no destination proof and cannot be resubmitted.
+                let scope = delivery_intent.member_scope.clone().ok_or_else(|| {
+                    ScheduleDomainError::DeliveryRepairDeferred {
+                        detail: "the original Mob member send has no stored delivery scope".into(),
+                    }
+                })?;
+                // An ordinary retry may find Begin before the first submit.
+                // Compose its wake only after the record matched and replay
+                // was allowed. Never read as the current holder of the name.
+                if repair_state.is_some() && wake_context.is_none() && wake.is_some() {
+                    wake_context = self
+                        .member_wake_context(
+                            &mob_id,
+                            scope.agent_identity(),
+                            wake,
+                            Some(scope.session_id()),
+                        )
+                        .await?;
+                }
                 let content = content.clone();
                 let render_metadata = render_metadata.clone();
                 let delivery_identity = delivery_identity.clone();
@@ -1352,31 +1456,16 @@ impl MobMcpScheduleHost {
                         repair_state,
                         Box::pin(async move {
                             wait_external_delivery_repair_deadline(repair_state).await?;
-                            let sent = match wake_context {
-                                Some(context) => {
-                                    effect_runtime
-                                        .member_send_wake(
-                                            &mob_id,
-                                            member_id,
-                                            content,
-                                            render_metadata,
-                                            delivery_identity,
-                                            context,
-                                        )
-                                        .await
-                                }
-                                None => {
-                                    effect_runtime
-                                        .member_send(
-                                            &mob_id,
-                                            member_id,
-                                            content,
-                                            render_metadata,
-                                            delivery_identity,
-                                        )
-                                        .await
-                                }
-                            };
+                            let sent = effect_runtime
+                                .member_send_at_scope(
+                                    &mob_id,
+                                    &scope,
+                                    content,
+                                    render_metadata,
+                                    delivery_identity,
+                                    wake_context,
+                                )
+                                .await;
                             match sent {
                                 Ok(()) => Ok(DeliveryTerminal::completed(None)),
                                 Err(error) => {
@@ -1687,7 +1776,9 @@ impl MobMcpScheduleHost {
         }
         // Composed before the delivery is begun: a wake that cannot be
         // composed fails here, with nothing recorded.
-        let wake_context = self.member_wake_context(&mob_id, &member, wake).await?;
+        let wake_context = self
+            .member_wake_context(&mob_id, &member, wake, None)
+            .await?;
         let (delivery_identity, delivery_intent) = mob_delivery_intent(
             mob_id.clone(),
             schedule_identity,
@@ -2101,7 +2192,8 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
     /// record of its stable identity: an existing record goes down the
     /// ordinary paths, which answer from it without a second effect; no
     /// record means the mob never admitted the delivery, and nothing is
-    /// delivered or recorded. An admitted one replays as before.
+    /// delivered or recorded. A recorded member send reuses only its
+    /// original delivery scope.
     async fn deliver_existing_mob_target(
         &self,
         occurrence: &Occurrence,
@@ -2986,6 +3078,64 @@ mod tests {
                 .contains(flow_id.as_str()))
         }
 
+        async fn capture_member_scope(
+            &self,
+            _mob_id: &MobId,
+            member: &AgentIdentity,
+        ) -> Result<MemberDeliveryScope, MobError> {
+            let session = self
+                .member_sessions
+                .lock()
+                .expect("session lock")
+                .entry(member.to_string())
+                .or_insert_with(SessionId::new)
+                .clone();
+            Ok(MemberDeliveryScope::from_json_value(serde_json::json!({
+                "version": 2,
+                "mob_incarnation": "019fdcda-836e-70b4-9d89-78e629a77c41",
+                "runtime_id": meerkat_mob::AgentRuntimeId::new(member.clone(), meerkat_mob::Generation::INITIAL),
+                "fence_token": meerkat_mob::FenceToken::new(1),
+                "session_id": session,
+            })).expect("test scope"))
+        }
+
+        async fn member_send_at_scope(
+            &self,
+            mob_id: &MobId,
+            scope: &MemberDeliveryScope,
+            content: ContentInput,
+            render_metadata: Option<RenderMetadata>,
+            delivery_identity: MobExternalDeliveryIdentity,
+            context: Option<TurnRequestContext>,
+        ) -> Result<(), MobError> {
+            let identity = scope.agent_identity().clone();
+            if self.member_session(mob_id, &identity).await?.as_ref() != Some(scope.session_id()) {
+                return Err(MobError::Internal(
+                    "the captured session was replaced".to_string(),
+                ));
+            }
+            if let Some(context) = context {
+                self.member_send_wake(
+                    mob_id,
+                    identity,
+                    content,
+                    render_metadata,
+                    delivery_identity,
+                    context,
+                )
+                .await
+            } else {
+                self.member_send(
+                    mob_id,
+                    identity,
+                    content,
+                    render_metadata,
+                    delivery_identity,
+                )
+                .await
+            }
+        }
+
         async fn member_send(
             &self,
             mob_id: &MobId,
@@ -3378,6 +3528,116 @@ mod tests {
         sent: Vec<String>,
     }
 
+    async fn member_wake_occurrence(
+        service: &ScheduleService,
+        references: Vec<meerkat_schedule::ScheduleWakeReference>,
+    ) -> Occurrence {
+        let schedule = service
+            .create_with_options(
+                CreateScheduleRequest {
+                    name: Some("member-wake-owner".to_string()),
+                    description: None,
+                    trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    }),
+                    target: member_targets_mob_form(),
+                    misfire_policy: MisfirePolicy::Skip,
+                    overlap_policy: OverlapPolicy::AllowConcurrent,
+                    missing_target_policy: MissingTargetPolicy::Skip,
+                    labels: BTreeMap::new(),
+                    planning_horizon_days: Some(1),
+                    planning_horizon_occurrences: Some(1),
+                },
+                &meerkat_schedule::ScheduleDefinitionOptions::default()
+                    .with_read_at_wake(references),
+            )
+            .await
+            .expect("schedule create");
+        service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .next()
+            .expect("the create planned an occurrence")
+    }
+
+    #[tokio::test]
+    async fn ordinary_member_retry_rebuilds_the_wake_for_the_reserved_session() {
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let occurrence = member_wake_occurrence(
+            &service,
+            vec![meerkat_schedule::ScheduleWakeReference::work_item("item-1")],
+        )
+        .await;
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let TargetBinding::Mob(binding) = &occurrence.target_snapshot else {
+            panic!("expected a direct member send");
+        };
+        // The first host reserved the send and stopped before its completion
+        // future ran or the scheduler recorded acceptance.
+        let (_, intent) = begin_test_delivery(
+            &runtime,
+            &occurrence,
+            binding,
+            MobExternalDeliveryTargetKind::MemberSend,
+        )
+        .await;
+        let original = intent
+            .member_scope
+            .expect("reserved member")
+            .session_id()
+            .clone();
+        let asked_as = Arc::new(Mutex::new(Vec::new()));
+        let adapter = meerkat::surface::SharedScheduleTargetAdapter::new(
+            service,
+            Arc::new(NoSessionDeliveries),
+            Arc::new(MobMcpScheduleHost::from_runtime(runtime.clone())),
+        )
+        .with_wake_reader(Arc::new(RecordingWakeReader {
+            asked_as: Arc::clone(&asked_as),
+        }));
+        // Make a fresh lookup distinguishable from the session in Begin.
+        // Drop this dispatch before submission, then retry at the original
+        // session and once more after the terminal has been recorded.
+        for (session, poll) in [
+            (SessionId::new(), false),
+            (original.clone(), true),
+            (SessionId::new(), true),
+        ] {
+            runtime
+                .member_sessions
+                .lock()
+                .expect("sessions")
+                .insert("deploy-monitor".into(), session);
+            let dispatch = meerkat::ScheduleTargetDelivery::deliver_occurrence(
+                &adapter,
+                &occurrence,
+                &identity,
+            )
+            .await
+            .expect("ordinary retry");
+            if poll {
+                dispatch.completion.await.expect("delivery completion");
+            }
+        }
+        assert_eq!(
+            *asked_as.lock().expect("reads"),
+            [original.clone(), original],
+            "both retries read as the reserved session and the terminal replay reads nothing"
+        );
+        assert_eq!(runtime.sent_members.lock().expect("sent").len(), 1);
+        let contexts = runtime.sent_wake_contexts.lock().expect("contexts");
+        assert_eq!(contexts.len(), 1);
+        assert!(contexts[0].starts_with("Scheduled wake: "));
+        assert!(contexts[0].contains(&occurrence.occurrence_id.to_string()));
+        assert!(contexts[0].contains("status: as the member reads it"));
+    }
+
     /// Deliver one occurrence of a schedule that refers to `references` to
     /// the wake rows' member, through a mob host over a recording runtime
     /// whose member has a session that is `live` or not. With
@@ -3423,36 +3683,7 @@ mod tests {
         .with_wake_reader(Arc::new(RecordingWakeReader {
             asked_as: Arc::new(Mutex::new(Vec::new())),
         }));
-        let schedule = service
-            .create_with_options(
-                CreateScheduleRequest {
-                    name: Some("member-wake-owner".to_string()),
-                    description: None,
-                    trigger: TriggerSpec::Interval(IntervalTriggerSpec {
-                        start_at_utc: chrono::Utc::now(),
-                        every_seconds: 60,
-                        end_at_utc: None,
-                    }),
-                    target: member_targets_mob_form(),
-                    misfire_policy: MisfirePolicy::Skip,
-                    overlap_policy: OverlapPolicy::AllowConcurrent,
-                    missing_target_policy: MissingTargetPolicy::Skip,
-                    labels: BTreeMap::new(),
-                    planning_horizon_days: Some(1),
-                    planning_horizon_occurrences: Some(1),
-                },
-                &meerkat_schedule::ScheduleDefinitionOptions::default()
-                    .with_read_at_wake(references),
-            )
-            .await
-            .expect("schedule create");
-        let occurrence = service
-            .list_occurrences(&schedule.schedule_id)
-            .await
-            .expect("list occurrences")
-            .into_iter()
-            .next()
-            .expect("the create planned an occurrence");
+        let occurrence = member_wake_occurrence(&service, references).await;
         let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
         let dispatch =
             meerkat::ScheduleTargetDelivery::deliver_occurrence(&adapter, &occurrence, &identity)
@@ -4055,13 +4286,21 @@ mod tests {
         target_kind: MobExternalDeliveryTargetKind,
     ) -> (MobExternalDeliveryIdentity, MobExternalDeliveryIntent) {
         let schedule_identity = sample_delivery_identity(occurrence);
-        let (delivery_identity, intent) = mob_delivery_intent(
+        let (delivery_identity, mut intent) = mob_delivery_intent(
             MobId::from(mob_binding_mob_id(binding)),
             &schedule_identity,
             target_kind,
             binding.stable_key().expect("stable binding key"),
         )
         .expect("valid test delivery intent");
+        if let MobTargetBinding::Member { member_id, .. } = binding {
+            intent.member_scope = Some(
+                runtime
+                    .capture_member_scope(&intent.mob_id, &AgentIdentity::from(member_id.as_str()))
+                    .await
+                    .expect("capture scope"),
+            );
+        }
         assert_eq!(
             runtime
                 .begin_external_delivery(&intent)
@@ -4070,6 +4309,63 @@ mod tests {
             MobExternalDeliveryBeginOutcome::Begun
         );
         (delivery_identity, intent)
+    }
+
+    #[tokio::test]
+    async fn legacy_member_dispatch_with_no_record_cannot_bind_the_current_member() {
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let host = MobMcpScheduleHost::from_runtime(runtime.clone());
+        let TargetBinding::Mob(binding) = member_targets_mob_form() else {
+            panic!("member target");
+        };
+        let mut pending = sample_occurrence((*binding).clone());
+        // The sample sets a projected count for presentation tests.
+        pending.attempt_count = 0;
+        let at = pending.due_at_utc;
+        let identity = sample_delivery_identity(&pending);
+        use meerkat_schedule::{AdmissionEvidence, OccurrenceLifecycleInput as Input};
+        let first = pending
+            .apply(Input::Claim {
+                owner_id: "first".into(),
+                at_utc: at,
+                lease_expires_at_utc: at + chrono::Duration::seconds(1),
+                claim_token: uuid::Uuid::now_v7(),
+                admission_evidence: AdmissionEvidence::None,
+            })
+            .expect("claim")
+            .occurrence()
+            .clone()
+            .apply(Input::DispatchStarted {
+                correlation_id: Some(identity.correlation_id.clone()),
+                at_utc: at,
+            })
+            .expect("start");
+        let mut legacy = serde_json::to_value(first.occurrence()).expect("encode");
+        legacy["machine_state"]
+            .as_object_mut()
+            .expect("state")
+            .remove("member_begin_permitted");
+        let old: Occurrence = serde_json::from_value(legacy).expect("legacy");
+        let denied = host.deliver_mob_target(&old, &identity, &binding).await;
+        assert!(matches!(
+            denied,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert!(
+            runtime
+                .load_external_delivery(&MobId::from("ops"), &identity.idempotency_key)
+                .await
+                .expect("ledger")
+                .is_none()
+        );
+        assert!(runtime.sent_members.lock().expect("members").is_empty());
+        let fresh = host
+            .deliver_mob_target(first.occurrence(), &identity, &binding)
+            .await
+            .expect("new protocol can reserve");
+        fresh.completion.await.expect("completed");
+        assert_eq!(runtime.sent_members.lock().expect("members").len(), 1);
     }
 
     #[tokio::test]
@@ -4446,13 +4742,19 @@ mod tests {
         };
         let occurrence = sample_occurrence(binding.clone());
         let schedule_identity = sample_delivery_identity(&occurrence);
-        let (_, intent) = mob_delivery_intent(
+        let (_, mut intent) = mob_delivery_intent(
             MobId::from("ops"),
             &schedule_identity,
             MobExternalDeliveryTargetKind::MemberSend,
             binding.stable_key().expect("stable binding key"),
         )
         .expect("valid test delivery intent");
+        intent.member_scope = Some(
+            runtime
+                .capture_member_scope(&intent.mob_id, &AgentIdentity::from("deploy-monitor"))
+                .await
+                .expect("original member scope"),
+        );
 
         let dispatch = host
             .deliver_mob_target(&occurrence, &schedule_identity, &binding)
@@ -4721,14 +5023,16 @@ mod tests {
                 .expect("crashed terminal lock")
                 .take();
             if let Some(terminal) = crashed_terminal {
-                let (_, intent) = mob_delivery_intent(
-                    MobId::from(mob_binding_mob_id(binding)),
-                    identity,
-                    MobExternalDeliveryTargetKind::MemberSend,
-                    binding
-                        .stable_key()
-                        .map_err(ScheduleDomainError::InvalidSchedule)?,
-                )?;
+                let intent = self
+                    .runtime
+                    .load_external_delivery(
+                        &MobId::from(mob_binding_mob_id(binding)),
+                        &identity.idempotency_key,
+                    )
+                    .await
+                    .expect("read the admitted delivery")
+                    .expect("Begin")
+                    .intent;
                 self.runtime
                     .complete_external_delivery(&intent, &terminal)
                     .await
@@ -4744,6 +5048,30 @@ mod tests {
                 dispatch.completion = lost;
             }
             Ok(dispatch)
+        }
+
+        async fn deliver_existing_occurrence(
+            &self,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            existing: ExistingDelivery,
+        ) -> Result<ExistingDeliveryAnswer, ScheduleDomainError> {
+            let answer = self
+                .host
+                .deliver_existing_mob_target(
+                    occurrence,
+                    identity,
+                    scheduled_mob_target(occurrence)?,
+                    existing,
+                )
+                .await?;
+            if let ExistingDeliveryAnswer::Dispatch(dispatch) = &answer {
+                self.admissions.lock().expect("admissions lock").push((
+                    occurrence.attempt_count,
+                    dispatch.receipt.runtime_outcome.clone(),
+                ));
+            }
+            Ok(answer)
         }
     }
 
@@ -4783,6 +5111,7 @@ mod tests {
     /// schedule store and the adapter's recorded admissions.
     async fn reclaimed_member_delivery_meeting_external_terminal(
         external_terminal: MobExternalDeliveryTerminal,
+        retire_before_reclaim: Option<MissingTargetPolicy>,
     ) -> (
         Occurrence,
         Arc<dyn ScheduleStore>,
@@ -4814,7 +5143,9 @@ mod tests {
                 })),
                 misfire_policy: MisfirePolicy::Skip,
                 overlap_policy: OverlapPolicy::SkipIfRunning,
-                missing_target_policy: MissingTargetPolicy::MarkMisfired,
+                missing_target_policy: retire_before_reclaim
+                    .clone()
+                    .unwrap_or(MissingTargetPolicy::MarkMisfired),
                 labels: BTreeMap::new(),
                 planning_horizon_days: Some(1),
                 planning_horizon_occurrences: Some(1),
@@ -4848,6 +5179,15 @@ mod tests {
             "the lost first attempt leaves the occurrence awaiting its outcome"
         );
 
+        if retire_before_reclaim.is_some() {
+            assert!(
+                runtime
+                    .members
+                    .lock()
+                    .expect("members lock")
+                    .remove("deploy-monitor")
+            );
+        }
         sleep(Duration::from_millis(120)).await;
         driver.tick_once().await.expect("reclaim tick");
         let reclaimed = wait_for_terminal_mob_occurrence(&service, &schedule.schedule_id).await;
@@ -4881,6 +5221,197 @@ mod tests {
         (reclaimed, store, adapter, runtime)
     }
 
+    #[tokio::test]
+    async fn admitted_direct_member_recovery_reads_the_terminal_after_retirement() {
+        for policy in [MissingTargetPolicy::Skip, MissingTargetPolicy::MarkMisfired] {
+            for (terminal, expected_phase, expected_failure) in [
+                (
+                    MobExternalDeliveryTerminal::Completed,
+                    meerkat::OccurrencePhase::Completed,
+                    None,
+                ),
+                (
+                    MobExternalDeliveryTerminal::failed_with_class(
+                        MobFailureClass::TargetBusy,
+                        "member refused the scheduled send while busy",
+                    ),
+                    meerkat::OccurrencePhase::DeliveryFailed,
+                    Some(meerkat::OccurrenceFailureClass::TargetBusy),
+                ),
+            ] {
+                let (ended, _, _, _) = reclaimed_member_delivery_meeting_external_terminal(
+                    terminal,
+                    Some(policy.clone()),
+                )
+                .await;
+                assert_eq!(ended.phase, expected_phase);
+                assert_eq!(ended.failure_class, expected_failure);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_direct_member_recovery_retries_the_original_scope_before_the_first_poll() {
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let binding = deploy_monitor_send();
+        let occurrence = sample_occurrence(binding.clone());
+        let identity = sample_delivery_identity(&occurrence);
+        let host = MobMcpScheduleHost::from_runtime(runtime.clone());
+        let first = host
+            .deliver_mob_target(&occurrence, &identity, &binding)
+            .await
+            .expect("Begin");
+        assert_eq!(
+            first.receipt.runtime_outcome,
+            Some(meerkat_schedule::RuntimeDeliveryOutcome::AdmissionAccepted)
+        );
+        drop(first);
+        assert!(runtime.sent_members.lock().expect("sent lock").is_empty());
+
+        let restarted = MobMcpScheduleHost::from_runtime(runtime.clone());
+        for _ in 0..2 {
+            let answer = restarted
+                .deliver_existing_mob_target(
+                    &occurrence,
+                    &identity,
+                    &binding,
+                    ExistingDelivery::Admitted,
+                )
+                .await
+                .expect("resolve the recorded delivery");
+            let ExistingDeliveryAnswer::Dispatch(dispatch) = answer else {
+                panic!("the original admission is known");
+            };
+            assert_eq!(
+                dispatch.completion.await.expect("complete").phase,
+                meerkat::OccurrencePhase::Completed
+            );
+        }
+        assert_eq!(runtime.sent_members.lock().expect("sent lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admitted_direct_member_recovery_observes_a_legacy_terminal_without_rebinding_a_begin()
+    {
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let binding = deploy_monitor_send();
+        let occurrence = sample_occurrence(binding.clone());
+        let identity = sample_delivery_identity(&occurrence);
+        let host = MobMcpScheduleHost::from_runtime(runtime.clone());
+        let (_, intent) = mob_delivery_intent(
+            MobId::from("ops"),
+            &identity,
+            MobExternalDeliveryTargetKind::MemberSend,
+            binding.stable_key().expect("stable key"),
+        )
+        .expect("legacy intent");
+        let row = serde_json::to_value(&intent).expect("serialize");
+        assert!(row.get("member_scope").is_none());
+        let legacy = serde_json::from_value(row).expect("legacy intent decodes");
+        runtime
+            .begin_external_delivery(&legacy)
+            .await
+            .expect("legacy Begin");
+        assert!(matches!(
+            host.deliver_existing_mob_target(
+                &occurrence,
+                &identity,
+                &binding,
+                ExistingDelivery::Admitted
+            )
+            .await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        runtime
+            .complete_external_delivery(&legacy, &MobExternalDeliveryTerminal::Completed)
+            .await
+            .expect("original terminal");
+        let answer = host
+            .deliver_existing_mob_target(
+                &occurrence,
+                &identity,
+                &binding,
+                ExistingDelivery::Admitted,
+            )
+            .await
+            .expect("terminal replay");
+        let ExistingDeliveryAnswer::Dispatch(dispatch) = answer else {
+            panic!("the original outcome is known");
+        };
+        assert_eq!(
+            dispatch.completion.await.expect("terminal").phase,
+            meerkat::OccurrencePhase::Completed
+        );
+        assert!(runtime.sent_members.lock().expect("sent lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn admitted_direct_member_recovery_never_sends_a_begun_delivery_to_a_replacement() {
+        let runtime = Arc::new(RecordingMobRuntime::default());
+        runtime.with_member("deploy-monitor");
+        let host = MobMcpScheduleHost::from_runtime(runtime.clone());
+        let binding = deploy_monitor_send();
+        let occurrence = sample_occurrence(binding.clone());
+        let identity = sample_delivery_identity(&occurrence);
+        let (delivery, intent) = begin_test_delivery(
+            runtime.as_ref(),
+            &occurrence,
+            &binding,
+            MobExternalDeliveryTargetKind::MemberSend,
+        )
+        .await;
+        runtime
+            .member_send(
+                &intent.mob_id,
+                AgentIdentity::from("deploy-monitor"),
+                ContentInput::Text("Check deploy state.".to_string()),
+                None,
+                delivery,
+            )
+            .await
+            .expect("the original session took the input");
+
+        // The member now has a different session with an empty input ledger.
+        // The Mob kept its Begin but the first process never wrote a terminal.
+        runtime
+            .member_sessions
+            .lock()
+            .expect("sessions lock")
+            .insert("deploy-monitor".to_string(), SessionId::new());
+        runtime
+            .member_delivery_keys
+            .lock()
+            .expect("keys lock")
+            .clear();
+        let answer = host
+            .deliver_existing_mob_target(
+                &occurrence,
+                &identity,
+                &binding,
+                ExistingDelivery::Admitted,
+            )
+            .await;
+        let Ok(ExistingDeliveryAnswer::Dispatch(dispatch)) = answer else {
+            panic!("the original scope is retried");
+        };
+        assert!(matches!(
+            dispatch.completion.await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert_eq!(runtime.sent_members.lock().expect("sent lock").len(), 1);
+        assert!(matches!(
+            runtime
+                .load_external_delivery(&intent.mob_id, &identity.idempotency_key)
+                .await
+                .expect("read the original record")
+                .expect("record")
+                .phase,
+            MobExternalDeliveryPhase::Begun { .. }
+        ));
+    }
+
     /// A reclaimed scheduled mob delivery whose durable record already holds
     /// a failed terminal ends the occurrence DeliveryFailed with the failure
     /// reason the mob's failure class maps to, never Completed. The
@@ -4897,6 +5428,7 @@ mod tests {
                     failure_class,
                     "member refused the scheduled send while busy",
                 ),
+                None,
             )
             .await;
 
@@ -4953,6 +5485,7 @@ mod tests {
         let (occurrence, store, _adapter, _runtime) =
             reclaimed_member_delivery_meeting_external_terminal(
                 MobExternalDeliveryTerminal::Completed,
+                None,
             )
             .await;
 

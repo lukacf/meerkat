@@ -3376,7 +3376,7 @@ fn scheduled_recovery_appends_to_the_published_mob_and_occurrence_enums() {
     let rendered = render_machine_kernel_module(&occurrence_lifecycle());
     let variants = transition_id_variants(&rendered);
     assert_eq!(
-        &variants[221..232],
+        &variants[221..233],
         &[
             "ConditionNotMetSkipsFromClaimed",
             "DispatchAcceptedAfterSupersession",
@@ -3389,6 +3389,7 @@ fn scheduled_recovery_appends_to_the_published_mob_and_occurrence_enums() {
             "TargetProbeBusyCheckAdmission",
             "BusyNotAdmittedFromDispatching",
             "BusyNotAdmittedAfterSupersession",
+            "TargetProbeMissingAdmittedMember",
         ]
     );
     for name in ["Input", "InputKind"] {

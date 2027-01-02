@@ -106,6 +106,10 @@ machine! {
             unproven_in_window: bool,
             // Only a committed busy probe permits a negative lookup to skip.
             busy_lookup_only: bool,
+            // A direct member send may make a new Begin only if its
+            // first attempt was covered by the reservation protocol.
+            // Retain this through lease loss and every subsequent claim.
+            member_begin_permitted: bool,
         }
 
         init(Pending) {
@@ -159,6 +163,7 @@ machine! {
             resident_binding_open = false,
             unproven_in_window = false,
             busy_lookup_only = false,
+            member_begin_permitted = false,
         }
 
         terminal [Completed, Skipped, Misfired, Superseded, DeliveryFailed]
@@ -192,6 +197,7 @@ machine! {
                 target_materialized_session_id: Option<SessionId>,
                 due_at_utc_ms: u64,
                 misfire_deadline_utc_ms: u64,
+                direct_mob_member: bool,
             },
             SyncTargetSnapshot { target_binding_key: TargetBindingId, target_materialized_session_id: Option<SessionId> },
             RecordReceipt {
@@ -248,6 +254,7 @@ machine! {
                 at_utc_ms: u64,
                 lease_expires_at_utc_ms: u64,
                 claim_token: ClaimToken,
+                direct_mob_member: bool,
                 admission_evidence: Enum<AdmissionEvidence>
             },
             DispatchStarted { correlation_id: Option<CorrelationId>, at_utc_ms: u64 },
@@ -280,13 +287,15 @@ machine! {
             // AfterAdmission (ReclaimedAfterAdmission), AfterUnprovenDispatch
             // (ReclaimedAfterUnprovenDispatch), or Ordinary. A redelivery
             // starts no new run. The target snapshot identifies a resident
-            // identity even on a row written before session pinning.
+            // identity even on a row written before session pinning. A direct
+            // Mob member send has a separate durable delivery record.
             ResolveTargetProbe {
                 outcome: Enum<OccurrenceTargetProbeOutcome>,
                 redelivery: Enum<ClaimRedelivery>,
                 detail: Option<String>,
                 at_utc_ms: u64,
-                resident_identity: bool
+                resident_identity: bool,
+                direct_mob_member: bool
             },
             ResolveDueMisfire { detail: Option<String>, at_utc_ms: u64 },
             Supersede { superseded_by_revision: u64, at_utc_ms: u64 },
@@ -302,8 +311,8 @@ machine! {
             // expires therefore means the deliverer is presumed dead and
             // reclaim stays legal.
             RenewLease { claim_token: ClaimToken, lease_expires_at_utc_ms: u64, at_utc_ms: u64 },
-            LeaseExpired { at_utc_ms: u64 },
-            ReleaseLeaseForPausedSchedule { at_utc_ms: u64 },
+            LeaseExpired { direct_mob_member: bool, at_utc_ms: u64 },
+            ReleaseLeaseForPausedSchedule { direct_mob_member: bool, at_utc_ms: u64 },
             ClassifyTransitionFailure {
                 refusal_kind: Enum<OccurrenceTransitionFailureRefusalKind>,
                 trigger: Enum<OccurrenceLifecycleInputVariant>
@@ -356,6 +365,7 @@ machine! {
             // deadline for a bounded number of attempts, and those stay one
             // per claim lease, never one per failed tick.
             ReleaseClaimBeforeDispatch {
+                direct_mob_member: bool,
                 admission_evidence: Enum<AdmissionEvidence>,
                 at_utc_ms: u64
             },
@@ -981,7 +991,8 @@ machine! {
                 missing_target_policy_key,
                 target_materialized_session_id,
                 due_at_utc_ms,
-                misfire_deadline_utc_ms
+                misfire_deadline_utc_ms,
+                direct_mob_member
             }
             guard {
                 self.lifecycle_phase == Phase::Pending
@@ -1011,6 +1022,7 @@ machine! {
                 self.target_materialized_session_id = target_materialized_session_id;
                 self.due_at_utc_ms = due_at_utc_ms;
                 self.misfire_deadline_utc_ms = misfire_deadline_utc_ms;
+                self.member_begin_permitted = direct_mob_member;
                 self.claimed_by = None;
                 self.lease_expires_at_utc_ms = None;
                 self.claimed_at_utc_ms = None;
@@ -1678,7 +1690,7 @@ machine! {
         // dispatch start also claims so inside the window: the ordinary
         // redelivery deduplicates against an input the target admitted.
         transition ClaimPending {
-            on input Claim { owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, admission_evidence }
+            on input Claim { owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, direct_mob_member, admission_evidence }
             guard {
                 self.lifecycle_phase == Phase::Pending
                 && self.due_at_utc_ms <= at_utc_ms
@@ -1688,6 +1700,12 @@ machine! {
             update {
                 self.busy_lookup_only = false;
                 self.unproven_in_window = admission_evidence == AdmissionEvidence::Started;
+                // An old never-claimed plan can still start under the new
+                // protocol. A previously attempted legacy row cannot prove
+                // what happened before a crash, even if receipts are gone.
+                self.member_begin_permitted = self.member_begin_permitted
+                    || (direct_mob_member && self.attempt_count == 0
+                        && admission_evidence == AdmissionEvidence::Unrecorded);
                 self.resident_binding_open = admission_evidence == AdmissionEvidence::Unrecorded && self.resident_session_id == None;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
@@ -1721,7 +1739,7 @@ machine! {
         // five attempts. The driver redelivers it without a fresh admission,
         // and the occurrence ends with that input's own outcome.
         transition ClaimPendingAfterAdmission {
-            on input Claim { owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, admission_evidence }
+            on input Claim { owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, direct_mob_member, admission_evidence }
             guard {
                 self.lifecycle_phase == Phase::Pending
                 && self.due_at_utc_ms <= at_utc_ms
@@ -1766,7 +1784,7 @@ machine! {
         // the delivery. A target that never did ends it Misfired
         // (ResolveUnprovenLateNotAdmitted); nothing is delivered fresh.
         transition ClaimPendingAfterUnprovenDispatch {
-            on input Claim { owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, admission_evidence }
+            on input Claim { owner_id, at_utc_ms, lease_expires_at_utc_ms, claim_token, direct_mob_member, admission_evidence }
             guard {
                 self.lifecycle_phase == Phase::Pending
                 && self.due_at_utc_ms <= at_utc_ms
@@ -2175,14 +2193,14 @@ machine! {
         // skipped terminality, or misfired terminality.
 
         transition TargetProbeReadyClaimed {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "ready" { outcome == OccurrenceTargetProbeOutcome::Ready }
             to Claimed
         }
 
         transition TargetProbeBusyAllowedByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "allow_concurrent" { self.overlap_policy == OverlapPolicy::AllowConcurrent }
@@ -2194,7 +2212,7 @@ machine! {
         // only find the earlier admission, whose input can be what keeps the
         // target busy. The overlap policy does not end it.
         transition TargetProbeBusyExistingRedelivery {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
@@ -2210,7 +2228,7 @@ machine! {
         // The running input may be the one whose admission reply was lost.
         // No new work is permitted on this busy target.
         transition TargetProbeBusyCheckAdmission {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
@@ -2223,7 +2241,7 @@ machine! {
         }
 
         transition TargetProbeBusySkipByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
@@ -2255,7 +2273,7 @@ machine! {
         // the binding permit even when the earlier session is unknown.
         // Let dispatch observe the ledger or defer if custody is unknown.
         transition TargetProbeMissingBoundResident {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
             guard "resident_recovery" {
@@ -2265,10 +2283,30 @@ machine! {
             to Claimed
         }
 
-        transition TargetProbeMissingSkipByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+        // A member can retire after its Mob admitted the send. The current
+        // roster then says nothing about that admission's outcome. Keep the
+        // claim for a read of the original record under its delivery key.
+        transition TargetProbeMissingAdmittedMember {
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
+            guard "no_resident_recovery" {
+                self.resident_session_id == None
+                && (resident_identity == false || self.resident_binding_open)
+            }
+            guard "admitted_member_send" {
+                direct_mob_member && redelivery == ClaimRedelivery::AfterAdmission
+            }
+            to Claimed
+        }
+
+        transition TargetProbeMissingSkipByPolicy {
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
+            guard { self.lifecycle_phase == Phase::Claimed }
+            guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
+            guard "no_admitted_member_send" {
+                direct_mob_member == false || redelivery != ClaimRedelivery::AfterAdmission
+            }
             guard "no_resident_recovery" {
                 self.resident_session_id == None
                 && (resident_identity == false || self.resident_binding_open)
@@ -2292,9 +2330,12 @@ machine! {
         }
 
         transition TargetProbeMissingMisfireByPolicy {
-            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity, direct_mob_member }
             guard { self.lifecycle_phase == Phase::Claimed }
             guard "missing" { outcome == OccurrenceTargetProbeOutcome::Missing }
+            guard "no_admitted_member_send" {
+                direct_mob_member == false || redelivery != ClaimRedelivery::AfterAdmission
+            }
             guard "no_resident_recovery" {
                 self.resident_session_id == None
                 && (resident_identity == false || self.resident_binding_open)
@@ -2788,10 +2829,16 @@ machine! {
 
         // --- Lease expired (one per source phase, returns to Pending) ---
 
+        // On upgrade, releasing a first claim while still Claimed proves
+        // there was no dispatch. All three releases from Claimed preserve
+        // this fact before returning to Pending. A later claim can hide
+        // an earlier dispatch even when the receipts have been evicted.
         transition LeaseExpiredFromClaimed {
-            on input LeaseExpired { at_utc_ms }
+            on input LeaseExpired { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::Claimed }
             update {
+                self.member_begin_permitted = self.member_begin_permitted
+                    || (direct_mob_member && self.attempt_count == 1);
                 self.claimed_by = None;
                 self.lease_expires_at_utc_ms = None;
                 self.claim_token = None;
@@ -2808,7 +2855,7 @@ machine! {
         }
 
         transition LeaseExpiredFromDispatching {
-            on input LeaseExpired { at_utc_ms }
+            on input LeaseExpired { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::Dispatching }
             update {
                 self.claimed_by = None;
@@ -2827,7 +2874,7 @@ machine! {
         }
 
         transition LeaseExpiredFromAwaitingCompletion {
-            on input LeaseExpired { at_utc_ms }
+            on input LeaseExpired { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::AwaitingCompletion }
             update {
                 self.claimed_by = None;
@@ -2846,9 +2893,11 @@ machine! {
         }
 
         transition ReleaseLeaseForPausedScheduleFromClaimed {
-            on input ReleaseLeaseForPausedSchedule { at_utc_ms }
+            on input ReleaseLeaseForPausedSchedule { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::Claimed }
             update {
+                self.member_begin_permitted = self.member_begin_permitted
+                    || (direct_mob_member && self.attempt_count == 1);
                 self.claimed_by = None;
                 self.lease_expires_at_utc_ms = None;
                 self.claim_token = None;
@@ -2865,7 +2914,7 @@ machine! {
         }
 
         transition ReleaseLeaseForPausedScheduleFromDispatching {
-            on input ReleaseLeaseForPausedSchedule { at_utc_ms }
+            on input ReleaseLeaseForPausedSchedule { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::Dispatching }
             update {
                 self.claimed_by = None;
@@ -2884,7 +2933,7 @@ machine! {
         }
 
         transition ReleaseLeaseForPausedScheduleFromAwaitingCompletion {
-            on input ReleaseLeaseForPausedSchedule { at_utc_ms }
+            on input ReleaseLeaseForPausedSchedule { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::AwaitingCompletion }
             update {
                 self.claimed_by = None;
@@ -2909,7 +2958,7 @@ machine! {
         // already revoked the claim's meaning. State unchanged, zero effects,
         // so the shell mints no lease-expired receipt for it.
         transition ReleaseLeaseForPausedScheduleAfterSupersession {
-            on input ReleaseLeaseForPausedSchedule { at_utc_ms }
+            on input ReleaseLeaseForPausedSchedule { direct_mob_member, at_utc_ms }
             guard { self.lifecycle_phase == Phase::Superseded }
             update {}
             to Superseded
@@ -2931,12 +2980,14 @@ machine! {
         // counts an attempt, a claim that follows a release too.
 
         transition ReleaseClaimBeforeDispatchFromClaimed {
-            on input ReleaseClaimBeforeDispatch { admission_evidence, at_utc_ms }
+            on input ReleaseClaimBeforeDispatch { direct_mob_member, admission_evidence, at_utc_ms }
             guard {
                 self.lifecycle_phase == Phase::Claimed
                 && admission_evidence == AdmissionEvidence::Unrecorded
             }
             update {
+                self.member_begin_permitted = self.member_begin_permitted
+                    || (direct_mob_member && self.attempt_count == 1);
                 self.claimed_by = None;
                 self.lease_expires_at_utc_ms = None;
                 self.claim_token = None;
@@ -2956,7 +3007,7 @@ machine! {
         // revoked the claim: a benign no-op, as for the paused-schedule
         // release.
         transition ReleaseClaimBeforeDispatchAfterSupersession {
-            on input ReleaseClaimBeforeDispatch { admission_evidence, at_utc_ms }
+            on input ReleaseClaimBeforeDispatch { direct_mob_member, admission_evidence, at_utc_ms }
             guard { self.lifecycle_phase == Phase::Superseded }
             update {}
             to Superseded

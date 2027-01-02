@@ -451,6 +451,99 @@ async fn capture_is_observational_and_a_moved_session_refuses_the_saved_scope() 
     fixture.finish().await;
 }
 
+// A direct member schedule can lose its executor between recording the
+// admission and polling the future that submits the input. Recover the
+// original destination from the Mob ledger after a real SQLite reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admitted_direct_member_recovery_reopens_the_scope_and_refuses_a_moved_binding() {
+    let fixture = Fixture::new().await;
+    let delivery = delivery("scheduled-member-send-before-first-poll");
+    let before = fixture.input_count(&fixture.session_id).await;
+    let scope = fixture
+        .handle()
+        .capture_scheduled_member_scope(&fixture.identity)
+        .await
+        .expect("capture the exact member");
+    let mut intent = crate::MobExternalDeliveryIntent::new(
+        fixture.handle().mob_id().clone(),
+        delivery.clone(),
+        crate::MobExternalDeliveryTargetKind::MemberSend,
+        b"scheduled member prompt",
+    )
+    .expect("member delivery");
+    intent.member_scope = Some(scope.clone());
+    assert_eq!(
+        fixture
+            .handle()
+            .begin_external_delivery(&intent)
+            .await
+            .expect("durable Begin"),
+        crate::MobExternalDeliveryBeginOutcome::Begun,
+    );
+
+    let (owner, _root) = fixture.reopen().await;
+    let saved = owner
+        .handle
+        .load_external_delivery(&delivery.idempotency_key)
+        .await
+        .expect("read the reopened ledger")
+        .expect("record survives");
+    assert_eq!(saved.intent, intent);
+    let saved_scope = saved.intent.member_scope.expect("pinned scope");
+    let send = || {
+        owner.handle.submit_scheduled_member_send_at_scope(
+            &saved_scope,
+            meerkat_core::types::ContentInput::from("scheduled member prompt"),
+            None,
+            delivery.clone(),
+            Some(scheduled_wake_row_context()),
+        )
+    };
+    send()
+        .await
+        .expect("the original session admits the recovered send");
+    owner
+        .handle
+        .wait_bounded_work_for_identity_with_delivery_identity(
+            scope.agent_identity(),
+            &delivery,
+            &result_spec(),
+            deadline(),
+        )
+        .await
+        .expect("wait for the exact send");
+    send().await.expect("a lost reply repeats the same key");
+    let count = owner
+        .store
+        .load_input_states(&LogicalRuntimeId::for_session(scope.session_id()))
+        .await
+        .expect("read original session")
+        .len();
+    assert_eq!(count, before + 1, "one input across both attempts");
+
+    let replacement = SessionId::new();
+    owner
+        .handle
+        .rebind_member_session_for_test(scope.agent_identity(), replacement.clone())
+        .await
+        .expect("replace the session without changing the runtime");
+    assert!(matches!(send().await, Err(MobError::StaleDeliveryScope {
+        expected_session, actual_session: Some(actual), ..
+    }) if &expected_session == scope.session_id() && actual == replacement));
+    assert!(
+        owner
+            .store
+            .load_input_state_by_idempotency_key(
+                &LogicalRuntimeId::for_session(&replacement),
+                &meerkat_runtime::IdempotencyKey::new(delivery.idempotency_key.clone()),
+            )
+            .await
+            .expect("read replacement session")
+            .is_none()
+    );
+    let _ = tokio::time::timeout(WAIT, owner.handle.shutdown()).await;
+}
+
 // Gate 2: the reply is lost after the runtime admitted the input; the owner is
 // destroyed and reopened; recovery from the saved scope finds the original
 // input and its exact terminal. Exactly one input, no repair, no resubmit.

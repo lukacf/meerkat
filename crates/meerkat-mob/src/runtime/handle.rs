@@ -4376,6 +4376,7 @@ fn submit_work_payload(
         llm_identity_applied_tx,
         // Set by the submitter that reads it back (`submit_work_command`).
         admission_tx: None,
+        internal_member_intent: spec.internal_member_intent,
         // Set by a scheduled wake's submitter, which reads it back.
         turn_context_refusal_tx: None,
         ack_mode,
@@ -15955,6 +15956,7 @@ impl MobHandle {
             llm_identity_applied_tx: None,
             // The governed delivery forwards its admission itself.
             admission_tx: None,
+            internal_member_intent: None,
             turn_context_refusal_tx: None,
             ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
@@ -16091,6 +16093,7 @@ impl MobHandle {
             llm_identity_applied_tx: None,
             // The continuation's delivery forwards its admission itself.
             admission_tx: None,
+            internal_member_intent: None,
             // This hands over a started turn with no request-only context;
             // it has no scheduled-wake refusal receiver.
             turn_context_refusal_tx: None,
@@ -16598,6 +16601,9 @@ impl MobHandle {
             )));
         }
         intent.validate()?;
+        if let Some(scope) = &intent.member_scope {
+            self.require_scope_incarnation(scope).await?;
+        }
         self.admit_control_scope(mob_dsl::ControlScope::SendCommand)
             .await?;
         self.events
@@ -20140,6 +20146,20 @@ impl MobHandle {
         deadline: Instant,
         turn_context_refusal_tx: Option<TurnContextRefusalSender>,
     ) -> Result<WorkDeliveryReceipt, MobError> {
+        let cmd = self
+            .scoped_delivery_command(scope, spec, handling_mode, delivery_identity)
+            .await?;
+        self.submit_work_command_bounded_observed(cmd, deadline, turn_context_refusal_tx)
+            .await
+    }
+
+    async fn scoped_delivery_command(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        spec: WorkSpec,
+        handling_mode: HandlingMode,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+    ) -> Result<Box<crate::mob_machine::SubmitWorkCommand>, MobError> {
         self.require_scope_incarnation(scope).await?;
         delivery_identity.validate()?;
         let runtime_id = scope.runtime_id().clone();
@@ -20148,7 +20168,7 @@ impl MobHandle {
             &runtime_id.identity,
             &delivery_identity.idempotency_key,
         );
-        let cmd = Box::new(crate::mob_machine::SubmitWorkCommand {
+        Ok(Box::new(crate::mob_machine::SubmitWorkCommand {
             runtime_id,
             fence_token: scope.fence_token(),
             work_ref,
@@ -20163,9 +20183,64 @@ impl MobHandle {
             ack_mode: crate::mob_machine::SubmitWorkAckMode::IngressAccepted,
             content_attribution: crate::mob_machine::WorkContentAttribution::Conversational,
             expected_session_id: Some(scope.session_id().clone()),
-        });
-        self.submit_work_command_bounded_observed(cmd, deadline, turn_context_refusal_tx)
-            .await
+        }))
+    }
+
+    /// Capture a direct scheduled member send before its durable Begin.
+    /// A lazily seated member may need its first session built. A replay
+    /// uses the recorded scope and never comes through this door.
+    pub async fn capture_scheduled_member_scope(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<super::MemberDeliveryScope, MobError> {
+        self.admit_external_work(identity).await?;
+        match self.capture_member_delivery_scope(identity).await {
+            Err(MobError::DeliveryScopeUnavailable { .. }) => {
+                self.wake_member_for_delivery(identity).await?;
+                self.capture_member_delivery_scope(identity).await
+            }
+            result => result,
+        }
+    }
+
+    /// Submit a direct scheduled send to the exact session its durable
+    /// Begin named. MobMachine checks the runtime, fence and expected
+    /// session on every attempt, including the autonomous inbox fallback.
+    pub async fn submit_scheduled_member_send_at_scope(
+        &self,
+        scope: &super::MemberDeliveryScope,
+        content: meerkat_core::types::ContentInput,
+        render_metadata: Option<RenderMetadata>,
+        delivery_identity: crate::store::MobDeliveryIdentity,
+        context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
+    ) -> Result<(), MobError> {
+        let spec = WorkSpec::new(content, WorkOrigin::External);
+        let send = |spec, refusal| {
+            let delivery_identity = delivery_identity.clone();
+            let render_metadata = render_metadata.clone();
+            async move {
+                let mut command = self
+                    .scoped_delivery_command(scope, spec, HandlingMode::Queue, delivery_identity)
+                    .await?;
+                command.turn_metadata = render_metadata.map(|metadata| RuntimeTurnMetadata {
+                    render_metadata: Some(metadata),
+                    ..Default::default()
+                });
+                self.execute_submit_work(command, refusal).await.map(|_| ())
+            }
+        };
+        if let Some(context) = context {
+            let (refusal_tx, mut refusal_rx) = tokio::sync::oneshot::channel();
+            let result = send(
+                spec.clone().with_transient_turn_context(context),
+                Some(refusal_tx),
+            )
+            .await;
+            if result.is_ok() || refusal_rx.try_recv().is_err() {
+                return result;
+            }
+        }
+        send(spec, None).await
     }
 
     /// [`Self::submit_scheduled_wake`] to the exact member session a host

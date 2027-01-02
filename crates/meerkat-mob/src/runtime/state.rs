@@ -413,6 +413,8 @@ pub(super) struct SubmitWorkPayload {
     pub objective_id: Option<meerkat_core::interaction::ObjectiveId>,
     pub handling_mode: meerkat_core::types::HandlingMode,
     pub external_delivery_identity: Option<crate::store::MobExternalDeliveryIdentity>,
+    /// Reserved by the actor after the exact SubmitWork admission probe.
+    pub internal_member_intent: Option<Box<crate::store::MobExternalDeliveryIntent>>,
     /// Typed runtime/session semantics for this turn. The actor merges the
     /// WorkSpec-owned transcript identity into this carrier before dispatch.
     pub turn_metadata: Option<meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata>,

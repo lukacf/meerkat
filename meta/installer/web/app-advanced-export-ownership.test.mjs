@@ -185,6 +185,23 @@ async function newIdenticalOwner(document) {
 const alerts = document => [...document.querySelectorAll('.error-banner, .setup-global-error')].map(node => node.textContent).join(' ');
 const success = document => [...document.querySelectorAll('.toast')].some(node => node.textContent.includes('Your deployment package is ready.'));
 
+test('Docker refusal in the preview names the field, skips the ZIP and keeps native download available', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.parse('2026-10-09T08:00:00Z') });
+  const state = fixture();
+  const reason = 'Docker reserves CONSOLE_SPACE for the host. Rename the knowledge space environment variable.';
+  state.validationReply(() => jsonResponse({ valid: true, files: [], checks: [],
+    package_availability: { available: true, reason: null, docker_unavailable: reason } }));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Download Docker deployment');
+    assert.ok(document.body.textContent.includes(reason));
+    assert.ok(!document.querySelector('[aria-label="Docker deployment"]'));
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/docker'), false);
+    await click(document, 'Download native deployment');
+    assert.deepEqual(state.downloads.map(item => item.name), ['owned-export-draft.zip']);
+  });
+});
+
 test('Docker owns both download buttons until its ZIP arrives and labels the native preview', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = fixture(), waiting = deferred();

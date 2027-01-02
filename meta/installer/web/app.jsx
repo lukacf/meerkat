@@ -567,6 +567,7 @@ function Workbench({ onQuit }) {
       if (!archive || result.package_availability?.available === false) return;
 
       const docker = archive === "docker";
+      if (docker && result.package_availability?.docker_unavailable) return;
       const blob = await requestBlob(docker ? "/api/blueprint/docker" : "/api/blueprint/package", options);
       if (!current()) return;
       if (!await deploymentZip(blob))
@@ -3344,7 +3345,7 @@ function Deployment({
           ))}
         </div>}
       </div>
-      {!declared && !unavailable && <DockerDeployment plan={bp} disabled={validating}
+      {!declared && !unavailable && <DockerDeployment plan={bp} availability={validation?.package_availability} disabled={validating}
         download={() => validate("docker")} Icon={Icon} />}
       <div className="build-bar">
         <div>
@@ -3359,7 +3360,7 @@ function Deployment({
           </Button>
           <Button
             icon="download"
-            tone={preferDocker(bp) ? "secondary" : "primary"}
+            tone={preferDocker(bp, validation?.package_availability) ? "secondary" : "primary"}
             disabled={validating || unavailable || declared}
             onClick={() => validate("native")}
           >

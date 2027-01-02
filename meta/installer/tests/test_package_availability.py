@@ -59,6 +59,7 @@ async def test_guide_recomputes_bound_availability_and_never_persists_it(tmp_pat
     shown = await service.get(saved["id"])
     expected = {"guide_id": saved["id"], "guide_version": saved["version"],
         "source": "proposal", "blueprint_hash": fingerprint(saved["proposal"]),
+        "agent_team": compiler.package_availability(saved["proposal"], public_runtime=True),
         "available": False, "status": "pending-integration", "reason": compiler.CONNECTION_SETUP_PENDING}
     assert shown.get("package_availability") == expected
     assert "package_availability" not in service.store.get(saved["id"])
@@ -67,10 +68,12 @@ async def test_guide_recomputes_bound_availability_and_never_persists_it(tmp_pat
     changed = deepcopy(shown)
     changed["proposal"]["project"]["name"] = "Revised connection setup"
     changed["package_availability"].update(available=True, reason=None)
+    changed["package_availability"]["agent_team"].update(available=True, reason=None)
     revised = await service._save(changed, shown["version"])
     assert revised["package_availability"]["guide_version"] == shown["version"] + 1
     assert revised["package_availability"]["blueprint_hash"] == fingerprint(changed["proposal"])
     assert revised["package_availability"]["available"] is False
+    assert revised["package_availability"]["agent_team"] == expected["agent_team"]
     assert "package_availability" not in service.store.get(saved["id"])
 
     accepted = await service.apply(saved["id"], revised["version"])
@@ -87,6 +90,25 @@ async def test_guide_recomputes_bound_availability_and_never_persists_it(tmp_pat
     assert available["package_availability"]["available"] is True
     assert available["package_availability"]["reason"] is None
     assert available["package_availability"]["blueprint_hash"] == fingerprint(available["blueprint"])
+
+
+async def test_guide_can_build_without_promising_an_unlisted_public_team(tmp_path, monkeypatch):
+    monkeypatch.setattr("launchkit.guide.planner_capability", lambda: {"available": True})
+    service = GuideService(GuideStore(tmp_path / "guides"), SimpleNamespace())
+    draft = state(False)
+    # A schema-valid model outside the public runtime's pinned catalog.
+    draft["proposal"]["agent_classes"][0].update(
+        provider="anthropic", model="claude-opus-4-6", model_auth="managed_host")
+    saved = service.store.create(draft)
+    accepted = await service.apply(saved["id"], saved["version"])
+    availability = accepted["package_availability"]
+    assert availability["available"] and availability["reason"] is None
+    public = compiler.package_preview(accepted["blueprint"])["package_availability"]
+    assert public["available"] is False and "claude-opus-4-6" in public["reason"]
+    assert "docker_unavailable" not in public
+    assert availability["agent_team"] == public
+    assert public["reason"] in accepted["messages"][-1]["text"]
+    assert "download it for your chosen computer" not in accepted["messages"][-1]["text"]
 
 
 def test_preview_export_and_actions_share_current_guard(monkeypatch):

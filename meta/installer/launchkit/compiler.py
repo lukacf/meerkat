@@ -334,6 +334,34 @@ def environment_fields(spec, *, include_workspace=True):
     return list(fields.values())
 
 
+def docker_unavailable_reason(spec):
+    """Extra Docker constraints shared by the Guide, native preview and ZIP export."""
+    from .templates_v2.application_configuration import RESERVED
+
+    if spec.knowledge.mode == "local":
+        return "Local knowledge runs its own Docker project. Use hosted knowledge or the native package."
+    if any(agent.model_auth == "managed_host" for agent in spec.agent_classes):
+        return "This team needs credentials on its managed host. Use its native installation."
+    if any(connection.transport == "stdio" for connection in spec.connections):
+        return "This team needs a local MCP command. Choose HTTP connections or the native package."
+    # Docker supplies its own workspace. Check service inputs before a
+    # FILES_ROOT reference can merge with the legitimate workspace field.
+    reserved = RESERVED - {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"}
+    for field in environment_fields(spec, include_workspace=False):
+        key = field["key"]
+        if key in reserved or key.startswith((
+                "CONSOLE_", "MOBKIT_", "PYTHON", "LD_", "DYLD_", "XDG_", "DOCKER_", "COMPOSE_")):
+            # Only the schema-checked key is safe to quote, never labels or defaults.
+            source = "connection input"
+            if spec.knowledge.mode != "none":
+                if key == spec.knowledge.space_env:
+                    source = "knowledge space environment variable"
+                elif key == spec.knowledge.token_env:
+                    source = "knowledge token environment variable"
+            return f"Docker reserves {key} for the host. Rename the {source} or use the native package."
+    return None
+
+
 def _runtime(spec, *, native_version=None):
     resolved = resolved_blueprint(spec)
     agents = _fixed_agents(spec, identities=resolved["identities"])
@@ -1215,12 +1243,20 @@ def continuation_contract(files):
             or Path(item.path).name.startswith("requirements")}
 
 
+def agent_team_package_availability(spec):
+    """Public team support for both the Guide and the standalone preview."""
+    availability = package_availability(spec, public_runtime=True)
+    if availability["available"] and (reason := docker_unavailable_reason(spec)):
+        availability["docker_unavailable"] = reason
+    return availability
+
+
 def package_preview(value):
     # The agent-team download and its preview are the package Install agent
     # team installs: the public Meta release, not MobKit 0.8.
     from .public_meta_runtime import VERSION as AGENT_TEAM_VERSION, models_unlisted_reason, unlisted_models
     spec = _spec(value)
-    availability = package_availability(spec, public_runtime=True)
+    availability = agent_team_package_availability(spec)
     if not availability["available"]:
         # Keep desired plans reviewable without exporting an unconfigured package.
         missing = [] if spec.requirements else unlisted_models((item.provider, item.model) for item in spec.agent_classes)

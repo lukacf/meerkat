@@ -13,6 +13,7 @@ import pytest
 
 from launchkit import compiler, docker_colony, public_meta_runtime
 from launchkit.blueprint import starter_blueprint
+from launchkit.guide import guide_package_availability
 from launchkit.server import app
 
 
@@ -129,6 +130,7 @@ def test_no_silent_substitution_for_native_dependencies(feature, reason):
         value["connections"] = [{"id": "local", "name": "Local", "transport": "stdio", "command": "host-helper"}]
     response = TestClient(app).post("/api/blueprint/docker", json=value)
     assert response.status_code == 422 and reason in response.json()["detail"]
+    assert compiler.package_preview(value)["package_availability"]["docker_unavailable"] == response.json()["detail"]
     assert "content-disposition" not in response.headers
 
 
@@ -146,7 +148,34 @@ def test_tool_inputs_cannot_reconfigure_host(key):
                              "url": "https://example.com/mcp", "required_environment": [key]}]
     response = TestClient(app).post("/api/blueprint/docker", json=value)
     assert response.status_code == 422
-    assert "reserves this host setting" in response.json()["detail"]
+    assert key in response.json()["detail"] and "connection input" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("source", ["connection", "space_env", "token_env"])
+def test_docker_preview_matches_export_and_keeps_native_available(source):
+    value = plan()
+    key = "CONSOLE_SPACE"
+    if source == "connection":
+        value["connections"] = [{"id": "remote", "name": "Remote", "transport": "http",
+            "url": "https://example.com/mcp", "headers": {"X-Space": "${CONSOLE_SPACE}"},
+            "setup_inputs": [{"name": key, "secret": False, "description": "fixture-label", "default": "fixture-value"}]}]
+    else:
+        value["knowledge"].update(mode="remote", url="https://example.com/mcp/agent")
+        value["knowledge"][source] = key
+        value["agent_classes"][0]["tools"]["knowledge"] = True
+    client = TestClient(app)
+    preview = client.post("/api/blueprint/validate", json=value).json()["package_availability"]
+    assert preview["available"] and not preview["reason"]
+    reason = preview["docker_unavailable"]
+    assert key in reason and ("connection input" if source == "connection" else "knowledge") in reason
+    assert "fixture-label" not in reason and "fixture-value" not in reason
+    for selected in ("proposal", "blueprint"):
+        guide = guide_package_availability({"id": "team", "version": 3, selected: value})
+        assert guide["available"] and "docker_unavailable" not in guide
+        assert guide["agent_team"] == preview
+    refused = client.post("/api/blueprint/docker", json=value)
+    assert refused.status_code == 422 and refused.json()["detail"] == reason
+    assert client.post("/api/blueprint/package", json=value).status_code == 200
 
 
 @pytest.mark.parametrize("source", ["required_environment", "header", "token_env", "space_env"])
@@ -167,6 +196,7 @@ def test_docker_workspace_name_is_not_a_service_input(source):
     response = TestClient(app).post("/api/blueprint/docker", json=value)
     assert response.status_code == 422
     assert "FILES_ROOT" in response.json()["detail"]
+    assert compiler.package_preview(value)["package_availability"]["docker_unavailable"] == response.json()["detail"]
 
 
 def test_docker_workspace_keeps_its_default_with_a_distinct_service_input():
@@ -174,6 +204,7 @@ def test_docker_workspace_keeps_its_default_with_a_distinct_service_input():
     value["agent_classes"][0]["tools"]["workspace"] = True
     value["agent_classes"][0]["tools"]["knowledge"] = True
     value["knowledge"].update(mode="remote", url="https://example.com/mcp/agent", space_env="SERVICE_SPACE")
+    assert not compiler.package_preview(value)["package_availability"].get("docker_unavailable")
     files = export(value)
     settings = json.loads(files["settings.example.json"])
     assert "FILES_ROOT" not in settings and "SERVICE_SPACE" in settings

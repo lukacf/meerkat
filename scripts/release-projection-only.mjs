@@ -25,6 +25,8 @@
 //   - CHANGELOG.md: exactly the output of the base's
 //     scripts/stamp-changelog-release.py for the new version and the date in
 //     the stamped heading;
+//   - the paired Connect and Forge version set, only from an aligned base:
+//     replay the base's sync and pin writers against the exact SDK moves;
 //   - the npm manifests and locks of the other products (ci/products.json at
 //     the base): exactly the base file with each dependency range on Core's
 //     npm packages (the names of Core's SDK manifests at the base) moved from
@@ -238,6 +240,158 @@ export function moveCoreNpmRanges(text, oldVersion, newVersion, corePackages) {
   );
 }
 
+// Only the complete paired set can take this path. In particular, the
+// toolkit lock cannot fall through to the general npm range rule, and the
+// Connect mirror metadata cannot fall through to broad docs substitution.
+const COMPANION_SYNC = "scripts/sync_connect_forge_versions.py";
+const PIN_WRITER = "scripts/check_inrepo_version_pins.py";
+const CONNECT_SOURCE = "docs/connect/_source.json";
+const TOOLKIT = "connect/sdk/typescript";
+const CORE_TS = "sdks/typescript/package.json";
+const META_TS = "meta/sdk/typescript/package.json";
+const META_LOCK = "meta/sdk/typescript/package-lock.json";
+const META_PY = "meta/sdk/python/pyproject.toml";
+const COMPANION_FILES = [
+  ...["forge-windows", "meerkat-connect", "meerkat-toolkit", "toolkit-catalog",
+    "toolkit-mobkit", "toolkit-package", "toolkit-store"].map((name) => "connect/crates/" + name + "/Cargo.toml"),
+  "connect/sdk/python/pyproject.toml",
+  "meta/installer/pyproject.toml",
+  TOOLKIT + "/package.json",
+  TOOLKIT + "/package-lock.json",
+];
+
+function companionPaths(git, base, changes) {
+  const changed = new Set(changes.map(({ path }) => path));
+  if (!changed.has(CONNECT_SOURCE) && !COMPANION_FILES.some((path) => changed.has(path)) &&
+      !git.bytes(["ls-tree", "-z", base, "--", ...COMPANION_FILES, COMPANION_SYNC]).length) {
+    return new Set(); // Historical release before the companion products.
+  }
+  const paths = new Set([...COMPANION_FILES, CONNECT_SOURCE, CORE_TS, META_TS, META_LOCK, META_PY]);
+  if (!changed.has("Cargo.lock") || [...paths].some((path) => !changed.has(path))) {
+    throw new NotProjection("the paired Connect and Forge version set is incomplete");
+  }
+  const crates = git.bytes(["ls-tree", "-rz", "--name-only", base, "--", "connect/crates"])
+    .toString("utf8").split("\0");
+  if (crates.some((path) => /^connect\/crates\/[^/]+\/Cargo\.toml$/.test(path) && !paths.has(path))) {
+    throw new NotProjection("unrecognized Connect crate in the paired version set");
+  }
+  return paths;
+}
+
+function canonicalJson(path, text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new NotProjection(path + " is not valid JSON");
+  }
+  if (JSON.stringify(data, null, 2) + "\n" !== text) throw new NotProjection(path + " is not canonical JSON");
+  return data;
+}
+
+// These inputs determine the versions used by the companion writers. Only
+// the SDKs' own versions may move. A changed dependency, even one containing
+// the old version, must not become an input to the replay.
+function sdkProjection(path, before, oldVersion, newVersion) {
+  if (path === META_PY) {
+    const line = '[project]\nname = "meerkat-meta"\nversion = "' + oldVersion + '"\n';
+    if (!before.includes(line)) throw new NotProjection(path + " is not aligned");
+    return before.replace(line, line.replace(oldVersion, newVersion));
+  }
+  const data = canonicalJson(path, before);
+  const name = path === CORE_TS ? "@rkat/sdk" : "@rkat/meta-sdk";
+  for (const entry of path === META_LOCK ? [data, data?.packages?.[""]] : [data]) {
+    if (entry?.name !== name || entry.version !== oldVersion) throw new NotProjection(path + " is not aligned");
+    entry.version = newVersion;
+  }
+  return JSON.stringify(data, null, 2) + "\n";
+}
+
+// The pin checker permits compatible ranges and same-tree references.
+// Reuse is narrower: require the exact floors and local SDK links that a
+// paired bump starts from. Other dependency shapes take the full checks.
+function checkPairedPins(files, version) {
+  const pin = '"meerkat-meta==' + version + '"';
+  if (!files["connect/sdk/python/pyproject.toml"].includes("native-host = [" + pin + "]\n") ||
+      !files["meta/installer/pyproject.toml"].includes("\n  " + pin + ",\n")) {
+    throw new NotProjection("paired Python pins are missing or misaligned");
+  }
+  const json = (path) => canonicalJson(path, files[path]);
+  const manifest = json(TOOLKIT + "/package.json");
+  const lock = json(TOOLKIT + "/package-lock.json");
+  const [major, minor] = version.split(".");
+  const range = `>=${version} <${major}.${BigInt(minor) + 1n}.0`;
+  for (const [name, link] of [["@rkat/sdk", "../../../sdks/typescript"], ["@rkat/meta-sdk", "../../../meta/sdk/typescript"]]) {
+    for (const entry of [manifest, lock?.packages?.[""]]) {
+      if (entry?.peerDependencies?.[name] !== range || entry.devDependencies?.[name] !== "file:" + link) {
+        throw new NotProjection(name + " toolkit peer or local reference is not aligned");
+      }
+    }
+    const installed = lock.packages["node_modules/" + name];
+    if (installed?.link !== true || installed.resolved !== link ||
+        lock.packages[link]?.name !== name || lock.packages[link].version !== version) {
+      throw new NotProjection(name + " toolkit lock link is not aligned");
+    }
+  }
+}
+
+function verifyCompanions(git, base, inputs, outputs, oldVersion, newVersion) {
+  checkPairedPins(inputs, oldVersion);
+  checkPairedPins(outputs, newVersion);
+  const expected = {};
+  for (const path of [CORE_TS, META_TS, META_LOCK, META_PY]) {
+    expected[path] = sdkProjection(path, inputs[path], oldVersion, newVersion);
+  }
+  const marker = '"connect_source_version": "' + oldVersion + '"';
+  if (inputs[CONNECT_SOURCE].split(marker).length !== 2 ||
+      canonicalJson(CONNECT_SOURCE, inputs[CONNECT_SOURCE])?.connect_source_version !== oldVersion) {
+    throw new NotProjection("Connect docs version is not aligned");
+  }
+  expected[CONNECT_SOURCE] = inputs[CONNECT_SOURCE].replace(marker, marker.replace(oldVersion, newVersion));
+
+  // Both of these have already passed the normal Cargo diff checks.
+  expected["Cargo.toml"] = outputs["Cargo.toml"];
+  expected["Cargo.lock"] = outputs["Cargo.lock"];
+  const writers = {};
+  for (const path of [COMPANION_SYNC, PIN_WRITER]) {
+    writers[path] = revisionText(git, base, path);
+    if (!writers[path]) throw new NotProjection(path + " is missing at the base");
+  }
+
+  // The pin writer uses git ls-files. Track just the manifests in a new,
+  // disposable repository, independent of any index supplied by a Git hook.
+  const scratch = mkdtempSync(join(tmpdir(), "meerkat-paired-projection-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  function run(command, ...args) {
+    const result = spawnSync(command, args, { cwd: scratch, env, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER });
+    if (result.status !== 0) {
+      throw new NotProjection(command + " failed in paired version replay: " + (result.stderr || result.stdout || "").trim().split("\n").at(-1));
+    }
+  }
+  try {
+    for (const [path, contents] of Object.entries({ ...writers, ...inputs })) {
+      mkdirSync(dirname(join(scratch, path)), { recursive: true });
+      writeFileSync(join(scratch, path), contents);
+    }
+    run("git", "init", "-q");
+    run("git", "add", "-f", "--", ...Object.keys(inputs).filter((path) => path !== CONNECT_SOURCE));
+    const sync = (mode, version) => run("python3", "-I", COMPANION_SYNC, mode, version);
+    run("python3", "-I", PIN_WRITER, "--root", ".");
+    sync("--check", oldVersion);
+    for (const [path, contents] of Object.entries(expected)) writeFileSync(join(scratch, path), contents);
+    sync("--write", newVersion);
+    run("python3", "-I", PIN_WRITER, "--root", ".", "--write");
+    sync("--check", newVersion);
+    for (const [path, after] of Object.entries(outputs)) {
+      if (strictUtf8(readFileSync(join(scratch, path))) !== after) {
+        throw new NotProjection(path + " differs from the paired version projection");
+      }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 function makeGit(cwd) {
   const bytes = (gitArgs, { allowFailure = false } = {}) => {
     const result = spawnSync("git", gitArgs, { cwd, maxBuffer: GIT_MAX_BUFFER });
@@ -362,6 +516,9 @@ export function classifyReleaseProjection({ base, head, cwd = process.cwd() }) {
       notProjection("CHANGELOG.md did not change");
     }
 
+    const paired = companionPaths(git, base, changes);
+    const inputs = {};
+    const outputs = {};
     const stampedDocuments = [];
     let changelog = null;
     let productNpm = null;
@@ -399,6 +556,11 @@ export function classifyReleaseProjection({ base, head, cwd = process.cwd() }) {
       }
       const before = blobText(git, change.oldBlob, `${path} at the base`);
       const after = blobText(git, change.newBlob, `${path} at the head`);
+      if (paired.size && (paired.has(path) || path === "Cargo.toml" || path === "Cargo.lock")) {
+        inputs[path] = before;
+        outputs[path] = after;
+        if (paired.has(path)) continue;
+      }
       // MODULE.bazel.lock embeds content hashes for Cargo.toml, Cargo.lock, and
       // generated repository data. Its dedicated freshness gates prove the
       // whole lock against the candidate tree, so it is not normalized here.
@@ -426,6 +588,8 @@ export function classifyReleaseProjection({ base, head, cwd = process.cwd() }) {
         notProjection(`${path} contains changes beyond the version projection`);
       }
     }
+
+    if (paired.size) verifyCompanions(git, base, inputs, outputs, oldVersion, newVersion);
 
     if (stampedDocuments.length > 0) {
       // The stamper walks README.md and the platform skill unconditionally,

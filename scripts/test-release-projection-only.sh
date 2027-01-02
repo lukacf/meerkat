@@ -520,4 +520,122 @@ if [[ "$invalid_ref_status" -ne 1 && "$invalid_ref_status" -ne 2 ]]; then
   exit 1
 fi
 
+# A paired patch and single-field counterexamples. Construct the expected
+# bytes independently, then exercise the CLI against real Git blobs. A
+# checkout before the companion writer lands must refuse even the clean pair.
+python3 - "$REPO_ROOT" "$WORK_ROOT/paired" <<'PYEOF'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+repo, root = map(Path, sys.argv[1:])
+root.mkdir()
+old, new = "0.9.51", "0.9.52"
+sync = "scripts/sync_connect_forge_versions.py"
+crates = sorted(path.parent.name for path in (repo / "connect/crates").glob("*/Cargo.toml"))
+manifest = "connect/sdk/typescript/package.json"
+lock = "connect/sdk/typescript/package-lock.json"
+forge = "meta/installer/pyproject.toml"
+source = "connect/crates/meerkat-connect/src/lib.rs"
+links = {"@rkat/sdk": "../../../sdks/typescript", "@rkat/meta-sdk": "../../../meta/sdk/typescript"}
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+def put(path, text):
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+
+def package(path, data):
+    put(path, json.dumps(data, indent=2) + "\n")
+
+def write_pair(v):
+    members = [f"connect/crates/{name}" for name in crates]
+    put("Cargo.toml", f'[workspace]\nmembers = {json.dumps(members)}\n[workspace.package]\nversion = "{v}"\n')
+    put("Cargo.lock", "version = 4\n" + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "{v}"\n' for name in crates))
+    for name in crates:
+        put(f"connect/crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion = "{v}"\n')
+    for name, link in links.items():
+        sdk = {"name": name, "version": v}
+        package(link.removeprefix("../../../") + "/package.json", sdk)
+        if name == "@rkat/meta-sdk":
+            package("meta/sdk/typescript/package-lock.json", {**sdk, "lockfileVersion": 3, "packages": {"": sdk}})
+    put("meta/sdk/python/pyproject.toml", f'[project]\nname = "meerkat-meta"\nversion = "{v}"\n')
+    put("connect/sdk/python/pyproject.toml", f'[project]\nname = "meerkat-toolkit"\nversion = "{v}"\n'
+        f'[project.optional-dependencies]\nnative-host = ["meerkat-meta=={v}"]\n')
+    put(forge, f'[project]\nname = "meta-forge"\nversion = "{v}"\ndependencies = [\n  "meerkat-meta=={v}",\n  "mcp==1.0.0",\n]\n')
+    toolkit = {"name": "@rkat/toolkit", "version": v}
+    data = {**toolkit, "devDependencies": {name: "file:" + link for name, link in links.items()},
+            "peerDependencies": {name: f">={v} <0.10.0" for name in links}}
+    package(manifest, data)
+    packages = {"": data}
+    for name, link in links.items():
+        packages[link] = {"name": name, "version": v}
+        packages["node_modules/" + name] = {"resolved": link, "link": True}
+    package(lock, {**toolkit, "lockfileVersion": 3, "packages": packages})
+    package("docs/connect/_source.json", {"connect_source_version": v, "note": "preserve"})
+
+def commit(label):
+    git("add", "-A")
+    git("commit", "-qm", label)
+    return git("rev-parse", "HEAD")
+
+def check(label, start, end, expected=1):
+    result = subprocess.run([repo / "scripts/release-projection-only.mjs", "--base", start, "--head", end,
+                             "--verbose"], cwd=root, capture_output=True, text=True)
+    if result.returncode != expected:
+        raise SystemExit(f"{label}: expected {expected}, got {result.returncode}: {result.stderr}")
+
+git("init", "-q")
+git("config", "user.name", "Meerkat")
+git("config", "user.email", "meerkat@example.invalid")
+for script in ["scripts/stamp-changelog-release.py", "scripts/check_inrepo_version_pins.py"]:
+    put(script, (repo / script).read_text())
+put(source, "fn sample() {}\n")
+put("CHANGELOG.md", f"""# Changelog
+
+## [Unreleased]
+
+### Fixed
+
+- Paired fixture.
+
+## [{old}] - 2026-08-01
+
+[Unreleased]: https://github.com/example/meerkat/compare/v{old}...HEAD
+[{old}]: https://github.com/example/meerkat/compare/v0.9.50...v{old}
+""")
+write_pair(old)
+untrusted = commit("without writer")
+if (repo / sync).is_file():
+    put(sync, (repo / sync).read_text())
+    aligned = commit("aligned")
+write_pair(new)
+subprocess.run(["python3", "scripts/stamp-changelog-release.py", "CHANGELOG.md", new], cwd=root, check=True)
+candidate = commit("pair")
+check("no trusted writer", untrusted, candidate)
+if (repo / sync).is_file():
+    check("complete pair", aligned, candidate, 0)
+    for path, token, replacement in [
+        (source, "sample", "changed"), (forge, "mcp==1", "mcp==2"), (forge, "meerkat-meta==", "meerkat-meta>="),
+        (lock, '"resolved": "../../../sdks', '"resolved": "../other'), (manifest, ">=" + new, ">" + new),
+        (manifest, "file:../../../meta", "file:../meta"), ("docs/connect/_source.json", "preserve", "changed"),
+    ]:
+        git("checkout", "-q", "--detach", candidate)
+        text = (root / path).read_text()
+        put(path, text.replace(token, replacement, 1))
+        check(path, aligned, commit("off target"))
+    git("checkout", "-q", "--detach", candidate)
+    git("checkout", aligned, "--", lock)
+    check("missing lock move", aligned, commit("incomplete"))
+    git("checkout", "-q", "--detach", aligned)
+    put(forge, (root / forge).read_text().replace(old, "0.3.2", 1))
+    mixed = commit("mixed base")
+    git("read-tree", "--reset", "-u", candidate)
+    check("catch-up", mixed, commit("transition"))
+PYEOF
+
 echo "release projection classifier contracts hold"

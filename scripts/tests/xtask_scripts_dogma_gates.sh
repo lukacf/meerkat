@@ -3488,6 +3488,55 @@ else
 fi
 rm -rf "$boundary_tlc_tmp"
 
+# The three Mob identity audits extend the generated invariants. TLC reports
+# the first violation, so putting the audit's invariants first can change
+# which defect a mutant appears to detect.
+identity_cfg_tmp="$(mktemp -d)"
+identity_cfg() {
+  awk -f specs/machines/mob_machine/identity_audit_config.awk "$1" \
+    AuditSpec $'\n  AuditProperty' '  AuditInvariant' \
+    '  Values = {}' '  Values = {1, 2}' > "$identity_cfg_tmp/out" 2> "$identity_cfg_tmp/err"
+}
+cat > "$identity_cfg_tmp/base" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+  Values = {}
+INVARIANTS
+  GeneratedInvariant
+CONSTRAINTS
+  CiStateConstraint
+CFG
+cat > "$identity_cfg_tmp/expected" <<'CFG'
+SPECIFICATION AuditSpec
+CONSTANTS
+  Values = {1, 2}
+PROPERTIES
+  AuditProperty
+INVARIANTS
+  GeneratedInvariant
+  AuditInvariant
+VIEW AuditView
+CONSTRAINTS
+  AuditStateConstraint
+CHECK_DEADLOCK FALSE
+CFG
+sed '/^  Values = {}/d' "$identity_cfg_tmp/base" > "$identity_cfg_tmp/missing"
+sed '/^  Values = {}/p' "$identity_cfg_tmp/base" > "$identity_cfg_tmp/duplicate"
+sed 's/^CONSTRAINTS$/PROPERTIES\
+CONSTRAINTS/' "$identity_cfg_tmp/base" > "$identity_cfg_tmp/misplaced"
+sed '/^CONSTRAINTS$/d' "$identity_cfg_tmp/base" > "$identity_cfg_tmp/no-constraints"
+if identity_cfg "$identity_cfg_tmp/base" && cmp -s "$identity_cfg_tmp/expected" "$identity_cfg_tmp/out" \
+  && ! identity_cfg "$identity_cfg_tmp/missing" && grep -Fq 'found 0' "$identity_cfg_tmp/err" \
+  && ! identity_cfg "$identity_cfg_tmp/duplicate" && grep -Fq 'found 2' "$identity_cfg_tmp/err" \
+  && ! identity_cfg "$identity_cfg_tmp/no-constraints" && grep -Fq "expected the CONSTRAINTS section" "$identity_cfg_tmp/err" \
+  && ! identity_cfg "$identity_cfg_tmp/misplaced" && grep -Fq "found 'PROPERTIES'" "$identity_cfg_tmp/err"; then
+  ok "Mob identity configs keep generated invariants first and reject missing, duplicate or misplaced lines"
+else
+  bad "Mob identity config output or rejection reason changed"
+  cat "$identity_cfg_tmp/err"
+fi
+rm -rf "$identity_cfg_tmp"
+
 # The member residency runner counts an arm printed with TLC's location
 # suffix (the fake above prints one so; the lane parts run it), and still
 # refuses a covered arm that is absent from the coverage block: a copy of the

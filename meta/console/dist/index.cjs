@@ -129944,7 +129944,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9ed93a5012da".trim() : "";
+  const named = true ? "e2819caaf294".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -133874,6 +133874,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   import_react165.default.useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden" && renderScheduledRef.current?.kind === "raf") {
+        cancelScheduledRender();
+        forceRender();
+        return;
+      }
       if (document.visibilityState !== "visible") return;
       if (renderScheduledRef.current?.kind !== "timeout") return;
       cancelScheduledRender();
@@ -133884,7 +133889,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       document.removeEventListener("visibilitychange", onVisibilityChange);
       cancelScheduledRender();
     };
-  }, [cancelScheduledRender, flushScheduledRender]);
+  }, [cancelScheduledRender, flushScheduledRender, forceRender]);
   const stagedAttachmentsRef = import_react165.default.useRef(stagedAttachmentsByIdentity);
   import_react165.default.useEffect(() => {
     stagedAttachmentsRef.current = stagedAttachmentsByIdentity;

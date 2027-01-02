@@ -355,9 +355,9 @@ pub(crate) fn write_canonical_json(
         serde_json::Value::Bool(value) => {
             output.extend_from_slice(if *value { b"true" } else { b"false" });
         }
-        serde_json::Value::Number(value) => output.extend_from_slice(value.to_string().as_bytes()),
+        serde_json::Value::Number(value) => serde_json::to_writer(&mut *output, value)?,
         serde_json::Value::String(value) => {
-            output.extend_from_slice(serde_json::to_string(value)?.as_bytes());
+            serde_json::to_writer(&mut *output, value)?;
         }
         serde_json::Value::Array(values) => {
             output.push(b'[');
@@ -371,15 +371,24 @@ pub(crate) fn write_canonical_json(
         }
         serde_json::Value::Object(values) => {
             output.push(b'{');
-            let mut entries = values.iter().collect::<Vec<_>>();
-            entries.sort_unstable_by_key(|(left, _)| *left);
-            for (index, (key, value)) in entries.into_iter().enumerate() {
-                if index != 0 {
+            // The default map iterates in key order. With preserve_order
+            // enabled by another crate, sort only where the order differs.
+            let mut first = true;
+            let write_entry = |(key, value): (&String, &serde_json::Value)| {
+                if !first {
                     output.push(b',');
                 }
-                output.extend_from_slice(serde_json::to_string(key)?.as_bytes());
+                first = false;
+                serde_json::to_writer(&mut *output, key)?;
                 output.push(b':');
-                write_canonical_json(value, output)?;
+                write_canonical_json(value, output)
+            };
+            if values.keys().is_sorted() {
+                values.iter().try_for_each(write_entry)?;
+            } else {
+                let mut entries = values.iter().collect::<Vec<_>>();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                entries.into_iter().try_for_each(write_entry)?;
             }
             output.push(b'}');
         }
@@ -394,6 +403,22 @@ mod tests {
         TranscriptPass, TranscriptPassCount, pause_transcript_pass_counting,
         record_transcript_pass, transcript_passes_on_this_thread,
     };
+
+    #[test]
+    fn canonical_json_appends_sorted_nested_values_without_changing_scalar_spelling()
+    -> Result<(), serde_json::Error> {
+        let value = serde_json::json!({
+            "z": [null, false, true, {"z": 1.25, "a": -0.0}],
+            "a": {"z": i64::MIN, "b": u64::MAX, "a": "line\n\"α"},
+        });
+        let mut bytes = b"prefix:".to_vec();
+        super::write_canonical_json(&value, &mut bytes)?;
+        assert_eq!(
+            bytes,
+            r#"prefix:{"a":{"a":"line\n\"α","b":18446744073709551615,"z":-9223372036854775808},"z":[null,false,true,{"a":-0.0,"z":1.25}]}"#.as_bytes(),
+        );
+        Ok(())
+    }
 
     /// A pass is counted under its own kind, with its rows, on the thread
     /// that made it: a test reads what its own work did while other threads

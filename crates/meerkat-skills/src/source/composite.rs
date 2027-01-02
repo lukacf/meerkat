@@ -128,7 +128,11 @@ impl SkillSource for CompositeSkillSource {
                 merged.push(desc);
             }
         }
-        Ok(apply_filter(&merged, filter))
+        if filter.query.is_none() && filter.source_uuid.is_none() {
+            Ok(merged)
+        } else {
+            Ok(apply_filter(&merged, filter))
+        }
     }
 
     async fn load(&self, key: &SkillKey) -> Result<SkillDocument, SkillError> {
@@ -226,7 +230,7 @@ impl SkillSource for CompositeSkillSource {
     ) -> Result<Vec<SkillIntrospectionEntry>, SkillError> {
         let registry = self.require_registry(format_args!("list skills"))?;
         let mut collected: Vec<(SourceIdentityRecord, SkillDescriptor, SkillKey)> = Vec::new();
-        let mut active_hosts: HashMap<SkillKey, (usize, SourceIdentityRecord)> = HashMap::new();
+        let mut active_hosts: HashMap<SkillKey, (usize, &SourceIdentityRecord)> = HashMap::new();
 
         for named in &self.sources {
             let items = named.source.list(filter).await?;
@@ -241,7 +245,7 @@ impl SkillSource for CompositeSkillSource {
                 if desc.key == canonical {
                     active_hosts
                         .entry(canonical.clone())
-                        .or_insert_with(|| (collected.len(), named.identity.clone()));
+                        .or_insert((collected.len(), &named.identity));
                 }
                 collected.push((named.identity.clone(), desc, canonical));
             }
@@ -253,7 +257,7 @@ impl SkillSource for CompositeSkillSource {
             .map(|(index, (source_identity, mut descriptor, canonical))| {
                 let (is_active, shadowed_by) = match active_hosts.get(&canonical) {
                     Some((active_index, _)) if *active_index == index => (true, None),
-                    Some((_, host_identity)) => (false, Some(host_identity.clone())),
+                    Some((_, host_identity)) => (false, Some(*host_identity)),
                     None => (false, None),
                 };
                 descriptor.key = canonical;
@@ -263,8 +267,9 @@ impl SkillSource for CompositeSkillSource {
                     shadowed_by: shadowed_by
                         .as_ref()
                         .map(|identity| identity.display_name.clone()),
-                    shadowed_by_identity: shadowed_by.clone(),
-                    shadowed_by_source_uuid: shadowed_by.map(|identity| identity.source_uuid),
+                    shadowed_by_identity: shadowed_by.cloned(),
+                    shadowed_by_source_uuid: shadowed_by
+                        .map(|identity| identity.source_uuid.clone()),
                     is_active,
                 }
             })

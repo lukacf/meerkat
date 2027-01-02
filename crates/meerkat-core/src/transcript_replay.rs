@@ -1171,6 +1171,15 @@ fn validate_final_projection(
         };
         let valid = match (source_message, projected_message) {
             (Message::System(source), Message::System(actual)) => source == actual,
+            // If the target preserves every block, the source already is the
+            // expected projection. Compare the whole row, including metadata.
+            (Message::User(user), Message::User(_))
+                if user.content.iter().all(|block| {
+                    content_disposition(block, target, false) == ReplayDisposition::Preserve
+                }) =>
+            {
+                source_message == projected_message
+            }
             (Message::User(source), Message::User(actual)) => {
                 let expected_content = source
                     .content
@@ -1193,6 +1202,22 @@ fn validate_final_projection(
                     && source.transcript_role == actual.transcript_role
                     && source.created_at == actual.created_at
                     && expected_content == actual.content
+            }
+            // Rebuilding a result also strips host fields and rejects video
+            // independently of the target's support for user video.
+            (Message::ToolResults { results, .. }, Message::ToolResults { .. })
+                if target.tool_result_projection == ReplayToolResultProjection::PreserveBlocks
+                    && results.iter().all(|result| {
+                        result.host_metadata.is_empty()
+                            && result.settlement_failures.is_empty()
+                            && result.content.iter().all(|block| {
+                                !matches!(block, ContentBlock::Video { .. })
+                                    && content_disposition(block, target, true)
+                                        == ReplayDisposition::Preserve
+                            })
+                    }) =>
+            {
+                source_message == projected_message
             }
             (
                 Message::ToolResults {
@@ -1605,27 +1630,36 @@ fn native_assistant_outcome(source: &AssistantBlock, projected: Option<&Assistan
     projected.is_none() || assistant_payload_eq(source, projected)
 }
 
-fn tool_use_ids(message: &Message) -> Vec<&str> {
-    match message {
-        Message::BlockAssistant(assistant) => assistant
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                AssistantBlock::ToolUse { id, .. } => Some(id.as_str()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+// A single call and its result need only an ID comparison. For a batch,
+// retain the sets used to detect duplicates for the unordered comparison.
+#[derive(PartialEq, Eq)]
+enum ToolIds<'a> {
+    Empty,
+    One(&'a str),
+    Batch(HashSet<&'a str>),
+}
+
+impl<'a> ToolIds<'a> {
+    // None means a duplicate. Check all IDs before comparing the two
+    // sides so duplicate errors still take precedence over mismatches.
+    fn unique(mut ids: impl Iterator<Item = &'a str> + Clone) -> Option<Self> {
+        let Some(first) = ids.next() else {
+            return Some(Self::Empty);
+        };
+        let Some(second) = ids.next() else {
+            return Some(Self::One(first));
+        };
+        let mut seen = HashSet::with_capacity(2 + ids.clone().count());
+        seen.insert(first);
+        if !seen.insert(second) || ids.any(|id| !seen.insert(id)) {
+            return None;
+        }
+        Some(Self::Batch(seen))
     }
 }
 
-fn has_duplicate_ids(ids: &[&str]) -> bool {
-    let mut seen = HashSet::with_capacity(ids.len());
-    ids.iter().any(|id| !seen.insert(*id))
-}
-
 fn validate_tool_adjacency(messages: &[Message]) -> Result<(), ReplayPlanError> {
-    let mut pending: Option<(ReplayMessageIndex, Vec<&str>)> = None;
+    let mut pending = None;
     for (index, message) in messages.iter().enumerate() {
         let message_index = ReplayMessageIndex(index);
         if let Message::ToolResults { results, .. } = message {
@@ -1634,17 +1668,10 @@ fn validate_tool_adjacency(messages: &[Message]) -> Result<(), ReplayPlanError> 
                     message: message_index,
                 });
             };
-            let actual = results
-                .iter()
-                .map(|result| result.tool_use_id.as_str())
-                .collect::<Vec<_>>();
-            if has_duplicate_ids(&actual) {
-                return Err(ReplayPlanError::DuplicateToolResultId {
+            let actual = ToolIds::unique(results.iter().map(|result| result.tool_use_id.as_str()))
+                .ok_or(ReplayPlanError::DuplicateToolResultId {
                     message: message_index,
-                });
-            }
-            let expected = expected.into_iter().collect::<HashSet<_>>();
-            let actual = actual.into_iter().collect::<HashSet<_>>();
+                })?;
             if actual != expected {
                 return Err(ReplayPlanError::ToolResultMismatch {
                     message: message_index,
@@ -1655,13 +1682,17 @@ fn validate_tool_adjacency(messages: &[Message]) -> Result<(), ReplayPlanError> 
         if let Some((message, _)) = pending {
             return Err(ReplayPlanError::ToolUseWithoutToolResults { message });
         }
-        let ids = tool_use_ids(message);
-        if has_duplicate_ids(&ids) {
-            return Err(ReplayPlanError::DuplicateToolUseId {
-                message: message_index,
-            });
-        }
-        if !ids.is_empty() {
+        let Message::BlockAssistant(assistant) = message else {
+            continue;
+        };
+        let ids = ToolIds::unique(assistant.blocks.iter().filter_map(|block| match block {
+            AssistantBlock::ToolUse { id, .. } => Some(id.as_str()),
+            _ => None,
+        }))
+        .ok_or(ReplayPlanError::DuplicateToolUseId {
+            message: message_index,
+        })?;
+        if !matches!(ids, ToolIds::Empty) {
             pending = Some((message_index, ids));
         }
     }
@@ -1675,6 +1706,52 @@ fn validate_tool_adjacency(messages: &[Message]) -> Result<(), ReplayPlanError> 
 mod tests {
     use super::*;
     use crate::{BlockAssistantMessage, StopReason, UserMessage};
+
+    #[test]
+    fn replay_checks_single_and_batched_tool_ids_before_comparing_them() {
+        let check = |calls: &[&str], results: &[&str]| {
+            let blocks = calls
+                .iter()
+                .map(|id| AssistantBlock::ToolUse {
+                    id: (*id).into(),
+                    name: "inspect".into(),
+                    args: serde_json::value::RawValue::from_string("{}".into()).unwrap(),
+                    meta: None,
+                })
+                .collect();
+            let outputs = results
+                .iter()
+                .map(|id| ToolResult::new((*id).into(), String::new(), false))
+                .collect();
+            validate_tool_adjacency(&[
+                Message::BlockAssistant(BlockAssistantMessage::new(blocks, StopReason::ToolUse)),
+                Message::tool_results(outputs),
+            ])
+        };
+
+        assert_eq!(check(&["a"], &["a"]), Ok(()));
+        assert_eq!(check(&["a", "b", "c"], &["c", "b", "a"]), Ok(()));
+        for results in [&[][..], &["b"], &["a", "b"]] {
+            assert_eq!(
+                check(&["a"], results),
+                Err(ReplayPlanError::ToolResultMismatch {
+                    message: ReplayMessageIndex(1)
+                })
+            );
+        }
+        assert_eq!(
+            check(&["a", "b", "a"], &["a", "b"]),
+            Err(ReplayPlanError::DuplicateToolUseId {
+                message: ReplayMessageIndex(0)
+            })
+        );
+        assert_eq!(
+            check(&["a"], &["b", "b"]),
+            Err(ReplayPlanError::DuplicateToolResultId {
+                message: ReplayMessageIndex(1)
+            })
+        );
+    }
 
     #[test]
     fn unmeasured_transcript_lowering_cannot_drop_the_source_qualifier() {
@@ -1944,6 +2021,48 @@ mod tests {
                 .map(|entry| entry.disposition),
             Some(ReplayDisposition::Omit)
         );
+    }
+
+    #[test]
+    fn preserved_projection_checks_user_role_and_strips_tool_host_data() {
+        let target = ReplayTarget::new(
+            ReplayWireFamily::OpenAi,
+            true,
+            false,
+            true,
+            ReplayToolResultProjection::PreserveBlocks,
+            ReplayReasoningProjection::Omit,
+        );
+        let source = [
+            Message::User(UserMessage::text("question")),
+            Message::tool_results(vec![ToolResult::new("id".into(), "answer".into(), false)]),
+        ];
+        let plan = ReplayPlan::build(&source, target).unwrap();
+        assert_eq!(validate_final_projection(&source, &source, &plan), Ok(()));
+
+        let mut altered = source.clone();
+        if let Message::User(user) = &mut altered[0] {
+            user.transcript_role = crate::types::TranscriptUserRole::InjectedContext;
+        }
+        assert_eq!(
+            validate_final_projection(&source, &altered, &plan),
+            Err(message_projection_mismatch(ReplayMessageIndex(0)))
+        );
+
+        let mut with_host_data = source.clone();
+        if let Message::ToolResults { results, .. } = &mut with_host_data[1] {
+            results[0]
+                .host_metadata
+                .insert("private".into(), true.into());
+        }
+        for input in [&source, &with_host_data] {
+            let plan = ReplayPlan::build(input, target).unwrap();
+            assert_eq!(validate_final_projection(input, &source, &plan), Ok(()));
+            assert_eq!(
+                validate_final_projection(input, &with_host_data, &plan),
+                Err(message_projection_mismatch(ReplayMessageIndex(1)))
+            );
+        }
     }
 
     #[test]

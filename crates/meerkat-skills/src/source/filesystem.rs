@@ -16,7 +16,7 @@ use meerkat_core::skills::{
     SourceUuid, apply_filter, classify_source_health,
 };
 
-use crate::parser::parse_skill_md;
+use crate::parser::{parse_skill_md, parse_skill_parts, split_frontmatter};
 
 /// The directory, inside a skill's own directory, whose Markdown files are
 /// that skill's resources.
@@ -786,6 +786,7 @@ pub struct FilesystemSkillSource {
     source_uuid: SourceUuid,
     thresholds: SourceHealthThresholds,
     health: Arc<RwLock<SourceHealthSnapshot>>,
+    previous: RwLock<Arc<ParsedHeaders>>,
     // A shared predicate, which a panic cannot leave half-changed, so the
     // source stays `UnwindSafe` and `RefUnwindSafe`.
     untrusted_targets: Option<std::panic::AssertUnwindSafe<crate::UntrustedPaths>>,
@@ -821,6 +822,7 @@ impl FilesystemSkillSource {
             source_uuid,
             thresholds,
             health: Arc::new(RwLock::new(SourceHealthSnapshot::default())),
+            previous: RwLock::default(),
             untrusted_targets: None,
             resource_skills: BTreeSet::new(),
             shared_documents: BTreeMap::new(),
@@ -1067,20 +1069,34 @@ impl FilesystemSkillSource {
 
     fn discover_skill_directories(base: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
+        Self::collect_skill_directories(base, &mut out);
+        out
+    }
+
+    fn collect_skill_directories(base: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(base) else {
-            return out;
+            return;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if path.join("SKILL.md").is_file() {
-                    out.push(path);
-                } else {
-                    out.extend(Self::discover_skill_directories(&path));
+            // Reuse the type returned by this directory walk. Links and
+            // unknown types still need the original target-following check.
+            let path = match entry.file_type() {
+                Ok(kind) if kind.is_file() => continue,
+                Ok(kind) if kind.is_dir() => entry.path(),
+                _ => {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    path
                 }
+            };
+            if path.join("SKILL.md").is_file() {
+                out.push(path);
+            } else {
+                Self::collect_skill_directories(&path, out);
             }
         }
-        out
     }
 
     fn skill_key_for_dir(&self, skill_dir: &Path) -> Option<SkillKey> {
@@ -1175,47 +1191,248 @@ impl FilesystemSkillSource {
     }
 }
 
-impl SkillSource for FilesystemSkillSource {
-    async fn list(&self, filter: &SkillFilter) -> Result<Vec<SkillDescriptor>, SkillError> {
-        let mut all: Vec<SkillDescriptor> = Vec::new();
-        let mut invalid_count: u32 = 0;
-        let mut total_count: u32 = 0;
-        for dir in Self::discover_skill_directories(&self.root) {
-            if self.links_to_untrusted(&dir) {
-                tracing::warn!(
-                    ?dir,
-                    "skipping filesystem skill: it links to a path a confined process can change"
-                );
-                continue;
-            }
-            total_count = total_count.saturating_add(1);
-            let Some(key) = self.skill_key_for_dir(&dir) else {
-                // Directory name is not a valid skill slug — record it as
-                // invalid source-health rather than silently dropping it.
-                invalid_count = invalid_count.saturating_add(1);
-                tracing::warn!(?dir, "skipping filesystem skill: invalid directory slug");
-                continue;
-            };
-            let content = match std::fs::read_to_string(dir.join("SKILL.md")) {
-                Ok(s) => s,
-                Err(err) => {
-                    invalid_count = invalid_count.saturating_add(1);
-                    tracing::warn!(?dir, "skipping unreadable filesystem skill: {err}");
-                    continue;
-                }
-            };
-            let expected = key.skill_name.as_str().to_string();
-            match parse_skill_md(key.clone(), self.scope, &content, Some(&expected)) {
-                Ok(doc) => all.push(doc.descriptor),
-                Err(err) => {
-                    invalid_count = invalid_count.saturating_add(1);
-                    tracing::warn!(?dir, "skipping filesystem skill: {err}");
-                }
+// A carrier with preloads lists this source twice. Use the discovery index
+// only to locate a candidate. A hit requires both the same key and identical
+// parser input after a fresh trust check and full UTF-8 read. A reordered
+// directory or concurrent scan can therefore only cost a cache miss.
+struct ParsedHeader {
+    yaml: Box<str>,
+    descriptor: SkillDescriptor,
+}
+
+type ParsedHeaders = Vec<Option<Arc<ParsedHeader>>>;
+const MAX_PARSED_HEADERS: usize = 1024;
+const MAX_HEADER_BYTES_TO_RETAIN: usize = 4096;
+
+impl ParsedHeader {
+    fn fits_budget(yaml: &str, descriptor: &SkillDescriptor) -> bool {
+        // A short YAML alias may expand into many long owned strings. Charge
+        // their cloned lengths, plus the cache slot, Arc counts and collection
+        // storage. Allow space for each IndexMap bucket's hash and a sparse
+        // index table, including control bytes. This is a retention estimate,
+        // independent of the allocator's per-allocation rounding.
+        let mut bytes = size_of::<Self>()
+            + 3 * size_of::<usize>()
+            + yaml.len()
+            + descriptor.key.skill_name.as_str().len()
+            + descriptor.name.len()
+            + descriptor.description.len()
+            + descriptor.source_name.len()
+            + size_of_val(descriptor.capability_requirements.as_slice())
+            + descriptor.metadata.capacity() * size_of::<(String, String, [usize; 4])>();
+        for (key, value) in &descriptor.metadata {
+            bytes += key.len() + value.len();
+        }
+        for requirement in &descriptor.capability_requirements {
+            bytes += requirement.as_str().len();
+        }
+        bytes <= MAX_HEADER_BYTES_TO_RETAIN
+    }
+}
+
+enum ScanFailure {
+    Untrusted,
+    InvalidSlug,
+    Read(std::io::Error),
+    Parse(SkillError),
+}
+
+type ScannedSkill = Result<(SkillDescriptor, Option<Arc<ParsedHeader>>), ScanFailure>;
+
+#[derive(Default)]
+struct SkillListing {
+    headers: ParsedHeaders,
+    descriptors: Vec<SkillDescriptor>,
+    invalid: u32,
+    total: u32,
+}
+
+impl SkillListing {
+    fn record(&mut self, dir: &Path, index: usize, result: ScannedSkill) {
+        let mut header = None;
+        if !matches!(result, Err(ScanFailure::Untrusted)) {
+            self.total = self.total.saturating_add(1);
+            if result.is_err() {
+                self.invalid = self.invalid.saturating_add(1);
             }
         }
+        match result {
+            Ok((descriptor, cached)) => {
+                self.descriptors.push(descriptor);
+                header = cached;
+            }
+            Err(ScanFailure::Untrusted) => tracing::warn!(
+                ?dir,
+                "skipping filesystem skill: it links to a path a confined process can change"
+            ),
+            Err(ScanFailure::InvalidSlug) => {
+                tracing::warn!(?dir, "skipping filesystem skill: invalid directory slug");
+            }
+            Err(ScanFailure::Read(err)) => {
+                tracing::warn!(?dir, "skipping unreadable filesystem skill: {err}");
+            }
+            Err(ScanFailure::Parse(err)) => {
+                tracing::warn!(?dir, "skipping filesystem skill: {err}");
+            }
+        }
+        if index < MAX_PARSED_HEADERS {
+            self.headers.push(header);
+        }
+    }
+}
 
-        self.record_health(invalid_count, total_count);
-        Ok(apply_filter(&all, filter))
+fn read_skill(dir: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(dir.join("SKILL.md"))
+}
+
+impl FilesystemSkillSource {
+    fn scan_directory(
+        &self,
+        dir: &Path,
+        index: usize,
+        previous: &ParsedHeaders,
+        read: &impl Fn(&Path) -> std::io::Result<String>,
+    ) -> ScannedSkill {
+        if self.links_to_untrusted(dir) {
+            return Err(ScanFailure::Untrusted);
+        }
+        let key = self
+            .skill_key_for_dir(dir)
+            .ok_or(ScanFailure::InvalidSlug)?;
+        let content = read(dir).map_err(ScanFailure::Read)?;
+        let (yaml, _) = split_frontmatter(&content).map_err(ScanFailure::Parse)?;
+        if let Some(Some(parsed)) = previous.get(index)
+            && parsed.descriptor.key == key
+            && parsed.yaml.as_ref() == yaml
+        {
+            return Ok((parsed.descriptor.clone(), Some(Arc::clone(parsed))));
+        }
+        let expected = key.skill_name.as_str();
+        let doc = parse_skill_parts(key.clone(), self.scope, (yaml, ""), Some(expected))
+            .map_err(ScanFailure::Parse)?;
+        let header = (index < MAX_PARSED_HEADERS
+            && ParsedHeader::fits_budget(yaml, &doc.descriptor))
+        .then(|| {
+            Arc::new(ParsedHeader {
+                yaml: yaml.into(),
+                descriptor: doc.descriptor.clone(),
+            })
+        });
+        Ok((doc.descriptor, header))
+    }
+
+    fn scan_directories(
+        &self,
+        dirs: &[PathBuf],
+        start: usize,
+        workers: usize,
+        read: &(impl Fn(&Path) -> std::io::Result<String> + Sync),
+    ) -> SkillListing {
+        // Never hold the lock during I/O, parsing or a host callback.
+        let previous = self
+            .previous
+            .read()
+            .map(|p| Arc::clone(&p))
+            .unwrap_or_default();
+        let scan = |i, path: &Path| self.scan_directory(path, start + i, &previous, read);
+        let count = dirs.len().min(MAX_PARSED_HEADERS.saturating_sub(start));
+        let mut listing = SkillListing {
+            headers: Vec::with_capacity(count),
+            descriptors: Vec::with_capacity(dirs.len()),
+            ..SkillListing::default()
+        };
+        if workers == 1 {
+            for (i, dir) in dirs.iter().enumerate() {
+                listing.record(dir, start + i, scan(i, dir));
+            }
+            return listing;
+        }
+
+        // A scan can run out of file descriptors when several workers open
+        // skills at once. Join all workers before retrying just the failed
+        // reads serially. Emit diagnostics in discovery order on the caller,
+        // where the original tracing dispatcher and span are still active.
+        let batches = Self::scan_partitioned(dirs, workers, scan);
+        for (i, result) in batches.into_iter().flatten().enumerate() {
+            let dir = &dirs[i];
+            let result = match result {
+                Err(ScanFailure::Read(_)) => scan(i, dir),
+                other => other,
+            };
+            listing.record(dir, start + i, result);
+        }
+        listing
+    }
+
+    fn scan_partitioned(
+        dirs: &[PathBuf],
+        workers: usize,
+        scan: impl Fn(usize, &Path) -> ScannedSkill + Sync,
+    ) -> Vec<Vec<ScannedSkill>> {
+        // Keep discovery order, including duplicate slugs in nested directories.
+        // A failed spawn falls back to scanning just that slice on this thread.
+        let batch = |chunk: &[PathBuf], start: usize| {
+            chunk
+                .iter()
+                .enumerate()
+                .map(|(i, dir)| scan(start + i, dir))
+                .collect()
+        };
+        let batch = &batch;
+        std::thread::scope(|scope| {
+            let (first, rest) = dirs.split_at(dirs.len().div_ceil(workers));
+            let handles: Vec<_> = rest
+                .chunks(first.len())
+                .enumerate()
+                .map(|(index, chunk)| {
+                    let start = (index + 1) * first.len();
+                    let handle = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || batch(chunk, start));
+                    (chunk, start, handle)
+                })
+                .collect();
+            let mut batches = vec![batch(first, 0)];
+            for (chunk, start, handle) in handles {
+                batches.push(match handle {
+                    Ok(worker) => worker
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                    Err(_) => batch(chunk, start),
+                });
+            }
+            batches
+        })
+    }
+
+    fn scan_inventory(&self, dirs: &[PathBuf]) -> SkillListing {
+        // Bound extra threads across simultaneous agent builds. Never wait for
+        // another inventory, or move a host trust predicate off its caller.
+        static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if dirs.len() >= 32
+            && self.untrusted_targets.is_none()
+            && let Ok(_guard) = SCAN.try_lock()
+            && let Ok(cpus) = std::thread::available_parallelism()
+            && cpus.get() > 1
+        {
+            return self.scan_directories(dirs, 0, cpus.get().min(4), &read_skill);
+        }
+        self.scan_directories(dirs, 0, 1, &read_skill)
+    }
+}
+
+impl SkillSource for FilesystemSkillSource {
+    async fn list(&self, filter: &SkillFilter) -> Result<Vec<SkillDescriptor>, SkillError> {
+        let dirs = Self::discover_skill_directories(&self.root);
+        let listing = self.scan_inventory(&dirs);
+        if let Ok(mut prior) = self.previous.write() {
+            *prior = Arc::new(listing.headers);
+        }
+        self.record_health(listing.invalid, listing.total);
+        if filter.query.is_none() && filter.source_uuid.is_none() {
+            Ok(listing.descriptors)
+        } else {
+            Ok(apply_filter(&listing.descriptors, filter))
+        }
     }
 
     async fn load(&self, key: &SkillKey) -> Result<SkillDocument, SkillError> {
@@ -1333,6 +1550,341 @@ mod tests {
         let skill_dir = root.join(dir);
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(skill_dir.join("SKILL.md"), contents).unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_observes_file_and_directory_replacements_and_stops_at_a_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = FilesystemSkillSource::new(root, SkillScope::Project);
+        let entry = root.join("plugin");
+        std::fs::write(&entry, "ordinary file").unwrap();
+        let filter = SkillFilter::default();
+        assert!(source.list(&filter).await.unwrap().is_empty());
+
+        std::fs::remove_file(&entry).unwrap();
+        write_skill(
+            root,
+            "plugin/child",
+            "---\nname: child\ndescription: child\n---\n",
+        );
+        std::fs::write(entry.join("README.md"), "sibling").unwrap();
+        let children = source.list(&filter).await.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "child");
+        write_skill(
+            root,
+            "plugin",
+            "---\nname: plugin\ndescription: parent\n---\n",
+        );
+        let parent = source.list(&filter).await.unwrap();
+        assert_eq!(parent.len(), 1);
+        assert_eq!(parent[0].name, "plugin");
+        std::fs::remove_dir_all(&entry).unwrap();
+        std::fs::write(entry, "ordinary file again").unwrap();
+        assert!(source.list(&filter).await.unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_follows_group_links_and_ignores_dangling_and_regular_file_links() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        write_skill(
+            tmp.path(),
+            "group/child",
+            "---\nname: child\ndescription: child\n---\n",
+        );
+        symlink("../group", root.join("linked")).unwrap();
+        symlink("../group/child/SKILL.md", root.join("file")).unwrap();
+        symlink("../absent", root.join("missing")).unwrap();
+        assert_eq!(
+            FilesystemSkillSource::discover_skill_directories(&root),
+            [root.join("linked/child")]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_listing_rereads_bytes_and_preserves_slug_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = FilesystemSkillSource::new(root, SkillScope::Project);
+        let filter = SkillFilter::default();
+        let contents = "---\nname: alpha\ndescription: old\n---\none";
+        write_skill(root, "alpha", contents);
+        let key = source.list(&filter).await.unwrap()[0].key.clone();
+        let first = source.previous.read().unwrap()[0].clone().unwrap();
+        write_skill(root, "alpha", &contents.replace("one", "two"));
+        assert_eq!(source.list(&filter).await.unwrap()[0].description, "old");
+        assert!(Arc::ptr_eq(
+            &first,
+            source.previous.read().unwrap()[0].as_ref().unwrap()
+        ));
+        assert_eq!(source.load(&key).await.unwrap().body, "two");
+        write_skill(root, "alpha", &contents.replace("old", "new"));
+        assert_eq!(source.list(&filter).await.unwrap()[0].description, "new");
+        // The same header at the same index must not validate a different slug.
+        std::fs::rename(root.join("alpha"), root.join("omega")).unwrap();
+        assert!(source.list(&filter).await.unwrap().is_empty());
+        assert_eq!(source.health_snapshot().await.unwrap().invalid_count, 1);
+        std::fs::rename(root.join("omega"), root.join("alpha")).unwrap();
+        assert_eq!(source.list(&filter).await.unwrap()[0].description, "new");
+        let path = root.join("alpha/SKILL.md");
+        let mut invalid = std::fs::read(&path).unwrap();
+        invalid.push(0xff);
+        std::fs::write(&path, invalid).unwrap();
+        assert!(source.list(&filter).await.unwrap().is_empty());
+        assert_eq!(source.health_snapshot().await.unwrap().invalid_count, 1);
+        write_skill(root, "alpha", contents);
+        assert_eq!(source.list(&filter).await.unwrap().len(), 1);
+        std::fs::remove_file(path).unwrap();
+        assert!(source.list(&filter).await.unwrap().is_empty());
+        assert!(source.previous.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn header_retention_limits_do_not_limit_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = FilesystemSkillSource::new(tmp.path(), SkillScope::Project);
+        let long = "x".repeat(MAX_HEADER_BYTES_TO_RETAIN);
+        write_skill(
+            tmp.path(),
+            "alpha",
+            &format!("---\nname: alpha\ndescription: {long}\n---\n"),
+        );
+        assert_eq!(
+            source.list(&SkillFilter::default()).await.unwrap()[0].description,
+            long
+        );
+        assert!(source.previous.read().unwrap()[0].is_none());
+        write_skill(
+            tmp.path(),
+            "alpha",
+            "---\nname: alpha\ndescription: short\n---\n",
+        );
+        let dirs = [tmp.path().join("alpha"), tmp.path().join("alpha")];
+        for (start, count) in [(MAX_PARSED_HEADERS - 1, 1), (MAX_PARSED_HEADERS, 0)] {
+            let listing = source.scan_directories(&dirs, start, 1, &read_skill);
+            assert_eq!(listing.descriptors.len(), 2);
+            assert_eq!(listing.headers.len(), count);
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_listing_does_not_retain_expanded_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = FilesystemSkillSource::new(tmp.path(), SkillScope::Project);
+        let value = "x".repeat(1024);
+        let yaml =
+            format!("name: alpha\ndescription: &d {value}\nmetadata:\n  a: *d\n  b: *d\n  c: *d\n");
+        assert!(yaml.len() < MAX_HEADER_BYTES_TO_RETAIN);
+        write_skill(tmp.path(), "alpha", &format!("---\n{yaml}---\n"));
+        let filter = SkillFilter {
+            query: Some("no match".into()),
+            ..SkillFilter::default()
+        };
+        assert!(source.list(&filter).await.unwrap().is_empty());
+        assert!(source.previous.read().unwrap()[0].is_none());
+        let listed = source.list(&SkillFilter::default()).await.unwrap();
+        assert_eq!(listed[0].description, value);
+        assert_eq!(listed[0].metadata["c"], value);
+        assert!(source.previous.read().unwrap()[0].is_none());
+        let health = source.health_snapshot().await.unwrap();
+        assert_eq!((health.invalid_count, health.total_count), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn retention_counts_capability_strings_and_collection_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = FilesystemSkillSource::new(tmp.path(), SkillScope::Project);
+        let value = "x".repeat(1024);
+        let short = vec!["x"; 360].join(", ");
+        for capabilities in [format!("&c {value}, *c, *c"), short] {
+            let yaml = format!(
+                "name: alpha\ndescription: skill\nrequires_capabilities: [{capabilities}]\n"
+            );
+            assert!(yaml.len() < MAX_HEADER_BYTES_TO_RETAIN);
+            write_skill(tmp.path(), "alpha", &format!("---\n{yaml}---\n"));
+            assert_eq!(source.list(&SkillFilter::default()).await.unwrap().len(), 1);
+            assert!(source.previous.read().unwrap()[0].is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_skill_still_needs_current_link_trust() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        write_skill(
+            tmp.path(),
+            "alpha",
+            "---\nname: alpha\ndescription: linked\n---\n",
+        );
+        std::os::unix::fs::symlink(tmp.path().join("alpha"), root.join("alpha")).unwrap();
+        let refused = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&refused);
+        let source = FilesystemSkillSource::new(root, SkillScope::Project)
+            .with_untrusted_targets(Arc::new(move |_, _| check.load(Ordering::Relaxed)));
+        let filter = SkillFilter::default();
+        let key = source.list(&filter).await.unwrap()[0].key.clone();
+        refused.store(true, Ordering::Relaxed);
+        assert!(source.list(&filter).await.unwrap().is_empty());
+        assert_eq!(source.health_snapshot().await.unwrap().total_count, 0);
+        assert!(matches!(
+            source.load(&key).await,
+            Err(SkillError::NotFound { .. })
+        ));
+        refused.store(false, Ordering::Relaxed);
+        assert_eq!(source.list(&filter).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partitioned_listing_retries_read_failures_in_order_on_the_caller() {
+        use std::sync::Mutex;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = FilesystemSkillSource::new(tmp.path(), SkillScope::Project);
+        let dirs = ["alpha", "beta", "gamma", "missing"].map(|name| tmp.path().join(name));
+        for name in ["alpha", "beta", "gamma"] {
+            write_skill(
+                tmp.path(),
+                name,
+                &format!("---\nname: {name}\ndescription: skill\n---\n"),
+            );
+        }
+        let caller = std::thread::current().id();
+        let attempts = Mutex::new([0; 4]);
+        let retries = Mutex::new(Vec::new());
+        let read = |dir: &Path| {
+            let i = dirs.iter().position(|d| d == dir).unwrap();
+            let mut counts = attempts.lock().unwrap();
+            counts[i] += 1;
+            if i != 1 && counts[i] == 1 {
+                return Err(std::io::Error::other("too many open files"));
+            }
+            if counts[i] > 1 {
+                assert_eq!(std::thread::current().id(), caller);
+                assert!(counts.iter().all(|&n| n > 0));
+                retries.lock().unwrap().push(i);
+            }
+            read_skill(dir)
+        };
+        let listing = source.scan_directories(&dirs, 0, 4, &read);
+        assert_eq!(*retries.lock().unwrap(), [0, 2, 3]);
+        assert_eq!((listing.invalid, listing.total), (1, 4));
+        assert_eq!(
+            listing
+                .descriptors
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta", "gamma"]
+        );
+        for (header, descriptor) in listing.headers.iter().zip(&listing.descriptors) {
+            assert_eq!(header.as_ref().unwrap().descriptor.key, descriptor.key);
+        }
+        assert!(listing.headers[3].is_none());
+    }
+
+    #[tokio::test]
+    async fn partitioned_listing_preserves_order_health_and_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = FilesystemSkillSource::new_with_identity(
+            tmp.path().to_path_buf(),
+            SkillScope::Project,
+            SourceUuid::builtin(),
+            SourceHealthThresholds::default(),
+        );
+        for i in 0..65 {
+            let slug = format!("demo-{i}");
+            write_skill(
+                tmp.path(),
+                &slug,
+                &format!("---\nname: {slug}\ndescription: entry {i}\n---\nbody"),
+            );
+        }
+        write_skill(
+            tmp.path(),
+            "nested/demo-2",
+            "---\nname: demo-2\ndescription: nested\n---\nbody",
+        );
+        write_skill(tmp.path(), "broken", "missing header");
+        write_skill(tmp.path(), "not a slug", "not a skill");
+        let dirs = FilesystemSkillSource::discover_skill_directories(tmp.path());
+        let serial = source.scan_directories(&dirs, 0, 1, &read_skill);
+        assert_eq!((serial.invalid, serial.total), (2, 68));
+        for workers in [2, 3, 4] {
+            let parallel = source.scan_directories(&dirs, 0, workers, &read_skill);
+            assert_eq!(
+                serde_json::to_value(&parallel.descriptors).unwrap(),
+                serde_json::to_value(&serial.descriptors).unwrap()
+            );
+            assert_eq!((parallel.invalid, parallel.total), (2, 68));
+        }
+        let filter = SkillFilter {
+            query: Some("nested".into()),
+            source_uuid: None,
+        };
+        assert_eq!(
+            serde_json::to_value(source.list(&filter).await.unwrap()).unwrap(),
+            serde_json::to_value(apply_filter(&serial.descriptors, &filter)).unwrap()
+        );
+        let health = source.health_snapshot().await.unwrap();
+        assert_eq!((health.invalid_count, health.total_count), (2, 68));
+        write_skill(
+            tmp.path(),
+            "broken",
+            "---\nname: broken\ndescription: fixed\n---\nbody",
+        );
+        assert_eq!(
+            source.list(&SkillFilter::default()).await.unwrap().len(),
+            67
+        );
+        assert_eq!(source.health_snapshot().await.unwrap().invalid_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_inventory_checks_links_on_the_callers_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        for i in 0..40 {
+            let slug = format!("demo-{i}");
+            write_skill(
+                &root,
+                &slug,
+                &format!("---\nname: {slug}\ndescription: demo\n---\nbody"),
+            );
+        }
+        write_skill(
+            tmp.path(),
+            "outside",
+            "---\nname: outside\ndescription: hidden\n---\nbody",
+        );
+        std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("outside")).unwrap();
+        let caller = std::thread::current().id();
+        let source = FilesystemSkillSource::new_with_identity(
+            root,
+            SkillScope::Project,
+            SourceUuid::builtin(),
+            SourceHealthThresholds::default(),
+        )
+        .with_untrusted_targets(Arc::new(move |_, _| {
+            assert_eq!(std::thread::current().id(), caller);
+            true
+        }));
+        let listed = source.list(&SkillFilter::default()).await.unwrap();
+        assert_eq!(listed.len(), 40);
+        assert!(
+            !listed
+                .iter()
+                .any(|d| d.key.skill_name.as_str() == "outside")
+        );
+        let health = source.health_snapshot().await.unwrap();
+        assert_eq!((health.invalid_count, health.total_count), (0, 40));
     }
 
     #[tokio::test]

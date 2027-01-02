@@ -8058,6 +8058,14 @@ impl Session {
         &self,
         messages: &[Message],
     ) -> Result<Vec<Message>, ModelBoundaryProjectionError> {
+        let fork_rows = self.checked_model_fork_rows(messages)?;
+        self.finish_model_projection(messages, fork_rows)
+    }
+
+    fn checked_model_fork_rows(
+        &self,
+        messages: &[Message],
+    ) -> Result<Option<Vec<Message>>, ModelBoundaryProjectionError> {
         crate::digest_observability::record_transcript_pass(
             crate::digest_observability::TranscriptPass::BoundaryProjection,
             messages.len(),
@@ -8086,16 +8094,27 @@ impl Session {
             self.metadata()
                 .get(crate::fork_notice::SESSION_FORK_SEED_KEY),
         );
+        Ok(crate::fork_notice::project_fork_rows(
+            self.id(),
+            messages,
+            copied.as_ref(),
+        ))
+    }
+
+    fn finish_model_projection(
+        &self,
+        messages: &[Message],
+        fork_rows: Option<Vec<Message>>,
+    ) -> Result<Vec<Message>, ModelBoundaryProjectionError> {
         // Fork redactions use the original offsets. If they produced a
         // private copy, filter its prompts in place and keep using it.
-        let mut projected =
-            match crate::fork_notice::project_fork_rows(self.id(), messages, copied.as_ref()) {
-                Some(mut rows) => {
-                    crate::types::retain_latest_system_prompt_versions(&mut rows);
-                    rows
-                }
-                None => crate::types::materialize_latest_system_prompt_versions(messages),
-            };
+        let mut projected = match fork_rows {
+            Some(mut rows) => {
+                crate::types::retain_latest_system_prompt_versions(&mut rows);
+                rows
+            }
+            None => crate::types::materialize_latest_system_prompt_versions(messages),
+        };
         crate::digest_observability::record_transcript_pass(
             crate::digest_observability::TranscriptPass::BoundaryCopy,
             messages.len(),
@@ -19476,6 +19495,32 @@ mod tests {
     }
 
     // Performance tests for Arc-based CoW
+
+    #[test]
+    fn unchanged_request_shares_rows_but_host_data_stays_private() {
+        let mut session = Session::new();
+        session.push(Message::User(UserMessage::text("hello")));
+        let read = |session: &Session| {
+            session
+                .messages_for_model_request_reading_boundary(
+                    InstructionLowering::MidConversation,
+                    <[Message]>::len,
+                )
+                .unwrap()
+        };
+        let (snapshot, count) = read(&session);
+        assert!(Arc::ptr_eq(&snapshot, session.messages.arc()));
+        assert_eq!(count, 1);
+        let mut result = crate::ToolResult::new("a".into(), "visible".into(), false);
+        result.host_metadata.insert("host".into(), true.into());
+        session.push(Message::tool_results(vec![result]));
+        assert_eq!(snapshot.len(), 1);
+        let (redacted, count) = read(&session);
+        assert_eq!(count, 2);
+        assert!(!Arc::ptr_eq(&redacted, session.messages.arc()));
+        assert_eq!(*redacted, session.messages_for_model_boundary().unwrap());
+        assert_ne!(redacted.as_slice(), session.messages());
+    }
 
     #[test]
     fn test_fork_shares_arc_no_clone() {

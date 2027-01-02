@@ -14,7 +14,7 @@ use crate::generated::protocol_ops_barrier_satisfaction::{
 use crate::hooks::{
     HookInvocation, HookLlmRequest, HookLlmResponse, HookPoint, HookToolCall, HookToolResult,
 };
-use crate::image_content::{MissingBlobBehavior, hydrate_messages_for_execution};
+use crate::image_content::hydrate_request_messages;
 use crate::lifecycle::RunId;
 use crate::lifecycle::run_primitive::{ProviderParamsCarrier, ProviderParamsOverride};
 use crate::ops_lifecycle::OperationCompletionWakeClass;
@@ -3761,8 +3761,8 @@ where
     /// cleanup/recovery instead of falsely recording model consumption.
     async fn hydrate_llm_request_messages(
         &self,
-        mut messages: Vec<Message>,
-    ) -> Result<Vec<Message>, AgentError> {
+        mut messages: Arc<Vec<Message>>,
+    ) -> Result<Arc<Vec<Message>>, AgentError> {
         let Some(blob_store) = self.blob_store.as_ref() else {
             return Ok(messages);
         };
@@ -3770,20 +3770,16 @@ where
         // live LLM-execution hydration is a typed terminal fault, never silently
         // rewritten into placeholder prompt text. Placeholder hydration exists
         // only for read-side transcript rendering.
-        hydrate_messages_for_execution(
-            blob_store.as_ref(),
-            &mut messages,
-            MissingBlobBehavior::Error,
-        )
-        .await
-        .map_err(|err| match err {
-            crate::blob::BlobStoreError::NotFound(blob_id) => AgentError::ConfigError(format!(
-                "required image blob is unavailable before llm execution: {blob_id}"
-            )),
-            other => AgentError::InternalError(format!(
-                "failed to hydrate image refs before llm execution: {other}"
-            )),
-        })?;
+        hydrate_request_messages(blob_store.as_ref(), &mut messages)
+            .await
+            .map_err(|err| match err {
+                crate::blob::BlobStoreError::NotFound(blob_id) => AgentError::ConfigError(format!(
+                    "required image blob is unavailable before llm execution: {blob_id}"
+                )),
+                other => AgentError::InternalError(format!(
+                    "failed to hydrate image refs before llm execution: {other}"
+                )),
+            })?;
         Ok(messages)
     }
 
@@ -10090,7 +10086,7 @@ where
                     .await;
             }
         };
-        let request_messages = match self.hydrate_llm_request_messages(request_messages).await {
+        let mut request_messages = match self.hydrate_llm_request_messages(request_messages).await {
             Ok(messages) => messages,
             Err(error) => {
                 return self
@@ -10098,7 +10094,6 @@ where
                     .await;
             }
         };
-        let mut request_messages = Arc::new(request_messages);
         let call_tool_defs: Arc<[Arc<ToolDef>]> = call_tool_defs.to_vec().into();
         // The candidate's own id, reserved before its pre-hook.
         let mut authorization = self.model_request_authorization(

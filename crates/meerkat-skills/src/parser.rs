@@ -207,9 +207,18 @@ pub fn parse_skill_md(
     content: &str,
     expected_skill_name: Option<&str>,
 ) -> Result<SkillDocument, SkillError> {
-    let (frontmatter_str, body) = split_frontmatter(content)?;
-    reject_document_end_marker(&frontmatter_str)?;
-    let fm: Frontmatter = serde_saphyr::from_str_with_options(&frontmatter_str, yaml_options())
+    parse_skill_parts(key, scope, split_frontmatter(content)?, expected_skill_name)
+}
+
+/// Listings can omit the body copy. Both paths validate the entire header.
+pub(crate) fn parse_skill_parts(
+    key: SkillKey,
+    scope: SkillScope,
+    (frontmatter_str, body): (&str, &str),
+    expected_skill_name: Option<&str>,
+) -> Result<SkillDocument, SkillError> {
+    reject_document_end_marker(frontmatter_str)?;
+    let fm: Frontmatter = serde_saphyr::from_str_with_options(frontmatter_str, yaml_options())
         .map_err(|e| SkillError::Parse(format!("frontmatter parse error: {e}").into()))?;
     validate_frontmatter(&fm, expected_skill_name)?;
 
@@ -319,7 +328,7 @@ fn parse_extensions(
 ///
 /// The frontmatter keeps its final line break, so a block scalar that ends it
 /// keeps its own as YAML specifies (`|` clips to one, `|+` keeps all).
-fn split_frontmatter(content: &str) -> Result<(String, &str), SkillError> {
+pub(crate) fn split_frontmatter(content: &str) -> Result<(&str, &str), SkillError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let trimmed = content.trim_start();
     let Some(first_line_end) = trimmed.find('\n') else {
@@ -339,10 +348,7 @@ fn split_frontmatter(content: &str) -> Result<(String, &str), SkillError> {
         if delimiter_candidate == "---" {
             let frontmatter = &after_first[..offset];
             let body = &after_first[offset + line.len()..];
-            return Ok((
-                frontmatter.to_string(),
-                body.trim_start_matches(['\r', '\n']),
-            ));
+            return Ok((frontmatter, body.trim_start_matches(['\r', '\n'])));
         }
         offset += line.len();
     }

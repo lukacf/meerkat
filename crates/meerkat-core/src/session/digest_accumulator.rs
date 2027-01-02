@@ -1031,13 +1031,26 @@ impl TranscriptMessages {
             .exact_row_lineage_extends(anchor, current_count)
     }
 
+    // A shared transcript must detach on append. Cloning a Vec via
+    // Arc::make_mut fills it exactly, so the append immediately grows it.
+    // Allocate the grown buffer first and clone the existing rows once.
+    fn for_append(messages: &mut Arc<Vec<Message>>, additional: usize) -> &mut Vec<Message> {
+        if !messages.is_empty() && Arc::strong_count(messages) > 1 {
+            let len = messages.len();
+            let mut detached = Vec::with_capacity(len + len.max(additional));
+            detached.extend_from_slice(messages);
+            *messages = Arc::new(detached);
+        }
+        Arc::make_mut(messages)
+    }
+
     /// SEAM (append): fold one appended message into the accumulator.
     pub(crate) fn push(&mut self, message: Message) {
         let Self {
             messages,
             accumulator,
         } = self;
-        let inner = Arc::make_mut(messages);
+        let inner = Self::for_append(messages, 1);
         inner.push(message);
         let appended = &inner[inner.len() - 1..];
         accumulator.extend(appended);
@@ -1052,7 +1065,7 @@ impl TranscriptMessages {
             messages,
             accumulator,
         } = self;
-        let inner = Arc::make_mut(messages);
+        let inner = Self::for_append(messages, appended.len());
         let start = inner.len();
         inner.extend(appended);
         accumulator.extend(&inner[start..]);
@@ -1413,6 +1426,34 @@ mod tests {
             messages.digest().unwrap(),
             super::super::transcript_messages_digest(&messages).unwrap()
         );
+    }
+
+    #[test]
+    fn shared_append_preallocates_and_keeps_the_snapshot_digest() {
+        let source = TranscriptMessages::from_vec(transcript(8));
+        let original = source.digest().unwrap();
+        let stamp = source.rows_stamp();
+        for count in [1, 17] {
+            let mut shared = Arc::clone(source.arc());
+            let detached = TranscriptMessages::for_append(&mut shared, count);
+            assert!(detached.capacity() >= detached.len() + count);
+
+            let mut branch = source.clone();
+            if count == 1 {
+                branch.push(user("new"));
+            } else {
+                branch.extend_batch(transcript(count));
+            }
+            assert!(!Arc::ptr_eq(source.arc(), branch.arc()));
+            assert_eq!(branch.len(), 8 + count);
+            assert_eq!(&branch[..8], source.as_slice());
+            assert_eq!(
+                branch.digest_witness().unwrap(),
+                super::super::transcript_messages_digest(&branch).unwrap()
+            );
+            assert_eq!(source.rows_stamp(), stamp);
+            assert_eq!(source.digest().unwrap(), original);
+        }
     }
 
     #[test]

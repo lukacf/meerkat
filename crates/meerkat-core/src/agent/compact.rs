@@ -880,7 +880,13 @@ fn estimate_content_blocks(blocks: &[crate::types::ContentBlock]) -> (u64, u64) 
                 content_bytes += uri.len() as u64;
             }
             _ => {
-                let len = block.text_projection().len() as u64;
+                // A structured block projects to the raw JSON verbatim. Its
+                // length is available without copying the whole tool result.
+                let len = match block {
+                    crate::types::ContentBlock::Text { text } => text.len(),
+                    crate::types::ContentBlock::Structured { data } => data.get().len(),
+                    _ => block.text_projection().len(),
+                } as u64;
                 tokens += if len > 0 { (len / 4).max(1) } else { 0 };
                 content_bytes += len;
             }
@@ -911,12 +917,26 @@ impl WalkedRows {
     }
 }
 
-/// What a row that is measured by its serialized length adds to an
-/// estimate: `(tokens, content_bytes)`. An assistant row and a System row
-/// are measured so.
-fn serialized_row_pressure(row: &Message) -> Result<(u64, u64), serde_json::Error> {
-    let json = serde_json::to_string(row)?;
-    Ok((json.len() as u64 / 4, json.len() as u64))
+/// Count compact JSON bytes without retaining a copy of the serialized row.
+#[derive(Default)]
+struct JsonByteCount(u64);
+
+impl std::io::Write for JsonByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Per-value token rounding and byte length, including JSON escaping.
+fn serialized_row_pressure(row: &impl serde::Serialize) -> Result<(u64, u64), serde_json::Error> {
+    let mut bytes = JsonByteCount::default();
+    serde_json::to_writer(&mut bytes, row)?;
+    Ok((bytes.0 / 4, bytes.0))
 }
 
 /// Estimate transcript pressure in both trigger units with one walk.
@@ -995,7 +1015,7 @@ fn walk_rows(
                             content,
                         } if !content.is_empty() => {
                             let (block_tokens, block_bytes) = estimate_content_blocks(content);
-                            let fields = serde_json::to_string(
+                            let (field_tokens, field_bytes) = serialized_row_pressure(
                                 &crate::types::SystemNoticeBlock::RuntimeNotice {
                                     category: category.clone(),
                                     detail: detail.clone(),
@@ -1004,14 +1024,14 @@ fn walk_rows(
                                 },
                             )
                             .map_err(|e| CompactionError::EstimationFailed(e.to_string()))?;
-                            tokens += block_tokens + fields.len() as u64 / 4;
-                            content_bytes += block_bytes + fields.len() as u64;
+                            tokens += block_tokens + field_tokens;
+                            content_bytes += block_bytes + field_bytes;
                         }
                         other => {
-                            let json = serde_json::to_string(other)
+                            let (field_tokens, field_bytes) = serialized_row_pressure(other)
                                 .map_err(|e| CompactionError::EstimationFailed(e.to_string()))?;
-                            tokens += json.len() as u64 / 4;
-                            content_bytes += json.len() as u64;
+                            tokens += field_tokens;
+                            content_bytes += field_bytes;
                         }
                     }
                 }
@@ -4169,6 +4189,65 @@ mod tests {
         let err = load_compaction_cadence(&mut session)
             .expect_err("corrupt cadence metadata must fail closed");
         assert!(matches!(err, CompactionCadenceError::CorruptMetadata(_)));
+    }
+
+    #[test]
+    fn pressure_counts_exact_json_bytes_and_rounds_each_row_separately() {
+        use crate::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+
+        let text = "🌿\n\t\"\\\u{1f}";
+        let system = Message::System(SystemMessage::new(text));
+        let assistant = Message::BlockAssistant(BlockAssistantMessage::new(
+            vec![AssistantBlock::Text {
+                text: text.repeat(40),
+                meta: None,
+            }],
+            StopReason::EndTurn,
+        ));
+        let notice = |content| SystemNoticeBlock::RuntimeNotice {
+            category: "review".into(),
+            detail: Some(text.into()),
+            payload: None,
+            content,
+        };
+        let blocks = vec![
+            ContentBlock::Structured {
+                data: serde_json::value::RawValue::from_string(
+                    r#"{ "z": 42, "a": "🌿\n" }"#.into(),
+                )
+                .unwrap(),
+            },
+            ContentBlock::structured(&1).unwrap(),
+        ];
+        let mut sizes = vec![
+            serde_json::to_vec(&system).unwrap().len() as u64,
+            serde_json::to_vec(&assistant).unwrap().len() as u64,
+            serde_json::to_vec(&notice(Vec::new())).unwrap().len() as u64,
+        ];
+        sizes.extend(
+            blocks
+                .iter()
+                .map(|block| block.text_projection().len() as u64),
+        );
+        let messages = [
+            system,
+            assistant,
+            Message::SystemNotice(SystemNoticeMessage::with_block(
+                SystemNoticeKind::Generic,
+                None,
+                notice(blocks),
+            )),
+        ];
+        let pressure = walk_rows(&messages, true).unwrap().pressure();
+        assert_eq!(
+            pressure.tokens,
+            sizes.iter().map(|size| (size / 4).max(1)).sum::<u64>()
+        );
+        assert_eq!(
+            pressure.request_bytes,
+            sizes.iter().sum::<u64>() * REQUEST_BYTE_SAFETY_NUMERATOR
+                / REQUEST_BYTE_SAFETY_DENOMINATOR
+        );
     }
 
     #[test]

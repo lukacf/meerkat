@@ -784,27 +784,31 @@ pub async fn externalize_messages_from(
         .map(|_| ())
 }
 
-fn content_blocks_have_inline_images(blocks: &[ContentBlock]) -> bool {
-    blocks
-        .iter()
-        .any(|block| block.image_inline_data().is_some())
-}
-
-fn system_notice_block_has_inline_images(block: &crate::types::SystemNoticeBlock) -> bool {
-    match block {
-        crate::types::SystemNoticeBlock::Comms { content, .. }
-        | crate::types::SystemNoticeBlock::ExternalEvent { content, .. }
-        | crate::types::SystemNoticeBlock::RuntimeNotice { content, .. } => {
-            content_blocks_have_inline_images(content)
-        }
-        crate::types::SystemNoticeBlock::ToolConfig { .. }
-        | crate::types::SystemNoticeBlock::Mcp { .. }
-        | crate::types::SystemNoticeBlock::BackgroundJob { .. }
-        | crate::types::SystemNoticeBlock::Auth { .. }
-        | crate::types::SystemNoticeBlock::ToolProcessInterrupted { .. }
-        | crate::types::SystemNoticeBlock::ForkBoundary(_)
-        | crate::types::SystemNoticeBlock::Unknown { .. } => false,
-    }
+/// Search the content that externalization and execution hydration can
+/// rewrite. Assistant image references remain references on both paths.
+fn first_message_matching_content(
+    messages: &[Message],
+    matches: impl Fn(&ContentBlock) -> bool,
+) -> Option<usize> {
+    messages.iter().position(|message| match message {
+        Message::User(user) => user.content.iter().any(&matches),
+        Message::ToolResults { results, .. } => results
+            .iter()
+            .any(|result| result.content.iter().any(&matches)),
+        Message::SystemNotice(notice) => notice.blocks.iter().any(|block| match block {
+            SystemNoticeBlock::Comms { content, .. }
+            | SystemNoticeBlock::ExternalEvent { content, .. }
+            | SystemNoticeBlock::RuntimeNotice { content, .. } => content.iter().any(&matches),
+            SystemNoticeBlock::ToolConfig { .. }
+            | SystemNoticeBlock::Mcp { .. }
+            | SystemNoticeBlock::BackgroundJob { .. }
+            | SystemNoticeBlock::Auth { .. }
+            | SystemNoticeBlock::ToolProcessInterrupted { .. }
+            | SystemNoticeBlock::ForkBoundary(_)
+            | SystemNoticeBlock::Unknown { .. } => false,
+        }),
+        Message::System(_) | Message::BlockAssistant(_) => false,
+    })
 }
 
 /// Whether a row delta still contains image bytes that must cross the blob
@@ -819,17 +823,7 @@ fn system_notice_block_has_inline_images(block: &crate::types::SystemNoticeBlock
 /// retained graph bodies without invalidating their content-addressed
 /// revisions, so it must reject rather than silently externalize such a body.
 pub(crate) fn messages_have_inline_images(messages: &[Message]) -> bool {
-    messages.iter().any(|message| match message {
-        Message::User(user) => content_blocks_have_inline_images(&user.content),
-        Message::ToolResults { results, .. } => results
-            .iter()
-            .any(|result| content_blocks_have_inline_images(&result.content)),
-        Message::SystemNotice(notice) => notice
-            .blocks
-            .iter()
-            .any(system_notice_block_has_inline_images),
-        Message::System(_) | Message::BlockAssistant(_) => false,
-    })
+    first_message_matching_content(messages, |block| block.image_inline_data().is_some()).is_some()
 }
 
 /// Rewrites inline images to the blob references a blob store would name
@@ -961,6 +955,30 @@ pub async fn externalize_messages_from_reporting_lowest(
         }
     }
     Ok(lowest_mutated)
+}
+
+/// Keep the shared session snapshot intact until a request actually needs
+/// an image replaced. A private projection can hydrate directly in place.
+pub(crate) async fn hydrate_request_messages(
+    blob_store: &dyn BlobStore,
+    messages: &mut Arc<Vec<Message>>,
+) -> Result<(), BlobStoreError> {
+    let start = if Arc::strong_count(messages) > 1 {
+        let Some(first) =
+            first_message_matching_content(messages, |block| block.image_blob_ref().is_some())
+        else {
+            return Ok(());
+        };
+        first
+    } else {
+        0
+    };
+    hydrate_messages_for_execution(
+        blob_store,
+        &mut Arc::make_mut(messages)[start..],
+        MissingBlobBehavior::Error,
+    )
+    .await
 }
 
 pub async fn hydrate_messages_for_execution(
@@ -1190,6 +1208,59 @@ mod tests {
         fn is_persistent(&self) -> bool {
             false
         }
+    }
+
+    #[tokio::test]
+    async fn request_hydration_shares_history_until_a_blob_needs_replacing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = TestBlobStore::default();
+        let text = Message::User(crate::UserMessage::text("inspect"));
+        let mut request = Arc::new(vec![text.clone()]);
+        let saved = Arc::clone(&request);
+        hydrate_request_messages(&store, &mut request).await?;
+        assert!(Arc::ptr_eq(&request, &saved));
+
+        let image = store.put_image("image/png", "YWJj").await?;
+        let block = ContentBlock::Image {
+            media_type: image.media_type,
+            data: ImageData::Blob {
+                blob_id: image.blob_id.clone(),
+            },
+        };
+        let rows = [
+            Message::User(crate::UserMessage::with_blocks(vec![block.clone()])),
+            Message::tool_results(vec![
+                crate::ToolResult::new("first".into(), "text".into(), false),
+                crate::ToolResult::with_blocks("second".into(), vec![block.clone()], false),
+            ]),
+            Message::SystemNotice(SystemNoticeMessage::with_block(
+                SystemNoticeKind::Generic,
+                None,
+                SystemNoticeBlock::RuntimeNotice {
+                    category: "image".into(),
+                    detail: None,
+                    payload: None,
+                    content: vec![block],
+                },
+            )),
+        ];
+        for row in rows {
+            let saved = Arc::new(vec![text.clone(), row]);
+            let mut request = Arc::clone(&saved);
+            hydrate_request_messages(&store, &mut request).await?;
+            assert!(!Arc::ptr_eq(&request, &saved));
+            assert_eq!(request[0], text);
+            assert!(messages_have_inline_images(&request));
+            assert!(collect_blob_ids_from_messages(&request).is_empty());
+            assert!(collect_blob_ids_from_messages(&saved).contains(&image.blob_id));
+
+            let mut missing = Arc::clone(&saved);
+            assert!(matches!(
+                hydrate_request_messages(&TestBlobStore::default(), &mut missing).await,
+                Err(BlobStoreError::NotFound(id)) if id == image.blob_id
+            ));
+        }
+        Ok(())
     }
 
     #[tokio::test]

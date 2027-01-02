@@ -7631,7 +7631,15 @@ impl AgentFactory {
     /// holds no project instructions. A probe that itself fails keeps the
     /// root, so prompt assembly reports that fault.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn project_instructions_root(&self) -> Option<&std::path::Path> {
+    async fn project_instructions_root(
+        &self,
+        prompt: &crate::SystemPromptOverride,
+    ) -> Option<&std::path::Path> {
+        // Explicit prompts use no filesystem sources. Avoid probing the
+        // fallback project directory before prompt assembly skips it.
+        if prompt.is_explicit() {
+            return None;
+        }
         if let Some(named) = self.context_root.as_deref() {
             return Some(named);
         }
@@ -7727,10 +7735,15 @@ impl AgentFactory {
             build_config.override_comms = metadata.tooling.comms;
         }
         if !mask.override_mob {
-            let persisted_mob_authority = build_config
-                .resume_session
-                .as_ref()
-                .and_then(Session::mob_tool_authority_context);
+            // restore_settings already validated this same session's build
+            // state. Require the same generated seal as
+            // Session::mob_tool_authority_context.
+            let persisted_mob_authority = settings
+                .build_state
+                .and_then(|state| state.mob_tool_authority_context)
+                .filter(
+                    meerkat_core::service::MobToolAuthorityContext::is_generated_authority_context,
+                );
             build_config.mob_tool_authority_context =
                 persisted_mob_authority.and_then(|authority_context| {
                     match meerkat_runtime::mob_operator_authority::restore_mob_operator_authority(
@@ -12455,16 +12468,13 @@ impl AgentFactory {
         for section in &preloaded_skill_sections {
             extra_sections.push(section.as_str());
         }
-        // Append additional instructions after skills, before tool
-        // instructions. They are the session's build configuration: the
-        // build state records them below, and session recovery feeds the
-        // record into its next build, so prompt assembly reads them and
-        // must not consume them.
-        let additional_instruction_storage: Vec<String> = build_config
+        // Borrow the sections for the prompt, then move the complete list
+        // (including empty sections) into the recoverable build state below.
+        for instruction in build_config
             .additional_instructions
-            .clone()
-            .unwrap_or_default();
-        for instruction in &additional_instruction_storage {
+            .as_deref()
+            .unwrap_or_default()
+        {
             if !instruction.is_empty() {
                 extra_sections.push(instruction.as_str());
             }
@@ -12488,7 +12498,7 @@ impl AgentFactory {
                 crate::assemble_system_prompt(
                     config,
                     &prompt_override,
-                    self.project_instructions_root().await,
+                    self.project_instructions_root(&prompt_override).await,
                     &extra_sections,
                     &tool_usage_instructions,
                 )
@@ -12588,20 +12598,16 @@ impl AgentFactory {
         // record such a resume erased).
         let recorded_instruction_sections = build_config
             .additional_instructions
-            .clone()
             .or_else(|| should_apply_system_prompt.then(Vec::new))
             .or(recorded_instruction_sections);
         let persisted_build_state = meerkat_core::SessionBuildState {
             output_schema: build_config.output_schema.clone(),
             hooks_override: build_config.hooks_override.clone(),
             budget_limits: build_config.budget_limits.clone(),
-            recoverable_tool_defs: build_config
-                .recoverable_tool_defs
-                .clone()
-                .unwrap_or_default(),
+            recoverable_tool_defs: build_config.recoverable_tool_defs.unwrap_or_default(),
             silent_comms_intents: build_config.silent_comms_intents.clone(),
             max_inline_peer_notifications: build_config.max_inline_peer_notifications,
-            app_context: build_config.app_context.clone(),
+            app_context: build_config.app_context,
             additional_instructions: recorded_instruction_sections,
             shell_env: build_config.shell_env.clone(),
             shell_timeout_secs: build_config.shell_timeout_secs,
@@ -20489,6 +20495,85 @@ mod tests {
                     _ => None,
                 })
                 .collect()
+        }
+
+        #[tokio::test]
+        async fn a_first_build_keeps_empty_sections_and_nested_tool_definitions_in_its_record() {
+            let temp = tempfile::tempdir().expect("temp root");
+            let factory = AgentFactory::new(temp.path().join("sessions")).builtins(false);
+            let mut build = AgentBuildConfig::new("gpt-5.6-sol");
+            build.provider = Some(Provider::OpenAI);
+            build.llm_client_override = Some(Arc::new(BuildOnlyClient(Provider::OpenAI)));
+            build.system_prompt = crate::SystemPromptOverride::Set(BASE_PROMPT.to_string());
+            let sections = vec![
+                SECTION_ONE.to_string(),
+                String::new(),
+                SECTION_TWO.to_string(),
+            ];
+            let schema = serde_json::json!({
+                "type": "object", "properties": {"desk": {"type": "string"}}
+            });
+            let context = serde_json::json!({"desk": {"names": ["front", "back"]}});
+            build.additional_instructions = Some(sections.clone());
+            build.recoverable_tool_defs = Some(vec![meerkat_core::ToolDef::new(
+                "desk_lookup",
+                "Look up a desk",
+                schema.clone(),
+            )]);
+            build.app_context = Some(context.clone());
+            let agent = factory
+                .build_agent(build, &Config::default())
+                .await
+                .expect("the agent builds");
+            let session = built_session(agent).await;
+            let rows = system_rows(&session);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].contains(&format!("{SECTION_ONE}\n\n{SECTION_TWO}")));
+            let state = session.build_state().expect("the build state");
+            assert_eq!(state.additional_instructions, Some(sections));
+            assert_eq!(state.app_context, Some(context));
+            assert_eq!(state.recoverable_tool_defs.len(), 1);
+            assert_eq!(state.recoverable_tool_defs[0].input_schema, schema);
+        }
+
+        #[tokio::test]
+        async fn resumed_build_state_cannot_restore_a_serialized_operator_seal() {
+            let temp = tempfile::tempdir().expect("temp root");
+            let factory = AgentFactory::new(temp.path().join("sessions")).builtins(false);
+            let mut session = first_build(&factory, Some(sections())).await;
+            let live =
+                meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                    .expect("generated create-only authority");
+            session
+                .set_mob_tool_authority_context(Some(live.clone()))
+                .expect("record projection");
+            let projection = session
+                .build_state()
+                .expect("build state")
+                .mob_tool_authority_context
+                .expect("persisted projection");
+            assert!(!projection.is_generated_authority_context());
+
+            let mut build = AgentBuildConfig::new("gpt-5.6-sol");
+            build.resume_session = Some(session);
+            assert!(
+                AgentFactory::apply_resumed_session_metadata(&mut build)
+                    .expect("resume metadata")
+                    .is_some()
+            );
+            assert!(build.mob_tool_authority_context.is_none());
+            assert_ne!(build.override_mob, ToolCategoryOverride::Enable);
+
+            build.resume_override_mask.override_mob = true;
+            build.mob_tool_authority_context = Some(live.clone());
+            build.override_mob = ToolCategoryOverride::Enable;
+            assert!(
+                AgentFactory::apply_resumed_session_metadata(&mut build)
+                    .expect("explicit override")
+                    .is_some()
+            );
+            assert_eq!(build.mob_tool_authority_context, Some(live));
+            assert_eq!(build.override_mob, ToolCategoryOverride::Enable);
         }
 
         /// A resume names no sections, because it authors nothing. The
@@ -31301,6 +31386,25 @@ auth_profile = "openai_key"
     }
 
     #[test]
+    fn resumed_build_state_validation_precedes_the_mob_override() {
+        for masked in [false, true] {
+            let mut build = AgentBuildConfig::new("gpt-5.6-sol");
+            build.resume_override_mask.override_mob = masked;
+            build.resume_session = Some(session_with_raw_metadata(
+                Session::new(),
+                meerkat_core::SESSION_BUILD_STATE_KEY,
+                serde_json::json!({"recoverable_tool_defs": "malformed"}),
+            ));
+            assert!(matches!(
+                AgentFactory::apply_resumed_session_metadata(&mut build),
+                Err(BuildAgentError::SessionRestore(
+                    meerkat_core::service::SessionRestoreRecord::BuildState
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn resumed_session_without_metadata_fails_closed_when_not_precreated() {
         let mut resumed = Session::new();
         resumed.push(meerkat_core::Message::User(
@@ -32448,6 +32552,25 @@ mod prompt_tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn explicit_prompts_skip_the_default_project_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let factory = AgentFactory::minimal().project_root(temp.path());
+        for prompt in [
+            crate::SystemPromptOverride::Set("answer directly".into()),
+            crate::SystemPromptOverride::Disable,
+        ] {
+            assert_eq!(factory.project_instructions_root(&prompt).await, None);
+        }
+        assert_eq!(
+            factory
+                .project_instructions_root(&crate::SystemPromptOverride::Inherit)
+                .await,
+            Some(temp.path())
+        );
+    }
+
     /// A default root whose existence cannot be established (here: the
     /// directory above it cannot be searched) is not taken for absent. The
     /// root is passed on, and the build is refused with the fault.
@@ -32468,7 +32591,7 @@ mod prompt_tests {
             .project_root(&default_root)
             .builtins(false);
         let passed_on = factory
-            .project_instructions_root()
+            .project_instructions_root(&crate::SystemPromptOverride::Inherit)
             .await
             .map(std::path::Path::to_path_buf);
         let result = if probe_fails {

@@ -32,6 +32,27 @@ fn citation() -> Value {
     })
 }
 
+#[test]
+fn replay_recognizes_the_same_web_annotations_as_capture() {
+    let file = json!({"type": "file_citation"});
+    for annotations in [
+        Value::Null,
+        citation(),
+        json!([]),
+        json!([null, file]),
+        json!([file, citation()]),
+        json!([citation(), citation()]),
+    ] {
+        let content = json!({"type": "message_annotations", "annotations": annotations});
+        assert_eq!(
+            is_web_search_citations(&content),
+            web_search_message_annotations(&annotations).is_some()
+        );
+    }
+    let other = json!({"type": "web_search_call", "annotations": [citation()]});
+    assert!(!is_web_search_citations(&other));
+}
+
 fn sources() -> Value {
     json!([
         {"type": "url", "url": "https://example.com/meerkat"},

@@ -312,6 +312,108 @@ fn project_gemini_replay_messages(messages: &[Message]) -> Result<Vec<Message>, 
     Ok(projected)
 }
 
+/// Encode compact JSON for pressure, provenance and native streaming. Only
+/// descend through Gemini's content fields. Leave arbitrary tool arguments,
+/// schemas, and the Code Assist envelope to serde_json.
+fn encode_gemini_body(body: &Value) -> Result<Vec<u8>, serde_json::Error> {
+    fn clean_prefix(text: &str) -> usize {
+        let mut clean = 0;
+        for chunk in text.as_bytes().chunks(128) {
+            // Compact serde_json escapes only controls, quotes and backslashes.
+            if chunk.iter().fold(false, |found, &byte| {
+                found | (byte < 0x20) | (byte == b'"') | (byte == b'\\')
+            }) {
+                return text.floor_char_boundary(clean);
+            }
+            clean += chunk.len();
+        }
+        clean
+    }
+
+    fn write(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), serde_json::Error> {
+        match value {
+            Value::String(text) if text.len() >= 256 => {
+                let (prefix, rest) = text.split_at(clean_prefix(text));
+                // Splitting the first run of clean bytes across writes can
+                // change Vec growth. Let serde_json write the entire run
+                // when a short prefix alone would require a larger buffer.
+                if prefix.is_empty()
+                    || (rest.len() > prefix.len() && out.capacity() - out.len() <= prefix.len())
+                {
+                    return serde_json::to_writer(out, text);
+                }
+                out.push(b'"');
+                out.extend_from_slice(prefix.as_bytes());
+                if rest.is_empty() {
+                    out.push(b'"');
+                } else {
+                    // Join the escaped suffix without its opening quote.
+                    let start = out.len();
+                    serde_json::to_writer(&mut *out, rest)?;
+                    out.remove(start);
+                }
+            }
+            Value::Array(items) if depth > 0 => {
+                out.push(b'[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write(out, item, depth - 1)?;
+                }
+                out.push(b']');
+            }
+            Value::Object(fields) if depth > 0 => {
+                out.push(b'{');
+                for (index, (key, field)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut *out, key)?;
+                    out.push(b':');
+                    match key.as_str() {
+                        "contents" | "parts" | "text" | "functionResponse" | "response"
+                        | "output" | "error" => write(out, field, depth - 1)?,
+                        _ => serde_json::to_writer(&mut *out, field)?,
+                    }
+                }
+                out.push(b'}');
+            }
+            _ => serde_json::to_writer(out, value)?,
+        }
+        Ok(())
+    }
+
+    if !matches!(body.get("contents"), Some(Value::Array(rows)) if rows.len() >= 4) {
+        return serde_json::to_vec(body);
+    }
+    let mut out = Vec::with_capacity(128);
+    // contents[].parts[].functionResponse.response.{output,error}
+    write(&mut out, body, 8)?;
+    Ok(out)
+}
+
+// The caller sets application/json before signing. Native reqwest keeps
+// those headers, while the browser's json() replaces the content type.
+fn build_gemini_stream_request(
+    builder: reqwest::RequestBuilder,
+    body: &Value,
+) -> Result<reqwest::Request, LlmError> {
+    let invalid = || LlmError::InvalidRequest {
+        message: "could not construct model request".to_owned(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    return builder.json(body).build().map_err(|_| invalid());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Like reqwest's json(), skip serialization if the URL or headers were invalid.
+        let mut request = builder.build().map_err(|_| invalid())?;
+        *request.body_mut() = Some(encode_gemini_body(body).map_err(|_| invalid())?.into());
+        Ok(request)
+    }
+}
+
 impl GeminiClient {
     /// The provider HTTP client; a failed build fails the request.
     fn http(&self) -> Result<&reqwest::Client, LlmError> {
@@ -2319,9 +2421,7 @@ impl GeminiClient {
                     &url,
                 )
                 .await?;
-            let req = req.json(&body).build().map_err(|_| LlmError::InvalidRequest {
-                message: "could not construct model request".to_owned(),
-            })?;
+            let req = build_gemini_stream_request(req, &body)?;
             let mut diagnostics = Vec::new();
             let response = http::execute_with_authorization_counted(
                 http, req, check.as_ref(), &mut diagnostics,
@@ -2664,7 +2764,7 @@ impl LlmClient for GeminiClient {
             return Ok(None);
         }
         let body = self.build_stream_request_body(&projected_request)?;
-        let encoded_body = serde_json::to_vec(&body).map_err(|error| LlmError::InvalidRequest {
+        let encoded_body = encode_gemini_body(&body).map_err(|error| LlmError::InvalidRequest {
             message: format!("failed to serialize Gemini request body: {error}"),
         })?;
         Ok(Some(
@@ -2888,6 +2988,59 @@ mod tests {
     /// The User row a text-only prompt steer writes into the running turn.
     fn durable_in_turn_user_row() -> Message {
         Message::User(UserMessage::text("also check the second file"))
+    }
+
+    #[test]
+    fn pressure_encoding_matches_compact_json_through_tool_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = GeminiClient::new("test-key".into());
+        // Split the first emoji across a chunk boundary and force escaping
+        // in the next chunk, so the suffix must begin on a UTF-8 boundary.
+        let text = format!("{}📁\n\"\\\u{1f}{}", "x".repeat(127), "é".repeat(128));
+        for failed in [false, true] {
+            let mut messages =
+                durable_in_turn_transcript_with(Message::User(UserMessage::text(text.clone())));
+            messages[2] = Message::tool_results(vec![ToolResult::new(
+                "call_1".into(),
+                "📁".repeat(256),
+                failed,
+            )]);
+            let request =
+                LlmRequest::new("gemini-3.5-flash", messages).with_gemini_tag_merge(|tag| {
+                    tag.cached_content_name = Some("cachedContents/id".into())
+                });
+            let body = client.build_request_body(&request)?;
+            let bytes = serde_json::to_vec(&body)?;
+            assert_eq!(encode_gemini_body(&body)?, bytes);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let builder = client
+                    .http()?
+                    .post("https://example.invalid/")
+                    .header("Content-Type", "application/json")
+                    .header("x-goog-api-key", "test-key");
+                let expected = builder.try_clone().unwrap().json(&body).build()?;
+                let actual = build_gemini_stream_request(builder, &body)?;
+                assert_eq!(actual.headers(), expected.headers());
+                assert_eq!(
+                    actual.body().unwrap().as_bytes(),
+                    expected.body().unwrap().as_bytes()
+                );
+            }
+            let pressure = client
+                .request_pressure(&request)?
+                .ok_or("missing pressure")?;
+            assert_eq!(pressure.encoded_bytes, bytes.len() as u64);
+            assert_eq!(
+                pressure.lowered_request_provenance,
+                Some(meerkat_core::LoweredRequestProvenance::from_body(
+                    Provider::Gemini,
+                    meerkat_core::LoweredRequestEncoding::GeminiGenerateContentJson,
+                    &bytes,
+                ))
+            );
+        }
+        Ok(())
     }
 
     #[test]

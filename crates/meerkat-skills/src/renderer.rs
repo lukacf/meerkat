@@ -165,6 +165,11 @@ pub fn render_injection_with_limit(key: &SkillKey, body: &str, max_bytes: usize)
 /// Escape any `</skill...>` variants in skill body content.
 /// Returns `Cow::Borrowed` when no escaping is needed (common case — zero allocation).
 fn escape_closing_tags(body: &str) -> Cow<'_, str> {
+    // Every regex match starts with this literal, including when Unicode
+    // case folding or whitespace is involved. Plain Markdown needs no regex.
+    if !body.contains("</") {
+        return Cow::Borrowed(body);
+    }
     closing_tag_regex().replace_all(body, r"<\/skill>")
 }
 
@@ -212,6 +217,23 @@ mod tests {
             source_uuid: SourceUuid::builtin(),
             description: desc.into(),
             count,
+        }
+    }
+
+    #[test]
+    fn closing_tag_prefilter_preserves_unicode_regex_semantics() {
+        for text in [
+            "ordinary markdown",
+            "<skill> or < /skill>",
+            "</unrelated>",
+            "</SkIlL\n>",
+            "</\u{17f}\u{212a}ill\u{3000}>",
+            "</skill></sKiLl >",
+        ] {
+            assert_eq!(
+                escape_closing_tags(text),
+                closing_tag_regex().replace_all(text, r"<\/skill>")
+            );
         }
     }
 

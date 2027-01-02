@@ -288,7 +288,7 @@ def application_inventory_input(value, *, member_classes=None):
     return content
 
 
-def environment_fields(spec):
+def environment_fields(spec, *, include_workspace=True):
     fields = {}
     provider_keys = {provider["envKey"] for provider in PROVIDERS.values()}
     def add(key, label, secret=True, required=True):
@@ -326,7 +326,7 @@ def environment_fields(spec):
                     secret=item.secret if item else True, required=connection.id in used and (item.required if item else True))
                 if item and item.default and not item.secret and not fields[key]["secret"]:
                     fields[key]["default"] = item.default
-    if any(item.tools.workspace for item in spec.agent_classes):
+    if include_workspace and any(item.tools.workspace for item in spec.agent_classes):
         add("FILES_ROOT", "Connected folder (blank uses ./workspace)", secret=False, required=False)
     if spec.knowledge.mode != "none":
         add(spec.knowledge.token_env, "Knowledge service agent JWT", required=any(item.tools.knowledge for item in spec.agent_classes))
@@ -1248,10 +1248,14 @@ def package_preview(value):
 def build_archive(value):
     """The agent-team download: the public Meta package that Install agent team installs."""
     spec = _spec(value)
+    return package_archive(spec.project.slug, generate_package(spec, public_runtime=True))
+
+
+def package_archive(folder, files):
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for item in generate_package(spec, public_runtime=True):
-            info = zipfile.ZipInfo(f"{spec.project.slug}/{item.path}")
+        for item in files:
+            info = zipfile.ZipInfo(f"{folder}/{item.path}")
             info.create_system = 3
             info.external_attr = (0o100000 | item.mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED

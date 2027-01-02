@@ -76,8 +76,10 @@ const deferred = () => {
   return { promise, resolve };
 };
 const jsonResponse = (body, status = 200) => ({ ok: status < 400, status, json: async () => body });
-const validation = () => jsonResponse({ files: [], checks: ['Inert package preview'], identities: 1 });
-const packageResponse = () => ({ ok: true, status: 200, blob: async () => new Blob(['inert package marker']) });
+const validation = () => jsonResponse({ valid: true, files: [], checks: ['Inert package preview'], identities: 1 });
+// A ZIP containing a single fixture.txt, with the same media type as both exporters.
+const archive = Buffer.from('UEsDBBQAAAAAAAAAIQDqthhgFAAAABQAAAALAAAAZml4dHVyZS50eHRpbmVydCBwYWNrYWdlIG1hcmtlclBLAQIUAxQAAAAAAAAAIQDqthhgFAAAABQAAAALAAAAAAAAAAAAAACAAQAAAABmaXh0dXJlLnR4dFBLBQYAAAAAAQABADkAAAA9AAAAAAA=', 'base64');
+const packageResponse = () => new Response(archive, { headers: { 'Content-Type': 'application/zip' } });
 function fixture() {
   const guideId = 'owned-export-guide', values = new Map([[GUIDE_KEY, guideId], [DRAFT_KEY, JSON.stringify(plan())]]);
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
@@ -93,7 +95,7 @@ function fixture() {
     if (method === 'POST' && url === '/api/blueprint/import')
       return importReply ? importReply(options, body) : jsonResponse({ blueprint: body });
     if (method === 'POST' && url === '/api/blueprint/validate') return await validationReply();
-    if (method === 'POST' && url === '/api/blueprint/package') return await packageReply();
+    if (method === 'POST' && ['/api/blueprint/package', '/api/blueprint/docker'].includes(url)) return await packageReply();
     if (method !== 'GET') { unexpected.push(call); throw Error(`Unexpected inert mutation: ${method} ${url}`); }
     if (url === '/api/workbench') return jsonResponse({ blueprint: plan(), capabilities: {}, architect: { available: false, busy: false, model: 'gpt-6.1-sol' } });
     if (url === `/api/guide/${guideId}`) return jsonResponse({
@@ -155,7 +157,7 @@ async function mountedApp(t, state, verify) {
     await verify({ document: dom.window.document, finish });
     assert.deepEqual(state.unexpected, [], 'Only explicitly mocked reads/import/preview/package requests are allowed');
     assert.ok(state.calls.filter(call => call.method !== 'GET').every(call =>
-      ['/api/blueprint/import', '/api/blueprint/validate', '/api/blueprint/package'].includes(call.url)),
+      ['/api/blueprint/import', '/api/blueprint/validate', '/api/blueprint/package', '/api/blueprint/docker'].includes(call.url)),
       'Export never starts a guide, model, provider, installation or native operation');
   } finally {
     if (root) await act(async () => root.unmount());
@@ -183,8 +185,98 @@ async function newIdenticalOwner(document) {
 const alerts = document => [...document.querySelectorAll('.error-banner, .setup-global-error')].map(node => node.textContent).join(' ');
 const success = document => [...document.querySelectorAll('.toast')].some(node => node.textContent.includes('Your deployment package is ready.'));
 
+test('Docker owns both download buttons until its ZIP arrives and labels the native preview', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), waiting = deferred();
+  state.packageReply(() => ({ ok: true, status: 200, blob: () => waiting.promise }));
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    const before = state.calls.length;
+    const docker = button(document, 'Download Docker deployment');
+    const native = button(document, 'Download native deployment');
+    await act(async () => { docker.click(); docker.click(); native.click(); await settle(); });
+    assert.equal(docker.disabled, true);
+    assert.equal(native.disabled, true);
+    assert.deepEqual(state.calls.slice(before).filter(call => call.method === 'POST').map(call => call.url),
+      ['/api/blueprint/validate', '/api/blueprint/docker']);
+    assert.match(document.querySelector('.package-preview h2').textContent, /Native installation/);
+    assert.match(document.querySelector('.run-command').textContent, /native installation/);
+    assert.equal(state.downloads.length, 0);
+    await finish(waiting, await packageResponse().blob());
+    assert.match(document.querySelector('.toast').textContent, /Docker.*sh deploy.sh/);
+    assert.deepEqual(state.downloads.map(item => item.name), ['owned-export-draft-docker.zip']);
+    assert.equal(native.disabled, false);
+  });
+});
+
+test('editing then undoing retires an old Docker export without unlocking a newer native export', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), stale = deferred(), current = deferred();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    state.packageReply(() => stale.promise);
+    await click(document, 'Download Docker deployment');
+    for (const label of ['Linux machine', 'Undo last change'])
+      await act(async () => { document.querySelector(`button[aria-label="${label}"]`).click(); await settle(); });
+    assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), plan());
+    state.packageReply(() => current.promise);
+    await click(document, 'Download native deployment');
+    await finish(stale, packageResponse());
+    assert.equal(state.downloads.length, 0);
+    assert.equal(button(document, 'Download Docker deployment').disabled, true);
+    await finish(current, packageResponse());
+    assert.deepEqual(state.downloads.map(item => item.name), ['owned-export-draft.zip']);
+  });
+});
+
+test('failed validation and invalid ZIP replies show an error, allow retry and never report success', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture();
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    state.validationReply(() => jsonResponse({ valid: false }));
+    await click(document, 'Download Docker deployment');
+    assert.match(alerts(document), /could not validate/);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/docker'), false);
+    assert.equal(document.querySelector('.package-preview') === null, true);
+    state.validationReply(validation);
+    for (const reply of [new Response(null, { status: 204 }),
+      new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } }),
+      new Response(archive.subarray(0, -8), { headers: { 'Content-Type': 'application/zip' } })]) {
+      state.packageReply(() => reply);
+      await click(document, 'Download Docker deployment');
+      assert.match(alerts(document), /deployment ZIP/);
+      assert.equal(document.querySelector('.toast') === null, true);
+      assert.equal(state.downloads.length, 0);
+    }
+    state.packageReply(packageResponse);
+    await click(document, 'Download native deployment');
+    assert.deepEqual(state.downloads.map(item => item.name), ['owned-export-draft.zip']);
+    assert.equal(alerts(document), '');
+  });
+});
+
 // One mounted journey exercises the same existing selection owner across all
 // three awaits, including a replacement owner with byte-identical blueprint.
+test('Docker exports the displayed blueprint and discards responses from a previous editor', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.parse('2026-10-09T08:00:00Z') });
+  const state = fixture();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    const waiting = deferred();
+    state.packageReply(() => waiting.promise);
+    await click(document, 'Download Docker deployment');
+    assert.deepEqual(state.calls.find(call => call.url === '/api/blueprint/docker').body, plan());
+    await newIdenticalOwner(document);
+    await finish(waiting, packageResponse());
+    assert.equal(state.downloads.length, 0);
+    state.packageReply(packageResponse);
+    await click(document, 'Download Docker deployment');
+    assert.deepEqual(state.downloads.map(item => item.name), ['owned-export-draft-docker.zip']);
+    assert.ok(!state.calls.some(call => call.url === '/api/blueprint/package'));
+  });
+});
+
 test('Advanced export belongs to its exact editor and blueprint through preview, response and body awaits', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: Date.parse('2026-10-09T08:00:00Z') });
   for (const scenario of ['response-owner', 'body-blueprint', 'validation-owner', 'package-error-owner', 'review-error-owner', 'current']) {
@@ -194,7 +286,7 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
       const waiting = deferred();
       if (scenario === 'response-owner') {
         state.packageReply(() => waiting.promise);
-        await click(document, 'Download deployment');
+        await click(document, 'Download native deployment');
         const captured = state.calls.find(call => call.url === '/api/blueprint/package').body;
         await newIdenticalOwner(document);
         assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), captured, 'Replacement owner has identical blueprint bytes');
@@ -203,7 +295,7 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
         assert.equal(success(document), false, 'A stale response must not toast over the new owner');
       } else if (scenario === 'body-blueprint') {
         state.packageReply(() => ({ ok: true, status: 200, blob: () => waiting.promise }));
-        await click(document, 'Download deployment');
+        await click(document, 'Download native deployment');
         await act(async () => { document.querySelector('.project-switch').click(); await settle(); });
         const input = document.querySelector('.modal-body input');
         assert.ok(input);
@@ -219,7 +311,7 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
         assert.equal(JSON.parse(state.values.get(DRAFT_KEY)).project.name, 'Newer export draft');
       } else if (scenario === 'validation-owner' || scenario === 'review-error-owner') {
         state.validationReply(() => waiting.promise);
-        await click(document, scenario === 'review-error-owner' ? 'Review package' : 'Download deployment');
+        await click(document, scenario === 'review-error-owner' ? 'Review package' : 'Download native deployment');
         await newIdenticalOwner(document);
         await finish(waiting, jsonResponse({ detail: 'Old owner validation refusal.' }, 400));
         assert.equal(alerts(document), '', 'Late validation errors cannot overwrite an identical replacement owner');
@@ -227,21 +319,21 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
         assert.equal(state.downloads.length, 0); assert.equal(success(document), false);
       } else if (scenario === 'package-error-owner') {
         state.packageReply(() => ({ ok: false, status: 400, json: () => waiting.promise }));
-        await click(document, 'Download deployment'); await newIdenticalOwner(document);
+        await click(document, 'Download native deployment'); await newIdenticalOwner(document);
         await finish(waiting, { detail: 'Old owner package refusal.' });
         assert.equal(alerts(document), '', 'Late package error JSON cannot overwrite a replacement owner');
         assert.equal(state.downloads.length, 0); assert.equal(success(document), false);
       } else {
-        await click(document, 'Download deployment');
+        await click(document, 'Download native deployment');
         assert.equal(state.downloads.length, 1, 'A current package still downloads exactly once');
         assert.equal(state.downloads[0].name, 'owned-export-draft.zip');
-        assert.equal(await state.blobs.get(state.downloads[0].href).text(), 'inert package marker');
+        assert.deepEqual(Buffer.from(await state.blobs.get(state.downloads[0].href).arrayBuffer()), archive);
         assert.deepEqual(state.calls.find(call => call.url === '/api/blueprint/package').body, plan());
         assert.equal(success(document), true);
         state.validationReply(() => jsonResponse({ detail: 'Current validation refusal.' }, 400));
         await click(document, 'Review package'); assert.match(alerts(document), /Current validation refusal/);
         state.validationReply(() => validation()); state.packageReply(() => jsonResponse({ detail: 'Current package refusal.' }, 400));
-        await click(document, 'Download deployment'); assert.match(alerts(document), /Current package refusal/);
+        await click(document, 'Download native deployment'); assert.match(alerts(document), /Current package refusal/);
         assert.equal(state.downloads.length, 1, 'Failed requests do not duplicate the successful current export');
       }
       assert.equal(state.values.get(GUIDE_KEY), state.guideId, 'The saved guide selection is preserved');
@@ -275,7 +367,7 @@ test('Advanced saves the exact reviewed definition without offering installation
   state.validationReply(() => pendingPreview(reviewedTeam));
   await mountedApp(t, state, async ({ document }) => {
     await enterAdvanced(document);
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     assert.equal(showsExport(document), false);
     await click(document, 'Review package');
     const preview = document.querySelector('.package-preview');
@@ -304,7 +396,7 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.deepEqual(state.downloads, []);
     assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
     assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     const callsBeforeSave = state.calls.length;
     await click(document, 'Save team JSON');
     assert.equal(state.calls.length, callsBeforeSave);
@@ -355,7 +447,7 @@ test('Advanced lists each publication separately and downloads only the reviewed
     assert.match(publications.textContent, /Chat messages and file downloads cannot publish/);
     assert.equal(preview.querySelector('[aria-label="Requested reads"]') === null, true);
     assert.doesNotMatch(preview.textContent, /may ask to read|\/prepare-read|draft-startup/);
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     assert.equal(preview.querySelector('pre').textContent, reply().portable_team);
     assert.equal(handoff(preview).value, `owned-export-draft ${reply().portable_team_sha256}`);
     assert.deepEqual(state.downloads, []);
@@ -369,7 +461,7 @@ test('Advanced lists each publication separately and downloads only the reviewed
     team.requirements.may_request[0].resource = 'elsewhere';
     await click(document, 'Review package');
     assert.equal(showsExport(document), false, 'A fresh digest cannot authorize a different publication');
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
   });
 });
@@ -431,7 +523,7 @@ test('Fixed teams without service requests retain both reviewed JSON and their o
     const bytes = Buffer.from(await state.blobs.get(state.downloads[0].href).arrayBuffer());
     assert.equal(createHash('sha256').update(bytes).digest('hex'), reviewedDigest);
     assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
-    await click(document, 'Download deployment');
+    await click(document, 'Download native deployment');
     assert.deepEqual(state.downloads.map(d => d.name), ['owned-export-draft.team.json', 'owned-export-draft.zip']);
     await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
     assert.equal(showsExport(document), false);
@@ -441,7 +533,7 @@ test('Fixed teams without service requests retain both reviewed JSON and their o
       await click(document, 'Review package');
       assert.equal(showsExport(document), false);
       assert.equal(Boolean(handoff(document)), false);
-      assert.equal(button(document, 'Download deployment').disabled, false);
+      assert.equal(button(document, 'Download native deployment').disabled, false);
     }
   });
 });
@@ -474,7 +566,7 @@ test('Advanced rejects stale team previews after edits, retry or replacement by 
     await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
     assert.equal(showsExport(document), false);
     assert.equal(Boolean(handoff(document)), false);
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     for (const invalid of [undefined, '  ', { stale: true }]) {
       state.validationReply(() => pendingPreview(invalid));
       await click(document, 'Review package');
@@ -661,7 +753,7 @@ test('Advanced authors, reviews and saves service reads, then invalidates the re
     assert.deepEqual(requirements()['planner:main'], { needs: [], may_request: [optional] });
     await click(document, 'Deployment');
     assert.equal(showsExport(document), false);
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     await click(document, 'Review package');
     assert.equal(showsExport(document), false, 'A fresh digest for the old startup read cannot replace the optional request');
     state.validationReply(() => pendingPreview(teamSource([], [{ member: 'planner:main', ...optional }])));
@@ -707,13 +799,13 @@ test('A mixed plan can go to Connect without exporting the team or installing an
       state.validationReply(() => previewFor({ ...requirements, may_request }));
       await click(document, 'Review package');
       assert.equal(document.querySelector('[aria-label="Connect tool plan"]') === null, true);
-      assert.equal(button(document, 'Download deployment').disabled, true);
+      assert.equal(button(document, 'Download native deployment').disabled, true);
       assert.deepEqual(state.downloads, []);
     }
     state.validationReply(() => previewFor(requirements));
     await click(document, 'Review package');
     assert.equal(showsExport(document), false);
-    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(button(document, 'Download native deployment').disabled, true);
     const preview = document.querySelector('[aria-label="Connect tool plan"]');
     assert.deepEqual(JSON.parse(preview.querySelector('pre').textContent), requirements);
     const before = state.calls.length;

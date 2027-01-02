@@ -48,11 +48,12 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
   const browser = scenario?.startsWith('browser');
+  const docker = kind === 'docker';
   const withoutGuide = scenario?.startsWith('browser-reopen-without-guide');
   const reopen = scenario === 'browser-reopen' || withoutGuide;
   const guideStatus = withoutGuide ? { available: false, status: 'unavailable', startup_retry_required: false } : { available: true, status: 'ready' };
   const unsupportedColony = scenario === 'terminal-unsupported';
-  const plainColony = scenario === 'terminal-plain' || scenario === 'browser-plain' || unsupportedColony;
+  const plainColony = scenario === 'terminal-plain' || scenario === 'browser-plain' || unsupportedColony || docker;
   const localFinder = scenario === 'terminal-finder';
   const localSetup = plainColony || localFinder || browser;
   const terminal = scenario?.startsWith('terminal');
@@ -71,6 +72,7 @@ async function manualExportRecovery(kind, scenario = null) {
     messages: [{ id: 'real-user', role: 'user', text: 'Prepare workshop handovers for our coordinators.' }],
     readiness: { ready: true, decision_blockers: [] }, capabilities: { available: true } });
   const a = guide('manual-export-a', 'Workshop A'), b = guide('manual-export-b', 'Workshop B');
+  if (docker) a.blueprint.target = 'linux';
   if (withoutGuide && scenario.endsWith('-edit')) {
     const status = scenario.endsWith('-failed-edit') ? 'failed' : 'interrupted';
     a.operation = { status, version: a.version, request_id: 'e'.repeat(64),
@@ -126,11 +128,11 @@ async function manualExportRecovery(kind, scenario = null) {
     acceptance: { issuer: 'mobkit-launch-acceptance-host', source_digest: (owner.id === a.id ? 'a' : 'b').repeat(64),
       status: 'pass', tests_run: 1, requirements: [], counterexamples: [], summary: 'Inert accepted application source.' },
     files: [], checks: [], progress: [] });
-  const packageUrl = checkedApplication
+  const packageUrl = docker ? '/api/blueprint/docker' : checkedApplication
     ? `/api/guide/${a.id}/implementation/package?build_id=${build(a).build_id}` : '/api/blueprint/package';
   const validationUrl = '/api/blueprint/validate';
   const validation = { valid: true, package_availability: { available: true }, files: [], checks: [] };
-  if (scenario) {
+  if (scenario && !docker) {
     validation.valid = scenario !== 'invalid';
     validation.package_availability = { available: false, reason: 'This host cannot package the requested operations.' };
     validation.resolved = { requirements: { schema_version: 1,
@@ -260,7 +262,7 @@ async function manualExportRecovery(kind, scenario = null) {
         assert.equal(options.headers?.['Content-Type'], 'application/json');
         if (url === validationUrl) {
           validationReads++;
-          if (scenario) return hold('validation', options);
+          if (scenario && !docker) return hold('validation', options);
           if (kind === 'native-validation' && validationReads <= 2) return hold('validation', options);
           assert.ok(validationReads <= 3, 'Validation is not automatically retried');
           return { ok: true, status: 200, json: async () => structuredClone(validation) };
@@ -269,6 +271,7 @@ async function manualExportRecovery(kind, scenario = null) {
       if (url === packageUrl) {
         assert.equal(method, checkedApplication ? 'GET' : 'POST', 'Native export remains an exact-plan POST and checked application remains GET-only');
         packageReads++;
+        if (docker) return hold('body', options);
         if (kind !== 'native-validation' && packageReads <= 2) return hold(kind === 'native-headers' ? 'headers' : 'body', options);
         assert.equal(packageReads, kind === 'native-validation' ? 1 : 3, 'Only explicit retries may obtain another ZIP');
         return { ok: true, status: 200, blob: async () => new Blob([finalContent]) };
@@ -343,9 +346,40 @@ async function manualExportRecovery(kind, scenario = null) {
       const entry = document.querySelector('[aria-label="Local colony setup"]');
       assert.match(entry.textContent, /Review access or reopen Meta Console/);
       assert.match(document.querySelector('.setup-visually-hidden[role="status"]').textContent,
-        /Plan saved\. Connect services or manage an existing colony/);
+        docker ? /Plan saved\. Download the Docker deployment/ : /Plan saved\. Connect services or manage an existing colony/);
       assert.equal(entry.querySelectorAll('button').length, 1);
       assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Opening a saved plan does not poll the host');
+      if (docker) {
+        const buttons = [...document.querySelectorAll('button')].filter(button => button.textContent.includes('Download Docker deployment'));
+        assert.equal(buttons.length, 1);
+        assert.ok(buttons[0].classList.contains('primary'));
+        assert.ok(!buttons[0].closest('details:not([open])'), 'The server default must be visible before expanding extra options');
+        assert.ok(buttons[0].compareDocumentPosition(entry) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
+        const actions = buttons[0].closest('.setup-server-actions');
+        assert.ok(actions.contains(entry));
+        const instructions = actions.nextElementSibling;
+        assert.ok(instructions.matches('details:not([open])'));
+        assert.match(instructions.querySelector('summary').textContent, /existing Docker host/);
+        assert.match(entry.textContent, /on this computer/);
+        assert.match(instructions.textContent, /localhost refers to the container/);
+        assert.match(instructions.textContent, /sh deploy.sh/);
+        await click(buttons[0]);
+        await observeRead(0);
+        assert.equal(named('Preparing Docker deployment…').disabled, true);
+        assert.equal(named('Connect services or manage colony').disabled, true);
+        assert.equal(named('Download agent team package').disabled, true);
+        assert.doesNotMatch(document.body.textContent, /Preparing package|Docker download started/);
+        await finish(held[0], finalContent);
+        assert.equal(named('Download Docker deployment').disabled, false);
+        assert.equal(named('Connect services or manage colony').disabled, false);
+        assert.match(actions.querySelector('[role="status"]').textContent, /Docker download started/);
+        assert.doesNotMatch(manual().textContent, /Package download started/);
+        assert.deepEqual(downloads.map(item => item.filename), ['workshop-a-docker.zip']);
+        assert.deepEqual(calls.filter(call => call.method !== 'GET').map(call => call.url), [validationUrl, packageUrl]);
+        assert.ok(named('Connect services or manage colony'));
+        assert.equal(calls.some(call => call.url.startsWith(colony)), false);
+        return;
+      }
       if (withoutGuide) {
         if (a.operation) assert.match(document.querySelector('.setup-operation-failure').textContent, /Add a reviewer/);
         const guideSettingsButton = document.querySelector('.setup-provider-model').closest('button');
@@ -730,6 +764,8 @@ async function manualExportRecovery(kind, scenario = null) {
 
 test('manual checked-application export recovers a held ZIP body without losing the guide draft or downloading a departed owner',
   () => manualExportRecovery('checked-application'));
+test('the browser offers Docker first for a Linux server team and keeps local management available',
+  () => manualExportRecovery('docker', 'browser-linux'));
 for (const [scenario, outcome] of [
   ['browser-plain', 'deploys the reviewed revision once, recovers a lost reply and confirms stop'],
   ['browser-reopen-without-guide', 'manages an accepted team without opening Guide settings when the Guide is offline'],

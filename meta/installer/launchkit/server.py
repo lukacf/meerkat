@@ -2068,6 +2068,19 @@ async def blueprint_package(value: dict):
     return Response(archive, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{spec.project.slug}.zip"'})
 
 
+@app.post("/api/blueprint/docker")
+async def blueprint_docker(value: dict):
+    from .docker_colony import build_archive
+    require_agent_team_export()
+    spec = blueprint_or_error(value)
+    try:
+        archive = await asyncio.to_thread(build_archive, spec)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    return Response(archive, media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="{spec.project.slug}-docker.zip"'})
+
+
 @app.post("/api/blueprint/import")
 async def import_blueprint(request: Request, value: dict):
     from .blueprint import from_v1, parse_blueprint_json

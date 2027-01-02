@@ -463,6 +463,14 @@ fn followed_from_now(mob: &MobHandle) -> MobMachineStateChanges {
     changes
 }
 
+/// Keep the exact reader of this order for the evidence lookup. Only
+/// following a hand-over reads as the carrier's operator. The outbox for
+/// writes remains bound to the original counterpart.
+struct ReceivedOrder {
+    order: WorkOrderRead,
+    reader: WorkGraphService,
+}
+
 /// The receiving side of one sending half, as a pass reads it: the
 /// accepting mob's service bound as the offering member's counterpart, the
 /// sending half's id as that side names it, and the receiving half where
@@ -470,7 +478,7 @@ fn followed_from_now(mob: &MobHandle) -> MobMachineStateChanges {
 struct ReceivingSide {
     outbox: WorkGraphService,
     theirs: WorkCounterpartOrderRef,
-    received: Option<WorkOrderRead>,
+    received: Option<ReceivedOrder>,
     // The counterpart id remains the replay key even after a hand-over.
     original: Option<WorkOrderId>,
 }
@@ -1450,10 +1458,13 @@ impl WorkOrderHost {
             ));
         }
         Ok(Some(ReceivingSide {
-            outbox,
             theirs,
             original: received.as_ref().map(|order| order.id.clone()),
-            received,
+            received: received.map(|order| ReceivedOrder {
+                order,
+                reader: outbox.clone(),
+            }),
+            outbox,
         }))
     }
 
@@ -1610,41 +1621,19 @@ impl WorkOrderHost {
     }
 
     /// A digest for each piece of evidence the closure of `received` is
-    /// bound to, over the evidence reference as the accepting mob's item
-    /// holds it. The evidence itself stays in that mob's graph.
+    /// bound to, as Core resolved it at the close. The evidence itself
+    /// stays in the accepting mob's graph.
     async fn digests_of(
         &self,
-        receiving: &LoadedGraph,
-        received: &WorkOrderRead,
+        received: &ReceivedOrder,
     ) -> Result<Vec<WorkOrderEvidenceRef>, String> {
-        let Some(closure) = &received.closure else {
-            return Ok(Vec::new());
-        };
-        if closure.evidence.is_empty() {
-            return Ok(Vec::new());
-        }
-        let WorkOrderSubject::Item { item_id, .. } = &received.subject else {
-            return Err("a closed receiving half names no item".to_string());
-        };
-        let item = receiving
-            .service
-            .get(None, None, item_id.clone())
+        let bound = received
+            .reader
+            .order_closure_evidence(&received.order.id)
             .await
             .map_err(text)?;
-        let mut digests = Vec::with_capacity(closure.evidence.len());
-        for reference in &closure.evidence {
-            let WorkOrderEvidenceRef::Item { evidence_id, .. } = reference else {
-                continue;
-            };
-            let Some(evidence) = item
-                .evidence_refs
-                .iter()
-                .find(|evidence| &evidence.id == evidence_id)
-            else {
-                return Err(format!(
-                    "the evidence {evidence_id} of a closed receiving half is not on its item"
-                ));
-            };
+        let mut digests = Vec::with_capacity(bound.len());
+        for evidence in &bound {
             let bytes = serde_json::to_vec(evidence).map_err(text)?;
             digests.push(WorkOrderEvidenceRef::counterpart_digest(
                 evidence.kind.clone(),
@@ -1676,11 +1665,15 @@ impl RelayIo<'_> {
             .ok_or_else(|| "relay requested a missing receiving side".to_owned())
     }
 
-    fn received(&self) -> Result<&WorkOrderRead, String> {
+    fn received_with_reader(&self) -> Result<&ReceivedOrder, String> {
         self.side()?
             .received
             .as_ref()
             .ok_or_else(|| "relay requested an absent order".to_owned())
+    }
+
+    fn received(&self) -> Result<&WorkOrderRead, String> {
+        Ok(&self.received_with_reader()?.order)
     }
 
     async fn perform(&mut self, command: RelayEffect) -> Result<RelayInput, String> {
@@ -1715,8 +1708,9 @@ impl RelayIo<'_> {
             RelayEffect::Refresh => {
                 let side = self.side()?;
                 let id = side.original.as_ref().ok_or("no receiving id to refresh")?;
-                let order = side.outbox.get_order(id).await.map_err(text)?;
-                self.observe(order)
+                let reader = side.outbox.clone();
+                let order = reader.get_order(id).await.map_err(text)?;
+                self.observe(order, reader)
             }
             RelayEffect::Follow => {
                 let hand = self.received()?;
@@ -1741,7 +1735,7 @@ impl RelayIo<'_> {
                     .bound_to(carrier)
                     .as_order_operator();
                 let order = reader.get_order(successor).await.map_err(text)?;
-                self.observe(order)
+                self.observe(order, reader)
             }
             RelayEffect::ReadSeats => {
                 let Route::Loaded { sending, receiving } = self.route else {
@@ -1772,10 +1766,10 @@ impl RelayIo<'_> {
             write => {
                 // Stored reads have no write endpoints. Return that fact
                 // to the very instruction a live pass would execute.
-                let Route::Loaded { sending, receiving } = self.route else {
+                let Route::Loaded { sending, .. } = self.route else {
                     return Ok(RelayInput::Blocked);
                 };
-                self.refusal = self.write(write, sending, receiving).await?;
+                self.refusal = self.write(write, sending).await?;
                 Ok(match &self.refusal {
                     Some(reason) => RelayInput::Refused {
                         facts_unavailable: matches!(
@@ -1789,12 +1783,16 @@ impl RelayIo<'_> {
         }
     }
 
-    fn observe(&mut self, order: WorkOrderRead) -> Result<RelayInput, String> {
+    fn observe(
+        &mut self,
+        order: WorkOrderRead,
+        reader: WorkGraphService,
+    ) -> Result<RelayInput, String> {
         let input = receiving_observation(&order)?;
         self.side
             .as_mut()
             .ok_or("no receiving side for the relay observation")?
-            .received = Some(order);
+            .received = Some(ReceivedOrder { order, reader });
         Ok(input)
     }
 
@@ -1802,7 +1800,6 @@ impl RelayIo<'_> {
         &self,
         command: RelayEffect,
         sending: &LoadedGraph,
-        receiving: &LoadedGraph,
     ) -> Result<Option<meerkat::WorkOrderRefusal>, String> {
         let side = self.side()?;
         let sent = self.sent;
@@ -1910,9 +1907,10 @@ impl RelayIo<'_> {
                     "expired",
                 ),
                 RelayEffect::Close { successor } => {
-                    let received = self.received()?;
+                    let bound = self.received_with_reader()?;
+                    let received = &bound.order;
                     let closure = received.closure.as_ref().ok_or("no closure to carry")?;
-                    let evidence = self.host.digests_of(receiving, received).await?;
+                    let evidence = self.host.digests_of(bound).await?;
                     // Only the outcome and digests travel from a successor.
                     let (stated, result) = if successor {
                         (None, None)

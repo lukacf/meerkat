@@ -4548,6 +4548,152 @@ async fn only_a_committed_final_close_hints_the_ready_dependents() {
 }
 
 #[tokio::test]
+async fn order_evidence_stays_at_the_close_revision_after_a_later_withdrawal() {
+    use crate::order::{WorkOrderCloseOutcome, WorkOrderEvidenceRef};
+    use crate::{AddEvidenceRequest, WorkEvidenceRef};
+
+    for mut graph in SeverGraph::both(RowFacts::default) {
+        let (accepted, item) = assignment_to_bob(&graph).await;
+        let holder = graph.as_principal("bob");
+        let finding = WorkEvidenceRef::new("finding", "count");
+        let support = WorkEvidenceRef::new("report", "support");
+        let mut revision = item.revision;
+        let append = |expected_revision, evidence| AddEvidenceRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision,
+            evidence,
+        };
+        let close = WorkOrderInputRequest::new(
+            accepted.id.clone(),
+            accepted.version,
+            WorkOrderInput::close(
+                WorkOrderCloseOutcome::Completed,
+                vec![
+                    WorkOrderEvidenceRef::item("count"),
+                    WorkOrderEvidenceRef::item("support"),
+                ],
+            ),
+        );
+        for evidence in [
+            support.clone(),
+            WorkEvidenceRef::new("draft", "count"),
+            WorkEvidenceRef::new("retract", "first").with_withdraws(["count"]),
+        ] {
+            revision = holder
+                .add_evidence(append(revision, evidence))
+                .await
+                .unwrap()
+                .revision;
+        }
+        assert!(matches!(
+            holder.order_input(close.clone(), key("too early")).await,
+            Err(WorkOrderError::Refused(
+                WorkOrderRefusal::EvidenceUnknown { .. }
+            ))
+        ));
+        holder
+            .add_evidence(append(revision, finding.clone()))
+            .await
+            .unwrap();
+        committed(holder.order_input(close, key("close")).await.unwrap());
+        let expected = [finding, support];
+        assert_eq!(
+            holder.order_closure_evidence(&accepted.id).await.unwrap(),
+            expected
+        );
+        assert!(matches!(
+            graph
+                .as_principal("carol")
+                .order_closure_evidence(&accepted.id)
+                .await,
+            Err(WorkOrderError::Refused(
+                WorkOrderRefusal::OrderNotFound { .. }
+            ))
+        ));
+        let revision = holder
+            .get(None, None, item.id.clone())
+            .await
+            .unwrap()
+            .revision;
+        holder
+            .add_evidence(append(
+                revision,
+                WorkEvidenceRef::new("retract", "second").with_withdraws(["count"]),
+            ))
+            .await
+            .unwrap();
+        drop(holder);
+
+        if let Some(dir) = &graph._dir {
+            graph.store = Arc::new(
+                crate::SqliteWorkGraphStore::open(dir.path().join("work.sqlite")).unwrap(),
+            );
+        } else {
+            // Put the close outside the bounded receipt lookup.
+            for _ in 0..257 {
+                graph
+                    .unbound()
+                    .create(CreateWorkItemRequest {
+                        title: "other work".into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        let fresh = graph.as_principal("bob");
+        // Neither a changed projection nor a later withdrawal supplies
+        // the closure's evidence list, ordering or pinned revision.
+        let mut altered = read(&fresh, &accepted.id).await;
+        altered.closure.as_mut().unwrap().evidence.reverse();
+        altered.decisions.last_mut().unwrap().item_revision_after = None;
+        assert_eq!(
+            fresh.order_closure_evidence(&altered.id).await.unwrap(),
+            expected
+        );
+
+        if let Some(dir) = &graph._dir {
+            let db = rusqlite::Connection::open(dir.path().join("work.sqlite")).unwrap();
+            let id = accepted.id.as_str();
+            // Remove the stored pin alone, then restore it before removing
+            // the event. Neither case may fall back to today's item.
+            let original: String = db
+                .query_row(
+                    "SELECT order_json FROM workgraph_orders WHERE order_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(db.execute(
+                "UPDATE workgraph_orders SET order_json = json_remove(order_json, '$.decisions[#-1].item_revision_after') WHERE order_id = ?1",
+                [id],
+            ).unwrap(), 1);
+            assert!(fresh.order_closure_evidence(&accepted.id).await.is_err());
+            db.execute(
+                "UPDATE workgraph_orders SET order_json = ?1 WHERE order_id = ?2",
+                [original.as_str(), id],
+            )
+            .unwrap();
+            assert_eq!(
+                fresh.order_closure_evidence(&accepted.id).await.unwrap(),
+                expected
+            );
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM workgraph_events WHERE event_kind = 'Closed' AND item_id = ?1",
+                    [item.id.as_str()],
+                )
+                .unwrap(),
+                1
+            );
+            assert!(fresh.order_closure_evidence(&accepted.id).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_order_close_hints_the_ready_dependent_only_on_commit() {
     use crate::order::{WorkOrderCloseOutcome, WorkOrderEvidenceRef};
     for graph in SeverGraph::both(RowFacts::default) {

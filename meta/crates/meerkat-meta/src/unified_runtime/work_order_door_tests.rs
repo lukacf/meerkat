@@ -10520,6 +10520,83 @@ async fn accepted_across(
     (sent, held, item_id)
 }
 
+/// A delayed carrier must send the reference that was current at close.
+/// The same id named a withdrawn draft before close and a different report
+/// by the time delivery resumed.
+#[tokio::test]
+async fn resumed_closure_carries_the_reinstated_evidence_at_close() {
+    use meerkat::{AddEvidenceRequest, WorkEvidenceRef, WorkOrderEvidenceRef, WorkOrderInputKind};
+    use sha2::{Digest, Sha256};
+
+    let mobs = TwoMobs::seated().await;
+    mobs.apply().await;
+    let (sent, held, item_id) = accepted_across(&mobs).await;
+    let carrier = mobs.host.work_order_host();
+    carrier.hold_the_carrier(true);
+    carrier.carry().await;
+    let (_, service, _) = graph_of(&mobs.host, &mobs.vault).await;
+    let append = |evidence| {
+        let service = service.clone();
+        let id = item_id.clone();
+        async move {
+            let item = service.get(None, None, id.clone()).await.expect("subject");
+            service
+                .add_evidence(AddEvidenceRequest {
+                    id,
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    evidence,
+                })
+                .await
+                .expect("append evidence")
+        }
+    };
+    append(WorkEvidenceRef::new("draft", "count-1")).await;
+    append(WorkEvidenceRef::new("correction", "withdraw-draft").with_withdraws(["count-1"])).await;
+    closed_with_evidence_in_the_vault(&mobs, "teller", &item_id, &held).await;
+    let closed = service
+        .get(None, None, item_id.clone())
+        .await
+        .expect("closed item");
+    let finding = closed.evidence_refs.last().expect("reinstated evidence");
+    assert_eq!(finding.kind, "finding");
+    let bytes = serde_json::to_vec(finding).expect("encode the evidence at close");
+    let expected = WorkOrderEvidenceRef::counterpart_digest(
+        "finding",
+        format!("sha256:{:x}", Sha256::digest(&bytes)),
+    );
+
+    append(WorkEvidenceRef::new("correction", "withdraw-finding").with_withdraws(["count-1"]))
+        .await;
+    append(WorkEvidenceRef::new("later-report", "count-1")).await;
+    assert_eq!(
+        mobs.sent().await[0].state,
+        meerkat::WorkOrderState::Accepted
+    );
+    carrier.hold_the_carrier(false);
+    for _ in 0..3 {
+        carrier.carry().await;
+    }
+    let orders = mobs.sent().await;
+    let [back] = orders.as_slice() else {
+        panic!("expected one order: {orders:?}")
+    };
+    assert_eq!(back.id, sent.id);
+    assert_eq!(
+        back.decisions
+            .iter()
+            .filter(|decision| decision.input == WorkOrderInputKind::Close)
+            .count(),
+        1,
+        "{back:?}"
+    );
+    assert_eq!(
+        back.closure.as_ref().expect("mirrored closure").evidence,
+        [expected]
+    );
+}
+
 /// The note a holder states on its completed closure reaches the offerer.
 /// The teller accepts work the other mob's member offered, adds evidence
 /// to the item and closes the order completed, with a reason that states a

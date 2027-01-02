@@ -731,7 +731,7 @@ async fn gated_stdio_environment_survives_name_only_reload() {
         .env(mcp_test_server::FIXTURE_ENV, server_path)
         .env(SENTINEL, "synthetic")
         .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(60), host.output())
+        let output = tokio::time::timeout(Duration::from_mins(1), host.output())
             .await
             .expect("isolated host timed out")
             .expect("start isolated test host");

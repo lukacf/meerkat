@@ -5,7 +5,7 @@
   "destination_docs_path": "docs/connect",
   "source_repository": "lukacf/meerkat",
   "source_docs_path": "connect/docs/site",
-  "source_docs_tree": "c38b92ae3468f4bd68bd38e5a4ac65a0c8884c09",
+  "source_docs_tree": "9e1d0dd856d4a616a9abc315e757e04756cc4bb1",
   "connect_source_state": "monorepo_sync",
   "connect_source_version": "0.9.17",
   "existing_products_unchanged": true,
@@ -15,7 +15,7 @@
   ],
   "pages": 52,
   "fenced_blocks_preserved": 75,
-  "namespaced_links": 206,
+  "namespaced_links": 215,
   "files": [
     {
       "path": "acquisition/local-install.mdx",
@@ -34,8 +34,8 @@
     },
     {
       "path": "availability.mdx",
-      "source_sha256": "8f9289fd800b759121919a619546ef349833146bb64ef312988f1fb1873f00bb",
-      "rendered_sha256": "3d31489d49339d3c031b54bdd34e77f99fbcce1c236d021e4fe6f0fefefa948c"
+      "source_sha256": "3ec65460c55edfd208d1c336dc2e9ec0e867449dfeea593cadb36b19e6100cd9",
+      "rendered_sha256": "57b5ac70e2b6d3f0262b73cdfec4a73f96cc98b5d63fba92053a872bde56d5ac"
     },
     {
       "path": "concepts/acquisition.mdx",
@@ -159,8 +159,8 @@
     },
     {
       "path": "library/local-install.mdx",
-      "source_sha256": "85d08207a6a478399ab42452b71c6872d37f35395b9a607c59016b5df9ae71ef",
-      "rendered_sha256": "b441f9242ffb4074e85cb448a0004e6cb18013a2f2bf06fbd70460e560641d19"
+      "source_sha256": "20830d01578a93a903e8cb4580115bb1dd75e6ca80022b20101a1e1ab3351481",
+      "rendered_sha256": "af8063bd3acdb6ecdcb2f2433d3a7b093fa7fbcfaf336521f406f4a776ceec19"
     },
     {
       "path": "library/playwright.mdx",
@@ -184,8 +184,8 @@
     },
     {
       "path": "quickstart.mdx",
-      "source_sha256": "e852f8b20c02495b1f20f7cbb28e46d1b36685fc95c1a2334c17ac9eca46db57",
-      "rendered_sha256": "260b3d420c6b1b8b3a6064c4d56b4f32a45dc993fe325381441a7eed8af500c2"
+      "source_sha256": "3b504752e0666abfdf356f1dd517cae82c8b4e93788609908b59caa3b1600cfd",
+      "rendered_sha256": "9de7180faba991e3df5068002fffade274c5700ab015ee68517f538693819632"
     },
     {
       "path": "reference/access-control.mdx",
@@ -249,8 +249,8 @@
     },
     {
       "path": "sdks/python.mdx",
-      "source_sha256": "26baef470e85b80c9134d66185aaba5d346a8f2880f72500b3dd909c2e8c2087",
-      "rendered_sha256": "865767e350789333eee0ead3d783ca7c23c09057cda72b0ae09a6d401d48f321"
+      "source_sha256": "4a760cd36bae62226fd00ac82536855ef97a8da6b018cd452f3100417ab9888f",
+      "rendered_sha256": "d9d004b75b08c0d9a5bd453a1a477a2ebb89c5302ac737d8b780ea83ecbf9c28"
     },
     {
       "path": "sdks/rust.mdx",
@@ -269,8 +269,8 @@
     },
     {
       "path": "sdks/typescript.mdx",
-      "source_sha256": "6245d0f8eedc2f14b3f78b3aeecb86a6929f642e145d933a90b69b165b7d14f3",
-      "rendered_sha256": "895c72ac4e22f997c5c9f84338052bd6446bdf3261906d45957ea25d5d323ef5"
+      "source_sha256": "acbdee1d01e6c4026f62828aaafeca96bf47802b4e0be6c0d40bc5a62ca6a5d9",
+      "rendered_sha256": "c0c92c5602fabc5e28821db457243e4e01616c49c08e97e45e902bb8dc1b3a69"
     },
     {
       "path": "sdks/ui.mdx",

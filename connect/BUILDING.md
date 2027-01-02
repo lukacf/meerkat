@@ -16,7 +16,7 @@ source together.
 The [TypeScript manifest](sdk/typescript/package.json) links `@rkat/sdk` and
 `@rkat/meta-sdk` from this checkout (the repository's `sdks/typescript` and `meta/sdk/typescript`),
 so its build and tests use the SDKs of the same commit. The [Python native-host extra](sdk/python/pyproject.toml)
-requires the `meerkat-meta` release with the same version as Connect. See [SDKs](#sdks) for package versions and validation.
+pins its required `meerkat-meta` version explicitly. See [SDKs](#sdks) for package versions and validation.
 
 Use the [development build instructions](#build-a-compatible-development-checkout)
 with the current checkout's selected sources. Complete products also need their
@@ -41,7 +41,7 @@ The projection record
 records only 32 Core dependency-version selector changes in two Meta manifests.
 It is not a final Meta 0.9.6 release re-pin or runtime qualification. Keep the
 complete imported workspaces at the paths selected by the
-[native manifest](native-candidate/Cargo.toml). A path dependency's Git revision
+historical `native-candidate/Cargo.toml`. A path dependency's Git revision
 is not encoded by Cargo's lock; exact source and graph checks remain required.
 
 The earlier native runtime baseline is frozen Connect `7034f0f9`, with the
@@ -162,27 +162,14 @@ range on Node 22 and newer. Use the package locks for JavaScript dependencies.
 
 ## Bundled SQLite build policy
 
-Current Connect builds must select [`.cargo/config.toml`](.cargo/config.toml).
-It carries Core0.9.7's required `LIBSQLITE3_FLAGS` with `force = true`: allocator
-statistics off, per-connection page caches, and page-cache overflow statistics
-off. It adds no runtime policy or feature changes.
+Build from the repository root with `./scripts/repo-cargo` to use the
+[workspace SQLite configuration](../.cargo/config.toml). Its forced
+`LIBSQLITE3_FLAGS` disable allocator statistics and page-cache overflow
+statistics and select per-connection page caches.
 
-The repository wrapper selects this file explicitly, including with a leading
-`+toolchain`. For an external Cargo caller or a retained wrapper whose working
-directory belongs to another checkout, pass the selected Connect config before
-the Cargo command:
-
-```sh
-cargo +1.97.0 --config /absolute/connect-source/.cargo/config.toml build \
-  --manifest-path /absolute/connect-source/native-candidate/Cargo.toml --locked \
-  -p meerkat-connect --features console,toolkit-mobkit/native-host
-```
-
-`--manifest-path` does not make Cargo load the target checkout's configuration.
-An embedding application or source installation must explicitly select this
-same config (or carry the exact declared flags in its own build configuration);
-package dependency metadata does not install it for the consumer. Put Cargo
-options before a `run --` separator, not among the program arguments.
+For a build outside the checkout, pass the workspace configuration explicitly
+with `--config /absolute/path/to/meerkat/.cargo/config.toml`.
+Selecting a manifest alone does not load the checkout's Cargo configuration.
 
 Retain the selected config with the actual build command and verify the linked
 SQLite profile using `sqlite_lock_profile_tests::bundled_sqlite_uses_required_lock_profile`.
@@ -193,30 +180,23 @@ bindings still require the normal build and consumer acceptance checks.
 
 ## Build a compatible development checkout
 
-Use a source checkout with its explicitly selected Core/Meta imports and lock.
-The normal product binaries below require their own build and acceptance,
-separate from native test artifacts. From that checkout's repository root,
-build with its checked-in native lock and no resource binding:
+To develop a native Connect host on Linux or macOS, use the **root of the
+Meerkat checkout**. Build the CLI and `toolkit_gateway` against the workspace
+lockfile. The `console` feature enables the native gateway.
 
 ```sh
-env -u MEERKAT_CONNECT_RESOURCES_SHA256 ./scripts/repo-cargo +1.97.0 build \
-  --manifest-path native-candidate/Cargo.toml --locked --release \
-  -p meerkat-connect --features console,toolkit-mobkit/native-host \
+env -u MEERKAT_CONNECT_RESOURCES_SHA256 ./scripts/repo-cargo build --locked \
+  -p meerkat-connect --features console \
   --bin meerkat-connect --bin toolkit_gateway
 ```
 
-The repository wrapper uses Git to find the checkout and selects an isolated
-Cargo home and target. For an unpacked source archive without `.git`, use ordinary
-`cargo +1.97.0` with the same arguments and an explicit, separate
-`CARGO_TARGET_DIR`; the binaries are in that directory's `release/` subdirectory.
-Use one writer per target directory.
+Find the binaries in `debug/` under the `CARGO_TARGET_DIR` printed by
+`./scripts/repo-cargo --print-env`. Use one writer per target directory.
 
-These binaries are for source-only work and cannot prepare integrations. A
-resource directory placed beside them later does not add the missing build-time
-binding. Git inputs require the private source preparation above; registry inputs
-may also need fetching. Use `--offline` only after all exact locked inputs are
-cached. Resolution or compilation is not installed-host, model or business
-acceptance.
+These development binaries lack the build-time resource binding required
+to prepare integrations. Copying a resource directory alongside them later
+cannot supply that binding. For the agent command or a local Forge team,
+[choose a Connect and Forge download](docs/site/availability.mdx#connect-and-forge).
 
 A complete development installation needs the existing resource and assembly
 pipeline with explicit selected inputs:
@@ -276,19 +256,17 @@ The assembler does not run the strip tool or a packaged executable.
 
 ## SDKs
 
-The SDK distributions of a release are two of its release assets, the wheel
-`meerkat_toolkit-<version>-py3-none-any.whl` and the package
-`rkat-toolkit-<version>.tgz`, under the tag `connect-v<version>` among
-[this repository's releases](https://github.com/lukacf/meerkat/releases).
-See the [Python](docs/site/sdks/python.mdx) and
-[TypeScript](docs/site/sdks/typescript.mdx) pages for installation. These are
-GitHub release assets; no Toolkit registry upload is required.
+For current development, use the [Python](docs/site/sdks/python.mdx)
+or [TypeScript](docs/site/sdks/typescript.mdx) instructions from the same
+checkout as your application. For native hosting, match the gateway and
+SDK inputs to that checkout. Installing a service library alone does not
+provide the gateway.
 
-For current development, use Connect's `sdk/python` and `sdk/typescript` from
-the same finalized Connect source as the native binaries. The TypeScript
-manifest links `@rkat/sdk` and `@rkat/meta-sdk` from the same checkout;
-the Python native-host extra requires the `meerkat-meta` release with the same version as Connect. Package installation
-and SDK component checks do not qualify native or installed execution.
+The [standalone Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v)
+carry historical SDK assets. Connect 0.9.16 shipped a Python wheel and an npm
+tarball. The five Connect and Forge platform packages have a different purpose.
+They supply the agent command and Forge host with `rpc_gateway`. They do
+not distribute these standalone SDKs or `toolkit_gateway`.
 
 Earlier source-selected SDK checks used these development trees. Preserve their
 source bindings when interpreting the historical results below:
@@ -325,12 +303,11 @@ for the selection above.
 See [follow-up scope](docs/releases/follow-up.md#current-integration-status)
 for exact results, the upstream correction's status and remaining installed qualification.
 
-Connect's [Python metadata](sdk/python/pyproject.toml) and its own
-[TypeScript package version](sdk/typescript/package.json) are Connect's version, and the
-native-host extra requires the `meerkat-meta` release with the same version. The TypeScript
-package's development dependencies link `@rkat/meta-sdk` and `@rkat/sdk` from this checkout
-(`file:` dependencies on the repository's `meta/sdk/typescript` and `sdks/typescript`), and its
-optional peers accept both from that version below the next minor release. The
+Connect's [Python metadata](sdk/python/pyproject.toml) specifies the package
+version and the separate Meta pin for the `native-host` extra. The
+[TypeScript manifest](sdk/typescript/package.json) declares the peer version
+ranges and links `@rkat/meta-sdk` and `@rkat/sdk` to the repository's
+`meta/sdk/typescript` and `sdks/typescript` directories. The
 [TypeScript lock](sdk/typescript/package-lock.json) records those links. The
 `10e5b80` validation
 records the earlier 0.9.5 dependency update; missing-distribution checks from
@@ -410,9 +387,8 @@ scripts.test_project_library_consumers` runs its checks on synthetic inputs.
 
 ## Source checks and documentation
 
-The [default GitHub Actions workflow](.github/workflows/checks.yml) uses Python
-3.12 and Node 22 and defines the complete lightweight check set. Run its
-packaging, documentation and Console panel subset from the repository root:
+Run the [workspace CI](../.github/workflows/ci.yml) packaging and documentation
+checks and the Console panel tests from the `connect/` directory.
 
 ```sh
 python3 -B -m unittest discover -s scripts -p 'test_package_connect_resource*.py' -v
@@ -429,8 +405,8 @@ preflight, plus verified input capture across pathname and file-content changes.
 CI also runs the retained product readback and immutable-release integration
 controls with `mcp==2.2.0`, alongside the pinned candidate-test dependency
 `pytest==9.0.2`. Installed-contract controls import Meta's Python SDK from
-this checkout's `meta/sdk/python` and Connect's from `sdk/python/src`. To run
-the preparation controls in an environment with the same MCP dependency installed:
+this checkout's `meta/sdk/python` and Connect's from `connect/sdk/python/src`.
+Run the preparation checks from `connect/` with the same MCP dependency installed.
 
 ```sh
 PYTHONPATH=sdk/consumer-setup/tests python3 -B -m unittest -v \
@@ -448,10 +424,10 @@ Platform-specific Python controls may skip when the host lacks their filesystem
 behavior. Native builds and installed-product acceptance remain separate.
 
 For an integration tip or newly selected development pair, the validation owner
-can optionally check the native packages and test targets without running tests:
+can check the native packages and test targets from the repository root.
 
 ```sh
-./scripts/repo-cargo check --manifest-path native-candidate/Cargo.toml --locked \
+./scripts/repo-cargo check --locked \
   -p meerkat-connect -p toolkit-mobkit -p meerkat-toolkit \
   --features meerkat-connect/console,toolkit-mobkit/native-host --tests
 ```
@@ -461,14 +437,11 @@ Do not overlap another validation command using the same candidate or target.
 This compiler-only check does not run tests or replace installed acceptance;
 native checks remain outside the lightweight default CI.
 
-Run the Rust source tests separately:
+Run the Rust source tests and documentation checks from the repository root.
 
 ```sh
-./scripts/repo-cargo +1.97.0 test --manifest-path Cargo.toml --locked \
-  -p toolkit-package
-./scripts/repo-cargo +1.97.0 test --manifest-path native-candidate/Cargo.toml --locked \
-  -p toolkit-store
-python3 scripts/check-docs.py
+./scripts/repo-cargo test --locked -p toolkit-package -p toolkit-store
+python3 connect/scripts/check-docs.py
 ```
 
 The documentation check covers navigation, frontmatter and local links. Source

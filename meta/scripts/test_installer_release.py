@@ -423,12 +423,31 @@ class WorkflowShapeTests(unittest.TestCase):
             self.assertIn("retention-days: ${{ needs.resolve.outputs.publishable == 'true' && 90 || 7 }}", block)
 
     def test_the_release_build_and_forge_ci_declare_one_toolchain(self):
+        """Forge CI declares its toolchain as the release build does: Python
+        3.12 and Node 22, and no other, wherever a job writes a version out.
+        The backend shards write none: they set up the two exact versions the
+        run's toolchain job set up under that declaration. The release reads
+        the declaration, and holds the run's recorded versions to it."""
         build = job_block("build_package")
         self.assertIn("python-version: '3.12'", build)
         self.assertIn("node-version: '22'", build)
         source = text(FORGE_CI)
         self.assertEqual(set(re.findall(r"python-version: '([0-9.]+)'", source)), {"3.12"})
         self.assertEqual(set(re.findall(r"node-version: '([0-9.]+)'", source)), {"22"})
+        # What the release reads of the workflow is that one declaration.
+        self.assertEqual(forge.declared_toolchain(source), {"python": "3.12", "node": "22"})
+        resolved, shard = job_block("toolchain", FORGE_CI), job_block("backend-shard", FORGE_CI)
+        # The run's toolchain job looks the newest of each up once.
+        self.assertEqual(re.findall(r"(?m)^ {10}(python-version|node-version|check-latest): (.+)$", resolved),
+                         [("python-version", "'3.12'"), ("check-latest", "true"),
+                          ("node-version", "'22'"), ("check-latest", "true")])
+        self.assertIn("      python: ${{ steps.versions.outputs.python }}\n"
+                      "      node: ${{ steps.versions.outputs.node }}\n", resolved)
+        # A shard takes those two and looks nothing up: an exact version is set up or the step fails.
+        self.assertIn("\n    needs: toolchain\n", shard)
+        self.assertEqual(re.findall(r"(?m)^ {10}(python-version|node-version|check-latest): (.+)$", shard),
+                         [("python-version", "${{ needs.toolchain.outputs.python }}"),
+                          ("node-version", "${{ needs.toolchain.outputs.node }}")])
 
     def test_forge_ci_can_be_dispatched_and_records_each_jobs_toolchain(self):
         source = text(FORGE_CI)
@@ -465,7 +484,7 @@ class WorkflowShapeTests(unittest.TestCase):
         shard recorded."""
         source = text(FORGE_CI)
         self.assertEqual(re.findall(r"(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$", source.split("\njobs:\n", 1)[1]),
-                         ["frontend", "agent-team-live", "cli-team-live", "backend-shard", "backend"])
+                         ["frontend", "agent-team-live", "cli-team-live", "toolchain", "backend-shard", "backend"])
         shard, backend = job_block("backend-shard", FORGE_CI), job_block("backend", FORGE_CI)
         self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", backend)
         self.assertNotRegex(backend, r"(?m)^    if:")
@@ -1089,8 +1108,22 @@ class WorkflowShapeTests(unittest.TestCase):
         root = self.shard_executions(shards, others + [(5, 2)])
         (root / "shards/installer-toolchain-backend-shard-3-1/installer-toolchain.json").write_text(
             json.dumps({**self.SHARD_TOOLCHAIN, "python": "Python 3.12.12"}) + "\n")
-        self.assertIn("Expected 12 identical shard toolchains, found 12 records of 2 kinds.",
-                      self.backend_job(shards, root))
+        # The refusal names each kind with the shards that wrote it.
+        self.assertEqual(
+            self.backend_job(shards, root),
+            "REFUSED Expected 12 identical shard toolchains, found 12 records of 2 kinds: "
+            + json.dumps(self.SHARD_TOOLCHAIN) + " on shards 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11; "
+            + json.dumps({**self.SHARD_TOOLCHAIN, "python": "Python 3.12.12"}) + " on shards 3.")
+        # Three shards that set up another Node: the kinds stand in the order of their first shard.
+        root = self.shard_executions(shards, others + [(5, 2)])
+        for shard in (4, 10, 11):
+            (root / f"shards/installer-toolchain-backend-shard-{shard}-1/installer-toolchain.json").write_text(
+                json.dumps({**self.SHARD_TOOLCHAIN, "node": "v22.22.1"}) + "\n")
+        self.assertEqual(
+            self.backend_job(shards, root),
+            "REFUSED Expected 12 identical shard toolchains, found 12 records of 2 kinds: "
+            + json.dumps(self.SHARD_TOOLCHAIN) + " on shards 0, 1, 2, 3, 5, 6, 7, 8, 9; "
+            + json.dumps({**self.SHARD_TOOLCHAIN, "node": "v22.22.1"}) + " on shards 4, 10, 11.")
 
         def refused(change, executions=None):
             root = self.shard_executions(shards, executions or others + [(5, 2)])

@@ -484,12 +484,22 @@ pub(crate) async fn reconcile_edges_over_members(
         .map(|m| alias_of(m.agent_identity.as_str()))
         .collect();
 
+    let restoring = match topology {
+        Some(controller) if !dry_run => controller.rollback_wiring().await,
+        _ => Vec::new(),
+    };
+    // A recovery restoring a connection needs both directions. A
+    // surviving half goes through Core's batch trust repair.
+    let mut directed = BTreeSet::new();
     // Build current wiring map from snapshots
     let mut current_edges: BTreeSet<(String, String)> = BTreeSet::new();
     for member in &active_members {
         for peer in &member.wired_to {
             let mut a = alias_of(member.agent_identity.as_str());
             let mut b = alias_of(peer.as_str());
+            if !restoring.is_empty() {
+                directed.insert((a.clone(), b.clone()));
+            }
             if a > b {
                 std::mem::swap(&mut a, &mut b);
             }
@@ -526,7 +536,7 @@ pub(crate) async fn reconcile_edges_over_members(
         None => Vec::new(),
     };
     let raw_desired = match topology {
-        Some(topology) => topology.compose_declared(discovered).await,
+        Some(topology) => topology.compose_declared(discovered, &restoring).await,
         None => discovered,
     };
 
@@ -545,7 +555,18 @@ pub(crate) async fn reconcile_edges_over_members(
         ..Default::default()
     };
 
-    let managed_snapshot = managed_dynamic_edges.read().await.clone();
+    let mut managed_snapshot = managed_dynamic_edges.read().await.clone();
+    // A journaled removal is owed even on a fresh process whose managed
+    // set is empty. The temporary claim lasts only through this undo.
+    for wire in &restoring {
+        let (a, b) = wire.edge.endpoints();
+        let key = (a.to_owned(), b.to_owned());
+        if !wire.connected {
+            managed_snapshot.insert(key);
+        } else if !directed.contains(&key) || !directed.contains(&(key.1.clone(), key.0.clone())) {
+            current_edges.remove(&key);
+        }
+    }
     let mut to_wire = Vec::new();
 
     // Classify desired edges
@@ -799,6 +820,27 @@ pub(crate) async fn reconcile_edges_over_members(
         }
     }
 
+    for wire in &restoring {
+        let (a, b) = wire.edge.endpoints();
+        let key = (a.to_owned(), b.to_owned());
+        if wire.managed {
+            managed_edges.insert(key);
+        } else {
+            managed_edges.remove(&key);
+        }
+    }
+    drop(managed_edges);
+    // A pre-reconcile roster can be stale or show only one direction.
+    // Verify Core's actual endpoints before acknowledging the recovery.
+    for wire in restoring {
+        if let Err(error) = wire.verify(mob_handle).await {
+            report.failures.push(EdgeReconcileFailure {
+                edge: wire.edge,
+                operation: "inspect_recovery".to_owned(),
+                error: error.to_string(),
+            });
+        }
+    }
     report
 }
 

@@ -62,6 +62,46 @@ impl PairReceipt {
     }
 }
 
+/// A local reconnect has two Core effects. Once the first succeeds, the
+/// transaction owes the old connection even if the second fails. Retain
+/// that observation across a change of member binding and its replan.
+#[derive(Default)]
+pub(crate) struct LocalReconnect {
+    removed_connection: bool,
+}
+
+impl LocalReconnect {
+    pub(crate) async fn run<E>(
+        &mut self,
+        connected: bool,
+        any_half: bool,
+        unwire: impl std::future::Future<Output = Result<(), E>>,
+        wire: impl std::future::Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
+        if any_half {
+            unwire.await?;
+            self.removed_connection |= connected;
+        }
+        wire.await
+    }
+
+    /// Record a successful removal for the transaction's reverse-order
+    /// undo. Return the connection observed before and after the attempt.
+    pub(super) fn record_failure(
+        self,
+        edge: super::DesiredPeerEdge,
+        before: bool,
+        undo: &mut Vec<(super::DesiredPeerEdge, bool)>,
+    ) -> (bool, bool) {
+        if self.removed_connection {
+            undo.push((edge, true));
+            (true, false)
+        } else {
+            (before, before)
+        }
+    }
+}
+
 pub(super) enum Journal {
     Apply,
     Undo,

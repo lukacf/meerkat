@@ -7575,7 +7575,7 @@ impl IdentityRuntime {
                 // intent while a topology transaction is between WAL and
                 // terminal commit/rollback.
                 let _admission = controller.mutation_guard().await;
-                match controller.compose_managed_peer_edges(&declared).await {
+                match controller.compose_managed_peer_edges(&declared, &[]).await {
                     Ok(edges) => edges,
                     Err(error) => {
                         tracing::error!(error = %error, "failed to compose identity topology overlay");
@@ -7795,6 +7795,21 @@ impl IdentityRuntime {
         self.managed_peer_edges.read().await.clone()
     }
 
+    /// A rollback restores each original owner, including an external
+    /// wire that the compensation happened to re-create.
+    pub(crate) async fn restore_peer_management(&self, prior: Vec<(ManagedPeerEdge, bool)>) {
+        let _guard = self.managed_peer_reconcile_lock.lock().await;
+        let mut managed = self.managed_peer_edges.write().await;
+        for (edge, was_managed) in prior {
+            let key = (edge.a().clone(), edge.b().clone());
+            if was_managed {
+                managed.insert(key);
+            } else {
+                managed.remove(&key);
+            }
+        }
+    }
+
     pub(crate) async fn retain_managed_peer_edges(
         &self,
         edges: &BTreeSet<(AgentIdentity, AgentIdentity)>,
@@ -7821,6 +7836,7 @@ impl IdentityRuntime {
         &self,
         action: crate::topology_control::TopologyAction,
         edge: &ManagedPeerEdge,
+        reconnect: &mut crate::topology_control::LocalReconnect,
     ) -> Result<(), IdentityRuntimeError> {
         let _guard = self.managed_peer_reconcile_lock.lock().await;
         let Some(bridge) = self.bridge.clone() else {
@@ -7834,7 +7850,9 @@ impl IdentityRuntime {
         for _attempt in 0..PEER_TOPOLOGY_MAX_PLAN_ATTEMPTS {
             let epoch = self.peer_binding_epoch().await;
             match self
-                .mutate_managed_peer_edge_attempt(&bridge, action, edge, &key, &endpoints, &epoch)
+                .mutate_managed_peer_edge_attempt(
+                    &bridge, action, &key, &endpoints, &epoch, reconnect,
+                )
                 .await
             {
                 Ok(PeerTopologyAttempt::Committed) => return Ok(()),
@@ -7872,10 +7890,10 @@ impl IdentityRuntime {
         &self,
         bridge: &Arc<dyn SessionBridge>,
         action: crate::topology_control::TopologyAction,
-        edge: &ManagedPeerEdge,
         key: &(AgentIdentity, AgentIdentity),
         endpoints: &BTreeSet<AgentIdentity>,
         epoch: &PeerBindingEpoch,
+        reconnect: &mut crate::topology_control::LocalReconnect,
     ) -> Result<PeerTopologyAttempt, IdentityRuntimeError> {
         let resolve = |identity: &AgentIdentity| {
             epoch.active.get(identity).cloned().ok_or_else(|| {
@@ -7884,7 +7902,7 @@ impl IdentityRuntime {
                 ))
             })
         };
-        let (runtime_a, runtime_b) = (resolve(edge.a())?, resolve(edge.b())?);
+        let (runtime_a, runtime_b) = (resolve(&key.0)?, resolve(&key.1)?);
         let current = bounded_peer_wiring("current_member_wires", bridge.current_member_wires())
             .await?
             .map_err(|error| {
@@ -7925,10 +7943,7 @@ impl IdentityRuntime {
                 wire().await?;
             }
             crate::topology_control::TopologyAction::Reconnect => {
-                if any_half {
-                    unwire().await?;
-                }
-                wire().await?;
+                reconnect.run(actual, any_half, unwire(), wire()).await?;
             }
             crate::topology_control::TopologyAction::Disconnect if any_half => {
                 unwire().await?;
@@ -8090,7 +8105,7 @@ impl IdentityRuntime {
         let composed_edges;
         let desired_edges = if let Some(controller) = topology_controller.as_ref() {
             composed_edges = controller
-                .compose_managed_peer_edges(desired_edges)
+                .compose_managed_peer_edges(desired_edges, &controller.rollback_wiring().await)
                 .await
                 .map_err(|error| {
                     IdentityRuntimeError::Internal(format!("topology overlay: {error}"))
@@ -8121,6 +8136,16 @@ impl IdentityRuntime {
             } else {
                 false
             };
+            if recovery_complete {
+                controller
+                    .restore_identity_management(self)
+                    .await
+                    .map_err(|error| {
+                        IdentityRuntimeError::Internal(format!(
+                            "topology recovery ownership: {error}"
+                        ))
+                    })?;
+            }
             controller
                 .finalize_recovered_pending(settled && recovery_complete)
                 .await
@@ -9658,7 +9683,7 @@ impl IdentityRuntime {
             .await?;
         let desired_edges = match controller.as_ref() {
             Some(controller) => controller
-                .compose_managed_peer_edges(&declared)
+                .compose_managed_peer_edges(&declared, &[])
                 .await
                 .map_err(|error| {
                     IdentityRuntimeError::Internal(format!("topology overlay: {error}"))
@@ -24280,6 +24305,7 @@ model = "gpt-5.5"
                     .mutate_managed_peer_edge_admitted(
                         crate::topology_control::TopologyAction::Connect,
                         &edge,
+                        &mut Default::default(),
                     )
                     .await
             }

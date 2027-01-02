@@ -820,9 +820,13 @@ pub(crate) enum AttentionTurnStartDecision {
     Started { starts: u64 },
     /// The record is weighed at the item's revision: no turn is owed.
     UpToDate,
-    /// A start is outstanding, at the item's revision or behind it: no second
-    /// turn is started until that start's completion.
+    /// A start is outstanding. The offer brings no newer revision or
+    /// dependency release to check when that start resolves.
     AlreadyStarted,
+    /// The producer offered a newer revision than the outstanding start.
+    /// Preserve that observation even if the start disappears before the
+    /// producer can read the attempt. It authorizes no turn.
+    AlreadyStartedBehind,
     /// Same verdict, with a close beyond this attempt's snapshot under
     /// the same lock. The producer can listen for resolution.
     AlreadyStartedWithDependency,
@@ -2203,8 +2207,8 @@ fn ask_owed_start(
 /// machine refuses writes nothing; before it, the decision may have bound
 /// the record to a changed claim (the record's claim time changes then, its
 /// value and its count do not). A record at "started" takes no bind and
-/// answers `AlreadyStarted` whether or not the item or the claim has moved
-/// since: only the completion of that start or a reconciliation ends it.
+/// cannot start again. The decision also reports whether the offer
+/// brings a newer revision or dependency release to check at resolution.
 /// While the host's switch is off the answer is `OptedOut` and nothing is
 /// written, not even a claim bind; the same holds for
 /// `ContinuityNotCarried` while the host's witness does not carry the
@@ -2273,8 +2277,13 @@ fn decide_in(
         attention_dsl::AttentionWeighingVerdict::UpToDate => AttentionTurnStartDecision::UpToDate,
         attention_dsl::AttentionWeighingVerdict::Started => {
             let seq = weighing.dependency;
+            // Either observation prompts the same single check at resolution.
+            // Compare the projection the producer actually offered, even if
+            // the stored item has advanced again.
             if seq.pending() && seq.latest > seq.started {
                 AttentionTurnStartDecision::AlreadyStartedWithDependency
+            } else if offer.projected_item_revision > weighing.weighed_item_revision {
+                AttentionTurnStartDecision::AlreadyStartedBehind
             } else {
                 AttentionTurnStartDecision::AlreadyStarted
             }
@@ -8049,7 +8058,7 @@ pub(super) mod tests {
         scene.move_item().await;
         for offered in [0, 1] {
             let decision = scene.decide_at(scene.item.revision, offered, now).await;
-            assert_eq!(decision, AttentionTurnStartDecision::AlreadyStarted);
+            assert_eq!(decision, AttentionTurnStartDecision::AlreadyStartedBehind);
             assert_eq!(scene.weighing().await, started);
         }
 
@@ -8073,7 +8082,7 @@ pub(super) mod tests {
         );
         for offered in [0, 1] {
             let decision = scene.decide_at(scene.item.revision, offered, now).await;
-            assert_eq!(decision, AttentionTurnStartDecision::AlreadyStarted);
+            assert_eq!(decision, AttentionTurnStartDecision::AlreadyStartedBehind);
             assert_eq!(scene.weighing().await, marked);
         }
         let again = scene.try_mark_at(now).await;
@@ -8247,7 +8256,7 @@ pub(super) mod tests {
         scene.move_item().await;
         let second_revision = scene.item.revision;
         let during = scene.decide_at(second_revision, 1, Utc::now()).await;
-        assert_eq!(during, AttentionTurnStartDecision::AlreadyStarted);
+        assert_eq!(during, AttentionTurnStartDecision::AlreadyStartedBehind);
         assert_eq!(scene.weighing().await, started);
 
         // A completion that names the newer revision is refused: the record
@@ -9294,7 +9303,7 @@ pub(super) mod tests {
         for offered in [0, 1] {
             assert_eq!(
                 scene.decide(&binding, &moved, offered),
-                AttentionTurnStartDecision::AlreadyStarted
+                AttentionTurnStartDecision::AlreadyStartedBehind
             );
         }
         assert_eq!(scene.row(&binding), Some(started));
@@ -14313,7 +14322,7 @@ pub(super) mod tests {
 
         assert_eq!(
             scene.decide(&binding, &item, 1),
-            AttentionTurnStartDecision::AlreadyStarted
+            AttentionTurnStartDecision::AlreadyStartedBehind
         );
         assert_eq!(scene.row(&binding), Some(started.clone()));
 

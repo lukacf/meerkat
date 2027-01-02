@@ -754,6 +754,16 @@ async fn external_peer_wiring_of_a_dormant_member_wakes_nothing() {
         .count();
     assert_eq!((wired, unwired), (2, 1), "each verb is journaled once");
 
+    // The same descriptor is still a valid edge of another member.
+    // Waking this member must only restore its own edges.
+    tokio::time::timeout(
+        LAZY_STEP,
+        handle.wire(worker(1), PeerTarget::External(dropped.clone())),
+    )
+    .await
+    .expect("the other member's wire answers")
+    .expect("wire the other dormant member");
+
     // Wake the member (its first touch is the wake alone: the worker is not
     // externally addressable, so a member-handle delivery would be refused).
     tokio::time::timeout(LAZY_STEP, handle.ensure_member_live(&member))
@@ -763,6 +773,10 @@ async fn external_peer_wiring_of_a_dormant_member_wakes_nothing() {
     assert_eq!(
         phase_of(&handle, &member),
         Some(dsl::MemberMaterializationPhase::Live)
+    );
+    assert_eq!(
+        phase_of(&handle, &worker(1)),
+        Some(dsl::MemberMaterializationPhase::Dormant)
     );
     let trusted = mob.service.trusted_peer_names(&mob.session(0)).await;
     assert!(

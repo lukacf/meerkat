@@ -3948,24 +3948,22 @@ fn poll_events_sync(
 /// names its cursor.
 fn replay_journal_sync(path: &Path) -> Result<MobJournal, MobStoreError> {
     let conn = open_existing_read_connection(path)?;
-    let mut stmt = conn
-        .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
-        .map_err(engine_error)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(engine_error)?;
-    let mut events = Vec::new();
-    let mut records = Vec::new();
-    for row in rows {
-        let (cursor, bytes) = row.map_err(engine_error)?;
-        match decode_journal_row_at(cursor, &bytes)? {
-            StoredJournalRow::Event(event) => events.push(event),
-            StoredJournalRow::Record(record) => records.push(record),
-        }
+    query_journal_with(&conn, engine_error)
+}
+
+/// Borrow the BLOB only until the next SQLite step. Keep the same type
+/// check and column error as reading the payload into a `Vec<u8>`.
+fn journal_columns<'a>(row: &'a rusqlite::Row<'_>) -> rusqlite::Result<(i64, &'a [u8])> {
+    let cursor = row.get(0)?;
+    let payload = row.get_ref(1)?;
+    match payload {
+        rusqlite::types::ValueRef::Blob(bytes) => Ok((cursor, bytes)),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            1,
+            row.as_ref().column_name(1)?.into(),
+            other.data_type(),
+        )),
     }
-    Ok(MobJournal::new(events, records))
 }
 
 /// Decode one stored journal row, with a store read's error.
@@ -5743,8 +5741,9 @@ enum IdentityStructuralEventLog {
 }
 
 /// One read-only snapshot of a persistent mob store for
-/// [`crate::MobStorage::read_member_binding_history`]: every journal event,
-/// in cursor order, and how each identity intent row reads, per mob.
+/// [`crate::MobStorage::read_member_binding_history`]. Holds the journal's
+/// structural anchors and last event in cursor order, and how each
+/// identity intent row reads, per mob.
 #[derive(Debug)]
 pub(crate) struct MemberBindingStoreRead {
     pub(crate) events: Vec<MobEvent>,
@@ -5768,7 +5767,7 @@ fn read_member_binding_store_at_sync(
     path: &Path,
 ) -> Result<MemberBindingStoreRead, crate::runtime::MemberBindingHistoryReadError> {
     Ok(read_mob_store_file(path, |snapshot| {
-        let events = query_member_binding_events(snapshot)?;
+        let events = query_file_binding_history_events(snapshot)?;
         let mob_ids = {
             let mut statement = snapshot
                 .prepare("SELECT DISTINCT mob_id FROM mob_identity_intents")
@@ -6370,6 +6369,25 @@ fn mob_store_file_refusal(
     }
 }
 
+/// Keep the inputs to definition authority and JournalFold. Both read
+/// only structural anchors. The history also takes its cursor from the
+/// last event (even one from another mob), never a trailing host record.
+fn query_file_binding_history_events(conn: &Connection) -> Result<Vec<MobEvent>, MobStoreError> {
+    let mut events = Vec::new();
+    visit_member_binding_events_from(conn, 0, |event| {
+        // Once a later event has decoded, a previous non-anchor is no
+        // longer needed for the cursor. Retain anchors from every mob.
+        if events
+            .last()
+            .is_some_and(|last: &MobEvent| !identity_structural_projection_is_anchor(&last.kind))
+        {
+            events.pop();
+        }
+        events.push(event);
+    })?;
+    Ok(events)
+}
+
 /// Every journal event, in cursor order; every row must decode.
 fn query_member_binding_events(conn: &Connection) -> Result<Vec<MobEvent>, MobStoreError> {
     query_member_binding_events_from(conn, 0)
@@ -6378,19 +6396,24 @@ fn query_member_binding_events(conn: &Connection) -> Result<Vec<MobEvent>, MobSt
 /// Every journal row, in cursor order: the events and the host records.
 /// Every row must decode; the error of one that does not names its cursor.
 fn query_journal(conn: &Connection) -> Result<MobJournal, MobStoreError> {
+    query_journal_with(conn, se)
+}
+
+// Replay classifies busy/locked engine errors separately. The file reader
+// uses its own mapping while sharing the same scan and row decoder.
+fn query_journal_with(
+    conn: &Connection,
+    map_error: impl Fn(rusqlite::Error) -> MobStoreError + Copy,
+) -> Result<MobJournal, MobStoreError> {
     let mut statement = conn
         .prepare("SELECT cursor, event_json FROM mob_events ORDER BY cursor")
-        .map_err(se)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(se)?;
+        .map_err(map_error)?;
+    let mut rows = statement.query([]).map_err(map_error)?;
     let mut events = Vec::new();
     let mut records = Vec::new();
-    for row in rows {
-        let (cursor, bytes) = row.map_err(se)?;
-        match decode_journal_row_at(cursor, &bytes)? {
+    while let Some(row) = rows.next().map_err(map_error)? {
+        let (cursor, bytes) = journal_columns(row).map_err(map_error)?;
+        match decode_journal_row_at(cursor, bytes)? {
             StoredJournalRow::Event(event) => events.push(event),
             StoredJournalRow::Record(record) => records.push(record),
         }
@@ -6405,25 +6428,30 @@ fn query_member_binding_events_from(
     conn: &Connection,
     from_cursor: u64,
 ) -> Result<Vec<MobEvent>, MobStoreError> {
+    let mut events = Vec::new();
+    visit_member_binding_events_from(conn, from_cursor, |event| events.push(event))?;
+    Ok(events)
+}
+
+fn visit_member_binding_events_from(
+    conn: &Connection,
+    from_cursor: u64,
+    mut visit: impl FnMut(MobEvent),
+) -> Result<(), MobStoreError> {
     // A cursor past the SQLite key domain selects no row.
     let from_cursor = i64::try_from(from_cursor).unwrap_or(i64::MAX);
     let mut statement = conn
         .prepare("SELECT cursor, event_json FROM mob_events WHERE cursor >= ?1 ORDER BY cursor")
         .map_err(se)?;
-    let rows = statement
-        .query_map(params![from_cursor], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(se)?;
-    let mut events = Vec::new();
-    for row in rows {
-        let (cursor, bytes) = row.map_err(se)?;
+    let mut rows = statement.query(params![from_cursor]).map_err(se)?;
+    while let Some(row) = rows.next().map_err(se)? {
+        let (cursor, bytes) = journal_columns(row).map_err(se)?;
         // A host's record is no member binding event.
-        if let Some(event) = decode_event_row_at(cursor, &bytes)? {
-            events.push(event);
+        if let Some(event) = decode_event_row_at(cursor, bytes)? {
+            visit(event);
         }
     }
-    Ok(events)
+    Ok(())
 }
 
 /// Read the structural journal events whose cursor is at least
@@ -16084,6 +16112,123 @@ mod tests {
                 .unwrap();
         }
         storage
+    }
+
+    #[test]
+    fn file_binding_history_keeps_anchors_and_last_event_but_checks_every_row() {
+        use crate::event::{
+            MobJournalRecord, MobJournalRecordKind, encode_stored_mob_event,
+            encode_stored_mob_journal_record,
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mob_events (cursor INTEGER PRIMARY KEY, event_json BLOB NOT NULL);",
+        )
+        .unwrap();
+        let insert = |key: u64, bytes: Vec<u8>| {
+            conn.execute(
+                "INSERT INTO mob_events VALUES (?1, ?2)",
+                params![key, bytes],
+            )
+            .unwrap();
+        };
+        let event = |cursor, mob: &str, kind| {
+            encode_stored_mob_event(&MobEvent {
+                cursor,
+                mob_id: MobId::from(mob),
+                timestamp: chrono::Utc::now(),
+                kind,
+            })
+            .unwrap()
+        };
+        insert(
+            1,
+            event(
+                1,
+                "mob",
+                MobEventKind::MobCreated {
+                    definition: Box::new(sample_definition()),
+                },
+            ),
+        );
+        insert(2, event(2, "mob", MobEventKind::MobCompleted));
+        insert(3, event(3, "mob", MobEventKind::MobReset));
+        insert(4, event(4, "mob", MobEventKind::MobStopped));
+        // The payload cursor, even on a different mob, is the watermark.
+        insert(5, event(47, "other", MobEventKind::MobCompleted));
+        insert(
+            6,
+            encode_stored_mob_journal_record(&MobJournalRecord {
+                cursor: 48,
+                mob_id: MobId::from("other"),
+                timestamp: chrono::Utc::now(),
+                kind: MobJournalRecordKind::MobOwnerArchiveCleanupCleared,
+            })
+            .unwrap(),
+        );
+
+        let events = query_file_binding_history_events(&conn).unwrap();
+        assert_eq!(cursors_of(&events), [1, 3, 47]);
+        let history = crate::runtime::MemberBindingHistory::from_journal(
+            &events,
+            BTreeMap::new(),
+            Some(&MobId::from("mob")),
+        );
+        assert_eq!(history.journal_cursor(), 47);
+        assert_eq!(
+            cursors_of(&query_member_binding_events(&conn).unwrap()),
+            [1, 2, 3, 4, 47]
+        );
+
+        // A malformed non-anchor still fails before another bad row.
+        let mut malformed: serde_json::Value =
+            serde_json::from_slice(&event(2, "mob", MobEventKind::MobCompleted)).unwrap();
+        malformed["event"]["kind"] = serde_json::json!({"type":"flow_started"});
+        conn.execute(
+            "UPDATE mob_events SET event_json = ?1 WHERE cursor = 2",
+            params![serde_json::to_vec(&malformed).unwrap()],
+        )
+        .unwrap();
+        insert(7, Vec::new());
+        let expected = query_member_binding_events(&conn).unwrap_err().to_string();
+        assert!(expected.contains("journal row at cursor 2"));
+        assert_eq!(
+            query_file_binding_history_events(&conn)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn bulk_journal_reads_distinguish_non_blob_columns_from_bad_json() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mob_events (cursor INTEGER PRIMARY KEY, event_json BLOB NOT NULL);
+             INSERT INTO mob_events VALUES (3, '{}'), (8, X'');",
+        )
+        .unwrap();
+        // A TEXT payload fails at the column read even if its bytes are JSON.
+        let expected = conn
+            .query_row(
+                "SELECT cursor, event_json FROM mob_events WHERE cursor = 3",
+                [],
+                |row| row.get::<_, Vec<u8>>(1),
+            )
+            .unwrap_err()
+            .to_string();
+        for error in [
+            query_journal(&conn).unwrap_err(),
+            query_journal_with(&conn, engine_error).unwrap_err(),
+            query_member_binding_events(&conn).unwrap_err(),
+        ] {
+            assert!(matches!(error, MobStoreError::Internal(message) if message == expected));
+        }
+        // An empty BLOB reaches the decoder with its original cursor.
+        assert!(matches!(
+            query_member_binding_events_from(&conn, 4),
+            Err(MobStoreError::Serialization(message)) if message.ends_with("(journal row at cursor 8)")
+        ));
     }
 
     /// Every read of the journal's table in this store that decodes its

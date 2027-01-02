@@ -542,12 +542,34 @@ impl<'a> BootObligationIndex<'a> {
         let mut members = BTreeSet::new();
         let mut by_session_runtime = HashMap::new();
         let mut by_identity = HashMap::new();
+        // Bindings and runtimes are ordered by identity. Walk them together
+        // on a seated roster. Keep point lookups when bindings are sparse
+        // so a few sessions never force a scan of a much larger runtime map.
+        let scan_runtimes = state.identity_to_runtime.len()
+            <= state.member_session_bindings.len().saturating_mul(2);
+        let mut runtimes = state.identity_to_runtime.keys().peekable();
+        // Check host placements in binding order as well. A host-only
+        // roster may be much larger than the set with session bindings.
+        let scan_placements =
+            state.member_placement.len() <= state.member_session_bindings.len().saturating_mul(2);
+        let mut placements = state.member_placement.keys().peekable();
         for (identity, session) in &state.member_session_bindings {
             // Placed members are host-owned: their runtime work is the
             // host's, never a local boot obligation.
-            if state.member_placement.contains_key(identity)
-                || !state.identity_to_runtime.contains_key(identity)
-            {
+            if scan_placements {
+                while placements.next_if(|key| *key < identity).is_some() {}
+                if placements.next_if_eq(&identity).is_some() {
+                    continue;
+                }
+            } else if state.member_placement.contains_key(identity) {
+                continue;
+            }
+            if scan_runtimes {
+                while runtimes.next_if(|key| *key < identity).is_some() {}
+                if runtimes.next_if_eq(&identity).is_none() {
+                    continue;
+                }
+            } else if !state.identity_to_runtime.contains_key(identity) {
                 continue;
             }
             let session_id = meerkat_core::types::SessionId::parse(&session.0).map_err(|error| {
@@ -556,19 +578,23 @@ impl<'a> BootObligationIndex<'a> {
                     session.0, identity.0
                 ))
             })?;
+            // A planned identity always contributes its own binding to
+            // among_sessions. Still index every owner of a planned session
+            // in key order, even if that owner is outside the chunk.
             if among_sessions
                 .as_ref()
-                .is_none_or(|sessions| sessions.contains(session))
+                .is_some_and(|sessions| !sessions.contains(session))
             {
-                by_session_runtime.insert(
-                    meerkat_runtime::LogicalRuntimeId::for_session(&session_id),
-                    identity.clone(),
-                );
-                by_session_runtime.insert(
-                    meerkat_runtime::LogicalRuntimeId::legacy_session_uuid_alias(&session_id),
-                    identity.clone(),
-                );
+                continue;
             }
+            by_session_runtime.insert(
+                meerkat_runtime::LogicalRuntimeId::for_session(&session_id),
+                identity.clone(),
+            );
+            by_session_runtime.insert(
+                meerkat_runtime::LogicalRuntimeId::legacy_session_uuid_alias(&session_id),
+                identity.clone(),
+            );
             if among.is_some_and(|among| !among.contains(identity)) {
                 continue;
             }
@@ -1526,6 +1552,94 @@ mod tests {
                 ),
             ])
         );
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn placement_gaps_do_not_hide_local_bindings_or_validate_remote_sessions() {
+        let mob_id = MobId::from("placement-gaps");
+        let incarnation = meerkat_core::service::MobIncarnationId::mint();
+        let key = |name: &str| mob_dsl::AgentIdentity(name.to_owned());
+        let mut state = mob_dsl::MobMachineState::default();
+        for name in ["b-placed", "c-local", "e-placed"] {
+            state.identity_to_runtime.insert(
+                key(name),
+                mob_dsl::AgentRuntimeId(format!("runtime-{name}")),
+            );
+            state
+                .member_session_bindings
+                .insert(key(name), mob_dsl::SessionId("invalid".to_owned()));
+        }
+        let local = key("c-local");
+        let session = mob_dsl::SessionId::from_domain(&meerkat_core::types::SessionId::new());
+        // Start with unbound placements before and between the two placed
+        // bindings. Then grow past twice the number of bindings.
+        for batch in [&["a", "b-placed", "d", "e-placed"][..], &["f", "g"], &["h"]] {
+            for name in batch {
+                state
+                    .member_placement
+                    .insert(key(name), mob_dsl::HostId("host".to_owned()));
+            }
+            state
+                .member_session_bindings
+                .insert(local.clone(), session.clone());
+            let index = BootObligationIndex::new(&state, &mob_id, incarnation, None)
+                .expect("both invalid remote bindings are skipped");
+            assert_eq!(index.members, BTreeSet::from([local.clone()]));
+            state
+                .member_session_bindings
+                .insert(local.clone(), mob_dsl::SessionId("invalid".to_owned()));
+            assert!(matches!(
+                BootObligationIndex::new(&state, &mob_id, incarnation, None),
+                Err(MobError::Internal(reason)) if reason.contains("c-local")
+            ));
+        }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn obligation_index_handles_gaps_and_validates_local_bindings_outside_the_chunk() {
+        let mob_id = MobId::from("obligation-index-gaps");
+        let incarnation = meerkat_core::service::MobIncarnationId::mint();
+        let key = |name: &str| mob_dsl::AgentIdentity(name.to_owned());
+        let mut state = mob_dsl::MobMachineState::default();
+        let session = meerkat_core::types::SessionId::new();
+        let among = BTreeSet::from([key("d-planned")]);
+        for name in ["a-runtime", "c-placed", "d-planned", "e-shared", "f-other"] {
+            state.identity_to_runtime.insert(
+                key(name),
+                mob_dsl::AgentRuntimeId(format!("{name}-runtime")),
+            );
+        }
+        state
+            .member_placement
+            .insert(key("c-placed"), mob_dsl::HostId("host".to_owned()));
+        for name in ["b-no-runtime", "c-placed"] {
+            state
+                .member_session_bindings
+                .insert(key(name), mob_dsl::SessionId("invalid".to_owned()));
+        }
+        for name in ["d-planned", "e-shared"] {
+            state
+                .member_session_bindings
+                .insert(key(name), mob_dsl::SessionId::from_domain(&session));
+        }
+        let index = BootObligationIndex::new(&state, &mob_id, incarnation, Some(&among))
+            .expect("a placed or unbound session is not a local obligation");
+        assert_eq!(index.members, among);
+        for runtime in [
+            meerkat_runtime::LogicalRuntimeId::for_session(&session),
+            meerkat_runtime::LogicalRuntimeId::legacy_session_uuid_alias(&session),
+        ] {
+            assert_eq!(index.member_for(&runtime), Some(&key("e-shared")));
+        }
+        state
+            .member_session_bindings
+            .insert(key("f-other"), mob_dsl::SessionId("invalid".to_owned()));
+        assert!(matches!(
+            BootObligationIndex::new(&state, &mob_id, incarnation, Some(&among)),
+            Err(MobError::Internal(reason)) if reason.contains("f-other")
+        ));
     }
 
     /// A seat chunk's restricted obligation index answers every runtime id

@@ -842,9 +842,27 @@ machine BatchProbe {
             "dispatch must generate the loop"
         );
         assert!(
-            rendered.contains("pending . remove"),
-            "a Set field's remove inside the loop is a set removal"
+            rendered.contains("pending . remove (& cursor)"),
+            "set removal borrows the loop binding"
         );
+        assert!(rendered.contains("queued_by_cursor . remove (& cursor)"));
+    }
+
+    #[test]
+    fn removal_borrows_a_string_binding_before_reinsertion() {
+        let source = FOR_EACH_MACHINE
+            .replace("Map<u64, String>", "Map<String, String>")
+            .replace("Set<u64>", "Set<String>")
+            .replace(
+                "self.pending.remove(cursor);",
+                "self.pending.remove(cursor); self.pending.insert(cursor);",
+            );
+        let rendered = crate::expand_machine(source.parse().expect("tokenize"))
+            .expect("expand machine")
+            .to_string();
+        assert!(rendered.contains("queued_by_cursor . remove (& cursor)"));
+        assert!(rendered.contains("pending . remove (& cursor)"));
+        assert!(rendered.contains("pending . insert (cursor . clone ())"));
     }
 
     #[test]
@@ -1411,6 +1429,7 @@ machine Probe {
         assert!(text.contains("const SUPPORTED : bool = true"));
         assert!(text.contains("phase , [marked] , [First , Second (placement) , Finish] , index , labels : Option < String >"));
         assert!(text.contains("__batch_index . allowed (& index)"));
+        assert!(text.contains("marked . remove (& index)"));
         // A successful terminal arm can touch the whole state. It must be
         // the final operation that can refuse, before any of its updates.
         let file = syn::parse2::<syn::File>(expanded).expect("generated Rust");

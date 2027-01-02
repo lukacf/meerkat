@@ -18528,22 +18528,13 @@ impl MobActor {
                 .map(|entry| (entry.agent_identity.clone(), entry))
                 .collect()
         };
-        let machine_state = self.dsl_authority.state().clone();
-        let mut projected = Vec::with_capacity(machine_state.identity_to_runtime.len());
-        for identity in machine_state.identity_to_runtime.keys() {
-            let Some(entry) =
-                super::handle::MobHandle::project_member_list_entry_from_machine_identity(
-                    identity,
-                    entries_by_identity.get(&AgentIdentity::from(identity.0.as_str())),
-                    &machine_state,
-                )
-            else {
-                continue;
-            };
-            if !include_retiring && entry.status == super::handle::MobMemberStatus::Retiring {
-                continue;
-            }
-            projected.push(entry);
+        let mut projected =
+            super::handle::MobHandle::project_member_list_entries_from_machine_state(
+                entries_by_identity,
+                self.dsl_authority.state(),
+            );
+        if !include_retiring {
+            projected.retain(|entry| entry.status != super::handle::MobMemberStatus::Retiring);
         }
         #[cfg(feature = "runtime-adapter")]
         for entry in &mut projected {
@@ -46894,7 +46885,8 @@ impl MobActor {
     /// (the active members of every other profile, flow members aside, which
     /// take no declared wiring); then the members of every profile a role
     /// wiring rule pairs with `profile_name`, each once. `active_members_of`
-    /// answers a profile's active members other than the member itself.
+    /// answers a profile's active members. Exclude the source in that
+    /// callback or, for a shared target list, when emitting its edges.
     pub(super) fn declared_wiring_targets(
         definition: &MobDefinition,
         profile_name: &ProfileName,
@@ -71909,16 +71901,28 @@ impl MobActor {
         self.resolve_wiring_endpoint_as(entry, context, true).await
     }
 
+    /// The placement, name and binding checks shared by ordinary wiring and
+    /// a seat that needs only a dormant peer's recorded descriptor.
+    fn wiring_endpoint_inputs(
+        &self,
+        entry: &RosterEntry,
+        context: &'static str,
+    ) -> Result<(Option<mob_dsl::HostId>, String, MemberRef), MobError> {
+        let active_placement =
+            self.ensure_placed_carrier_binding_active(&entry.agent_identity, context)?;
+        let comms_name = self.comms_name_for(entry)?;
+        let member_ref = self.machine_member_ref_for_behavior(entry, context)?;
+        Ok((active_placement, comms_name, member_ref))
+    }
+
     async fn resolve_wiring_endpoint_as(
         &self,
         entry: &RosterEntry,
         context: &'static str,
         edge_removal: bool,
     ) -> Result<WiringEndpoint, MobError> {
-        let active_placement =
-            self.ensure_placed_carrier_binding_active(&entry.agent_identity, context)?;
-        let comms_name = self.comms_name_for(entry)?;
-        let member_ref = self.machine_member_ref_for_behavior(entry, context)?;
+        let (active_placement, comms_name, member_ref) =
+            self.wiring_endpoint_inputs(entry, context)?;
 
         // Placement owns the physical lane before the transport ref is
         // inspected. `machine_member_ref_for_behavior` intentionally projects

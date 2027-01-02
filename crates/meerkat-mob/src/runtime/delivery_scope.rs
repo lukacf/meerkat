@@ -53,6 +53,7 @@ use meerkat_core::types::SessionId;
 use meerkat_runtime::{InputLifecycleState, InputTerminalOutcome};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A live member that alone held its session at the start of an observation.
 /// Closing the observation checks the intervening journal, not just another
@@ -63,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct MemberSessionObservation<'a> {
     handle: &'a MobHandle,
     scope: MemberDeliveryScope,
-    anchor: Box<MobEvent>,
+    anchor: Arc<MobEvent>,
 }
 
 impl MemberSessionObservation<'_> {
@@ -1205,43 +1206,40 @@ impl JournalFold {
     /// moved while that membership is live on another session, and retired
     /// once the membership ended.
     fn resolve(
-        self,
+        &self,
         journal_cursor: u64,
         intent_rows: BTreeMap<AgentIdentity, MemberIdentityManagement>,
     ) -> MemberBindingHistory {
-        let binding = |identity: &AgentIdentity,
-                       incarnation: &JournalIncarnation,
-                       session_id: Option<SessionId>,
-                       state: MemberBindingState| MemberBinding {
-            identity: identity.clone(),
-            generation: incarnation.runtime_id.generation,
-            session_id,
-            state,
-            role: incarnation.role.clone(),
-            continuity_intent: incarnation.continuity_intent.clone(),
-            labels: incarnation.labels.clone(),
-            identity_management: identity_management_of(&intent_rows, identity),
-            lineage: (!self.mob_reset_seen).then_some(incarnation.lineage),
-        };
+        self.resolve_with_sessions(journal_cursor, intent_rows, || {
+            (self.unborn_sessions.clone(), self.epoch_sessions.clone())
+        })
+    }
+
+    // A whole journal read owns its fold. Transfer the two session sets
+    // directly to the answer. Only a shared snapshot needs to copy them.
+    fn into_history(
+        mut self,
+        journal_cursor: u64,
+        intent_rows: BTreeMap<AgentIdentity, MemberIdentityManagement>,
+    ) -> MemberBindingHistory {
+        let unborn = std::mem::take(&mut self.unborn_sessions);
+        let epoch = std::mem::take(&mut self.epoch_sessions);
+        self.resolve_with_sessions(journal_cursor, intent_rows, || (unborn, epoch))
+    }
+
+    fn resolve_with_sessions(
+        &self,
+        journal_cursor: u64,
+        intent_rows: BTreeMap<AgentIdentity, MemberIdentityManagement>,
+        sessions: impl FnOnce() -> (BTreeSet<SessionId>, BTreeSet<SessionId>),
+    ) -> MemberBindingHistory {
         let session_bindings = self
             .sessions
             .iter()
-            .map(|(session_id, (identity, incarnation))| {
-                let state = match self.heads.get(identity) {
-                    Some(head)
-                        if head.live && head.incarnation.membership == incarnation.membership =>
-                    {
-                        if head.session_id.as_ref() == Some(session_id) {
-                            MemberBindingState::Live
-                        } else {
-                            MemberBindingState::Moved
-                        }
-                    }
-                    _ => MemberBindingState::Retired,
-                };
+            .map(|(session_id, row)| {
                 (
                     session_id.clone(),
-                    binding(identity, incarnation, Some(session_id.clone()), state),
+                    self.resolve_session(session_id, row, &intent_rows),
                 )
             })
             .collect();
@@ -1249,24 +1247,87 @@ impl JournalFold {
             .heads
             .iter()
             .map(|(identity, head)| {
-                let state = if head.live {
-                    MemberBindingState::Live
-                } else {
-                    MemberBindingState::Retired
-                };
                 (
                     identity.clone(),
-                    binding(identity, &head.incarnation, head.session_id.clone(), state),
+                    self.resolve_head(identity, head, &intent_rows),
                 )
             })
             .collect();
+        // Copy shared sets only after building the binding maps.
+        let (unborn_sessions, epoch_sessions) = sessions();
         MemberBindingHistory {
             journal_cursor,
             last_bindings,
             session_bindings,
             intent_rows,
-            unborn_sessions: self.unborn_sessions,
-            epoch_sessions: self.epoch_sessions,
+            unborn_sessions,
+            epoch_sessions,
+        }
+    }
+
+    fn resolve_session(
+        &self,
+        session_id: &SessionId,
+        (identity, incarnation): &(AgentIdentity, JournalIncarnation),
+        intent_rows: &BTreeMap<AgentIdentity, MemberIdentityManagement>,
+    ) -> MemberBinding {
+        let state = match self.heads.get(identity) {
+            Some(head) if head.live && head.incarnation.membership == incarnation.membership => {
+                if head.session_id.as_ref() == Some(session_id) {
+                    MemberBindingState::Live
+                } else {
+                    MemberBindingState::Moved
+                }
+            }
+            _ => MemberBindingState::Retired,
+        };
+        self.binding(
+            identity,
+            incarnation,
+            Some(session_id.clone()),
+            state,
+            intent_rows,
+        )
+    }
+
+    fn resolve_head(
+        &self,
+        identity: &AgentIdentity,
+        head: &JournalHead,
+        intent_rows: &BTreeMap<AgentIdentity, MemberIdentityManagement>,
+    ) -> MemberBinding {
+        let state = if head.live {
+            MemberBindingState::Live
+        } else {
+            MemberBindingState::Retired
+        };
+        self.binding(
+            identity,
+            &head.incarnation,
+            head.session_id.clone(),
+            state,
+            intent_rows,
+        )
+    }
+
+    fn binding(
+        &self,
+        identity: &AgentIdentity,
+        incarnation: &JournalIncarnation,
+        session_id: Option<SessionId>,
+        state: MemberBindingState,
+        intent_rows: &BTreeMap<AgentIdentity, MemberIdentityManagement>,
+    ) -> MemberBinding {
+        MemberBinding {
+            identity: identity.clone(),
+            generation: incarnation.runtime_id.generation,
+            session_id,
+            state,
+            role: incarnation.role.clone(),
+            continuity_intent: incarnation.continuity_intent.clone(),
+            labels: incarnation.labels.clone(),
+            identity_management: identity_management_of(intent_rows, identity),
+            lineage: (!self.mob_reset_seen).then_some(incarnation.lineage),
         }
     }
 }
@@ -1286,13 +1347,15 @@ fn identity_management_of(
 /// binding history reads.
 #[derive(Debug, Clone, Default)]
 struct MemberBindingFold {
-    fold: JournalFold,
+    // A snapshot can outlive the cache lock and a concurrent clear. Copy
+    // the folded state only when this read applies a structural change.
+    fold: Arc<JournalFold>,
     /// The cursor of the newest journal event folded, of any mob (0 before
     /// the first): a history resolved from this fold answers it as its
     /// journal cursor.
     cursor: u64,
     /// The journal event at `cursor`, as the store answered it.
-    last: Option<MobEvent>,
+    last: Option<Arc<MobEvent>>,
 }
 
 impl MemberBindingFold {
@@ -1308,7 +1371,7 @@ impl MemberBindingFold {
     /// the journal no longer holds what was folded (a destroy cleared it,
     /// and a journal written since may reuse its cursors), so only a whole
     /// read can be folded.
-    fn advanced(&self, events: &[MobEvent], mob_id: &MobId) -> Option<Self> {
+    fn advanced(mut self, events: &[MobEvent], mob_id: &MobId) -> Option<Self> {
         let tail = match &self.last {
             None => events,
             Some(last) => match events.split_first() {
@@ -1316,9 +1379,8 @@ impl MemberBindingFold {
                 _ => return None,
             },
         };
-        let mut next = self.clone();
-        next.fold_events(tail, mob_id);
-        Some(next)
+        self.fold_events(tail, mob_id);
+        Some(self)
     }
 
     /// Fold `mob_id`'s events of `events`, a journal slice in cursor order,
@@ -1328,11 +1390,11 @@ impl MemberBindingFold {
             .iter()
             .filter(|event| &event.mob_id == mob_id && JournalFold::folds(&event.kind))
         {
-            self.fold.apply(&event.kind);
+            Arc::make_mut(&mut self.fold).apply(&event.kind);
         }
         if let Some(last) = events.last() {
             self.cursor = last.cursor;
-            self.last = Some(last.clone());
+            self.last = Some(Arc::new(last.clone()));
         }
     }
 
@@ -1341,6 +1403,26 @@ impl MemberBindingFold {
         intent_rows: BTreeMap<AgentIdentity, MemberIdentityManagement>,
     ) -> MemberBindingHistory {
         self.fold.resolve(self.cursor, intent_rows)
+    }
+
+    // A single lookup uses the same journal and intent snapshot as the
+    // history, but only resolves the row the caller asked for.
+    fn binding_for_session(
+        &self,
+        session_id: &SessionId,
+        rows: &BTreeMap<AgentIdentity, MemberIdentityManagement>,
+    ) -> Option<MemberBinding> {
+        let (session_id, row) = self.fold.sessions.get_key_value(session_id)?;
+        Some(self.fold.resolve_session(session_id, row, rows))
+    }
+
+    fn last_binding(
+        &self,
+        identity: &AgentIdentity,
+        rows: &BTreeMap<AgentIdentity, MemberIdentityManagement>,
+    ) -> Option<MemberBinding> {
+        let (identity, head) = self.fold.heads.get_key_value(identity)?;
+        Some(self.fold.resolve_head(identity, head, rows))
     }
 }
 
@@ -1485,9 +1567,9 @@ pub struct MemberBindingHistory {
 }
 
 impl MemberBindingHistory {
-    /// Fold one store read: `events` is the store's whole journal in cursor
-    /// order (only `mob_id`'s events are folded; none without a mob) and
-    /// `intent_rows` how each identity intent row of `mob_id` reads.
+    /// Fold one store read. Events are in cursor order and may omit
+    /// non-anchors other than the final event. Only `mob_id`'s events
+    /// are folded. The intent rows belong to that same mob and snapshot.
     pub(crate) fn from_journal(
         events: &[MobEvent],
         intent_rows: BTreeMap<AgentIdentity, MemberIdentityManagement>,
@@ -1500,7 +1582,7 @@ impl MemberBindingHistory {
         {
             fold.apply(&event.kind);
         }
-        fold.resolve(events.last().map_or(0, |event| event.cursor), intent_rows)
+        fold.into_history(events.last().map_or(0, |event| event.cursor), intent_rows)
     }
 
     /// Test support: a history whose reads answer exactly the given
@@ -1656,7 +1738,7 @@ impl MobHandle {
         let (history, anchor) = self
             .member_binding_fold
             .read_projected(store, self.mob_id(), |mut fold, rows| {
-                let anchor = fold.last.take().map(Box::new);
+                let anchor = fold.last.take();
                 (fold.resolve(rows), anchor)
             })
             .await?;
@@ -1739,10 +1821,11 @@ impl MobHandle {
         session_id: &SessionId,
     ) -> Result<Option<MemberBinding>, MobError> {
         Ok(self
-            .member_binding_history()
-            .await?
-            .binding_for_session(session_id)
-            .cloned())
+            .member_binding_fold
+            .read_projected(self.listed_binding_store()?, self.mob_id(), |fold, rows| {
+                fold.binding_for_session(session_id, &rows)
+            })
+            .await?)
     }
 
     /// [`MemberBindingHistory::last_binding`] over a fresh
@@ -1757,10 +1840,11 @@ impl MobHandle {
         identity: &AgentIdentity,
     ) -> Result<Option<MemberBinding>, MobError> {
         Ok(self
-            .member_binding_history()
-            .await?
-            .last_binding(identity)
-            .cloned())
+            .member_binding_fold
+            .read_projected(self.listed_binding_store()?, self.mob_id(), |fold, rows| {
+                fold.last_binding(identity, &rows)
+            })
+            .await?)
     }
 
     /// [`MemberBindingHistory::durable_identity_members`] over a fresh
@@ -2704,6 +2788,118 @@ mod tests {
     /// Every fact a history answers, in one comparable form.
     fn facts(history: &MemberBindingHistory) -> String {
         format!("{history:?}")
+    }
+
+    #[test]
+    fn single_bindings_match_history_across_moves_resets_and_intent_changes() {
+        let mut journal = Journal::new();
+        let member = AgentIdentity::from("member");
+        let first = SessionId::new();
+        let second = SessionId::new();
+        for event in [
+            spawned(&member, 1, Some(&first), true),
+            member_reset(&member, 1, 2),
+            recovered(&member, 2, &second),
+            retired(&member, 2),
+            spawned(&member, 3, None, false),
+            MobEventKind::MobReset,
+            spawned(&member, 1, Some(&second), false),
+        ] {
+            journal.push(event);
+            let fold = MemberBindingFold::of_journal(&journal.events, &journal.mob_id);
+            for rows in [
+                BTreeMap::new(),
+                BTreeMap::from([(member.clone(), MemberIdentityManagement::IntentUnreadable)]),
+            ] {
+                let history = journal.history_with(rows.clone());
+                assert_eq!(
+                    fold.last_binding(&member, &rows).as_ref(),
+                    history.last_binding(&member)
+                );
+                for session in [&first, &second] {
+                    assert_eq!(
+                        fold.binding_for_session(session, &rows).as_ref(),
+                        history.binding_for_session(session)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cold_and_shared_histories_keep_the_same_session_sets_after_reset() {
+        let mut journal = Journal::new();
+        let before = SessionId::new();
+        let seated = SessionId::new();
+        let born = SessionId::new();
+        let member = AgentIdentity::from("worker");
+        let unborn = |session: &SessionId| {
+            let mut event = spawned(&member, 0, Some(session), true);
+            if let MobEventKind::MemberSpawned(row) = &mut event {
+                row.seat_session_unborn = true;
+            }
+            event
+        };
+        journal.push(unborn(&before));
+        journal.push(MobEventKind::MobReset);
+        journal.push(unborn(&seated));
+        journal.push(spawned(&AgentIdentity::from("other"), 0, Some(&born), true));
+
+        let cold = journal.history(&[]);
+        let shared = MemberBindingFold::of_journal(&journal.events, &journal.mob_id);
+        let cached = shared.clone().resolve(BTreeMap::new());
+        assert_eq!(cold.unborn_sessions, BTreeSet::from([seated.clone()]));
+        assert_eq!(cold.epoch_sessions, BTreeSet::from([seated, born]));
+        assert_eq!(cold.unborn_sessions, cached.unborn_sessions);
+        assert_eq!(cold.epoch_sessions, cached.epoch_sessions);
+        assert_eq!(shared.fold.unborn_sessions, cold.unborn_sessions);
+        assert_eq!(shared.fold.epoch_sessions, cold.epoch_sessions);
+        assert!(cold.binding_for_session(&before).is_some());
+    }
+
+    #[test]
+    fn a_shared_fold_advances_independently_of_other_readers_and_clear() {
+        let alice = AgentIdentity::from("alice");
+        let session = SessionId::new();
+        let mut journal = Journal::new();
+        journal.push(spawned(&alice, 1, Some(&session), true));
+        let kept = MemberBindingFoldCache::seeded(&journal.events, &journal.mob_id);
+        let held = kept.cached();
+        let initial = journal.history(&[]);
+        let same = kept
+            .cached()
+            .advanced(&journal.events, &journal.mob_id)
+            .unwrap();
+        assert!(Arc::ptr_eq(&held.fold, &same.fold));
+        assert!(Arc::ptr_eq(
+            held.last.as_ref().unwrap(),
+            same.last.as_ref().unwrap()
+        ));
+
+        journal.push_for(MobId::from("other"), MobEventKind::MobReset);
+        let other = same.advanced(&journal.events, &journal.mob_id).unwrap();
+        assert!(Arc::ptr_eq(&held.fold, &other.fold));
+        assert_eq!(other.cursor, 2);
+        assert_eq!(held.cursor, 1);
+        journal.push(retired(&alice, 1));
+        let changed = other
+            .advanced(&journal.events[1..], &journal.mob_id)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&held.fold, &changed.fold));
+        kept.keep(&changed, false);
+        kept.keep(&held, false);
+        assert_eq!(kept.kept_cursor(), 3);
+        assert_eq!(
+            facts(&kept.cached().resolve(BTreeMap::new())),
+            facts(&journal.history(&[]))
+        );
+        kept.clear();
+        assert_eq!(kept.kept_cursor(), 0);
+        assert_eq!(facts(&held.resolve(BTreeMap::new())), facts(&initial));
+        assert_eq!(
+            facts(&changed.resolve(BTreeMap::new())),
+            facts(&journal.history(&[]))
+        );
     }
 
     // A kept fold, read after each journal change, answers what a fold of

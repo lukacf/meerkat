@@ -164,11 +164,14 @@ impl MobActor {
         if seated.is_empty() {
             return Ok(StagedDeclaredEdges::none());
         }
+        let declares_wiring = Self::definition_declares_wiring(&self.definition);
+        if !declares_wiring && authority.state().identity_edge_owners.is_empty() {
+            return Ok(StagedDeclaredEdges::none());
+        }
         let members = seated
             .iter()
             .map(|(identity, _)| identity.clone())
             .collect::<Vec<_>>();
-        let declares_wiring = Self::definition_declares_wiring(&self.definition);
         let owned_candidates =
             crate::runtime::owned_edges::owned_edge_candidates(authority.state(), &members);
         if !declares_wiring && owned_candidates.is_empty() {
@@ -192,24 +195,25 @@ impl MobActor {
         // declares and whether or not a member is exempt from its wiring
         // rules. An owned edge one of whose ends is no identity entry stays
         // unrealized: a worker under that end's name is no end of it.
-        let declared: BTreeSet<mob_dsl::WiringEdge> = pairs
-            .iter()
-            .map(|(local, peer)| {
-                mob_dsl::WiringEdge::new(
-                    mob_dsl::AgentIdentity::from_domain(local),
-                    mob_dsl::AgentIdentity::from_domain(peer),
-                )
-            })
-            .collect();
-        for (local, peer) in
-            super::owned_edges::owned_pairs_in_force(authority, owned_candidates, effects)?
-        {
-            let edge = mob_dsl::WiringEdge::new(
-                mob_dsl::AgentIdentity::from_domain(&local),
-                mob_dsl::AgentIdentity::from_domain(&peer),
-            );
-            if !declared.contains(&edge) {
-                pairs.push((local, peer));
+        let owned = super::owned_edges::owned_pairs_in_force(authority, owned_candidates, effects)?;
+        if !owned.is_empty() {
+            let declared: BTreeSet<mob_dsl::WiringEdge> = pairs
+                .iter()
+                .map(|(local, peer)| {
+                    mob_dsl::WiringEdge::new(
+                        mob_dsl::AgentIdentity::from_domain(local),
+                        mob_dsl::AgentIdentity::from_domain(peer),
+                    )
+                })
+                .collect();
+            for (local, peer) in owned {
+                let edge = mob_dsl::WiringEdge::new(
+                    mob_dsl::AgentIdentity::from_domain(&local),
+                    mob_dsl::AgentIdentity::from_domain(&peer),
+                );
+                if !declared.contains(&edge) {
+                    pairs.push((local, peer));
+                }
             }
         }
         if pairs.is_empty() {
@@ -241,8 +245,16 @@ impl MobActor {
         let mut batched = Vec::with_capacity(pairs.len());
         let mut single = Vec::new();
         for (local, peer) in pairs {
-            match Self::batched_declared_edge(&local, &peer, &ends) {
-                Some(edge) => batched.push(edge),
+            match Self::declared_edge_realization(&local, &peer, &ends) {
+                Some(realization) => batched.push(BatchedDeclaredEdge {
+                    edge: mob_dsl::WiringEdge::new(
+                        mob_dsl::AgentIdentity::from_domain(&local),
+                        mob_dsl::AgentIdentity::from_domain(&peer),
+                    ),
+                    local,
+                    peer,
+                    realization,
+                }),
                 None => single.push((local, peer)),
             }
         }
@@ -379,32 +391,49 @@ impl MobActor {
             .as_ref()
             .filter(|_| wiring.auto_wire_orchestrator)
             .map(|orchestrator| orchestrator.profile.as_str());
-        let mut wired_profiles = BTreeSet::new();
-        if let Some(orchestrator) = orchestrator_profile {
-            wired_profiles.insert(orchestrator);
-        }
-        for rule in &wiring.role_wiring {
-            wired_profiles.insert(rule.a.as_str());
-            wired_profiles.insert(rule.b.as_str());
-        }
         let exempt = &state.member_definition_wiring_exempt;
-        // An orchestrator member auto-wires to the members of every other
-        // profile, so a step that seats one indexes every active member.
-        let seats_an_orchestrator = orchestrator_profile.is_some_and(|orchestrator| {
-            seated.iter().any(|member| {
-                let dsl_member = mob_dsl::AgentIdentity::from_domain(member);
-                !exempt.contains(&dsl_member)
-                    && state
-                        .member_profile_names
-                        .get(&dsl_member)
-                        .is_some_and(|profile| profile.as_str() == orchestrator)
-            })
-        });
         let is_active = |identity: &mob_dsl::AgentIdentity| {
             MobMemberLifecycleProjection::is_active_machine_lifecycle(
                 &state.member_lifecycle_for_identity(identity),
             )
         };
+        // Keep the chunk's order. Only profiles opposite a seated member
+        // in a rule can be targets of that rule. A large worker cohort
+        // wired to a lead needs only the lead's members in the index.
+        let mut sources = Vec::with_capacity(seated.len());
+        let mut source_profiles = BTreeSet::new();
+        for member in seated {
+            let dsl_member = mob_dsl::AgentIdentity::from_domain(member);
+            if !is_active(&dsl_member) || exempt.contains(&dsl_member) {
+                continue;
+            }
+            let Some(profile) = state.member_profile_names.get(&dsl_member) else {
+                continue;
+            };
+            source_profiles.insert(profile.as_str());
+            sources.push((member, dsl_member, profile));
+        }
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        // An orchestrator member auto-wires to every other profile.
+        let seats_an_orchestrator =
+            orchestrator_profile.is_some_and(|profile| source_profiles.contains(profile));
+        let mut wired_profiles = BTreeSet::new();
+        if let Some(orchestrator) = orchestrator_profile {
+            wired_profiles.insert(orchestrator);
+        }
+        for rule in &wiring.role_wiring {
+            if source_profiles.contains(rule.a.as_str()) {
+                wired_profiles.insert(rule.b.as_str());
+            }
+            if source_profiles.contains(rule.b.as_str()) {
+                wired_profiles.insert(rule.a.as_str());
+            }
+        }
+        if wired_profiles.is_empty() {
+            return Vec::new();
+        }
         // The members the rules may wire to: active, and not exempt.
         let mut active: BTreeMap<&str, Vec<AgentIdentity>> = BTreeMap::new();
         for (identity, profile) in &state.member_profile_names {
@@ -419,39 +448,64 @@ impl MobActor {
             }
         }
         let mut pairs = Vec::new();
+        // Distinct sources and unique targets can repeat an edge only
+        // in reverse, when a target profile also contributes a source.
+        let can_reverse = sources.len() > 1
+            && (seats_an_orchestrator || !source_profiles.is_disjoint(&wired_profiles));
         let mut paired = BTreeSet::new();
-        for member in seated {
-            let dsl_member = mob_dsl::AgentIdentity::from_domain(member);
-            if !is_active(&dsl_member) || exempt.contains(&dsl_member) {
-                continue;
-            }
-            let Some(profile) = state.member_profile_names.get(&dsl_member) else {
-                continue;
-            };
+        let mut seen_sources = HashSet::with_capacity(sources.len());
+        // Resolve one ordered list for consecutive members of a profile.
+        // A same-profile rule can include the source, so skip it separately
+        // for each member. Keep the input order, including across profiles.
+        for group in sources.chunk_by(|a, b| a.2 == b.2) {
             let targets = Self::declared_wiring_targets(
                 &self.definition,
-                &ProfileName::from(profile.as_str()),
+                &ProfileName::from(group[0].2.as_str()),
                 OrchestratorAutoWire::BothWays,
                 |target_profile| {
                     active
                         .get(target_profile.as_str())
-                        .map(|members| {
-                            members
-                                .iter()
-                                .filter(|candidate| *candidate != member)
-                                .cloned()
-                                .collect::<Vec<_>>()
-                        })
+                        .cloned()
                         .unwrap_or_default()
                 },
             );
-            for target in targets {
-                let edge = mob_dsl::WiringEdge::new(
-                    dsl_member.clone(),
-                    mob_dsl::AgentIdentity::from_domain(&target),
-                );
-                if !state.wiring_edges.contains(&edge) && paired.insert(edge) {
-                    pairs.push((member.clone(), target));
+            // For a fixed target, the normalized edge increases with the
+            // source identity. An empty interval rules out every old edge
+            // to that target in this ordered run of new members.
+            // A range needs two keys, so use individual probes for one or two sources.
+            let all_new = if can_reverse {
+                false
+            } else if state.wiring_edges.is_empty() {
+                true
+            } else if group.len() > 2 && group.is_sorted_by(|a, b| a.1 <= b.1) {
+                let first = &group[0].1;
+                let last = &group[group.len() - 1].1;
+                targets.iter().all(|target| {
+                    let target = mob_dsl::AgentIdentity::from_domain(target);
+                    let lo = mob_dsl::WiringEdge::new(first.clone(), target.clone());
+                    let hi = mob_dsl::WiringEdge::new(last.clone(), target);
+                    state.wiring_edges.range(lo..=hi).next().is_none()
+                })
+            } else {
+                false
+            };
+            for &(member, ref dsl_member, _) in group {
+                if !seen_sources.insert(member) {
+                    continue;
+                }
+                for target in targets.iter().filter(|target| *target != member) {
+                    if !all_new {
+                        let edge = mob_dsl::WiringEdge::new(
+                            dsl_member.clone(),
+                            mob_dsl::AgentIdentity::from_domain(target),
+                        );
+                        if state.wiring_edges.contains(&edge)
+                            || (can_reverse && !paired.insert(edge))
+                        {
+                            continue;
+                        }
+                    }
+                    pairs.push((member.clone(), target.clone()));
                 }
             }
         }
@@ -478,15 +532,41 @@ impl MobActor {
         if placed {
             return DeclaredEdgeEnd::Other;
         }
-        let Some(entry) = self.roster.read().await.get(identity).cloned() else {
-            return DeclaredEdgeEnd::Other;
+        let entry = {
+            let roster = self.roster.read().await;
+            let Some(entry) = roster.get(identity) else {
+                return DeclaredEdgeEnd::Other;
+            };
+            if !matches!(entry.member_ref, MemberRef::Session { .. }) {
+                return DeclaredEdgeEnd::Other;
+            }
+            if dormant && !endpoint_recorded {
+                return DeclaredEdgeEnd::EndpointPending;
+            }
+            // A dormant peer can have every earlier seat in wired_to. Check
+            // the borrowed entry and read only the machine descriptor instead
+            // of copying that growing set into a temporary WiringEndpoint.
+            if dormant
+                && entry.agent_identity == *identity
+                && super::super::boot_plan::domain_member_endpoint_source(
+                    self.dsl_authority.state(),
+                    identity,
+                ) == super::super::boot_plan::MemberEndpointSource::Recorded
+            {
+                if !matches!(
+                    self.wiring_endpoint_inputs(entry, SEAT_WIRING),
+                    Ok((None, ..))
+                ) {
+                    return DeclaredEdgeEnd::Other;
+                }
+                drop(roster);
+                return match self.machine_member_peer_spec_for(identity, SEAT_WIRING) {
+                    Ok(Some(spec)) => DeclaredEdgeEnd::Dormant(spec),
+                    Ok(None) | Err(_) => DeclaredEdgeEnd::Other,
+                };
+            }
+            entry.clone()
         };
-        if !matches!(entry.member_ref, MemberRef::Session { .. }) {
-            return DeclaredEdgeEnd::Other;
-        }
-        if dormant && !endpoint_recorded {
-            return DeclaredEdgeEnd::EndpointPending;
-        }
         match self.resolve_wiring_endpoint(&entry, SEAT_WIRING).await {
             Ok(WiringEndpoint::Local { comms, .. }) => DeclaredEdgeEnd::Live(comms),
             Ok(WiringEndpoint::LocalDormant { spec, .. }) => DeclaredEdgeEnd::Dormant(spec),
@@ -499,11 +579,11 @@ impl MobActor {
 
     /// The batched form of the declared edge `local` - `peer`, or `None`
     /// when it takes the single-edge path (two live ends).
-    fn batched_declared_edge(
+    fn declared_edge_realization(
         local: &AgentIdentity,
         peer: &AgentIdentity,
         ends: &BTreeMap<AgentIdentity, DeclaredEdgeEnd>,
-    ) -> Option<BatchedDeclaredEdge> {
+    ) -> Option<DeclaredEdgeRealization> {
         let realization = match (ends.get(local)?, ends.get(peer)?) {
             (DeclaredEdgeEnd::Live(_), DeclaredEdgeEnd::Live(_)) => return None,
             (DeclaredEdgeEnd::Other, _) | (_, DeclaredEdgeEnd::Other) => {
@@ -534,15 +614,7 @@ impl MobActor {
                 DeclaredEdgeRealization::MachineEdge
             }
         };
-        Some(BatchedDeclaredEdge {
-            edge: mob_dsl::WiringEdge::new(
-                mob_dsl::AgentIdentity::from_domain(local),
-                mob_dsl::AgentIdentity::from_domain(peer),
-            ),
-            local: local.clone(),
-            peer: peer.clone(),
-            realization,
-        })
+        Some(realization)
     }
 
     /// Stage the batched declared edges on the seat step's prepared
@@ -594,9 +666,9 @@ impl MobActor {
         let mut kept = Vec::with_capacity(edges.len());
         let mut verdicts = verdicts.into_iter();
         for batched in edges {
-            let pair = verdicts.by_ref().take(2).collect::<Vec<_>>();
-            let suppressed = pair.len() == 2
-                && pair.iter().all(|transition| {
+            // Inspect both verdicts in place, then move their effects in order.
+            let suppressed = verdicts.len() >= 2
+                && verdicts.as_slice()[..2].iter().all(|transition| {
                     transition.effects().iter().any(|effect| {
                         matches!(
                             effect,
@@ -607,7 +679,7 @@ impl MobActor {
                         )
                     })
                 });
-            for transition in pair {
+            for transition in verdicts.by_ref().take(2) {
                 staged.phase_changed |= transition.from_phase != transition.to_phase;
                 effects.extend(transition.into_effects());
             }
@@ -644,21 +716,12 @@ impl MobActor {
             if !added {
                 continue;
             }
-            // Journal before commit: MobMachine never holds an edge before its
-            // MembersWired row is durable, which the step's one append makes
-            // it with the seats' rows.
-            journal.push(NewMobEvent {
-                mob_id: self.definition.id.clone(),
-                timestamp: None,
-                kind: MobEventKind::MembersWired {
-                    a: AgentIdentity::from(batched.edge.a.0.as_str()),
-                    b: AgentIdentity::from(batched.edge.b.0.as_str()),
-                },
-            });
+            // Only live trust and repair need their own edge after staging.
+            // Move the normalized identities into the journal for every row.
             match batched.realization {
                 DeclaredEdgeRealization::MachineEdge => {}
                 DeclaredEdgeRealization::LiveEnd(trust) => staged.trust.push(StagedLiveEnd {
-                    edge: batched.edge,
+                    edge: batched.edge.clone(),
                     local: batched.local,
                     peer: batched.peer,
                     trust,
@@ -667,9 +730,20 @@ impl MobActor {
                 DeclaredEdgeRealization::Repair => {
                     staged
                         .repair
-                        .push((batched.local, batched.peer, batched.edge));
+                        .push((batched.local, batched.peer, batched.edge.clone()));
                 }
             }
+            // Journal before commit: MobMachine never holds an edge before its
+            // MembersWired row is durable, which the step's one append makes
+            // it with the seats' rows.
+            journal.push(NewMobEvent {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MembersWired {
+                    a: AgentIdentity::from(batched.edge.a.0),
+                    b: AgentIdentity::from(batched.edge.b.0),
+                },
+            });
         }
         Ok(staged)
     }

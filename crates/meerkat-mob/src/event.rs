@@ -2839,10 +2839,10 @@ pub(crate) fn encode_stored_mob_journal_record(
 /// restoring the crate-internal fields stored with it.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_stored_mob_journal_record(
-    mut value: Value,
+    mut value: JournalPayload,
 ) -> Result<MobJournalRecord, serde_json::Error> {
     let operation_owner_member_session = value
-        .get_mut("kind")
+        .kind_mut()
         .and_then(Value::as_object_mut)
         .and_then(|kind| {
             if kind.get("type").and_then(Value::as_str) == Some(MEMBER_OPERATION_OWNER_RECORD_TYPE)
@@ -2862,7 +2862,7 @@ fn decode_stored_mob_journal_record(
     // A record whose member or word does not parse is refused here, as
     // before.
     let unknown_operation_owner_word = value
-        .get_mut("kind")
+        .kind_mut()
         .and_then(Value::as_object_mut)
         .filter(|kind| {
             kind.get("type").and_then(Value::as_str) == Some(MEMBER_OPERATION_OWNER_RECORD_TYPE)
@@ -2881,7 +2881,20 @@ fn decode_stored_mob_journal_record(
             );
             Some(word)
         });
-    let mut record: MobJournalRecord = serde_json::from_value(value)?;
+    let mut record: MobJournalRecord = match value {
+        JournalPayload::Parsed {
+            cursor,
+            timestamp,
+            mob_id,
+            kind,
+        } => MobJournalRecord {
+            cursor,
+            timestamp,
+            mob_id,
+            kind: serde_json::from_value(kind)?,
+        },
+        JournalPayload::Json(value) => serde_json::from_value(value)?,
+    };
     if let MobJournalRecordKind::MemberOperationOwnerRecorded(recorded) = &mut record.kind {
         recorded.session_id = operation_owner_member_session;
         recorded.unknown_word = unknown_operation_owner_word;
@@ -2903,6 +2916,169 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
     }
 }
 
+/// Read the metadata once, leaving only the kind as JSON for replay.
+/// Keep the complete object on the general path so malformed rows still
+/// report errors in the same order as deserializing the stored event.
+#[cfg(not(target_arch = "wasm32"))]
+enum JournalPayload {
+    Parsed {
+        cursor: u64,
+        timestamp: DateTime<Utc>,
+        mob_id: MobId,
+        kind: Value,
+    },
+    Json(Value),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JournalPayload {
+    fn kind(&self) -> Option<&Value> {
+        match self {
+            Self::Parsed { kind, .. } => Some(kind),
+            Self::Json(value) => value.get("kind"),
+        }
+    }
+
+    fn kind_mut(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Parsed { kind, .. } => Some(kind),
+            Self::Json(value) => value.get_mut("kind"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'de> Deserialize<'de> for JournalPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Cursor,
+            Timestamp,
+            MobId,
+            Kind,
+            #[serde(other)]
+            Other,
+        }
+        struct Payload;
+        impl<'de> serde::de::Visitor<'de> for Payload {
+            type Value = JournalPayload;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a stored journal payload")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error as _;
+                let (mut cursor, mut timestamp, mut mob_id, mut kind) = (None, None, None, None);
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Cursor => cursor = Some(map.next_value()?),
+                        Field::Timestamp => timestamp = Some(map.next_value()?),
+                        Field::MobId => mob_id = Some(map.next_value()?),
+                        Field::Kind => kind = Some(map.next_value()?),
+                        Field::Other => {
+                            // A special first key can change how Value interprets
+                            // the object. Let the general reader handle those rows.
+                            if cursor.is_none()
+                                && timestamp.is_none()
+                                && mob_id.is_none()
+                                && kind.is_none()
+                            {
+                                return Err(A::Error::custom("unrecognized first payload key"));
+                            }
+                            map.next_value::<Value>()?;
+                        }
+                    }
+                }
+                Ok(JournalPayload::Parsed {
+                    cursor: cursor.ok_or_else(|| A::Error::missing_field("cursor"))?,
+                    timestamp: timestamp.ok_or_else(|| A::Error::missing_field("timestamp"))?,
+                    mob_id: mob_id.ok_or_else(|| A::Error::missing_field("mob_id"))?,
+                    kind: kind.ok_or_else(|| A::Error::missing_field("kind"))?,
+                })
+            }
+        }
+        de.deserialize_map(Payload)
+    }
+}
+
+/// Read the envelope without allocating another object and its keys.
+/// Keep the last value of each duplicate key. Parse every value, including
+/// unknown fields, before checking the schema or the payload.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_journal_envelope(
+    bytes: &[u8],
+) -> Result<(u64, Option<JournalPayload>), serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "snake_case")]
+    enum Field {
+        SchemaVersion,
+        Event,
+        #[serde(other)]
+        Other,
+    }
+
+    struct Envelope;
+
+    impl<'de> serde::de::Visitor<'de> for Envelope {
+        type Value = (Option<Value>, Option<JournalPayload>);
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a stored mob event envelope")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut version = None;
+            let mut event = None;
+            while let Some(key) = map.next_key::<Field>()? {
+                match key {
+                    Field::SchemaVersion => version = Some(map.next_value()?),
+                    Field::Event => event = Some(map.next_value()?),
+                    Field::Other => {
+                        map.next_value::<Value>()?;
+                    }
+                }
+            }
+            Ok((version, event))
+        }
+    }
+
+    // Both key orders occur in stored rows. Leave any other first key
+    // to Value, which can give special meaning to a map's first key.
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let (version, event) = if (bytes.starts_with(br#"{"event""#)
+        || bytes.starts_with(br#"{"schema_version""#))
+        && let Ok(fields) = serde::Deserializer::deserialize_map(&mut de, Envelope)
+    {
+        de.end()?;
+        fields
+    } else {
+        // Reparse failed metadata as JSON before the existing version,
+        // replay-field and typed-value checks choose the diagnostic.
+        let mut encoded: Value = serde_json::from_slice(bytes)?;
+        let object = encoded.as_object_mut().ok_or_else(|| {
+            stored_mob_event_format_error("stored mob event envelope must be an object")
+        })?;
+        (
+            object.remove("schema_version"),
+            object.remove("event").map(JournalPayload::Json),
+        )
+    };
+    let schema_version = version.and_then(|value| value.as_u64()).ok_or_else(|| {
+        stored_mob_event_format_error(
+            "stored mob event missing schema_version; pre-0.6 mob event history is unsupported",
+        )
+    })?;
+    Ok((schema_version, event))
+}
+
 /// Decode a stored journal row: an event, restoring internal replay-only
 /// fields that are not part of the public event contract, or a host's
 /// record. A row whose kind this build knows as neither is refused by the
@@ -2911,21 +3087,8 @@ pub(crate) fn decode_stored_mob_event(bytes: &[u8]) -> Result<MobEvent, serde_js
 pub(crate) fn decode_stored_journal_row(
     bytes: &[u8],
 ) -> Result<StoredJournalRow, serde_json::Error> {
-    let mut encoded: Value = serde_json::from_slice(bytes)?;
-    let encoded_object = encoded.as_object_mut().ok_or_else(|| {
-        stored_mob_event_format_error("stored mob event envelope must be an object")
-    })?;
-    let schema_version = encoded_object
-        .remove("schema_version")
-        .and_then(|value| value.as_u64())
-        .ok_or_else(|| {
-            stored_mob_event_format_error(
-                "stored mob event missing schema_version; pre-0.6 mob event history is unsupported",
-            )
-        })?;
-    let kind = encoded_object
-        .get("event")
-        .and_then(|event| event.get("kind"));
+    let (schema_version, event) = stored_journal_envelope(bytes)?;
+    let kind = event.as_ref().and_then(JournalPayload::kind);
     let tag = kind
         .and_then(|kind| kind.get("type"))
         .and_then(Value::as_str);
@@ -2952,411 +3115,282 @@ pub(crate) fn decode_stored_journal_row(
             "unsupported stored mob event schema_version={schema_version}; expected {expected_schema_version}",
         )));
     }
-    let mut value = encoded_object
-        .remove("event")
+    // Cache the tag checks before taking ownership of the payload. Replay
+    // fields never modify the type tag, even when removing other keys.
+    let is_record = tag.is_some_and(|kind_type| MOB_JOURNAL_RECORD_TYPES.contains(&kind_type));
+    let is_spawned = tag == Some("member_spawned");
+    let is_recovered = tag == Some("member_session_binding_recovered");
+    let is_retiring = tag == Some("member_retirement_started");
+    let is_retired = tag == Some("member_retired");
+    let is_abandoned = tag == Some("respawn_topology_abandoned");
+    let is_instruction = tag == Some("operator_instruction_committed");
+    let mut value = event
         .ok_or_else(|| stored_mob_event_format_error("stored mob event missing event payload"))?;
     // A host's record is told from an event by its type tag alone. A tag
     // that is neither goes on to the event decode, which refuses it.
-    if value
-        .get("kind")
-        .and_then(|kind| kind.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind_type| MOB_JOURNAL_RECORD_TYPES.contains(&kind_type))
-    {
+    if is_record {
         return decode_stored_mob_journal_record(value).map(StoredJournalRow::Record);
     }
-    let operator_instruction_body = value
-        .get_mut("kind")
+    let kind = value
+        .kind_mut()
         .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("operator_instruction_committed") {
-                kind.remove("body")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<String>)
-        .transpose()?;
-    let bridge_member_ref = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| kind.remove("bridge_member_ref"))
-        .map(serde_json::from_value)
-        .transpose()?;
-    let identity_intent_authority_digest = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("identity_intent_authority_digest")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value)
-        .transpose()?;
-    let placed_spawn_id = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| kind.remove("placed_spawn_id"))
-        .map(serde_json::from_value)
-        .transpose()?;
-    let spawned_member_peer_endpoint = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("member_peer_endpoint")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value)
-        .transpose()?;
-    let spawned_direct_member_fence = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("direct_member_fence")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value)
-        .transpose()?;
-    if let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut) {
-        kind.remove("kickoff_as_initial_turn");
+        .ok_or_else(|| stored_mob_event_format_error("stored mob event kind must be an object"))?;
+    let operator_instruction_body = if is_instruction {
+        kind.remove("body")
+    } else {
+        None
     }
-    let spawned_kickoff_prompt = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("kickoff_prompt")
-            } else {
-                None
-            }
-        })
+    .map(serde_json::from_value::<String>)
+    .transpose()?;
+    let bridge_member_ref = kind
+        .remove("bridge_member_ref")
         .map(serde_json::from_value)
         .transpose()?;
-    let spawned_seat_session_unborn = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("seat_session_unborn")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<bool>)
-        .transpose()?
-        .unwrap_or(false);
-    let spawned_dispatch_admission_lineage = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("dispatch_admission_lineage")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<bool>)
-        .transpose()?
-        .unwrap_or(false);
-    // A value this build cannot read is the default: the notices are sent.
-    let spawned_kickoff_notices = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("kickoff_notices")
-            } else {
-                None
-            }
-        })
-        .and_then(|stored| serde_json::from_value::<crate::KickoffNotices>(stored).ok())
-        .unwrap_or_default();
-    let spawned_instruction_lineage_root = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("instruction_lineage_root")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<Option<AgentIdentity>>)
-        .transpose()?
-        .flatten();
-    let spawned_seat_lineage = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("seat_lineage")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<Option<crate::runtime::StoredSeatLineage>>)
-        .transpose()?
-        .flatten();
-    let spawned_seat_build_inputs = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("seat_build_inputs")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<crate::runtime::SeatBuildInputs>)
+    let identity_intent_authority_digest = if is_spawned {
+        kind.remove("identity_intent_authority_digest")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    let placed_spawn_id = kind
+        .remove("placed_spawn_id")
+        .map(serde_json::from_value)
         .transpose()?;
-    let recovered_seat_session_born = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_session_binding_recovered")
-            {
-                kind.remove("seat_session_born")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<bool>)
-        .transpose()?
-        .unwrap_or(false);
+    let spawned_member_peer_endpoint = if is_spawned {
+        kind.remove("member_peer_endpoint")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    let spawned_direct_member_fence = if is_spawned {
+        kind.remove("direct_member_fence")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    kind.remove("kickoff_as_initial_turn");
+    let spawned_kickoff_prompt = if is_spawned {
+        kind.remove("kickoff_prompt")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    let spawned_seat_session_unborn = if is_spawned {
+        kind.remove("seat_session_unborn")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<bool>)
+    .transpose()?
+    .unwrap_or(false);
+    let spawned_dispatch_admission_lineage = if is_spawned {
+        kind.remove("dispatch_admission_lineage")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<bool>)
+    .transpose()?
+    .unwrap_or(false);
+    // A value this build cannot read is the default: the notices are sent.
+    let spawned_kickoff_notices = if is_spawned {
+        kind.remove("kickoff_notices")
+    } else {
+        None
+    }
+    .and_then(|stored| serde_json::from_value::<crate::KickoffNotices>(stored).ok())
+    .unwrap_or_default();
+    let spawned_instruction_lineage_root = if is_spawned {
+        kind.remove("instruction_lineage_root")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<Option<AgentIdentity>>)
+    .transpose()?
+    .flatten();
+    let spawned_seat_lineage = if is_spawned {
+        kind.remove("seat_lineage")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<Option<crate::runtime::StoredSeatLineage>>)
+    .transpose()?
+    .flatten();
+    let spawned_seat_build_inputs = if is_spawned {
+        kind.remove("seat_build_inputs")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<crate::runtime::SeatBuildInputs>)
+    .transpose()?;
+    let recovered_seat_session_born = if is_recovered {
+        kind.remove("seat_session_born")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<bool>)
+    .transpose()?
+    .unwrap_or(false);
     // An origin this build does not know (a row a later release wrote) is
     // kept as its stored token: the replay reserves the identity's name as
     // unreadable, and an encode writes the token back.
-    let stored_identity_entry = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if matches!(
-                kind.get("type").and_then(Value::as_str),
-                Some("member_spawned" | "member_session_binding_recovered")
-            ) {
-                kind.remove("identity_entry")
-            } else {
-                None
+    let stored_identity_entry = if is_spawned || is_recovered {
+        kind.remove("identity_entry")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<String>)
+    .transpose()?;
+    let spawned_resume_from_role = if is_spawned {
+        kind.remove("resume_from_role")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<ProfileName>)
+    .transpose()?;
+    let recovered_bridge_session_id = if is_recovered {
+        kind.remove("bridge_session_id")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    let recovered_member_peer_endpoint = if is_recovered {
+        kind.remove("member_peer_endpoint")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    let respawn_topology_abandoned_private = if is_abandoned {
+        let agent_runtime_id = kind.remove("agent_runtime_id");
+        let fence_token = kind.remove("fence_token");
+        match (agent_runtime_id, fence_token) {
+            (Some(agent_runtime_id), Some(fence_token)) => Some((
+                serde_json::from_value::<AgentRuntimeId>(agent_runtime_id)?,
+                serde_json::from_value::<FenceToken>(fence_token)?,
+            )),
+            (None, None) => {
+                return Err(stored_mob_event_format_error(
+                    "stored RespawnTopologyAbandoned missing exact agent_runtime_id and fence_token",
+                ));
             }
-        })
-        .map(serde_json::from_value::<String>)
-        .transpose()?;
-    let spawned_resume_from_role = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("resume_from_role")
-            } else {
-                None
+            (None, Some(_)) => {
+                return Err(stored_mob_event_format_error(
+                    "stored RespawnTopologyAbandoned missing exact agent_runtime_id",
+                ));
             }
-        })
-        .map(serde_json::from_value::<ProfileName>)
-        .transpose()?;
-    let recovered_bridge_session_id = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_session_binding_recovered")
-            {
-                kind.remove("bridge_session_id")
-            } else {
-                None
+            (Some(_), None) => {
+                return Err(stored_mob_event_format_error(
+                    "stored RespawnTopologyAbandoned missing exact fence_token",
+                ));
             }
-        })
-        .map(serde_json::from_value)
-        .transpose()?;
-    let recovered_member_peer_endpoint = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_session_binding_recovered")
-            {
-                kind.remove("member_peer_endpoint")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value)
-        .transpose()?;
-    let respawn_topology_abandoned_private = {
-        let kind = value
-            .get_mut("kind")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                stored_mob_event_format_error("stored mob event kind must be an object")
-            })?;
-        if kind.get("type").and_then(Value::as_str) == Some("respawn_topology_abandoned") {
-            let agent_runtime_id = kind.remove("agent_runtime_id");
-            let fence_token = kind.remove("fence_token");
-            match (agent_runtime_id, fence_token) {
-                (Some(agent_runtime_id), Some(fence_token)) => Some((
-                    serde_json::from_value::<AgentRuntimeId>(agent_runtime_id)?,
-                    serde_json::from_value::<FenceToken>(fence_token)?,
-                )),
-                (None, None) => {
-                    return Err(stored_mob_event_format_error(
-                        "stored RespawnTopologyAbandoned missing exact agent_runtime_id and fence_token",
-                    ));
-                }
-                (None, Some(_)) => {
-                    return Err(stored_mob_event_format_error(
-                        "stored RespawnTopologyAbandoned missing exact agent_runtime_id",
-                    ));
-                }
-                (Some(_), None) => {
-                    return Err(stored_mob_event_format_error(
-                        "stored RespawnTopologyAbandoned missing exact fence_token",
-                    ));
-                }
-            }
-        } else {
-            None
         }
+    } else {
+        None
     };
-    let retiring_peer_endpoint = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_retirement_started") {
-                kind.remove("retiring_peer_endpoint")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value)
-        .transpose()?;
-    let preserve_machine_topology = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_retirement_started") {
-                kind.remove("preserve_machine_topology")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or(false);
+    let retiring_peer_endpoint = if is_retiring {
+        kind.remove("retiring_peer_endpoint")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?;
+    let preserve_machine_topology = if is_retiring {
+        kind.remove("preserve_machine_topology")
+    } else {
+        None
+    }
+    .map(serde_json::from_value)
+    .transpose()?
+    .unwrap_or(false);
     // A rotation record this build cannot read fails the decode, typed: its
     // retirement never replays as a plain one, which would end the member.
-    let retirement_rotation = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_retirement_started") {
-                kind.remove("rotation")
-            } else {
-                None
-            }
-        })
-        .map(crate::runtime::MemberRotationRecord::from_stored)
-        .transpose()?;
+    let retirement_rotation = if is_retiring {
+        kind.remove("rotation")
+    } else {
+        None
+    }
+    .map(crate::runtime::MemberRotationRecord::from_stored)
+    .transpose()?;
     // A cause this build does not know (a row a later release wrote) replays
     // as a retirement the seal did not start.
-    let retirement_cause = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_retirement_started") {
-                kind.remove("cause")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<String>)
-        .transpose()?
-        .and_then(|token| crate::runtime::MemberRetirementCause::from_stored(&token));
-    let spawned_history_unavailable = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("history_unavailable")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<crate::runtime::HistoryUnavailable>)
-        .transpose()?;
+    let retirement_cause = if is_retiring {
+        kind.remove("cause")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<String>)
+    .transpose()?
+    .and_then(|token| crate::runtime::MemberRetirementCause::from_stored(&token));
+    let spawned_history_unavailable = if is_spawned {
+        kind.remove("history_unavailable")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<crate::runtime::HistoryUnavailable>)
+    .transpose()?;
     // A row written before the key, or by a reader that predates it, decodes
     // as a retirement that archived nothing.
-    let retired_session_archived = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_retired") {
-                kind.remove("session_archived")
-            } else {
-                None
-            }
-        })
-        .map(serde_json::from_value::<bool>)
-        .transpose()?
-        .unwrap_or(false);
+    let retired_session_archived = if is_retired {
+        kind.remove("session_archived")
+    } else {
+        None
+    }
+    .map(serde_json::from_value::<bool>)
+    .transpose()?
+    .unwrap_or(false);
     // What seated a MemberSpawned row's incarnation when a rotation did, and
     // a MemberRetired row's facts, for the member lifecycle journal read: a
     // row written before them reads them absent, and a fact this build
     // cannot read (a later release's value or shape) reads as absent, so the
     // row decodes. The replay reads none of them.
-    let spawned_seat_rotation = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("seat_rotation")
-            } else {
-                None
-            }
-        })
-        .and_then(|seat_rotation| crate::runtime::SeatRotation::from_stored(&seat_rotation));
+    let spawned_seat_rotation = if is_spawned {
+        kind.remove("seat_rotation")
+    } else {
+        None
+    }
+    .and_then(|seat_rotation| crate::runtime::SeatRotation::from_stored(&seat_rotation));
     // The session a MemberSpawned row's seat effect named when its member
     // ref carries none (a placed member's), for the journal read only: a
     // form this build cannot read reads as absent.
-    let spawned_seat_session = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("seat_session")
-            } else {
-                None
-            }
-        })
-        .and_then(|session| serde_json::from_value::<SessionId>(session).ok());
+    let spawned_seat_session = if is_spawned {
+        kind.remove("seat_session")
+    } else {
+        None
+    }
+    .and_then(|session| serde_json::from_value::<SessionId>(session).ok());
     // The decision whose approval branch a MemberSpawned row seats (the
     // member's typed creation source): a value this build cannot read reads
     // as absent, so the member is no branch here and is never adopted as one.
-    let spawned_approval_branch = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .and_then(|kind| {
-            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
-                kind.remove("approval_branch")
-            } else {
-                None
-            }
-        })
-        .and_then(|decision| {
-            decision.as_str().and_then(|decision| {
-                meerkat_core::approval::decision::DecisionId::new(decision).ok()
-            })
-        });
-    let retired_facts = value
-        .get_mut("kind")
-        .and_then(Value::as_object_mut)
-        .filter(|kind| kind.get("type").and_then(Value::as_str) == Some("member_retired"))
-        .map(MemberRetiredFacts::take_stored);
-    let mut event: MobEvent = serde_json::from_value(value)?;
+    let spawned_approval_branch = if is_spawned {
+        kind.remove("approval_branch")
+    } else {
+        None
+    }
+    .and_then(|decision| {
+        decision
+            .as_str()
+            .and_then(|decision| meerkat_core::approval::decision::DecisionId::new(decision).ok())
+    });
+    let retired_facts = is_retired.then(|| MemberRetiredFacts::take_stored(kind));
+    let mut event: MobEvent = match value {
+        JournalPayload::Parsed {
+            cursor,
+            timestamp,
+            mob_id,
+            kind,
+        } => MobEvent {
+            cursor,
+            timestamp,
+            mob_id,
+            kind: serde_json::from_value(kind)?,
+        },
+        JournalPayload::Json(value) => serde_json::from_value(value)?,
+    };
     if let Some(body) = operator_instruction_body {
         event.kind.set_operator_instruction_body(body);
     }
@@ -6252,6 +6286,133 @@ mod tests {
                 .to_string()
                 .contains("pre-0.6 mob event history is unsupported")
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stored_journal_metadata_checks_shape_duplicates_and_error_precedence() {
+        let decode = |event: &str, version: u32| {
+            let row = format!(r#"{{"event":{event},"schema_version":{version}}}"#);
+            decode_stored_journal_row(row.as_bytes())
+        };
+        let version = CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION;
+        let valid = r#""cursor":7,"mob_id":"test-mob","timestamp":"2026-02-19T00:00:00Z","kind":{"type":"mob_reset"}"#;
+        for event in [
+            format!(r#"{{{valid},"cursor":9}}"#),
+            format!(r#"{{"cursor":false,{valid},"cursor":9}}"#),
+            format!(r#"{{"future":null,{valid},"cursor":9}}"#),
+        ] {
+            let StoredJournalRow::Event(event) = decode(&event, version).unwrap() else {
+                panic!("expected an event");
+            };
+            assert_eq!(event.cursor, 9);
+        }
+        let bad = format!(r#"{{{valid},"timestamp":false,"cursor":-1}}"#);
+        let original =
+            serde_json::from_value::<MobEvent>(serde_json::from_str::<Value>(&bad).unwrap())
+                .unwrap_err();
+        assert_eq!(
+            decode(&bad, version).unwrap_err().to_string(),
+            original.to_string()
+        );
+        let future = version + 100;
+        assert_eq!(
+            decode(&bad, future).unwrap_err().to_string(),
+            format!("unsupported stored mob event schema_version={future}; expected {version}")
+        );
+        let array = r#"[7,"2026-02-19T00:00:00Z","test-mob",{"type":"mob_reset"}]"#;
+        assert_eq!(
+            decode(array, version).unwrap_err().to_string(),
+            "stored mob event kind must be an object"
+        );
+        let record =
+            format!(r#"{{{valid},"kind":{{"type":"mob_owner_archive_cleanup_cleared"}}}}"#);
+        let StoredJournalRow::Record(record) = decode(&record, version).unwrap() else {
+            panic!("expected a journal record");
+        };
+        assert_eq!(record.cursor, 7);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stored_journal_envelope_checks_all_fields_and_uses_the_last_duplicate() {
+        let event = r#"{"cursor":1,"timestamp":"2026-02-19T00:00:00Z","mob_id":"test-mob","kind":{"type":"mob_reset"}}"#;
+        let version = CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION;
+        let decode = |row: String| decode_stored_journal_row(row.as_bytes());
+        for row in [
+            format!(
+                r#"{{"event":null,"schema_version":0,"extra":{{}},"event":{event},"schema_version":{version}}}"#
+            ),
+            format!(r#"{{"schema_version":{version},"event":false,"ev\u0065nt":{event}}}"#),
+            format!(r#"{{"extra":null,"event":{event},"schema_version":{version}}}"#),
+        ] {
+            assert!(matches!(decode(row), Ok(StoredJournalRow::Event(_))));
+        }
+        for row in [
+            format!(r#"{{"event":{event},"schema_version":{version},"schema_version":0}}"#),
+            format!(r#"{{"schema_version":{version},"event":{event},"event":null}}"#),
+            format!("[{version},{event}]"),
+        ] {
+            assert!(decode(row).is_err());
+        }
+        for row in [
+            format!(r#"{{"event":{event},"schema_version":{version},"extra":"\uD800"}}"#),
+            format!(r#"{{"schema_version":{version},"event":{event}}} null"#),
+        ] {
+            let error = serde_json::from_str::<Value>(&row).unwrap_err();
+            assert_eq!(decode(row).unwrap_err().to_string(), error.to_string());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stored_journal_row_preserves_error_precedence_and_private_field_checks() {
+        let decode = |row: Value| decode_stored_journal_row(&serde_json::to_vec(&row).unwrap());
+        let version = CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION;
+        let future = version + 100;
+        for (row, expected) in [
+            (
+                json!({"schema_version": future, "event": {"kind": null}}),
+                format!("unsupported stored mob event schema_version={future}; expected {version}"),
+            ),
+            (
+                json!({"schema_version": version}),
+                "stored mob event missing event payload".to_string(),
+            ),
+            (
+                json!({"schema_version": version, "event": {"kind": null}}),
+                "stored mob event kind must be an object".to_string(),
+            ),
+            (
+                json!({"schema_version": future, "event": {"kind": {
+                    "type": "mob_reset", "kickoff_as_initial_turn": true,
+                }}}),
+                "invalid initial-turn membership marker".to_string(),
+            ),
+        ] {
+            assert_eq!(decode(row).unwrap_err().to_string(), expected);
+        }
+
+        // Even events with no replay fields validate the two unconditional
+        // private keys. Spawn-specific fields on these events are ignored.
+        let mut row = json!({
+            "schema_version": version,
+            "event": {
+                "cursor": 1,
+                "timestamp": "2026-02-19T00:00:00Z",
+                "mob_id": "test-mob",
+                "kind": {"type": "mob_reset", "seat_session_unborn": []},
+            }
+        });
+        assert!(matches!(
+            decode(row.clone()),
+            Ok(StoredJournalRow::Event(_))
+        ));
+        for key in ["placed_spawn_id", "bridge_member_ref"] {
+            row["event"]["kind"][key] = json!(false);
+            assert!(decode(row.clone()).is_err(), "accepted malformed {key}");
+            row["event"]["kind"].as_object_mut().unwrap().remove(key);
+        }
     }
 
     #[test]

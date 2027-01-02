@@ -21,7 +21,7 @@ use meerkat_core::comms::{PeerId, TrustedPeerDescriptor};
 use meerkat_core::time_compat::SystemTime;
 use meerkat_core::types::SessionId;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 fn deserialize_optional_peer_id<'de, D>(deserializer: D) -> Result<Option<PeerId>, D::Error>
@@ -375,32 +375,30 @@ pub(crate) fn last_epoch_start(events: &[MobEvent]) -> usize {
         .map_or(0, |pos| pos + 1)
 }
 
-/// The (identity, generation) pairs whose retirement `events` record as
-/// ended: a `MemberRetired` row of the pair.
-pub(crate) fn completed_retirements(events: &[MobEvent]) -> BTreeSet<(String, u64)> {
-    events
+/// Retirement markers in one epoch of the journal. Recovery also checks
+/// remote checkpoints against the same set of completed generations.
+/// Only membership uses hashing. Replay order follows the journal.
+pub(crate) struct RetirementReplay<'a> {
+    pub(crate) completed: HashSet<(&'a str, Generation)>,
+    pub(crate) pending_starts: BTreeSet<usize>,
+}
+
+pub(crate) fn retirement_replay(events: &[MobEvent]) -> RetirementReplay<'_> {
+    // A retired row anywhere in this epoch settles the whole pair, even
+    // if another start for that generation follows it.
+    let completed: HashSet<_> = events
         .iter()
         .filter_map(|event| match &event.kind {
             MobEventKind::MemberRetired {
                 agent_identity,
                 generation,
                 ..
-            } => Some((agent_identity.as_str().to_string(), generation.get())),
+            } => Some((agent_identity.as_str(), *generation)),
             _ => None,
         })
-        .collect()
-}
-
-/// The positions in `events` of the retirement-started rows a start
-/// recovers as PENDING: the first such row of each (identity, generation)
-/// pair that has no retired row in `events`. `events` is one epoch of the
-/// journal ([`last_epoch_start`]). The one pairing of a start
-/// (`recover_pending_member_retirements`) and of a cold read of the stored
-/// roster ([`Roster::stored_members`]).
-pub(crate) fn pending_retirement_starts(events: &[MobEvent]) -> BTreeSet<usize> {
-    let completed = completed_retirements(events);
-    let mut seen = BTreeSet::new();
-    events
+        .collect();
+    let mut seen = HashSet::new();
+    let pending_starts = events
         .iter()
         .enumerate()
         .filter_map(|(at, event)| match &event.kind {
@@ -409,12 +407,22 @@ pub(crate) fn pending_retirement_starts(events: &[MobEvent]) -> BTreeSet<usize> 
                 generation,
                 ..
             } => {
-                let key = (agent_identity.as_str().to_string(), generation.get());
+                let key = (agent_identity.as_str(), *generation);
                 (!completed.contains(&key) && seen.insert(key)).then_some(at)
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    RetirementReplay {
+        completed,
+        pending_starts,
+    }
+}
+
+/// The first start of each still-pending pair in the last epoch
+/// ([`last_epoch_start`]), as recovered by `recover_pending_member_retirements`.
+fn pending_retirement_starts(events: &[MobEvent]) -> BTreeSet<usize> {
+    retirement_replay(events).pending_starts
 }
 
 impl Roster {
@@ -2553,6 +2561,39 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].agent_identity, AgentIdentity::from("kept"));
         assert!(!rows[0].retirement_started);
+    }
+
+    #[test]
+    fn retirement_replay_keeps_the_first_start_per_unsettled_generation() {
+        let desk = AgentIdentity::from("desk");
+        let started = |generation| MobEventKind::MemberRetirementStarted {
+            agent_identity: desk.clone(),
+            agent_runtime_id: AgentRuntimeId::new(desk.clone(), generation),
+            generation,
+            role: ProfileName::from("worker"),
+            releasing: None,
+            session_id: None,
+            retiring_peer_endpoint: None,
+            preserve_machine_topology: false,
+            rotation: None,
+            cause: None,
+        };
+        let next = Generation::new(1);
+        let events = vec![
+            make_event(1, retired_kind("desk", "worker")),
+            make_event(2, started(Generation::INITIAL)),
+            make_event(3, started(next)),
+            make_event(4, retired_kind("other", "worker")),
+            make_event(5, started(next)),
+        ];
+        let replay = retirement_replay(&events);
+        assert!(
+            replay
+                .completed
+                .contains(&(desk.as_str(), Generation::INITIAL))
+        );
+        assert!(!replay.completed.contains(&(desk.as_str(), next)));
+        assert_eq!(replay.pending_starts, BTreeSet::from([2]));
     }
 
     /// WHICH RETIREMENT A COLD ROW MARKS: the one a start would recover as

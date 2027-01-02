@@ -351,10 +351,10 @@ function endpointAllows(node: RuntimeTopologyNode, action: TopologyMutationKind)
 function pairAllowsCrossAuthority(
   fromNode: RuntimeTopologyNode,
   toNode: RuntimeTopologyNode,
-  query: RuntimeTopologyQuery,
+  authority: string | undefined,
 ): boolean {
-  const fromAuthority = endpointAuthority(fromNode.endpoint, query.authority);
-  const toAuthority = endpointAuthority(toNode.endpoint, query.authority);
+  const fromAuthority = endpointAuthority(fromNode.endpoint, authority);
+  const toAuthority = endpointAuthority(toNode.endpoint, authority);
   // The embedded stock console has only the authority-local JSON-RPC
   // transport. Bilateral hosts build the shared management contract directly
   // and route its exact authority revision map through their coordinator.
@@ -411,6 +411,19 @@ export function normalizeConsoleTopologyQuery(
   value: unknown,
   options: NormalizeConsoleTopologyOptions = {},
 ): NormalizedConsoleTopology | null {
+  const forSource = prepareConsoleTopologyQuery(value, options);
+  return forSource?.(options.connectionSourceId) ?? null;
+}
+
+/**
+ * Prepare one host snapshot. Changing the picker source only adds grants for
+ * unobserved pairs, so the graph inputs (including receipts) stay referentially
+ * stable. The returned function never caches a selection.
+ */
+export function prepareConsoleTopologyQuery(
+  value: unknown,
+  options: Omit<NormalizeConsoleTopologyOptions, "connectionSourceId"> = {},
+): ((sourceId?: string | null) => NormalizedConsoleTopology) | null {
   const query = parseRuntimeTopologyQuery(value);
   if (!query) return null;
 
@@ -431,37 +444,67 @@ export function normalizeConsoleTopologyQuery(
   // fail-closed stub for an observed cross-authority edge when an older
   // producer omits its remote node: the connection remains visible, while
   // absent endpoint affordances correctly prevent mutation.
-  const topologyNodes = [...query.nodes];
-  const observedNodeIds = new Set(topologyNodes.map((node) =>
-    consoleTopologyEndpointKey(node.endpoint, query.authority)
-  ));
-  for (const edge of query.edges) {
-    for (const endpoint of [edge.edge.a, edge.edge.b]) {
-      const id = consoleTopologyEndpointKey(endpoint, query.authority);
-      if (observedNodeIds.has(id)) continue;
-      observedNodeIds.add(id);
-      topologyNodes.push({
-        endpoint,
-        role: "remote",
-        labels: { topology_stub: "true" },
-      });
+  const authority = query.authority;
+  // Links repeat both endpoints. Encode each distinct endpoint once for this
+  // snapshot, keeping the authority and identity separate even for opaque names.
+  const idsByAuthority = new Map<string | null, Map<string, string>>();
+  function endpointId(endpoint: RuntimeTopologyEndpoint): string {
+    const scope = endpointAuthority(endpoint, authority);
+    let ids = idsByAuthority.get(scope);
+    if (!ids) {
+      ids = new Map();
+      idsByAuthority.set(scope, ids);
     }
+    const existing = ids.get(endpoint.identity);
+    if (existing) return existing;
+    const id = consoleTopologyEndpointKey(endpoint, authority);
+    ids.set(endpoint.identity, id);
+    return id;
   }
-  const nodeById = new Map(topologyNodes.map((node) => [
-    consoleTopologyEndpointKey(node.endpoint, query.authority),
+  const topologyNodes = query.nodes.map((node) => ({
     node,
-  ]));
+    id: query.edges.length
+      ? endpointId(node.endpoint)
+      : consoleTopologyEndpointKey(node.endpoint, authority),
+  }));
+  const nodeById = new Map(topologyNodes.map(({ node, id }) => [id, node]));
+  function observe(endpoint: RuntimeTopologyEndpoint): string {
+    const id = endpointId(endpoint);
+    if (!nodeById.has(id)) {
+      const node = { endpoint, role: "remote", labels: { topology_stub: "true" } };
+      nodeById.set(id, node);
+      topologyNodes.push({ node, id });
+    }
+    return id;
+  }
+
   const actualPeers = new Map<string, Set<string>>();
-  const edgeByKey = new Map<string, RuntimeTopologyEdge>();
-  const pairByKey = new Map<string, TopologyEdgeRef>();
+  // Canonical pairs are ordered. Index the two endpoint IDs separately
+  // so even opaque, authority-qualified names need no combined string key.
+  // A spoke in a star often has just one target. Allocate the inner
+  // map only when we observe a second neighbor.
+  type Targets = { to: string; index: number } | Map<string, number>;
+  const pairIndex = new Map<string, Targets>();
+  function indexOf(targets: Targets | undefined, to: string) {
+    if (targets instanceof Map) return targets.get(to);
+    return targets?.to === to ? targets.index : undefined;
+  }
+  const observed: { pair: TopologyEdgeRef; edge: RuntimeTopologyEdge }[] = [];
   for (const edge of query.edges) {
-    const pair = canonicalEdge(
-      consoleTopologyEndpointKey(edge.edge.a, query.authority),
-      consoleTopologyEndpointKey(edge.edge.b, query.authority),
-    );
+    const pair = canonicalEdge(observe(edge.edge.a), observe(edge.edge.b));
     if (pair.from === pair.to) continue;
-    edgeByKey.set(edgeKey(pair), edge);
-    pairByKey.set(edgeKey(pair), pair);
+    const targets = pairIndex.get(pair.from);
+    const index = indexOf(targets, pair.to);
+    // Preserve first appearance order and take the last edge's flags.
+    // Every actual observation still contributes to the peer list.
+    if (index === undefined) {
+      if (!targets) pairIndex.set(pair.from, { to: pair.to, index: observed.length });
+      else if (targets instanceof Map) targets.set(pair.to, observed.length);
+      else pairIndex.set(pair.from, new Map([[targets.to, targets.index], [pair.to, observed.length]]));
+      observed.push({ pair, edge });
+    } else {
+      observed[index]!.edge = edge;
+    }
     if (!edge.actual) continue;
     const fromPeers = actualPeers.get(pair.from) || new Set<string>();
     fromPeers.add(pair.to);
@@ -471,9 +514,8 @@ export function normalizeConsoleTopologyQuery(
     actualPeers.set(pair.to, toPeers);
   }
 
-  const nodes = topologyNodes.map((node): ConsoleTopologyNode => {
+  const nodes = topologyNodes.map(({ node, id: identity }): ConsoleTopologyNode => {
     const runtimeIdentity = node.endpoint.identity;
-    const identity = consoleTopologyEndpointKey(node.endpoint, query.authority);
     const authority = endpointAuthority(node.endpoint, query.authority);
     const fallback = fallbackById.get(identity) || fallbackById.get(runtimeIdentity);
     const agent = agentById.get(runtimeIdentity);
@@ -517,35 +559,18 @@ export function normalizeConsoleTopologyQuery(
     ),
   ])) as TopologyManagementState["policy"]["capabilities"];
 
-  // Keep the adapter O(nodes + edges): include every observed edge for graph
-  // actions and every candidate pair for the currently selected picker source.
-  const pairs = new Map<string, TopologyEdgeRef>();
-  for (const key of edgeByKey.keys()) {
-    const edge = edgeByKey.get(key);
-    if (!edge) continue;
-    const pair = canonicalEdge(
-      consoleTopologyEndpointKey(edge.edge.a, query.authority),
-      consoleTopologyEndpointKey(edge.edge.b, query.authority),
-    );
-    pairs.set(key, pair);
-  }
-  if (options.connectionSourceId && nodeById.has(options.connectionSourceId)) {
-    for (const targetId of nodeById.keys()) {
-      if (targetId === options.connectionSourceId) continue;
-      const pair = canonicalEdge(options.connectionSourceId, targetId);
-      pairs.set(edgeKey(pair), pair);
-    }
-  }
-  const affordances: TopologyEdgeAffordance[] = Array.from(pairs).flatMap(([key, pair]) => {
+  const pairAffordance = (
+    pair: TopologyEdgeRef,
+    edge?: RuntimeTopologyEdge,
+  ): TopologyEdgeAffordance | null => {
     const { from, to } = pair;
     const fromNode = nodeById.get(from);
     const toNode = nodeById.get(to);
-    if (!fromNode || !toNode) return [];
-    const edge = edgeByKey.get(key);
+    if (!fromNode || !toNode) return null;
     const crossAuthorityAllowed = pairAllowsCrossAuthority(
       fromNode,
       toNode,
-      query,
+      authority,
     );
     const actions = Object.fromEntries(MUTATION_KINDS.map((action) => {
       const allowed = globalAllowed
@@ -561,8 +586,8 @@ export function normalizeConsoleTopologyQuery(
         `topology.${action}`,
       )];
     })) as TopologyEdgeAffordance["actions"];
-    return [{
-      edge: { from, to },
+    return {
+      edge: pair,
       state: connectionState(edge),
       preferredAction: preferredAction(edge),
       actions,
@@ -571,13 +596,18 @@ export function normalizeConsoleTopologyQuery(
         : edge?.desired && !edge.actual
           ? "The desired connection is not currently active."
           : null,
-    }];
-  });
+    };
+  };
 
+  const affordances: TopologyEdgeAffordance[] = [];
   const links: ConsoleTopologyLink[] = [];
-  for (const [key, edge] of edgeByKey) {
-    const pair = pairByKey.get(key);
-    if (!pair) continue;
+  let conflict = false;
+  let degraded = false;
+  for (const { pair, edge } of observed) {
+    if (edge.actual && edge.suppressed) conflict = true;
+    if (edge.desired && !edge.actual && !edge.suppressed) degraded = true;
+    const grant = pairAffordance(pair, edge);
+    if (grant) affordances.push(grant);
     const link: ConsoleTopologyLink = {
       from: pair.from,
       to: pair.to,
@@ -592,7 +622,7 @@ export function normalizeConsoleTopologyQuery(
     if (link.actual || link.declared || link.desired || link.suppressed || link.operatorAdded) links.push(link);
   }
 
-  return {
+  const base: NormalizedConsoleTopology = {
     nodes,
     links,
     authority: query.authority || null,
@@ -610,12 +640,23 @@ export function normalizeConsoleTopologyQuery(
       },
       affordances,
       operations: [...(options.operations || [])],
-      health: Array.from(edgeByKey.values()).some((edge) => edge.actual && edge.suppressed)
-        ? "conflict"
-        : Array.from(edgeByKey.values()).some((edge) => edge.desired && !edge.actual && !edge.suppressed)
-          ? "degraded"
-          : "ready",
+      health: conflict ? "conflict" : degraded ? "degraded" : "ready",
     },
+  };
+
+  return (sourceId) => {
+    if (!sourceId || !nodeById.has(sourceId)) return base;
+    // Preserve observed pair order, including pairs with no displayed link.
+    // Append only this source's missing pairs in endpoint order.
+    const grants = affordances.slice();
+    for (const targetId of nodeById.keys()) {
+      if (targetId === sourceId) continue;
+      const pair = canonicalEdge(sourceId, targetId);
+      if (indexOf(pairIndex.get(pair.from), pair.to) !== undefined) continue;
+      const grant = pairAffordance(pair);
+      if (grant) grants.push(grant);
+    }
+    return { ...base, management: { ...base.management, affordances: grants } };
   };
 }
 

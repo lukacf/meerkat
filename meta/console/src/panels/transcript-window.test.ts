@@ -64,6 +64,27 @@ describe("planTurnWindow", () => {
     expect(settled.mounted).not.toContain(0);
   });
 
+  it("reuses identical row keys and invalidates a changed day, order, length or same-size edit", () => {
+    const requiresMount = (before: TurnMeasurement["key"], after: TurnMeasurement["key"]) => {
+      const stored = measurements();
+      stored.get("t5")!.key = before;
+      const current = input({ measurements: stored });
+      const keys = current.keys.slice();
+      keys[5] = after;
+      return planTurnWindow({ ...current, keys }).mounted.includes(5);
+    };
+    const day = "2026-10-01";
+    const rows = [day, "prompt", "tool", "text"];
+    expect(requiresMount(rows, rows.slice())).toBe(false);
+    expect(requiresMount(rows, ["2026-10-02", ...rows.slice(1)])).toBe(true);
+    expect(requiresMount(rows, [day, "tool", "prompt", "text"])).toBe(true);
+    expect(requiresMount(rows, [day, "prompt", "edit", "text"])).toBe(true);
+    expect(requiresMount(rows, [...rows, ""])).toBe(true);
+    expect(requiresMount(["", "A"], ["", "A"])).toBe(false);
+    expect(requiresMount(["", "A"], ["", "B"])).toBe(true);
+    expect(requiresMount([day, "ab", "c"], [day, "a", "bc"])).toBe(true);
+  });
+
   it("mounts every turn without a measurement at the current width and content", () => {
     const unmeasured = planTurnWindow(input({ measurements: measurements(800, (i) => i !== 3) }));
     expect(unmeasured.mounted).toContain(3);

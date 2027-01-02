@@ -8,9 +8,9 @@ import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
 import { peerDirectory, type FindPeer } from "../lib/agent-peers";
 import { AgentConnections } from "./AgentConnections";
 import { resetOffered, restartOffered } from "../lib/side-chat";
-import { agentSectionRuleFor, displayAgentGroup, orderSections, spawnChain } from "../lib/agent-buckets";
+import { agentSectionRuleFor, displayAgentGroup, orderSections, spawnChain, type AgentSectionRule } from "../lib/agent-buckets";
 import {
-  AGENT_TYPE_NAMES as TYPE_NAMES, agentHealth, agentParentReference, agentStateWord as stateWord,
+  AGENT_TYPE_NAMES as TYPE_NAMES, agentHealth, agentHealthAndWorking, agentParentReference, agentStateWord as stateWord,
   distinctAgentGroup, isAgentRetired as isRetired, isAgentWorking as isWorking,
   type AgentHealth, type AgentTypeFilter as Membership,
 } from "../lib/agent-status";
@@ -18,10 +18,8 @@ import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-le
 import {
   HOUR_MS,
   agentActivity,
-  agentHealthOf,
   agentKey,
   agentNowLine,
-  agentWorking,
   countWords,
   hourCeiling,
   hourLabel,
@@ -89,6 +87,8 @@ import {
 
 interface RosterPanelProps {
   agents: ConsoleAgent[];
+  /** The host may already have formatted this row for its name directory. */
+  preparedName?: (agent: ConsoleAgent, index: number) => string | undefined;
   selectedMemberId?: string;
   onSelect: (agent: ConsoleAgent) => void;
   onChat: (agent: ConsoleAgent) => void;
@@ -248,6 +248,45 @@ function spawnedByOf(agent: ConsoleAgent, lineage?: Readonly<Record<string, stri
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
 }
 
+/** Resolve each family's first selector match from the root down. A root's
+ * default group can still be replaced by a match on a descendant. */
+function rosterSectionLookup(rule: AgentSectionRule, parentOf: (id: string) => ConsoleAgent | undefined) {
+  type Placement = { bucket: string; matched: boolean };
+  // Different rows can share a member id but have different selector values.
+  const placements = new Map<ConsoleAgent, Placement | null>();
+  return (agent: ConsoleAgent): string => {
+    const path: ConsoleAgent[] = [];
+    let current = agent;
+    let placement = placements.get(current);
+    while (placement === undefined) {
+      const parent = parentOf(current.member_id);
+      if (!parent) {
+        if (!path.length) return rule.sectionOf([agent]);
+        const match = rule.selectedGroup(current);
+        placement = { bucket: match ?? rule.sectionOf([current]), matched: match !== null };
+        placements.set(current, placement);
+        break;
+      }
+      placements.set(current, null);
+      path.push(current);
+      current = parent;
+      placement = placements.get(current);
+    }
+    // Reaching an unresolved row means a cycle. Leave its path marked so
+    // each starting row keeps spawnChain's own first-repeat boundary.
+    if (placement === null) return rule.sectionOf(spawnChain(agent, parentOf));
+    while (path.length) {
+      const child = path.pop()!;
+      if (!placement.matched) {
+        const match = rule.selectedGroup(child);
+        if (match !== null) placement = { bucket: match, matched: true };
+      }
+      placements.set(child, placement);
+    }
+    return placement.bucket;
+  };
+}
+
 /** Fields shared by the filters and the virtual window. */
 interface RosterMember {
   index: number;
@@ -256,6 +295,7 @@ interface RosterMember {
   name: string;
   bucket: Bucket;
   retired: boolean;
+  ownerState: RosterState;
   /** Canonical parent key for helpers and side chats, empty on long-lived agents. */
   parent: string;
   /** The agent that started this helper, when known. */
@@ -274,15 +314,20 @@ interface RosterDetails extends RosterMember, RosterState {
   peers: string[];
 }
 
+// The owner snapshot is stable until the directory changes. Only an open
+// run in the ledger can change either rule's result between snapshots.
+function rosterState(agent: ConsoleAgent, openRun: boolean): RosterState {
+  return agentHealthAndWorking(agent, { openRun });
+}
+
 // Count the whole team, including offscreen members. Keep this separate
 // from the directory so live updates can reuse the virtual row layout.
 function rosterActivitySummary(directory: RosterMember[], ledger: ActivityLedgerReader) {
   let members = 0, working = 0, problems = 0, critical = 0, idle = 0;
   let helpers = 0, workingLongLived = 0, degradedCount = 0, repairCount = 0, brokenCount = 0;
-  const states = directory.map(({ agent, key, retired, parent }) => {
-    const run = { openRun: Boolean(key && ledger.hasOpenRun(key)) };
-    const health = agentHealthOf(agent, run);
-    const busy = agentWorking(agent, run);
+  const states = directory.map(({ agent, key, retired, parent, ownerState }) => {
+    const state = key && ledger.hasOpenRun(key) ? rosterState(agent, true) : ownerState;
+    const { health, working: busy } = state;
     if (!retired) {
       members++;
       if (parent) helpers++;
@@ -298,7 +343,7 @@ function rosterActivitySummary(directory: RosterMember[], ledger: ActivityLedger
         if (health.kind === "broken") brokenCount++;
       }
     }
-    return { health, working: busy };
+    return state;
   });
   return { states, members, working, problems, critical, idle, helpers, workingLongLived, degradedCount, repairCount, brokenCount };
 }
@@ -328,8 +373,11 @@ const STATE_FILTER_WORDS: Record<StateFilter, { label: string; tone?: Tone }> = 
   attention: { label: "Needs attention", tone: "warn" },
 };
 
+const subscribeNothing = () => () => undefined;
+
 export function RosterPanel({
   agents,
+  preparedName,
   selectedMemberId,
   onSelect,
   onChat,
@@ -353,7 +401,7 @@ export function RosterPanel({
   const [density, setDensity] = usePanelDensity("roster");
   const [showIds, setShowIds] = useShowTechnicalIds("roster");
   const [viewChoice, setViewChoice] = usePanelPreference<RosterViewChoice>("meta-console-roster-view", "auto", ROSTER_VIEW_CHOICES);
-  const [measureRef, width] = useMeasuredWidth<HTMLDivElement>();
+  const [measureRef, width, measured] = useMeasuredWidth<HTMLDivElement>();
   const view: RosterView = viewChoice === "auto" ? (width >= ROSTER_CARDS_MIN_WIDTH ? "cards" : "list") : viewChoice;
   const [query, setQuery] = React.useState("");
   const [group, setGroup] = React.useState<Bucket>("");
@@ -373,34 +421,43 @@ export function RosterPanel({
   const sectionRule = agentSectionRuleFor(agentListConfig);
   const findPeer = React.useMemo(() => peerDirectory(agents), [agents]);
   const directory = React.useMemo<RosterMember[]>(() => {
+    // Without a spawn or side-chat parent, every member is its own
+    // section root and no parent references need resolving.
+    const hasParents = agents.some((agent) => agentParentReference(agent, spawnedByOf(agent, lineage)));
     const byReference = new Map<string, ConsoleAgent>();
-    for (const agent of agents) {
-      for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
-        if (reference && !byReference.has(reference)) byReference.set(reference, agent);
+    const byMember = new Map<string, ConsoleAgent>();
+    if (hasParents) {
+      for (const agent of agents) {
+        byMember.set(agent.member_id, agent);
+        for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
+          if (reference && !byReference.has(reference)) byReference.set(reference, agent);
+        }
       }
     }
-    const byMember = new Map(agents.map((agent) => [agent.member_id, agent] as const));
     const parentOf = (memberId: string) => {
       const agent = byMember.get(memberId);
       const parent = agent ? byReference.get(spawnedByOf(agent, lineage)) : undefined;
       return parent && parent.member_id !== memberId ? parent : undefined;
     };
+    const sectionOf = rosterSectionLookup(sectionRule, parentOf);
     return agents.map((agent, index) => {
-      const spawnedBy = spawnedByOf(agent, lineage);
-      const parent = agentParentReference(agent, spawnedBy);
+      const spawnedBy = hasParents ? spawnedByOf(agent, lineage) : "";
+      const parent = hasParents ? agentParentReference(agent, spawnedBy) : "";
       const knownParent = parent && byReference.get(parent);
+      const ownerState = rosterState(agent, false);
       return {
         index,
         agent,
         key: agentKey(agent),
-        name: agentDisplayTitle(agent),
-        bucket: sectionRule.sectionOf(spawnChain(agent, parentOf)),
-        retired: isRetired(agent),
+        name: preparedName?.(agent, index) ?? agentDisplayTitle(agent),
+        bucket: hasParents ? sectionOf(agent) : sectionRule.sectionOf([agent]),
+        retired: ownerState.health.kind === "retired" || ownerState.health.kind === "retiring",
+        ownerState,
         parent: knownParent ? agentKey(knownParent) : parent,
         spawnedBy,
       };
     });
-  }, [agents, lineage, sectionRule]);
+  }, [agents, preparedName, lineage, sectionRule]);
 
   const buckets = React.useMemo(() => {
     const counts = new Map<Bucket, number>();
@@ -714,7 +771,12 @@ export function RosterPanel({
     else setDetailOpen(false);
   };
 
-  const main = empty ?? (
+  // The panel measures itself before paint. In auto mode, avoid building
+  // the list and its virtual window just to replace them with cards.
+  // Server rendering and hydration still need the original list fallback.
+  const client = React.useSyncExternalStore(subscribeNothing, () => true, () => false);
+  const waitingForWidth = client && viewChoice === "auto" && !measured;
+  const main = empty ?? (waitingForWidth ? null :
     <RosterWindow
       buckets={buckets}
       rows={rows}

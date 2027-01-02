@@ -25,6 +25,33 @@ export function cursorSeq(cursor: string | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/** A recent page can repeat every cursor when returning to a chat.
+ * Parse each once for both bounds. Until a numeric cursor arrives each
+ * bound follows the last nonempty opaque cursor. Ties keep the original. */
+export function extendTimelineCursors(
+  log: { oldestTimelineCursor?: string; latestTimelineCursor?: string },
+  frames: readonly ConsoleFrame[],
+): void {
+  if (!frames.length) return;
+  let { oldestTimelineCursor, latestTimelineCursor } = log;
+  let oldest = cursorSeq(oldestTimelineCursor);
+  let latest = cursorSeq(latestTimelineCursor);
+  for (const { cursor } of frames) {
+    if (!cursor) continue;
+    const seq = cursorSeq(cursor);
+    if (oldest === null || (seq !== null && seq < oldest)) {
+      oldest = seq;
+      oldestTimelineCursor = cursor;
+    }
+    if (latest === null || (seq !== null && seq > latest)) {
+      latest = seq;
+      latestTimelineCursor = cursor;
+    }
+  }
+  log.oldestTimelineCursor = oldestTimelineCursor;
+  log.latestTimelineCursor = latestTimelineCursor;
+}
+
 /// Transcript order: timestamp, then aggregate cursor sequence, then
 /// arrival index. Aggregate cursor order alone can disagree with
 /// conversational order when delayed peer-message or session-history frames

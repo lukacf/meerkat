@@ -16,6 +16,7 @@
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
     "remark-parse": "11.0.0",
+    "unified": "11.0.5",
     "@modelcontextprotocol/ext-apps": "2.0.3",
     "@modelcontextprotocol/client": "2.0.0",
     "@modelcontextprotocol/core": "2.0.0",

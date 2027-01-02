@@ -8,24 +8,30 @@ import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/co
  * another mob.
  */
 export function peerDirectory(agents: readonly ConsoleAgent[]) {
-  const members = new Map<string, ConsoleAgent>();
   const exact = new Map<string, ConsoleAgent>();
+  // Only keys first claimed by an agent_id can differ during path lookup.
+  // Null blocks that alias until a member actually owns the key.
+  const pathOverrides = new Map<string, ConsoleAgent | null>();
   const nested = nestedMobIdsOfMembers(agents);
-  // Preserve roster order when aliases collide. agent_id is an exact
-  // match only and must never leak across a nested mob boundary.
+  function member(key: string | undefined, agent: ConsoleAgent) {
+    if (!key) return;
+    if (!exact.has(key)) exact.set(key, agent);
+    else if (pathOverrides.get(key) === null) pathOverrides.set(key, agent);
+  }
   for (const agent of agents) {
-    for (const reference of [agent.identity, agent.member_id]) {
-      if (!reference) continue;
-      if (!members.has(reference)) members.set(reference, agent);
-      if (!exact.has(reference)) exact.set(reference, agent);
+    const { identity, member_id, agent_id } = agent;
+    member(identity, agent);
+    if (member_id !== identity) member(member_id, agent);
+    if (agent_id && agent_id !== identity && agent_id !== member_id && !exact.has(agent_id)) {
+      exact.set(agent_id, agent);
+      pathOverrides.set(agent_id, null);
     }
-    if (agent.agent_id && !exact.has(agent.agent_id)) exact.set(agent.agent_id, agent);
   }
   return (key: string) => {
     const direct = exact.get(key);
     if (direct) return direct;
     for (const candidate of memberReferenceKeys(key, nested).keys) {
-      const match = members.get(candidate);
+      const match = pathOverrides.has(candidate) ? pathOverrides.get(candidate) : exact.get(candidate);
       if (match) return match;
     }
     return undefined;

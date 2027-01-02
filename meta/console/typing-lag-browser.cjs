@@ -83,8 +83,8 @@ const MAX_RECT_READS_PER_TOKEN = arg("max-rect-reads-per-token", null) === null 
 // callbacks, which run after the frame's layout. A one-off commit, such as a
 // send mounting its row, may still force one.
 const MAX_FORCED_LAYOUTS_PER_TOKEN = arg("max-forced-layouts-per-token", null) === null ? null : Number(arg("max-forced-layouts-per-token"));
-// Markdown source characters parsed per streamed token. Re-parsing the whole
-// reply on every token grew with its length; only the open block should.
+// Markdown source characters per token across both parsers. An open
+// literal fence contributes its full chunk each time it grows.
 const MAX_MARKDOWN_CHARS_PER_TOKEN = arg("max-markdown-chars-per-token", null) === null ? null : Number(arg("max-markdown-chars-per-token"));
 // Day-separator date formats per streamed token. A streaming turn renders its
 // separators on every token, and locale formatting is costly; a day key's
@@ -427,6 +427,8 @@ function workDelta(before, after, keystrokes) {
     turnRendersPerToken: per(renders("TranscriptTurn"), tokens),
     rowRendersPerToken: per(renders("MessageRow"), tokens),
     markdownCharsPerToken: per(renders("MarkdownSourceChars"), tokens),
+    markdownFullCharsPerToken: per(renders("MarkdownFullSourceChars"), tokens),
+    markdownLiteralCharsPerToken: per(renders("MarkdownLiteralSourceChars"), tokens),
     dayLabelFormatsPerToken: per(renders("DayLabelFormats"), tokens),
     activeRunFramesPerToken: per(renders("ActiveRunFramesRead"), tokens),
     commitsPerSecond: per(renders("LiveRenderFlush"), (after.at - before.at) / 1000),
@@ -1879,7 +1881,7 @@ async function main() {
             `p50=${fmt(m.latency.p50)} p95=${fmt(m.latency.p95)} max=${fmt(m.latency.max)} ms ` +
             `event-timing>=16ms ${m.eventTimingOver16}/${KEYS} longtasks=${m.longtasks.n} (max ${fmt(m.longtasks.max)} ms)` +
             (m.breakdown ? ` layout-objects<=${m.breakdown.maxLayoutObjects}` : "") +
-            (m.work.tokens ? ` tokens=${m.work.tokens} full-derivations/token=${m.work.fullDerivationsPerToken === null ? "n/a" : fmt2(m.work.fullDerivationsPerToken)} presented-entries/token=${m.work.presentedEntriesPerToken === null ? "n/a" : fmt2(m.work.presentedEntriesPerToken)} turn-renders/token=${fmt2(m.work.turnRendersPerToken)} row-renders/token=${fmt2(m.work.rowRendersPerToken)} rect-reads/token=${fmt2(m.work.rectReadsPerToken)} markdown-chars/token=${fmt2(m.work.markdownCharsPerToken)} day-label-formats/token=${fmt2(m.work.dayLabelFormatsPerToken)} active-run-frames/token=${fmt2(m.work.activeRunFramesPerToken)} commits/s=${fmt2(m.work.commitsPerSecond)}${m.breakdown ? ` layouts-inside-script=${m.breakdown.forcedLayouts} (${fmt4(m.work.forcedLayoutsPerToken)}/token)` : ""}` : ` transcript-renders/key=${fmt2(m.work.transcriptRendersPerKeystroke)}`) +
+            (m.work.tokens ? ` tokens=${m.work.tokens} full-derivations/token=${m.work.fullDerivationsPerToken === null ? "n/a" : fmt2(m.work.fullDerivationsPerToken)} presented-entries/token=${m.work.presentedEntriesPerToken === null ? "n/a" : fmt2(m.work.presentedEntriesPerToken)} turn-renders/token=${fmt2(m.work.turnRendersPerToken)} row-renders/token=${fmt2(m.work.rowRendersPerToken)} rect-reads/token=${fmt2(m.work.rectReadsPerToken)} markdown-chars/token=${fmt2(m.work.markdownCharsPerToken)} markdown-full/token=${fmt2(m.work.markdownFullCharsPerToken)} markdown-literal/token=${fmt2(m.work.markdownLiteralCharsPerToken)} day-label-formats/token=${fmt2(m.work.dayLabelFormatsPerToken)} active-run-frames/token=${fmt2(m.work.activeRunFramesPerToken)} commits/s=${fmt2(m.work.commitsPerSecond)}${m.breakdown ? ` layouts-inside-script=${m.breakdown.forcedLayouts} (${fmt4(m.work.forcedLayoutsPerToken)}/token)` : ""}` : ` transcript-renders/key=${fmt2(m.work.transcriptRendersPerKeystroke)}`) +
             (b ? ` | per key: script ${fmt(b.scripting)} style ${fmt(b.style)} layout ${fmt(b.layout)} paint ${fmt(b.paint)} composite ${fmt(b.composite)} other ${fmt(b.other)} ms` : "") +
             "\n",
         );
@@ -1917,7 +1919,7 @@ async function main() {
       }
       const streamingScenario = scenario === "streaming" || scenario === "send-streaming";
       if (streamingScenario && MAX_MARKDOWN_CHARS_PER_TOKEN !== null && m.work.markdownCharsPerToken > MAX_MARKDOWN_CHARS_PER_TOKEN) {
-        failures.push(`turns=${r.turns} ${scenario}: ${fmt2(m.work.markdownCharsPerToken)} Markdown source characters parsed per token > ${MAX_MARKDOWN_CHARS_PER_TOKEN}; the streaming reply re-parses closed blocks`);
+        failures.push(`turns=${r.turns} ${scenario}: ${fmt2(m.work.markdownCharsPerToken)} Markdown source characters parsed per token > ${MAX_MARKDOWN_CHARS_PER_TOKEN} (full ${fmt2(m.work.markdownFullCharsPerToken)}, literal ${fmt2(m.work.markdownLiteralCharsPerToken)})`);
       }
       if (streamingScenario && MAX_DAY_LABEL_FORMATS_PER_TOKEN !== null && m.work.dayLabelFormatsPerToken > MAX_DAY_LABEL_FORMATS_PER_TOKEN) {
         failures.push(`turns=${r.turns} ${scenario}: ${fmt2(m.work.dayLabelFormatsPerToken)} day-label formats per token > ${MAX_DAY_LABEL_FORMATS_PER_TOKEN}; streamed renders format their day separators again`);

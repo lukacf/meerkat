@@ -27,6 +27,47 @@ afterEach(() => {
 });
 
 describe("reading a large colony", () => {
+  it("evicts the least recently active agent, breaking ties by original insertion", () => {
+    const ledger = ledgerAt();
+    const add = (id: number, atMs = NOW - MIN) =>
+      ledger.ingest(frame("run_started", atMs, {}, { identity: `agent-${id}`, runId: `run-${id}-${atMs}` }));
+    for (let id = 0; id < 2_000; id++) add(id);
+    expect(ledger.runSpans(null)).toHaveLength(2_000);
+    add(2_000);
+    expect(ledger.runSpans(null)[0]?.identity).toBe("agent-1");
+    add(1, NOW);
+    add(2, NOW);
+    add(2, NOW - 2 * MIN);
+    // Even an old backfill is admitted, then evicted by the next new agent.
+    add(2_001, NOW - 3 * MIN);
+    expect(ledger.identities()).toHaveLength(2_000);
+    expect(ledger.identities().slice(0, 3)).toEqual(["agent-1", "agent-2", "agent-4"]);
+    expect(ledger.identities().at(-1)).toBe("agent-2001");
+    add(0, NOW);
+    expect(ledger.identities().slice(0, 4)).toEqual(["agent-1", "agent-2", "agent-0", "agent-4"]);
+    expect(ledger.runSpans("agent-2001")).toHaveLength(0);
+    expect(ledger.runSpans("agent-0")).toHaveLength(1);
+  });
+
+  it("rebuilds eviction order after expiry and reset", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const add = (id: number, atMs = now) =>
+      ledger.ingest(frame("user_input", atMs, {}, { identity: `agent-${id}` }));
+    for (let id = 0; id <= 2_000; id++) add(id, id < 10 ? NOW - LEDGER_WINDOW_MS : NOW);
+    now += 2 * MIN;
+    for (let i = 0; i < 500; i++) add(10);
+    expect(ledger.identities()).toHaveLength(1_991);
+    for (let id = 2_001; id <= 2_010; id++) add(id);
+    expect(ledger.identities()).toHaveLength(2_000);
+    expect(ledger.identities()[0]).toBe("agent-10");
+    expect(ledger.totals("agent-11").events).toBe(0);
+    ledger.reset();
+    for (let id = 3_000; id <= 5_000; id++) add(id);
+    expect(ledger.identities()).toHaveLength(2_000);
+    expect(ledger.identities()[0]).toBe("agent-3001");
+  });
+
   it("counts the latest 50,000 unique events once, in arrival order, across rollover and reset", () => {
     const ledger = ledgerAt();
     const first = frame("user_input", NOW);
@@ -726,6 +767,64 @@ describe("change notices", () => {
 });
 
 describe("agent resolver", () => {
+  it("keeps earlier aliases when an identity repeats them and still indexes that row's other aliases", () => {
+    const resolve = createAgentResolver([
+      { identity: "one", member_id: "one", agent_id: "one", session_id: " shared ", label: "One" },
+      { identity: " shared ", member_id: "shared", agent_id: "shared", label: "Second Agent" },
+      { member_id: " fallback ", agent_id: "fallback", label: "Third Agent" },
+    ]);
+    expect(resolve(" shared ")).toBe("one");
+    expect(resolve("Second Agent")).toBe("shared");
+    expect(resolve("SECOND_AGENT")).toBe("shared");
+    expect(resolve("fallback")).toBe("fallback");
+  });
+
+  it("resolves numbered peers with a common suffix and preserves alias priority", () => {
+    const resolve = createAgentResolver([
+      { identity: "one", member_id: "lane-12-east", agent_id: "agent:member:12-x", label: "Ops 12 East", session_id: "run-12!" },
+      { identity: "two", member_id: "lane-13-east", agent_id: "agent:member:13-x", label: "ops-12-east" },
+    ]);
+    expect(resolve("LANE_13_EAST")).toBe("two");
+    expect(resolve("12 X")).toBe("one");
+    expect(resolve("RUN12")).toBe("one");
+    expect(resolve("OPS-12-EAST")).toBe("two");
+    expect(resolve("ops_12_east")).toBe("one");
+    expect(resolve("team9/role/13_X")).toBe("two");
+    expect(resolve("team9/role/ONE")).toBe("one");
+  });
+
+  it("preserves alias precedence across suffixes, punctuation and nested peers", () => {
+    const resolve = createAgentResolver([
+      { identity: "one", member_id: "ops!", agent_id: "agent:member:tri-age!", label: "A-B!" },
+      { identity: "two", member_id: "beta", agent_id: "b", label: "A B" },
+      { identity: "three", member_id: "Ω", agent_id: "c", label: "CAFİ" },
+      { identity: "team/ops", member_id: "team/ops", agent_id: "d", label: "Team ops", mob_id: "team" },
+    ]);
+    expect(resolve("a b")).toBe("two");
+    expect(resolve("TRIAGE")).toBe("one");
+    expect(resolve("ω")).toBe("three");
+    expect(resolve("cafi")).toBe("three");
+    expect(resolve("A_B")).toBe("one");
+    expect(resolve("role/OPS/")).toBe("one");
+    expect(resolve("team/role/ops")).toBe("team/ops");
+    expect(resolve("team/role/OPS")).toBe("team/OPS");
+    expect(resolve("a b")).toBe("two");
+  });
+
+  it("keeps the original roster and first alias when an exact lookup precedes a loose match", () => {
+    const first = { identity: "identity:one", member_id: "alpha", agent_id: "a", label: "Support Desk" };
+    const resolve = createAgentResolver([
+      first,
+      { identity: "identity:two", member_id: "beta", agent_id: "b", label: "support-desk" },
+      { identity: "identity:three", member_id: "gamma", agent_id: "c", label: first.label },
+    ]);
+    expect(resolve("support-desk")).toBe("identity:two");
+    first.label = "Renamed";
+    expect(resolve("support_desk")).toBe("identity:one");
+    expect(resolve("team/role/ONE")).toBe("identity:one");
+    expect(resolve("renamed")).toBeUndefined();
+    expect(resolve("support-desk")).toBe("identity:two");
+  });
   it("matches identities, member ids, labels and comms names", () => {
     const resolve = createAgentResolver([
       { identity: "domain:support", member_id: "support-member", agent_id: "agent-1", label: "Support Triage", labels: { agent_identity: "identity:support" } },

@@ -103,6 +103,32 @@ describe("the WorkGraph panel's refresh schedule", () => {
     expect(starts).toEqual([250]);
   });
 
+  it("collects a pair of ledger signals 150 ms apart in a single read", async () => {
+    const { schedule, starts, causes, advance, pending } = harness(50);
+    schedule.signal("ledger");
+    await advance(150);
+    schedule.signal("ledger");
+    expect(pending()).toBe(1);
+    await advance(60_000);
+    expect(starts).toEqual([250]);
+    expect(causes).toEqual([{ ledger: true }]);
+  });
+
+  it.each([[300, 2000], [3000, 12_000]])(
+    "keeps ledger priority when a concurrent %i ms read ends before a shared activity timer fires",
+    async (duration, rest) => {
+      const { schedule, starts, causes, advance } = harness(50);
+      schedule.signal("activity");
+      await advance(200);
+      schedule.signal("ledger");
+      await advance(25);
+      schedule.ended(duration);
+      await advance(60_000);
+      expect(starts).toEqual([225 + rest]);
+      expect(causes).toEqual([{ ledger: true }]);
+    },
+  );
+
   it("starts six refreshes for a burst of 200 signals in ten seconds", async () => {
     const { schedule, starts, advance, pending } = harness(400);
     // A signal every 50 ms for ten seconds, each refresh taking 400 ms.
@@ -281,6 +307,29 @@ describe("the WorkGraph panel's refresh schedule", () => {
 });
 
 describe("queued WorkGraph reads", () => {
+  it("distinguishes a pending manual refresh from signals and clears it on the trailing read", async () => {
+    const run = createWorkGraphReadQueue(createSingleFlight(), "team");
+    let release!: () => void;
+    let queued!: () => boolean;
+    const pending = run("person", false, async (_mode, _signal, manualQueued) => {
+      queued = manualQueued;
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    const modes: string[] = [];
+    const trailing = (mode: "owed" | "more" | "person") => run(mode, true, async (by, _signal, manualQueued) => {
+      expect(manualQueued()).toBe(false);
+      modes.push(by);
+    });
+    const requests = [trailing("owed"), trailing("more")];
+    expect(queued()).toBe(false);
+    requests.push(trailing("person"), trailing("owed"));
+    expect(queued()).toBe(true);
+    expect(modes).toEqual([]);
+    release();
+    await Promise.all([pending, ...requests]);
+    expect(modes).toEqual(["person"]);
+  });
+
   it.each([
     ["person", "owed", "person"],
     ["person", "more", "person"],

@@ -188,6 +188,29 @@ test("system task, tool, peer and reasoning rows preserve assistant timing", () 
   assert.equal(messages.find((entry) => entry.sourceEntryId === "review-answer")?.workedFor, "2m 5s");
 });
 
+test("saved presentation rows keep their anchors and apply work duration only to the last text", () => {
+  const saved: ConversationTimelineEntry = {
+    id: "saved", kind: "message", variant: "rich", identity: AGENT,
+    runId: "run", runDurationMs: 3500,
+    presentationRows: [
+      { renderKey: "first", blocks: [{ type: "paragraph", text: "Starting" }] },
+      { renderKey: "last", blocks: [{ type: "paragraph", text: "Done" }, { type: "thinking", label: "Thinking", text: "Note" }] },
+    ],
+  };
+  const hidden: ConversationTimelineEntry = { ...saved, id: "hidden", presentationRows: [] };
+  const before = __chatPaneTest.buildChatMessages([saved, hidden]);
+  assert.deepEqual(before.map(row => [row.scrollRowId, row.showHeader, row.workedFor]), [
+    ["first", true, undefined], ["last", false, "4s"], ["last:row:1", false, undefined],
+  ]);
+  const earlier: ConversationTimelineEntry = {
+    ...saved, id: "earlier", presentationRows: undefined, blocks: [{ type: "paragraph", text: "Before" }],
+  };
+  const after = __chatPaneTest.buildChatMessages([earlier, saved]);
+  assert.equal(after[1].showHeader, false);
+  assert.equal(before[0].showHeader, true);
+  assert.deepEqual(__chatPaneTest.buildChatMessages([saved]), before);
+});
+
 test("a trailing system notice cannot expose a still-working assistant duration", () => {
   const entries = [...DURATION_REVIEW_ENTRIES, durationNotice("later-notice", "2026-05-20T06:45:08.000Z")];
   const working = renderChat({ entries, phase: "generating" });
@@ -235,6 +258,36 @@ test("chat pane groups messages into user-addressable scroll turns", () => {
     title: "First request.",
     body: "First response.",
   });
+});
+
+test("streaming after tools reuses only unchanged groups, including when a group grows or shrinks", () => {
+  const tool = (id: string, result = "ok"): ConversationTimelineEntry => ({
+    id, kind: "message", variant: "rich", identity: AGENT, interactionId: "run",
+    blocks: [{ type: "tool-call", toolCallId: id, name: "read", arguments: "{}", status: "success", result }],
+  });
+  const answer = (source: string): ConversationTimelineEntry => ({
+    id: "answer", kind: "message", variant: "rich", identity: AGENT, interactionId: "run",
+    blocks: [{ type: "markdown", source, id: "answer:text", streaming: true }],
+  });
+  const left = tool("first");
+  const right = tool("second");
+  const extend = __chatPaneTest.extendChatMessages;
+  const first = extend(null, [left]);
+  const both = extend(first, [left, right]);
+  assert.notEqual(both.messages[0], first.messages[0]);
+  assert.equal(first.messages[0].blocks?.length, 1);
+  assert.equal(both.messages[0].blocks?.length, 2);
+  const opened = extend(both, [left, right, answer("A")]);
+  const streamed = extend(opened, [left, right, answer("AB")]);
+  assert.equal(opened.messages[0], both.messages[0]);
+  assert.equal(streamed.messages[0], both.messages[0]);
+  assert.deepEqual(streamed.messages, __chatPaneTest.buildChatMessages(streamed.entries));
+  const edited = extend(streamed, [left, tool("second", "no"), answer("AB")]);
+  assert.notEqual(edited.messages[0], streamed.messages[0]);
+  assert.deepEqual(edited.messages, __chatPaneTest.buildChatMessages(edited.entries));
+  const trimmed = extend(edited, [left, answer("AB")]);
+  assert.notEqual(trimmed.messages[0], edited.messages[0]);
+  assert.deepEqual(trimmed.messages, __chatPaneTest.buildChatMessages(trimmed.entries));
 });
 
 test("incremental chat turns match full grouping through appends, rewrites, prepends and truncation", () => {
@@ -1165,4 +1218,17 @@ test("stock chat retains typed local refusal and separate audit diagnostic cards
   assert.match(html, /data-feedback-kind="operation-refused"/);
   assert.match(html, /data-feedback-kind="audit-unavailable"/);
   assert.doesNotMatch(html, /Event details/);
+});
+
+test("row comparison distinguishes aliased, absent and edited occurrence keys", () => {
+  const { rowKey } = __chatPaneTest;
+  const row = { id: "msg", kind: "agent" as const, time: "14:30", text: "one", renderKey: "turn" };
+  const linked = { ...row, scrollRowId: "turn" };
+  const full = { ...linked, assistantOccurrenceKey: "turn" };
+  assert.equal(rowKey(full), rowKey({ ...full }));
+  const distinct = [
+    row, linked, full, { ...full, scrollRowId: "edit" }, { ...full, assistantOccurrenceKey: "edit" },
+    { ...full, renderKey: "edit" }, { ...full, text: "two" },
+  ];
+  assert.equal(new Set(distinct.map(rowKey)).size, distinct.length);
 });

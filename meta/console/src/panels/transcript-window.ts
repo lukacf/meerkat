@@ -14,6 +14,8 @@ import { selectionChangeIsInTextField } from "../../../packages/console-componen
 
 const RESIZE_QUIET_MS = 100;
 const WIDTH_BATCH = 24;
+export const MAX_FIRST_PAINT_TURNS = 4;
+export const RETURN_TURNS = 8;
 
 /** Viewport heights mounted above and below the viewport. */
 export const TURN_WINDOW_OVERSCAN = 1.5;
@@ -24,12 +26,23 @@ export const TURN_WINDOW_MARGIN = 0.5;
  * find-in-page still reaches them. */
 export const TURN_FIND_BAND = 20;
 
+type TurnRenderKey = string | readonly string[];
+
+// A rebuilt turn can have identical rows. Compare all parts exactly,
+// starting at the end where streaming usually changes the last row.
+function sameTurnKey(left: TurnRenderKey, right: TurnRenderKey): boolean {
+  if (left === right) return true;
+  if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+  for (let i = left.length - 1; i >= 0; i--) if (left[i] !== right[i]) return false;
+  return true;
+}
+
 export interface TurnMeasurement {
   /** Border-box block size in CSS pixels. */
   height: number;
   /** Render key the turn was measured under: its content and anything else
    * that changes how it renders (such as the day it follows). */
-  key: string;
+  key: TurnRenderKey;
   /** Content width the turn was measured at. */
   width: number;
 }
@@ -43,7 +56,7 @@ export interface TurnWindowInput {
   turns: readonly { id: string }[];
   measurements: ReadonlyMap<string, TurnMeasurement>;
   /** Each turn's render key now. */
-  keys: readonly string[];
+  keys: readonly TurnRenderKey[];
   /** Content width of the transcript now. */
   width: number;
   /** Flex gap between turns. */
@@ -73,7 +86,7 @@ export interface TurnWindowPlan {
 function measured(input: TurnWindowInput, index: number): TurnMeasurement | null {
   const turn = input.turns[index];
   const measurement = input.measurements.get(turn.id);
-  return measurement && measurement.key === input.keys[index] ? measurement : null;
+  return measurement && sameTurnKey(measurement.key, input.keys[index]) ? measurement : null;
 }
 
 /// Which turns to mount. Pure: the hook supplies geometry it read after layout.
@@ -177,6 +190,79 @@ export function turnSlots(
   return slots;
 }
 
+interface SavedPage {
+  source: object;
+  count: number;
+  scope: string;
+  returning?: boolean;
+}
+
+// The immutable page owns its measurements. Bound the last two generations
+// even when the host retains many histories. No DOM or reader state is saved.
+type ReturnHint = { scope: string; scale: number; ready: boolean };
+type SavedHeights = { singleHeight?: number; edge?: number; hint: ReturnHint; layout: string; rows: TurnMeasurement[] };
+type PageCache = {
+  recent: WeakMap<object, SavedHeights>;
+  older: WeakMap<object, SavedHeights>;
+  admissions: number;
+};
+const byShell = new WeakMap<Element, PageCache>();
+// A remount can render before it has a shell ref. Keep only a scheduling
+// hint for recently measured pages. It cannot supply rows or heights.
+// The resize observer below still checks the shell, scope and layout.
+let recent = new WeakMap<object, ReturnHint>();
+let older = new WeakMap<object, ReturnHint>();
+let admissions = 0;
+
+export function recentlyMeasured(source: object, scope: string) {
+  const hint = recent.get(source) ?? older.get(source);
+  return typeof window !== "undefined" && hint?.scope === scope && hint.ready && hint.scale === window.devicePixelRatio;
+}
+
+function remember(shell: Element, page: SavedPage, layout: string, rows: TurnMeasurement[], singleHeight?: number) {
+  let chars = 0;
+  for (const { key } of rows) {
+    if (typeof key === "string") chars += key.length;
+    else for (const part of key) chars += part.length;
+  }
+  if (chars > 512 * 1024) return;
+  const cache = byShell.get(shell);
+  const next = !cache || cache.admissions === 2
+    ? { recent: new WeakMap<object, SavedHeights>(), older: cache?.recent ?? new WeakMap(), admissions: 0 }
+    : cache;
+  // Scaled openings need the settled inset before taking a selection.
+  const scale = window.devicePixelRatio;
+  const hint = { scope: page.scope, scale, ready: scale === 1 };
+  next.recent.set(page.source, { hint, layout, singleHeight, rows: rows.map(row => ({ ...row })) });
+  next.admissions++;
+  byShell.set(shell, next);
+  if (admissions === 2) {
+    older = recent;
+    recent = new WeakMap();
+    admissions = 0;
+  }
+  recent.set(page.source, hint);
+  admissions++;
+}
+
+// Scroll offsets snap to device pixels but the content height is fractional.
+// Record only the final turn's inset at the end, never a reading position.
+function endInset(body: HTMLElement) {
+  if (!body.clientHeight || Math.abs(body.scrollHeight - body.clientHeight - body.scrollTop) > 1) return;
+  const rows = body.querySelectorAll<HTMLElement>(":scope > [data-conversation-turn-id]");
+  const last = rows[rows.length - 1];
+  if (last && !last.hidden) return body.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
+}
+
+function pageLayout(shell: Element, style: CSSStyleDeclaration, width: number) {
+  const doc = shell.ownerDocument;
+  if (doc.fonts?.status === "loading") return;
+  return JSON.stringify([width, window.innerWidth, window.innerHeight, window.devicePixelRatio,
+    shell.getAttribute("data-cc-theme"), shell.getAttribute("data-cc-density"), shell.getAttribute("data-cc-variant"),
+    style.font, style.lineHeight, style.rowGap, style.direction, new Date().toDateString(),
+    doc.fonts && Array.from(doc.fonts, face => [face.family, face.weight, face.status])]);
+}
+
 const NO_ACTIONABLE_TURNS: ReadonlySet<string> = new Set();
 
 export interface TurnWindow {
@@ -195,16 +281,16 @@ export function useTurnWindow<T extends { id: string }>(
   turns: readonly T[],
   enabled: boolean,
   /** A turn's render key: equal keys render equal heights at one width. */
-  renderKey: (turn: T, index: number) => string,
+  renderKey: (turn: T, index: number) => TurnRenderKey,
   /** Turns holding something the reader must act on, such as a pending
    * approval: mounted wherever the reader is, so windowing never hides it. */
   actionable: ReadonlySet<string> = NO_ACTIONABLE_TURNS,
+  page?: SavedPage,
 ): TurnWindow {
   const measurements = React.useRef(new Map<string, TurnMeasurement>());
   const widthTimer = React.useRef<number | null>(null);
   const geometry = React.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
   const turnsRef = React.useRef(turns);
-  turnsRef.current = turns;
   // Keys rather than turn objects: a full transcript derivation after the
   // log trims rebuilds every turn object with unchanged content, which must
   // not remount every turn to measure it again.
@@ -220,7 +306,6 @@ export function useTurnWindow<T extends { id: string }>(
     turns.forEach((turn, index) => next.set(turn.id, index));
     return next;
   }, [enabled, turns]);
-  indexes.current = indexById;
   React.useLayoutEffect(() => {
     // When the identity log trims, also release the keys (including rich
     // content) of the turns it no longer contains.
@@ -229,16 +314,95 @@ export function useTurnWindow<T extends { id: string }>(
       if (!indexById.has(id)) measurements.current.delete(id);
     }
   }, [enabled, indexById]);
+  const pageRef = React.useRef(page);
+  // A long final reply may open alone, with a leading day separator
+  // absent from the same turn in the full page. Compare like layouts.
+  const single = React.useRef<{ page: SavedPage; shell: Element; layout: string; height: number } | null>(null);
+  const returning = React.useRef<{
+    page: SavedPage; rows: TurnMeasurement[]; shell: Element; layout: string;
+    inlineSize: number; width: number; token: object;
+  } | null>(null);
+  const [revision, invalidate] = React.useReducer((value: number) => value + 1, 0);
+  // Only the expansion of a freshly measured opening suffix can borrow the
+  // old prefix. Keep measuring the tail. At scaled resolutions the find
+  // band can park directly at its verified sizes instead of changing the
+  // scroll range for one frame when parked placeholders replace real rows.
+  const restored = React.useMemo(() => {
+    const hint = returning.current;
+    if (!enabled || !page || page !== hint?.page || page.count !== turns.length
+        || keys.some((key, i) => !sameTurnKey(key, hint.rows[i].key))) return;
+    const next = new Map(measurements.current);
+    const suffix = page.returning ? RETURN_TURNS : MAX_FIRST_PAINT_TURNS;
+    const park = page.returning && window.devicePixelRatio > 1 ? TURN_FIND_BAND : 0;
+    for (let i = 0; i < turns.length - TURN_FIND_BAND - suffix + park; i++) {
+      next.set(turns[i].id, { ...hint.rows[i] });
+    }
+    return { known: next, token: hint.token, park };
+  }, [page, enabled, turns, keys, revision]);
+  React.useLayoutEffect(() => {
+    pageRef.current = page;
+    if (single.current?.page.source !== page?.source || single.current?.page.scope !== page?.scope) single.current = null;
+    // The shell can change between the observer delivery and expansion.
+    // Reject stale heights before paint, even without a second delivery.
+    if (restored && measurements.current !== restored.known) {
+      const hint = returning.current;
+      const body = bodyRef.current;
+      const style = body && getComputedStyle(body);
+      if (hint?.token === restored.token && body?.clientHeight && style
+          && body.closest(".meta-shell") === hint.shell
+          && body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) === hint.width
+          && pageLayout(hint.shell, style, hint.inlineSize) === hint.layout) {
+        measurements.current = restored.known;
+      } else {
+        invalidate();
+      }
+    }
+    if (page !== returning.current?.page || restored) returning.current = null;
+  }, [page, restored, bodyRef]);
+  React.useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (body && page?.returning && turns.length === RETURN_TURNS) {
+      // The browser may clamp a rounded scrollHeight - clientHeight to
+      // a smaller, fractional range. Reserve the missing device pixels
+      // above the opening before the controller positions the suffix.
+      const scale = window.devicePixelRatio;
+      const header = scale > 1 ? body.querySelector<HTMLElement>(":scope > .conv__updates:first-child") : null;
+      const margin = header?.style.marginBlockStart;
+      if (header && body.clientHeight) {
+        const last = body.querySelectorAll<HTMLElement>(":scope > [data-conversation-turn-id]")[RETURN_TURNS - 1];
+        if (last) {
+          const end = body.scrollHeight - body.clientHeight;
+          const actual = body.scrollTop + last.getBoundingClientRect().bottom
+            + parseFloat(getComputedStyle(body).paddingBottom) - body.getBoundingClientRect().bottom;
+          const shortfall = end - actual;
+          const pixels = Math.round(shortfall * scale);
+          if (pixels > 0 && shortfall < 1) {
+            header.style.marginBlockStart = `${pixels / scale}px`;
+          }
+        }
+      }
+      return () => {
+        body.style.removeProperty("--conv-return-translate");
+        if (header) header.style.marginBlockStart = margin ?? "";
+      };
+    }
+  }, [page, turns.length, bodyRef]);
   const keysRef = React.useRef(keys);
-  keysRef.current = keys;
   // A prepend or a log trim shifts the indexes of all surviving turns.
   // Keep selection, focus and jumps attached to the same turn.
   const pins = React.useRef({ selection: new Set<string>(), focus: new Set<string>(), jump: new Set<string>() });
+  const pendingFocus = React.useRef<string | null>(null);
   const actionableRef = React.useRef(actionable);
-  actionableRef.current = actionable;
   const [plan, setPlan] = React.useState<(TurnWindowPlan & { positions: Map<string, number> }) | null>(null);
   const planRef = React.useRef(plan);
-  planRef.current = plan;
+  // Observer callbacks must match the committed DOM while a transition yields.
+  React.useLayoutEffect(() => {
+    turnsRef.current = turns;
+    indexes.current = indexById;
+    keysRef.current = keys;
+    actionableRef.current = actionable;
+    planRef.current = plan;
+  }, [turns, indexById, keys, actionable, plan]);
 
   const replan = React.useCallback(() => {
     const body = bodyRef.current;
@@ -312,6 +476,50 @@ export function useTurnWindow<T extends { id: string }>(
         const height = entry.borderBoxSize?.[0]?.blockSize ?? (entry.target as HTMLElement).offsetHeight;
         measurements.current.set(id, { height, key: keysRef.current[index], width });
       }
+      const page = pageRef.current;
+      const suffix = page?.returning ? RETURN_TURNS : MAX_FIRST_PAINT_TURNS;
+      // Capture on the original full measurement pass. A partial batch
+      // during resize or after revealing a spacer cannot refresh the page.
+      if (page && indexById.size && (indexById.size <= suffix
+          || entries.length >= page.count - suffix)) {
+        const shell = body.closest(".meta-shell");
+        const turn = entries.find(entry => indexOf.has(entry.target));
+        const inlineSize = turn?.borderBoxSize?.[0]?.inlineSize ?? width;
+        if (shell && turn && indexById.size === page.count) {
+          const layout = pageLayout(shell, style, inlineSize);
+          const rows = turnsRef.current.map(t => measurements.current.get(t.id));
+          if (layout && rows.every((m): m is TurnMeasurement => !!m && m.height > 0 && m.width === width)) {
+            const opening = single.current;
+            const height = opening?.page.source === page.source && opening.page.scope === page.scope
+              && opening.page.count === page.count && opening.shell === shell && opening.layout === layout
+              ? opening.height : undefined;
+            remember(shell, page, layout, rows, height);
+          }
+        } else if (indexById.size <= suffix) {
+          const cache = shell && byShell.get(shell);
+          const saved = cache?.recent.get(page.source) ?? cache?.older.get(page.source);
+          const last = measurements.current.get(turnsRef.current.at(-1)!.id);
+          const layout = shell && (saved || indexById.size === 1) ? pageLayout(shell, style, inlineSize) : undefined;
+          if (indexById.size === 1 && shell && layout && last && last.height > 0) {
+            single.current = { page, shell, layout, height: last.height };
+          }
+          const expected = indexById.size === 1 ? saved?.singleHeight : saved?.rows.at(-1)?.height;
+          returning.current = shell && turn && saved && saved.hint.scope === page.scope && saved.rows.length === page.count
+              && expected !== undefined && expected === last?.height && saved.rows.at(-1)?.width === width
+              && saved.layout === layout
+            ? { page, rows: saved.rows, shell, layout: saved.layout, inlineSize, width, token: {} } : null;
+          // A selection during the opening captures a row's viewport
+          // position. Match the settled page before that capture so the
+          // prepend doesn't round its anchor to a different device pixel.
+          if (page.returning && indexById.size === RETURN_TURNS && returning.current && saved?.edge !== undefined
+              && !body.style.getPropertyValue("--conv-return-translate")) {
+            const edge = endInset(body);
+            if (edge !== undefined && edge !== saved.edge && Math.abs(edge - saved.edge) < 1) {
+              body.style.setProperty("--conv-return-translate", `0 ${edge - saved.edge}px`);
+            }
+          }
+        }
+      }
       const first = body.querySelector<HTMLElement>(":scope > [data-conversation-turn-id], :scope > [data-conversation-spacer]");
       if (first) geometry.current.top = first.offsetTop;
       replan();
@@ -321,8 +529,18 @@ export function useTurnWindow<T extends { id: string }>(
       // A parked turn has the size of its placeholder. Unobserve it so
       // unparking always delivers a fresh measurement, even when reflow at
       // another width produces the same height as the old placeholder.
-      for (const element of [...indexOf.keys()]) {
-        if (element.parentNode === body && !element.hasAttribute("hidden")) continue;
+      for (const [element, previousId] of indexOf) {
+        const id = element.parentNode === body ? element.getAttribute("data-conversation-turn-id") : null;
+        if (id === previousId && !element.hasAttribute("hidden")) continue;
+        // Attaching a prompt preserves the live answer's element but
+        // changes its ID. Move the pins and restart observation below
+        // so the new ID gets a measurement even at the same height.
+        if (id && id !== previousId) {
+          for (const ids of Object.values(pins.current)) {
+            if (ids.delete(previousId)) ids.add(id);
+          }
+          if (pendingFocus.current === previousId) pendingFocus.current = id;
+        }
         observer.unobserve(element);
         indexOf.delete(element);
       }
@@ -451,7 +669,6 @@ export function useTurnWindow<T extends { id: string }>(
   }, [replan]);
 
   // Keyboard focus moving to a turn that is not mounted yet lands once it is.
-  const pendingFocus = React.useRef<string | null>(null);
   const focusTurn = React.useCallback((id: string) => {
     pendingFocus.current = id;
     const index = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
@@ -467,7 +684,7 @@ export function useTurnWindow<T extends { id: string }>(
   const committed = React.useRef<{
     plan: TurnWindowPlan;
     positions: Map<string, number>;
-    keys: string[];
+    keys: TurnRenderKey[];
     width: number;
     gap: number;
     slots: TurnSlot[];
@@ -481,7 +698,7 @@ export function useTurnWindow<T extends { id: string }>(
     if (previous && previous.plan === plan && previous.positions === indexById
         && previous.width === geometry.current.width && previous.gap === geometry.current.gap
         && plan.mounted.at(-1) === tail
-        && keys.every((key, index) => index === tail || key === previous.keys[index])) {
+        && keys.every((key, index) => index === tail || sameTurnKey(key, previous.keys[index]))) {
       return previous.slots;
     }
     // Before the next measurement pass, carry the mounted window across
@@ -492,20 +709,42 @@ export function useTurnWindow<T extends { id: string }>(
       const current = indexById.get(oldIds[index]);
       return current === undefined ? [] : [current];
     }) : indexes;
+    const known = restored?.known ?? measurements.current;
     const mounted = new Set(remap(plan.mounted));
     for (let i = 0; i < turns.length; i += 1) {
-      const measurement = measurements.current.get(turns[i].id);
-      if (!measurement || measurement.key !== keys[i]) mounted.add(i);
+      const measurement = known.get(turns[i].id);
+      if (!measurement || !sameTurnKey(measurement.key, keys[i])) mounted.add(i);
     }
     const parked = remap(plan.parked).filter((index) => !mounted.has(index));
-    return turnSlots(turns, [...mounted].sort((a, b) => a - b), measurements.current, geometry.current.gap, parked);
-  }, [enabled, plan, turns, keys, indexById]);
+    if (restored?.park && oldIds?.length === RETURN_TURNS) {
+      const first = turns.length - RETURN_TURNS;
+      for (let i = first - restored.park; i < first; i++) parked.push(i);
+    }
+    return turnSlots(turns, [...mounted].sort((a, b) => a - b), known, geometry.current.gap, parked);
+  }, [enabled, plan, turns, keys, indexById, restored]);
 
   React.useLayoutEffect(() => {
     // The slot list owns both the direct children and their parked state.
     // Updating streamed text inside a slot does not alter observations.
     observeMounted.current?.();
   }, [slots]);
+
+  // The spacer can round differently from a column of all turns. Capture
+  // only after the first virtualized layout has reached the end.
+  React.useEffect(() => {
+    if (!page || turns.length !== page.count || slots[0]?.kind !== "spacer") return;
+    const body = bodyRef.current;
+    const shell = body?.closest(".meta-shell");
+    const cache = shell && byShell.get(shell);
+    const saved = cache?.recent.get(page.source) ?? cache?.older.get(page.source);
+    if (body && saved && saved.hint.scope === page.scope && saved.edge === undefined) {
+      const edge = endInset(body);
+      if (edge !== undefined && saved.hint.scale === window.devicePixelRatio) {
+        saved.edge = edge;
+        saved.hint.ready = true;
+      }
+    }
+  }, [page, turns.length, slots, bodyRef]);
 
   React.useLayoutEffect(() => {
     // A changed, previously unmounted turn can be temporarily mounted to

@@ -75,7 +75,10 @@ export function responsePhaseActivity(agent: Pick<AgentStatusFields, "response_p
 
 /** A broken member, a session held for repair or a stalled run cannot make progress. */
 export function isAgentStuck(agent: Pick<AgentStatusFields, "state" | "progress">): boolean {
-  const state = agentStateWord(agent);
+  return stuckInState(agent, agentStateWord(agent));
+}
+
+function stuckInState(agent: Pick<AgentStatusFields, "progress">, state: string): boolean {
   return state === "broken" || state === "needs_repair" || agent.progress?.health === "wedged";
 }
 
@@ -96,7 +99,11 @@ export interface AgentWorkingOptions {
  * A live mark (the pulse) shows exactly when this holds.
  */
 export function isAgentWorking(agent: AgentStatusFields, options: AgentWorkingOptions = {}): boolean {
-  if (isAgentRetired(agent) || isAgentStuck(agent)) return false;
+  return workingInState(agent, agentStateWord(agent), options);
+}
+
+function workingInState(agent: AgentStatusFields, state: string, options: AgentWorkingOptions): boolean {
+  if (RETIRED_STATES.has(state) || stuckInState(agent, state)) return false;
   if (hasActiveResponsePhase(agent)) return true;
   if (agent.progress?.run_state === "run_open") return true;
   return options.openRun === true
@@ -153,9 +160,20 @@ const HEALTH: Readonly<Record<AgentHealthKind, AgentHealth>> = {
  * no observation of. Everything else is healthy.
  */
 export function agentHealth(agent: AgentStatusFields, options: AgentWorkingOptions = {}): AgentHealth {
+  return healthInState(agent, agentStateWord(agent), options);
+}
+
+/** The roster needs both rules for every member, including offscreen rows.
+ * Normalize the member state once and reuse the working result for unknown health. */
+export function agentHealthAndWorking(agent: AgentStatusFields, options: AgentWorkingOptions = {}) {
   const state = agentStateWord(agent);
+  const working = workingInState(agent, state, options);
+  return { health: healthInState(agent, state, options, working), working };
+}
+
+function healthInState(agent: AgentStatusFields, state: string, options: AgentWorkingOptions, working?: boolean): AgentHealth {
   if (state === "retiring") return HEALTH.retiring;
-  if (isAgentRetired(agent)) return HEALTH.retired;
+  if (RETIRED_STATES.has(state)) return HEALTH.retired;
   if (state === "broken") return HEALTH.broken;
   if (state === "needs_repair") return HEALTH.needs_repair;
   if (agent.progress?.health === "wedged") return HEALTH.stalled;
@@ -167,7 +185,7 @@ export function agentHealth(agent: AgentStatusFields, options: AgentWorkingOptio
     return HEALTH.degraded;
   }
   if (agent.progress?.health === "unknown") {
-    return isAgentWorking(agent, options) ? HEALTH.working : HEALTH.unobserved;
+    return (working ?? workingInState(agent, state, options)) ? HEALTH.working : HEALTH.unobserved;
   }
   if (agent.unobserved) return HEALTH.unobserved;
   return HEALTH.healthy;

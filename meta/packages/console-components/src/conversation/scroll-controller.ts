@@ -418,7 +418,7 @@ export function useConversationScrollController(options: ConversationScrollContr
     const shifted = firstRow.current !== options.firstRowId;
     firstRow.current = options.firstRowId;
     if (sessionChanged || !observingResizeRef.current || !steadySession(session)
-      || (shifted && session.mode !== "following-end")) applyLayout();
+      || shifted) applyLayout();
   });
 
   useLayoutEffect(() => {

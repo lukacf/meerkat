@@ -95,6 +95,34 @@ describe("one timeline dedupe per scope", () => {
     },
   );
 
+  it("keeps insertion order across wraparound, duplicate keys and readmission", () => {
+    const dedupe = createConsoleTimelineDedupe(3);
+    const expected = new Set<string>();
+    const keys = ["", "a", "b", "c", "d", "e"];
+    for (const key of ["", "a", "b", "", "c", "c", "a", "", "b", "e", "e", "b", "d", "a", "b", "c"]) {
+      dedupe.add(key);
+      expected.add(key);
+      if (expected.size > 3) expected.delete(expected.values().next().value!);
+      expect(dedupe.size).toBe(expected.size);
+      expect(keys.filter(k => dedupe.has(k))).toEqual(keys.filter(k => expected.has(k)));
+    }
+  });
+
+  it("reuses a full dedupe across subscriptions without refreshing duplicate keys", async () => {
+    const dedupe = createConsoleTimelineDedupe(2);
+    const { transport } = fakeTransport([
+      page(frame("a"), frame("b")),
+      page(frame("a"), frame("c")),
+      page(frame("b"), frame("a"), frame("c", { frameVersion: 2 })),
+    ]);
+    const delivered: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const stop = await subscribeTimelineWithRecovery(transport, { dedupe }, f => delivered.push(f.id));
+      stop();
+    }
+    expect(delivered).toEqual(["a", "b", "c", "a", "c"]);
+  });
+
   it("keeps a bounded number of keys, the oldest going first", () => {
     const dedupe = createConsoleTimelineDedupe(2);
     dedupe.add("a");
@@ -129,6 +157,17 @@ describe("frame buffers hold one copy of a frame", () => {
     const held = [frame("a", { event: "user_input", frameVersion: 1 })];
     const envelope = frame("a", { event: "frame_updated", frameVersion: 2 });
     expect(insertConsoleFrame(held, envelope, 10)!.map((f) => f.event)).toEqual(["frame_updated", "user_input"]);
+  });
+
+  it("rolls a full topology buffer forward without changing an earlier render", () => {
+    const held = Object.freeze(Array.from({ length: 300 }, (_, i) => frame(String(i))));
+    const newest = frame("next");
+    const next = insertConsoleFrame(held, newest, 300)!;
+    expect(next).toHaveLength(300);
+    expect(next[0]).toBe(newest);
+    expect(next[299]).toBe(held[298]);
+    expect(held[299]!.id).toBe("299");
+    expect(insertConsoleFrame(held, newest, 0)).toEqual([]);
   });
 
   it("always adds a frame without an id and keeps at most `cap` frames", () => {

@@ -2,8 +2,10 @@ import React from "react";
 import { SearchPicker } from "../panel-kit/search-picker";
 
 import {
+  topologyCapabilityAllowsRequest,
   topologyEdgeKey,
   topologyMutationIntent,
+  type TopologyEdgeAffordance,
   type TopologyEndpoint,
   type TopologyManagementState,
   type TopologyMutationIntent,
@@ -52,13 +54,14 @@ import type {
   TopologyEdgeRef,
   TopologyPanelView,
 } from "./types";
-import { RoleTree } from "./role-tree";
+import { RoleTree, topologyRoles } from "./role-tree";
 import {
   buildGraph,
   deriveTopologyActivity,
   deriveTopologyTraffic,
   withTopologyTraffic,
   type TopoAgent,
+  type TopoGraph,
 } from "./data";
 import {
   ConnectionPicker,
@@ -69,7 +72,7 @@ import { TopologyGlance } from "./topology-glance";
 import {
   DEFAULT_TOPOLOGY_WINDOW,
   TOPOLOGY_WINDOWS,
-  buildTopologyView,
+  prepareTopologyView,
   fallbackTopologyStatus,
   isTopologyWindowId,
   topologySummaryFacts,
@@ -308,6 +311,70 @@ function memoryOp(event: string): VizMemoryEvent["op"] | null {
   return null;
 }
 
+// Keep the lazy drawing accessor out of the panel's callback closures.
+// Otherwise a long-lived callback can retain drawings from past snapshots.
+function useTopologyIndexes(graph: TopoGraph, modelForView: ReturnType<typeof prepareTopologyView>) {
+  return React.useMemo(() => {
+    let clusters: ReturnType<typeof topologyClusters> | undefined;
+    let roles: ReturnType<typeof topologyRoles> | undefined;
+    return {
+      clusters: () => {
+        const drawing = modelForView(true);
+        return clusters ??= topologyClusters(drawing.nodes, drawing.listEdges, drawing.lanes);
+      },
+      roles: () => roles ??= topologyRoles(graph, modelForView(false).statusById),
+    };
+  }, [graph, modelForView]);
+}
+
+// These callbacks can outlive many roster updates. Keep them outside the
+// panel's render scope so they cannot retain its first graph and drawing.
+function useTopologySection(grouping: TopologyPanelProps["grouping"]) {
+  return React.useCallback((agent: TopoAgent): string => {
+    if (grouping) return grouping.sectionOf(agentLike(agent)) || "Other";
+    return agent.group || "Agents";
+  }, [grouping]);
+}
+
+function useOpenChat(byId: TopoGraph["byId"], onSelectAgent: TopologyPanelProps["onSelectAgent"]) {
+  return React.useCallback((id: string) => {
+    if (byId.get(id)?.kind === "external") return;
+    if (byId.has(id)) onSelectAgent?.(id);
+  }, [byId, onSelectAgent]);
+}
+
+function useTopologySize() {
+  const narrowRef = React.useRef<HTMLDivElement | null>(null);
+  const [{ width, height }, setSize] = React.useState({ width: 1024, height: 768 });
+  React.useEffect(() => {
+    const element = narrowRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect?.width) setSize({ width: rect.width, height: rect.height });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return { narrowRef, width, height };
+}
+
+function useTopologySelection() {
+  const [selected, setSelected] = React.useState<TopologyDrawerTarget | null>(null);
+  const [connectFor, setConnectFor] = React.useState<string | null>(null);
+  const graphRef = React.useRef<GraphViewHandle | null>(null);
+  const selectFromDrawer = React.useCallback((target: TopologyDrawerTarget) => {
+    setConnectFor(null);
+    setSelected(target);
+    if (target.kind !== "edge") graphRef.current?.reveal(target.id);
+  }, []);
+  const closeDrawer = React.useCallback(() => {
+    setConnectFor(null);
+    setSelected(null);
+  }, []);
+  return { selected, setSelected, connectFor, setConnectFor, graphRef, selectFromDrawer, closeDrawer };
+}
+
 export function TopologyPanel({
   nodes,
   agents,
@@ -362,14 +429,6 @@ export function TopologyPanel({
   });
   const requestedView = controlledView ?? uncontrolledView ?? "graph";
   const view: TopologyPanelView = requestedView === "connections" && !hasConnectionView ? "graph" : requestedView;
-  const pickView = React.useCallback((next: TopologyPanelView) => {
-    if (next === "connections" && !hasConnectionView) return;
-    if (controlledView == null) {
-      setUncontrolledView(next);
-      writeStored(VIEW_STORAGE, next);
-    }
-    onViewChange?.(next);
-  }, [controlledView, hasConnectionView, onViewChange]);
 
   const [edgeMode, setEdgeModeState] = React.useState<EdgeMode>(readStoredEdgeMode);
   const setEdgeMode = (next: EdgeMode) => {
@@ -417,7 +476,9 @@ export function TopologyPanel({
     [activitySource, frameMessages, now, sourceVersion, windowMs],
   );
   const graph = React.useMemo(
-    () => withTopologyTraffic(baseGraph, trafficWindow.traffic),
+    // buildGraph above receives no traffic. For an empty window its sorted
+    // edges and peer counts are already current, even after messages expire.
+    () => trafficWindow.traffic.length ? withTopologyTraffic(baseGraph, trafficWindow.traffic) : baseGraph,
     [baseGraph, trafficWindow.traffic],
   );
 
@@ -431,20 +492,15 @@ export function TopologyPanel({
     // `sourceVersion` re-reads the open runs when the history changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activitySource, liveActivity.busy, sourceVersion, statusOf]);
-  const sectionOf = React.useCallback((agent: TopoAgent): string => {
-    if (grouping) return grouping.sectionOf(agentLike(agent)) || "Other";
-    return agent.group || "Agents";
-  }, [grouping]);
+  const sectionOf = useTopologySection(grouping);
   const memoryById = React.useMemo(
     () => new Map((memoryScopes || []).map((scope) => [scope.identity, scope])),
     [memoryScopes],
   );
 
   // Selection, hover and the drawer.
-  const [selected, setSelected] = React.useState<TopologyDrawerTarget | null>(null);
+  const { selected, setSelected, connectFor, setConnectFor, graphRef, selectFromDrawer, closeDrawer } = useTopologySelection();
   const [hovered, setHovered] = React.useState<string | null>(null);
-  const [connectFor, setConnectFor] = React.useState<string | null>(null);
-  const graphRef = React.useRef<GraphViewHandle | null>(null);
   React.useEffect(() => {
     // A selection whose node or edge left the graph closes the drawer.
     if (!selected) return;
@@ -458,11 +514,13 @@ export function TopologyPanel({
   const selection = React.useMemo(() => selectedNode ? [selectedNode] : [], [selectedNode]);
   const [roleTarget, setRoleTarget] = React.useState<{ id: string } | null>(null);
   const reveal = React.useMemo(() => new Set([hovered, selectedNode].filter((id): id is string => Boolean(id))), [hovered, selectedNode]);
-  const focus = edgeMode === "focus" ? reveal : null;
+  const focused = edgeMode === "focus";
 
   const showChannelsNow = show.channels && routesAccess !== "denied";
-  // Nodes, lanes, counts and problems: independent of the hover.
-  const model = React.useMemo(() => buildTopologyView(graph, {
+  // Only graph views adapt to panel size. Roles and Connections never need
+  // the visual nodes, lanes or edge titles, even while the panel resizes.
+  const summaryOnly = view === "roles" || view === "connections";
+  const modelForView = React.useMemo(() => prepareTopologyView(graph, {
     statusOf: statusFor,
     sectionOf,
     sectionOrder: grouping?.order,
@@ -474,25 +532,15 @@ export function TopologyPanel({
     wiringRoles,
     now,
   }), [graph, grouping?.order, memoryById, now, sectionOf, showChannelsNow, show.helpers, show.retired, statusFor, windowId, wiringRoles]);
+  const model = modelForView(!summaryOnly);
   // Most maps draw the same edges on hover. Reuse the view's arrays:
   // a new edge list would redo layout and hit testing on every pointer move.
-  const interactiveEdges = focus !== null || (showChannelsNow && model.counts.rosterRoutes > 0);
-  const edges = React.useMemo(() => !interactiveEdges ? model.edges : topologyVizEdges(graph, {
-    showHelpers: show.helpers,
-    showChannels: showChannelsNow,
-    window: windowId,
-    focus,
-    reveal,
-    now,
-  }), [interactiveEdges, model.edges, focus, graph, now, reveal, showChannelsNow, show.helpers, windowId]);
-  // The list names every relation of a row, a roster channel's routes too.
-  const listEdges = React.useMemo(() => !showChannelsNow || !model.counts.rosterRoutes ? model.edges : topologyVizEdges(graph, {
-    showHelpers: show.helpers,
-    showChannels: showChannelsNow,
-    window: windowId,
-    reveal: new Set(graph.sources.map((source) => source.id)),
-    now,
-  }), [model, graph, now, showChannelsNow, show.helpers, windowId]);
+  const interactiveEdges = focused || (showChannelsNow && model.counts.rosterRoutes > 0);
+  const edges = React.useMemo(
+    () => interactiveEdges ? topologyVizEdges(model, reveal, focused) : model.edges,
+    [interactiveEdges, model, reveal, focused],
+  );
+  const listEdges = model.listEdges;
 
   // Particles and memory uses from the live frames.
   const particles = React.useMemo<VizMessage[]>(() => frameMessages
@@ -538,40 +586,56 @@ export function TopologyPanel({
     .filter((edge) => (edge.relation === "wired" || edge.relation === "cross") && edge.state !== "declared" && edge.endpoints)
     .map((edge) => edge.endpoints!), [graph.edges]);
   const canRequestGraphMutation = React.useMemo(() => {
-    if (!management || management.policy.mode !== "editable" || !onRequestMutation) return false;
-    const connected = new Set(connectedPairs.map((edge) => topologyEdgeKey(edge)));
+    if (summaryOnly || !management || management.policy.mode !== "editable" || !onRequestMutation) return false;
+    // A graph with no requestable action needs no edge keys or connection
+    // index. A positive hint still needs the first grant and receipt checks.
+    if (!management.affordances.some(({ actions }) =>
+      topologyCapabilityAllowsRequest(actions.disconnect)
+      || topologyCapabilityAllowsRequest(actions.connect)
+      || topologyCapabilityAllowsRequest(actions.reconnect)
+    )) return false;
+    // An early grant can establish editability. Index only the connected
+    // pairs we visit, keeping the prefix for later grants after a denial.
+    const connected = new Set<string>();
+    let nextPair = 0;
+    const isConnected = (key: string) => {
+      if (connected.has(key)) return true;
+      while (nextPair < connectedPairs.length) {
+        const pair = topologyEdgeKey(connectedPairs[nextPair++]!);
+        connected.add(pair);
+        if (pair === key) return true;
+      }
+      return false;
+    };
+    // A later duplicate can suggest a different gesture, but the first grant
+    // for either orientation controls every action (as in topologyAffordanceFor).
+    const firstByEdge = new Map<string, TopologyEdgeAffordance>();
     return management.affordances.some((affordance) => {
-      const action: TopologyMutationKind | null = connected.has(topologyEdgeKey(affordance.edge))
+      const key = topologyEdgeKey(affordance.edge);
+      const first = firstByEdge.get(key) ?? affordance;
+      if (first === affordance) firstByEdge.set(key, first);
+      const action: TopologyMutationKind | null = isConnected(key)
         ? "disconnect"
         : affordance.state === "disconnected"
           ? "connect"
           : affordance.preferredAction || null;
-      return action !== null && topologyMutationIntent(management, action, affordance.edge, "graph") !== null;
+      // Skip known denials without rescanning the graph. The full management
+      // state still goes through the authoritative check before any positive result.
+      return action !== null
+        && topologyCapabilityAllowsRequest(management.policy.capabilities[action])
+        && topologyCapabilityAllowsRequest(first.actions[action])
+        && topologyMutationIntent(management, action, affordance.edge, "graph") !== null;
     });
-  }, [connectedPairs, management, onRequestMutation]);
-  const canConnectFrom = React.useCallback((agent: TopoAgent) => Boolean(
+  }, [connectedPairs, management, onRequestMutation, summaryOnly]);
+  const canConnectFrom = (agent: TopoAgent) => Boolean(
     management && management.policy.mode === "editable" && onRequestMutation && agent.kind !== "external",
-  ), [management, onRequestMutation]);
+  );
 
-  const openChat = React.useCallback((id: string) => {
-    if (graph.byId.get(id)?.kind === "external") return;
-    if (graph.byId.has(id)) onSelectAgent?.(id);
-  }, [graph.byId, onSelectAgent]);
+  const openChat = useOpenChat(graph.byId, onSelectAgent);
 
   const busyCount = model.counts.working;
   const liveCount = Object.values(liveActivity.active).filter((at) => at >= Date.now() - 8_000).length;
-  const narrowRef = React.useRef<HTMLDivElement | null>(null);
-  const [{ width, height }, setSize] = React.useState({ width: 1024, height: 768 });
-  React.useEffect(() => {
-    const element = narrowRef.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (rect?.width) setSize({ width: rect.width, height: rect.height });
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
+  const { narrowRef, width, height } = useTopologySize();
   // In a pane too small for the map the default view is the list (the
   // switch keeps Lanes); a view the person picked stays.
   const [pickedThisSession, setPickedThisSession] = React.useState(false);
@@ -595,7 +659,12 @@ export function TopologyPanel({
     setPickedThisSession(true);
     setRoleTarget(null);
     setHovered(null);
-    pickView(next);
+    if (next === "connections" && !hasConnectionView) return;
+    if (controlledView == null) {
+      setUncontrolledView(next);
+      writeStored(VIEW_STORAGE, next);
+    }
+    onViewChange?.(next);
   };
 
   const findChoices = React.useCallback(() => {
@@ -779,15 +848,8 @@ export function TopologyPanel({
       onOpenChat={onSelectAgent ? (agent) => openChat(agent.id) : undefined}
       onOpenDetails={onOpenAgentDetails ? (agent) => onOpenAgentDetails(agent.id) : undefined}
       onOpenMemory={onOpenMemory ? (agent) => onOpenMemory(agent ? agent.id : null) : undefined}
-      onSelect={(target) => {
-        setConnectFor(null);
-        setSelected(target);
-        if (target.kind !== "edge") graphRef.current?.reveal(target.id);
-      }}
-      onClose={() => {
-        setConnectFor(null);
-        setSelected(null);
-      }}
+      onSelect={selectFromDrawer}
+      onClose={closeDrawer}
       editor={connectAgent && selected.kind === "agent" && selected.id === connectAgent.id ? editor(connectAgent.ref.id, false) : undefined}
       now={now}
     />
@@ -797,10 +859,9 @@ export function TopologyPanel({
     ? grouped || model.nodes.length > CLUSTER_THRESHOLD ? "clusters" as const : "force" as const
     : "lanes" as const;
 
-  const clusterIndex = React.useMemo(() =>
-    shownView === "clusters" && layout === "clusters" && model.lanes.length > 1
-      ? topologyClusters(model.nodes, listEdges, model.lanes) : null,
-  [shownView, layout, model.nodes, model.lanes, listEdges]);
+  // Switching views resets the controls but can reuse the current snapshot's sorted indexes.
+  const indexes = useTopologyIndexes(graph, modelForView);
+  const clusterIndex = layout === "clusters" && model.lanes.length > 1 ? indexes.clusters() : null;
   const map = (clusterFocus?: GraphViewProps["clusterFocus"]) => (
     <div className="topo__map" data-testid="topology-map">
       {noAgents ? (
@@ -886,7 +947,7 @@ export function TopologyPanel({
   if (shownView === "roles") {
     body = (
       <RoleTree
-        graph={graph}
+        roles={indexes.roles()}
         locate={roleTarget}
         statusById={model.statusById}
         onSelectAgent={onSelectAgent}

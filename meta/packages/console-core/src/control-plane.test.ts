@@ -81,6 +81,37 @@ test("normalizeIdentityStatusRow and response phase trim data without inventing 
   assert.equal(normalizeResponsePhase("thinking"), null);
 });
 
+test("status labels keep the last trimmed value and own keys on every refresh", () => {
+  const labels = { " team": "first", " __proto__ ": " value ", team: " last ", empty: " ", number: 1 };
+  const input = { identity: "worker", state: "running", addressability: "addressable", labels };
+  const first = normalizeIdentityStatusRow(input)!;
+  assert.deepEqual(first.labels, { team: "last", ["__proto__"]: "value" });
+  assert.equal(Object.getPrototypeOf(first.labels), Object.prototype);
+  labels.team = "changed";
+  const second = normalizeIdentityStatusRow(input)!;
+  assert.equal(first.labels.team, "last");
+  assert.equal(second.labels.team, "changed");
+  assert.equal(labels[" team"], "first");
+});
+
+test("status refresh keeps optional key order and drops fields that become invalid", () => {
+  const input = {
+    identity: "worker", state: "running", addressability: "internal_only",
+    display_name: "Worker", role: "lead", generation: 0, progress: {},
+    session_repair: { session_id: "s", hold: "hold", diagnose_command: "check", apply_command: "repair" },
+    unobserved: { reason: "refresh_pending" }, last_activity_ms: 0,
+  };
+  const required = ["identity", "state", "addressability", "labels"];
+  assert.deepEqual(Object.keys(normalizeIdentityStatusRow(input)!), [
+    ...required, "display_name", "role", "generation", "progress", "session_repair", "unobserved", "last_activity_ms",
+  ]);
+  const next = normalizeIdentityStatusRow({
+    ...input, display_name: 1, role: " ", generation: Infinity, progress: false,
+    session_repair: {}, unobserved: { reason: " " }, last_activity_ms: -1,
+  });
+  assert.deepEqual(Object.keys(next!), required);
+});
+
 test("normalizeIdentityStatusRow keeps an advisory last activity time and drops a malformed one", () => {
   const row = (last_activity_ms: unknown) => normalizeIdentityStatusRow({
     identity: "router:main",
@@ -718,4 +749,17 @@ test("consoleMobStatus is running or stopped only on an observed answer", () => 
     "running",
     "a marker on other facts leaves running answered",
   );
+});
+
+test("status labels remain own data properties after trimming and resolving collisions", () => {
+  const labels = Object.freeze(JSON.parse(
+    '{" team ":" East "," __proto__ ":"one","team":"West","constructor":" A ","__proto__":" two ","empty":" ","ignored":false}',
+  ));
+  const row = normalizeIdentityStatusRow({ identity: "a", state: "running", addressability: "addressable", labels });
+  assert.ok(row);
+  assert.equal(Object.getPrototypeOf(row.labels), Object.prototype);
+  assert.deepEqual(Object.entries(row.labels), [["team", "West"], ["__proto__", "two"], ["constructor", "A"]]);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(row.labels, "__proto__"), {
+    value: "two", writable: true, enumerable: true, configurable: true,
+  });
 });

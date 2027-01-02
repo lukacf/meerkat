@@ -19,6 +19,8 @@ import {
 
 export interface GlanceInputs {
   loaded: boolean;
+  loadFailed: boolean;
+  recordsLoaded: boolean;
   recordsDenied: boolean;
   /** Store totals when the overview answered, else the loaded records'. */
   totals: StoreTotals;
@@ -43,7 +45,8 @@ export interface GlanceInputs {
 /** The header's live facts: "74 records · 2 near their limit · ▲ 1
  * quarantined · 2 waiting for approval" (freshness is added by the header). */
 export function memorySummaryFacts(inputs: GlanceInputs): SummaryFact[] {
-  if (!inputs.loaded) return [{ key: "loading", text: "Loading records", announce: false }];
+  if (!inputs.recordsLoaded && inputs.loadFailed) return [{ key: "failed", text: "Records unavailable" }];
+  if (!inputs.recordsLoaded) return [{ key: "loading", text: "Loading records", announce: false }];
   if (inputs.recordsDenied) return [{ key: "denied", text: "No access to records", tone: "locked" }];
   const facts: SummaryFact[] = [];
   const count = inputs.totals.total;
@@ -118,13 +121,18 @@ export function MemoryGlance({
   const review = inputs.quarantined + inputs.waiting;
   const reviewTone: Tone | undefined = !inputs.canReviewQuarantine ? "locked" : review > 0 ? "warn" : undefined;
   const lastHourLive = perHour.length > 0 && perHour[perHour.length - 1] > 0;
+  // Failed sections have neither a pending read nor a trustworthy count.
+  const unavailable = inputs.loadFailed ? {
+    loading: false, value: "-", unit: undefined, of: undefined,
+    trend: undefined, meter: undefined, tone: undefined, foot: "Unavailable",
+  } : null;
   return (
     <GlanceStrip ariaLabel="Memory at a glance" testId="memory-glance" className="memory-glance">
       <FigureTile
         testId="memory-glance:records"
         hero
         label="Records"
-        loading={!inputs.loaded}
+        loading={!inputs.recordsLoaded}
         value={inputs.recordsDenied ? "-" : !inputs.totalsFromStore && inputs.morePages ? `${totals.active}+` : totals.active}
         unit={inputs.recordsDenied ? undefined : "active"}
         meter={
@@ -143,7 +151,7 @@ export function MemoryGlance({
                 />
               )
         }
-        foot={
+        foot={!inputs.recordsLoaded ? null :
           inputs.recordsDenied
             ? "No access to records"
             : inputs.partialRecords
@@ -154,6 +162,7 @@ export function MemoryGlance({
         }
         title="Open the records"
         onActivate={onOpenRecords}
+        {...(!inputs.recordsLoaded && unavailable)}
       />
       <FigureTile
         testId="memory-glance:review"
@@ -161,7 +170,7 @@ export function MemoryGlance({
         tone={reviewTone}
         loading={!inputs.loaded}
         value={inputs.canReviewQuarantine ? review : "-"}
-        foot={
+        foot={!inputs.loaded ? null :
           inputs.canReviewQuarantine
             ? review > 0
               ? `${inputs.quarantined} quarantined · ${inputs.waiting} waiting`
@@ -170,6 +179,7 @@ export function MemoryGlance({
         }
         title="Open the review queue"
         onActivate={onOpenReview}
+        {...unavailable}
       />
       <FigureTile
         testId="memory-glance:given"
@@ -179,7 +189,7 @@ export function MemoryGlance({
         trend={inputs.injectionsDenied ? undefined : perHour}
         trendLive={lastHourLive}
         trendLabel={`Memory given to agents ${partialDay ? "at least " : ""}${plural(givenToday, "time")} in the last 24 hours`}
-        foot={
+        foot={!inputs.loaded ? null :
           inputs.injectionsDenied
             ? "No access to the injection history"
             : givenToday > 0
@@ -188,6 +198,7 @@ export function MemoryGlance({
         }
         title="Open Knowledge"
         onActivate={onOpenGiven}
+        {...unavailable}
       />
       <FigureTile
         testId="memory-glance:checks"
@@ -202,6 +213,7 @@ export function MemoryGlance({
         foot="holding"
         title="Open the checks"
         onActivate={onOpenChecks}
+        {...unavailable}
       />
     </GlanceStrip>
   );

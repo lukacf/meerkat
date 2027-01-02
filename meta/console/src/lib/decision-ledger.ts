@@ -7,24 +7,83 @@ import { CONSOLE_COMMAND_NAMES, type ConsoleCapabilities } from "./headless";
 
 // Only the gateway's projection of a ruling reaches the panel. In particular,
 // no role or display label can substitute for the row's permissions.
-const text = z.string().min(1);
-const optionalText = z.string().nullish().transform(value => value ?? undefined).optional();
-const duration = z.enum(["once", "standing"]);
-const grant = z.object({
-  work: text,
-  revision: z.int().nonnegative(),
-  title: z.string(),
-  scope: z.array(text).min(1),
-  subject: text,
-  duration,
-  expires_at: optionalText,
-  review_at: optionalText,
-  grant_revision: text,
-  claim: z.enum(["available", "held_by_you", "unavailable"]),
-  responsibility: optionalText,
-  responsibility_version: z.int().nonnegative().optional(),
-});
-export type DecisionLedgerGrant = z.infer<typeof grant>;
+function createLedgerSchemas() {
+  const text = z.string().min(1);
+  const optionalText = z.string().nullish().transform(value => value ?? undefined).optional();
+  const duration = z.enum(["once", "standing"]);
+  const grant = z.object({
+    work: text,
+    revision: z.int().nonnegative(),
+    title: z.string(),
+    scope: z.array(text).min(1),
+    subject: text,
+    duration,
+    expires_at: optionalText,
+    review_at: optionalText,
+    grant_revision: text,
+    claim: z.enum(["available", "held_by_you", "unavailable"]),
+    responsibility: optionalText,
+    responsibility_version: z.int().nonnegative().optional(),
+  });
+
+  const row = z.object({
+    id: text,
+    responsibility: text,
+    version: z.int().nonnegative(),
+    work: z.string(),
+    proposal: z.string(),
+    question: z.string(),
+    statement: z.string(),
+    exceptions: z.array(z.object({ text: z.string(), work: optionalText })),
+    verdict: text,
+    state: text,
+    decider: z.string(),
+    origin: z.string(),
+    ruled_at: text,
+    scope: z.array(z.string()),
+    affects: z.array(z.string()),
+    can_create: z.boolean().optional(),
+    can_revoke: z.boolean(),
+    can_update: z.boolean(),
+    can_delete: z.boolean(),
+    can_spend: z.boolean().optional(),
+    spent_at: optionalText,
+    spent_by: optionalText,
+    spent_action_id: optionalText,
+    deleted_at: optionalText,
+    deleted_by: optionalText,
+    deletion_reason: optionalText,
+    reason: optionalText,
+    supersedes: optionalText,
+    superseded_by: optionalText,
+    revoked_by: optionalText,
+    revoked_at: optionalText,
+    revocation_reason: optionalText,
+    subject: optionalText,
+    duration: duration.optional(),
+    review_at: optionalText,
+    expires_at: optionalText,
+  });
+
+  const page = z.object({ decisions: z.array(row), grants: z.array(grant).optional(), can_create: z.boolean(), next_cursor: text.nullish() });
+  const workResult = z.object({ item: z.object({ id: text, revision: z.int().positive() }) });
+  const revoked = z.object({ revoked: z.literal(true) });
+  const writeResult = z.object({
+    outcome: z.enum(["committed", "replayed", "partial"]),
+    error_kind: optionalText,
+    receipt: z.object({
+      step: text, responsibility_id: text, responsibility_version: z.int().nonnegative(),
+      ruling_id: text.optional(), supersedes: text.optional(),
+    }),
+  });
+  return { grant, row, page, workResult, revoked, writeResult };
+}
+
+// Construct the validators once, when the panel first opens. Only schemas are shared across callers.
+type LedgerSchemas = ReturnType<typeof createLedgerSchemas>;
+let schemas: LedgerSchemas | undefined;
+
+export type DecisionLedgerGrant = z.infer<LedgerSchemas["grant"]>;
 
 function deadline(grant: DecisionLedgerGrant): number {
   return Math.min(grant.expires_at ? Date.parse(grant.expires_at) : Infinity,
@@ -50,46 +109,7 @@ export function findDecisionGrant(grants: readonly DecisionLedgerGrant[], target
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-const row = z.object({
-  id: text,
-  responsibility: text,
-  version: z.int().nonnegative(),
-  work: z.string(),
-  proposal: z.string(),
-  question: z.string(),
-  statement: z.string(),
-  exceptions: z.array(z.object({ text: z.string(), work: optionalText })),
-  verdict: text,
-  state: text,
-  decider: z.string(),
-  origin: z.string(),
-  ruled_at: text,
-  scope: z.array(z.string()),
-  affects: z.array(z.string()),
-  can_create: z.boolean().optional(),
-  can_revoke: z.boolean(),
-  can_update: z.boolean(),
-  can_delete: z.boolean(),
-  can_spend: z.boolean().optional(),
-  spent_at: optionalText,
-  spent_by: optionalText,
-  spent_action_id: optionalText,
-  deleted_at: optionalText,
-  deleted_by: optionalText,
-  deletion_reason: optionalText,
-  reason: optionalText,
-  supersedes: optionalText,
-  superseded_by: optionalText,
-  revoked_by: optionalText,
-  revoked_at: optionalText,
-  revocation_reason: optionalText,
-  subject: optionalText,
-  duration: duration.optional(),
-  review_at: optionalText,
-  expires_at: optionalText,
-});
-
-export type DecisionLedgerRow = z.infer<typeof row>;
+export type DecisionLedgerRow = z.infer<LedgerSchemas["row"]>;
 
 // The action ID refers to work performed elsewhere. Preserve its exact
 // spelling and reject non-canonical input, as the register does.
@@ -138,18 +158,6 @@ export interface DecisionLedgerPanelProps {
   onSpend(row: DecisionLedgerRow, actionId: string, grant?: DecisionLedgerGrant): Promise<boolean>;
   onRevoke(row: DecisionLedgerRow, reason: string, grant?: DecisionLedgerGrant): Promise<boolean>;
 }
-
-const page = z.object({ decisions: z.array(row), grants: z.array(grant).optional(), can_create: z.boolean(), next_cursor: text.nullish() });
-const workResult = z.object({ item: z.object({ id: text, revision: z.int().positive() }) });
-const revoked = z.object({ revoked: z.literal(true) });
-const writeResult = z.object({
-  outcome: z.enum(["committed", "replayed", "partial"]),
-  error_kind: optionalText,
-  receipt: z.object({
-    step: text, responsibility_id: text, responsibility_version: z.int().nonnegative(),
-    ruling_id: text.optional(), supersedes: text.optional(),
-  }),
-});
 
 export function decisionLedgerOffer(capabilities?: ConsoleCapabilities) {
   const methods = Array.isArray(capabilities?.methods) ? capabilities.methods : [];
@@ -248,6 +256,7 @@ function failure(error: unknown, writing: boolean) {
 // One mount per caller, team (including incarnation) and grant. Superseding a
 // filter or leaving that scope cancels the request and any follow-up read.
 export function useDecisionLedger(source: DecisionLedgerSource): DecisionLedgerPanelProps {
+  const { page, workResult, revoked, writeResult } = schemas ??= createLedgerSchemas();
   const { run, offer, teamName } = source;
   const canManage = source.canManage && (offer.create || offer.update || offer.delete || offer.revoke || offer.spend);
   const [view, setView] = React.useState(initial);

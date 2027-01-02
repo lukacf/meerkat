@@ -1,7 +1,53 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { agentDirectoryEntry, agentDisplayTitle, agentKindLabel, canonicalConsoleIdentity, normalizeAgents } from "./agents";
+import { agentDirectoryEntry, agentDisplayTitle, agentKindLabel, canonicalConsoleIdentity, internAgents, normalizeAgents, prepareRosterNames } from "./agents";
+
+test("first roster load skips comparisons and keeps its own list", () => {
+  const empty: ReturnType<typeof normalizeAgents> = [];
+  const [agent] = normalizeAgents(null, ["router"]);
+  const incoming = [{ ...agent, toJSON() { throw new Error("unexpected comparison"); } }];
+  const loaded = internAgents(empty, incoming);
+  assert.notEqual(loaded, incoming);
+  assert.equal(loaded[0], incoming[0]);
+  assert.equal(internAgents(empty, []), empty);
+  assert.deepEqual(internAgents(loaded, []), []);
+});
+
+test("roster refresh keeps unchanged rows across reordering and replaces changed rows", () => {
+  const current = normalizeAgents(null, ["router", "worker", "reviewer"]);
+  const copy = current.map(agent => ({ ...agent }));
+  assert.equal(internAgents(current, copy), current);
+  const renamed = { ...copy[1], label: "New name" };
+  const next = internAgents(current, [copy[2], renamed, copy[0]]);
+  assert.equal(next[0], current[2]);
+  assert.equal(next[1], renamed);
+  assert.equal(next[2], current[0]);
+});
+
+test("roster refresh uses the last matching row even when duplicates stay in place", () => {
+  const current = normalizeAgents(null, ["worker", "worker", "router"]);
+  const copy = normalizeAgents(null, ["worker", "worker", "router"]);
+  const next = internAgents(current, copy);
+  assert.notEqual(next, current);
+  assert.equal(next[0], current[1]);
+  assert.equal(next[1], current[1]);
+  assert.equal(next[2], current[2]);
+  assert.equal(internAgents(next, copy), next);
+});
+
+test("roster refresh compares the current JSON including nested edits and key order", () => {
+  const [agent] = normalizeAgents(null, ["worker"]);
+  const current = [{ ...agent, labels: { team: "one", area: "two" } }];
+  const copy = [{ ...agent, labels: { ...current[0].labels }, state: undefined }];
+  assert.equal(internAgents(current, copy), current);
+  const reordered = { ...agent, labels: { area: "two", team: "one" } };
+  assert.equal(internAgents(current, [reordered])[0], reordered);
+  current[0].labels.team = "new";
+  assert.equal(internAgents(current, copy)[0], copy[0]);
+  copy[0].labels.team = "new";
+  assert.equal(internAgents(current, copy), current);
+});
 
 test("the roster marks members held for repair without copying the repair commands", () => {
   const identity = "steward";
@@ -530,4 +576,77 @@ test("the panels' name directory names an agent the way the sidebar does", () =>
   assert.equal(agentDirectoryEntry(generated).label, agentDisplayTitle(generated));
   assert.equal(agentDirectoryEntry(generated).label, "Reviewer abcdef");
   assert.equal(agentDirectoryEntry({ ...unnamed, label: "Front Desk" }).label, "Front Desk");
+});
+
+test("roster names preserve panel alias order, peer precedence and raw watch keys", () => {
+  const [row] = normalizeAgents(null, ["a"]);
+  const agents = [
+    { ...row, identity: " first ", member_id: " shared ", agent_id: "first", label: "One", watched: true },
+    { ...row, identity: "shared", member_id: "first", agent_id: "shared", label: "Two" },
+    { ...row, identity: " shared ", member_id: "b", agent_id: "", label: "Three" },
+    { ...row, member_id: "b", agent_id: "module", label: "Four", watched: true },
+    { ...row, member_id: "", agent_id: "other", label: "Five", watched: true },
+  ];
+  const names = prepareRosterNames(agents);
+  assert.deepEqual(names.panelVisibleIdentities, [
+    " first ", " shared ", "first", "shared", "first", "shared", " shared ", "b", "b", "module", "other",
+  ]);
+  assert.deepEqual([...names.peerLabels], [["first", "One"], ["shared", "Three"], ["b", "Three"]]);
+  assert.deepEqual([...names.watchedIdentities], [" first ", "b"]);
+  assert.deepEqual(names.directoryEntries, agents.map(agentDirectoryEntry));
+});
+
+test("a missing status index preserves snapshot spelling and nested identity scope", () => {
+  const labels = { agent_identity: " primary " };
+  const agents = normalizeAgents({ agent_sidebar: { live_snapshot: { agents: [
+    { identity: " alpha/worker ", member_id: " worker ", mob_id: " alpha ", labels },
+    { member_id: " alpha/helper ", mob_id: "alpha", labels },
+    { identity: "rt:primary", member_id: "rt", labels },
+    { identity: " inline ", state: "running", addressability: "addressable" },
+  ] } } }, []);
+  assert.deepEqual(agents.map(row => [row.identity, row.member_id, row.mob_id]), [
+    [" alpha/worker ", " worker ", "alpha"],
+    [undefined, " alpha/helper ", "alpha"],
+    ["primary", "rt", undefined],
+    ["inline", "inline", undefined],
+  ]);
+});
+
+test("snapshot optional keys retain their JSON order and distinguish absence from false or null", () => {
+  const [agent] = normalizeAgents({ agent_sidebar: { live_snapshot: { agents: [{
+    identity: "first", session_id: " session ", state: "running", role: "worker",
+    response_phase: null, group: "g", addressable: false, side_chat_of: " parent ",
+    side_chat_audience: "shared", watched: false, last_activity_ms: 0,
+    labels: { team: "blue" }, mob_id: " team ", unobserved: { reason: " missing ", fields: [] },
+  }] } } }, []);
+  assert.equal(JSON.stringify(agent), JSON.stringify({
+    identity: "first", agent_id: "first", member_id: "first", session_id: "session",
+    label: "first", kind: "worker", role: "worker", state: "running",
+    response_phase: null, labels: { team: "blue" }, group: "g", addressable: false,
+    side_chat_of: "parent", side_chat_audience: "shared", last_activity_ms: 0, mob_id: "team",
+    model_capabilities: { image_input: false }, watched: false, unobserved: { reason: "missing", fields: [] },
+  }));
+  assert.equal("progress" in agent, false);
+  assert.equal("wired_to" in agent, false);
+});
+
+test("aligned status rows keep snapshot order and an unmatched suffix still checks all aliases", () => {
+  const agents = [
+    { identity: "a", member_id: "Worker", agent_id: "Primary" },
+    { identity: "b", member_id: "b", agent_id: "b" },
+  ];
+  const roster = (identities: string[]) => normalizeAgents({
+    agent_sidebar: { live_snapshot: { agents } },
+    identity_status: {
+      schema_version: "1",
+      refresh: { mode: "poll", interval_ms: 5000 },
+      rows: identities.map(identity => ({ identity, state: "running", addressability: "addressable" as const, labels: {} })),
+    },
+  }, []);
+  const aligned = roster(["a", "b"]);
+  assert.deepEqual(aligned.map(row => row.identity), ["a", "b"]);
+  assert.equal(internAgents(aligned, roster(["b", "a"])), aligned);
+  const extended = roster(["a", "b", "worker", "PRIMARY", "third", "THIRD"]);
+  assert.deepEqual(extended.map(row => row.identity), ["a", "b", "third"]);
+  assert.deepEqual(extended.slice(0, 2), aligned);
 });

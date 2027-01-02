@@ -101,6 +101,8 @@ export interface AgentSectionRule {
    * spawned agent is listed in the section its chain's root is listed in.
    */
   sectionOf(chain: readonly AgentSectionFields[]): string;
+  /** A selector match on this member alone, before the root's fallback. */
+  selectedGroup(agent: AgentSectionFields): string | null;
   /** The order the sections are listed in; sections it does not name follow. */
   order: readonly string[];
 }
@@ -132,20 +134,27 @@ export function agentSectionRule(config: ConsoleAgentListConfig | null | undefin
   const selectors = configuredList(config?.group_by);
   const configuredOrder = configuredList(config?.section_order);
   const fallback = config?.fallback_group?.trim() || "Agents";
+  const selectedGroup = (agent: AgentSectionFields): string | null => {
+    if (!selectors.length) return null;
+    const candidate = withoutBlankGroupLabel(agent);
+    for (const selector of selectors) {
+      const value = agentSelectorValue(candidate, selector);
+      if (value) return value;
+    }
+    return null;
+  };
   return {
-    sectionOf(spawnChainFromRoot) {
-      const chain = spawnChainFromRoot.map(withoutBlankGroupLabel);
+    selectedGroup,
+    sectionOf(chain) {
       const root = chain[0];
       if (!root) return selectors.length > 0 ? fallback : "Domains";
       for (const candidate of chain) {
-        for (const selector of selectors) {
-          const value = agentSelectorValue(candidate, selector);
-          if (value) return value;
-        }
+        const value = selectedGroup(candidate);
+        if (value) return value;
       }
       const explicit = explicitAgentGroup(root);
       if (explicit) return sectionOfExplicitGroup(explicit);
-      return selectors.length > 0 ? fallback : bucketOf(root);
+      return selectors.length > 0 ? fallback : bucketOf(withoutBlankGroupLabel(root));
     },
     order: selectors.length > 0
       ? configuredOrder

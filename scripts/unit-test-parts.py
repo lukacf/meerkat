@@ -85,9 +85,11 @@ file):
   - no code outside a test module includes a file the package leaves out
     (`include_str!` and its kin, wherever they stand), and no bin target
     loads a test module file as a module of its own: state such a test
-    module file in `packaged_test_files`. An include there whose path is not
-    one string written out stops check: the tool cannot tell which file a
-    build reads;
+    module file in `packaged_test_files`. An include there needs one string
+    written out, except for `include_bytes!(concat!(env!("OUT_DIR"), "/NAME"))`.
+    Cargo provides that build output outside the package. NAME must start
+    with an ASCII letter or digit and contain only ASCII letters, digits,
+    dots, dashes and underscores;
   - every `mod` of the crate is read. check, plan and apply stop on a module
     declared inside a macro or a block, a `mod NAME;` that resolves to no
     file or to a file another `mod` loads, a source file no `mod` reaches, a
@@ -218,6 +220,16 @@ def partners(tokens, where):
     return match
 
 
+def cargo_output_bytes(tokens, start, close):
+    """Recognize only a byte asset directly under Cargo's output directory."""
+    if start >= 2 and tokens[start - 2][1] == tokens[start - 1][1] == ":":
+        return False
+    match [token[1] for token in tokens[start:close + 1]]:
+        case ["include_bytes", "!", "(", "concat", "!", "(", "env", "!", "(", '"OUT_DIR"', ")", ",", name, ")", ")"]:
+            return re.fullmatch(r'"/[A-Za-z0-9][A-Za-z0-9._-]*"', name) is not None
+    return False
+
+
 def predicate(tokens, lo, hi, match):
     """The cfg predicate in tokens[lo:hi]: ("name", NAME), ("call", NAME, [arguments]) or ("other",)."""
     if lo < hi and tokens[lo][0] == "word":
@@ -273,7 +285,7 @@ class Source:
         self.blocked = []  # (line, why) of each `mod` this tool does not read
         self.tests = []    # the line of each test attribute
         self.includes = []  # (line, path as written) of each include!, include_str! and include_bytes! of one string
-        self.unread_includes = []  # the line of each include whose path is not one string written out
+        self.unread_includes = []  # lines of includes that could read an unknown package path
         self.use_first = set()  # the line on which a `use` begins
         self.use_more = set()   # the lines a `use` runs on to after its first
         self.read(tree, 0, len(self.tokens), self.items, self.inner, None)
@@ -364,7 +376,7 @@ class Source:
             written = bool(inside) and inside[0][0] == "string" and re.fullmatch(r'"[^"\\]*"', inside[0][1])
             if written and (len(inside) == 1 or (len(inside) == 2 and inside[1][1] == ",")):
                 self.includes.append((tokens[at][2], inside[0][1][1:-1]))
-            else:
+            elif not cargo_output_bytes(tokens, at, match[at + 2]):
                 self.unread_includes.append(tokens[at][2])
 
     def read_uses(self):

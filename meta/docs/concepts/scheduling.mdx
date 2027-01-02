@@ -204,8 +204,8 @@ agent's schedule tools cannot create a schedule that names it, and those tools
 neither list nor change console schedules. Each fire is a Console send by the
 caller who defined the schedule, judged when it fires: the Console admits that
 caller as it would admit a live request by them, then sends as a live send by
-them is sent. The occurrence completes once the Console records admission
-to the runtime. The agent may still be working on its reply. A refused send
+them is sent. In builds after 0.9.43, the occurrence completes once the
+Console records admission to the runtime. The agent may still be working on its reply. A refused send
 fails that occurrence, and the schedule keeps its later times.
 See [Schedules](/guides/console#schedules) for
 the Console and [Console schedules](/api/rpc#console-schedules-console) for the

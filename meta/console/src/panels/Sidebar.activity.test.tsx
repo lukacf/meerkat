@@ -41,6 +41,27 @@ describe("Roster activity filters", () => {
     expect(rows(view.container)).toEqual([]);
   });
 
+  it("restarts depth at a missing parent while retaining visible descendants in leaf-first input", () => {
+    const family = [
+      { ...agent("Leaf", "generating"), labels: { spawned_by: "Branch" } },
+      { ...agent("Branch", "generating"), labels: { spawned_by: "Middle" } },
+      { ...agent("Middle", null), labels: { spawned_by: "Root" } },
+      { ...agent("Sibling", "waiting"), labels: { spawned_by: "Root" } },
+      agent("Root", "generating"),
+    ];
+    const view = render(<Sidebar {...props} agents={family} grouping={undefined} />);
+    const depth = (name: string) => view.getByTestId(`sidebar-agent:${name}`).getAttribute("data-depth");
+    expect(depth("Leaf")).toBe("3");
+    show(view, "Working");
+    expect(view.queryByTestId("sidebar-agent:Middle")).toBeNull();
+    expect(depth("Branch")).toBeNull();
+    expect(depth("Leaf")).toBe("1");
+    expect(depth("Sibling")).toBe("1");
+    fireEvent.click(view.getByTestId("sidebar-view-activity:all"));
+    expect(depth("Branch")).toBe("2");
+    expect(depth("Leaf")).toBe("3");
+  });
+
   it("updates from owner phases without inferring activity from a running state or prose", () => {
     const view = render(<Sidebar {...props} />);
     show(view, "Working");

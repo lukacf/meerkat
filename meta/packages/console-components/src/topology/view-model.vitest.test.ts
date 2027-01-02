@@ -6,6 +6,8 @@ import { topologyNowLine } from "./topology-drawer";
 import type { ConsoleAgent, ConsoleTopologyLink, ConsoleTopologyNode } from "./types";
 import {
   buildTopologyView,
+  prepareTopologyView,
+  topologyVizEdges,
   fallbackTopologyStatus,
   topologyConnectionCount,
   topologyConnectionWords,
@@ -122,6 +124,19 @@ describe("topology view model", () => {
     assert.equal(byId.get("store:team")?.lane, "shared");
   });
 
+  test("repeated roles keep their own section, authority and connection count", () => {
+    const view = buildTopologyView(team(), options());
+    const nodes = new Map(view.nodes.map(entry => [entry.id, entry]));
+    assert.equal(nodes.get("gate")?.sublabel, "Specialist · Internal");
+    assert.equal(nodes.get("billing")?.sublabel, "Specialist · Domains");
+    assert.ok(nodes.get("gate")?.title?.endsWith("2 connections"));
+    assert.ok(nodes.get("delivery")?.title?.endsWith("1 connection"));
+    assert.equal(nodes.get("ledger@finance")?.sublabel, "Specialist · finance");
+    assert.ok(nodes.get("ledger@finance")?.title?.includes("Specialist in finance"));
+    assert.ok(nodes.get("ticket-4411")?.title?.includes("Specialist · Domains"));
+    assert.equal(nodes.get("ticket-4411")?.sublabel, "Helper of Support");
+  });
+
   test("a lead role is a coordinator only when its profile wires; the Coordinators section always is", () => {
     const graph = buildGraph(
       [node("router", { role: "lead" }), node("billing", { role: "lead" }), node("support")],
@@ -198,6 +213,56 @@ describe("topology view model", () => {
     const view = buildTopologyView(graph, options());
     assert.equal(view.problems.length, 3);
     assert.deepEqual(topologySummaryFacts(view).map(f => f.text), ["2 agents", "14 deliveries failed"]);
+  });
+
+  test("summary views defer the drawing and keep it across view switches", () => {
+    const graph = team();
+    let calls = 0;
+    const opts = options();
+    const model = prepareTopologyView(graph, {
+      ...opts,
+      sectionOf: (agent) => { calls++; return opts.sectionOf(agent); },
+    });
+    const summary = model(false);
+    assert.equal(calls, 0);
+    const full = model(true);
+    assert.ok(calls > 0);
+    assert.deepEqual(full, buildTopologyView(graph, opts));
+    assert.deepEqual(summary, { ...full, nodes: [], lanes: [], edges: [], listEdges: [] });
+    assert.equal(model(false), summary);
+    assert.equal(model(true), full);
+  });
+
+  test("the list keeps all visible routes in order while focus and reveal filter the map", () => {
+    const graph = team();
+    const all = buildTopologyView(graph, options({ reveal: new Set(["channel:notification"]) }));
+    assert.equal(all.listEdges, all.edges);
+    const view = buildTopologyView(graph, options());
+    assert.deepEqual(view.listEdges, all.edges);
+    for (const edge of view.edges) assert.ok(view.listEdges.includes(edge));
+    const focused = buildTopologyView(graph, options({ focus: new Set() }));
+    assert.deepEqual(focused.edges, []);
+    assert.deepEqual(focused.listEdges, all.edges);
+    const hidden = buildTopologyView(graph, options({ showChannels: false, showHelpers: false }));
+    assert.equal(hidden.listEdges, hidden.edges);
+    assert.ok(hidden.listEdges.every(edge => edge.relation !== "route" && edge.relation !== "lineage"));
+  });
+
+  test("hover and focus reuse the list's edges in the same order as a full view", () => {
+    const graph = team();
+    for (const flags of [{}, { showChannels: false }, { showHelpers: false }]) {
+      const model = buildTopologyView(graph, options(flags));
+      for (const ids of [[], ["gate"], ["channel:notification"], ["triage", "gate"], ["unknown"]]) {
+        const reveal = new Set(ids);
+        for (const focused of [false, true]) {
+          const expected = buildTopologyView(graph, options({ ...flags, reveal, focus: focused ? reveal : null }));
+          const actual = topologyVizEdges(model, reveal, focused);
+          assert.deepEqual(actual, expected.edges);
+          for (const edge of actual) assert.ok(model.listEdges.includes(edge));
+          if (!focused && (!ids.length || ids[0] === "unknown")) assert.equal(actual, model.edges);
+        }
+      }
+    }
   });
 
   test("every relation kind is drawn, a roster channel's fan only on demand", () => {

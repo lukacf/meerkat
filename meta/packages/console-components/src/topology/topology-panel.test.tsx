@@ -220,6 +220,54 @@ describe("TopologyPanel", () => {
     expect(screen.queryByTestId("connection-picker-bulk-actions")).toBeNull();
   });
 
+  test("restores routes and editability when leaving a saved Connections view", () => {
+    window.localStorage.setItem("meta-console-topology-view", "connections");
+    render(
+      <TopologyPanel
+        activity={[]}
+        agents={[]}
+        nodes={NODES}
+        management={management}
+        onRequestMutation={vi.fn()}
+        routes={[{ key: "alerts", channel: "email", recipient: "triage" }]}
+        routesAccess="loaded"
+      />,
+    );
+    expect(screen.getByTestId("connection-picker")).toBeInTheDocument();
+    expect(screen.getByTestId("topology-glance:connections")).toHaveTextContent("1 route");
+    fireEvent.click(screen.getByTestId("topology-view:roles"));
+    expect(screen.getByTestId("topology-node:commander")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("topology-view:graph"));
+    expect(screen.getByTestId("topology-edge:channel:email:triage:route")).toBeInTheDocument();
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-topology-editable", "true");
+    pressNode("triage");
+    expect(screen.getByTestId("topology-drawer")).toHaveTextContent("Triage");
+  });
+
+  test("switching from the editor restores the map and expiring messages leave the wiring intact", () => {
+    const messages: ConsoleFrame[] = [{
+      id: "notice", event: "system_notice", identity: "triage", timestampMs: Date.now() - 100,
+      data: { blocks: [{ type: "comms", kind: "message", direction: "incoming",
+        peer: { display_name: "commander" }, delivery_id: "delivery" }] },
+    }];
+    const agents: ConsoleAgent[] = [];
+    const panel = (view: "connections" | "graph", activity = messages) => (
+      <TopologyPanel view={view} activity={activity} agents={agents} nodes={NODES} management={management} />
+    );
+    const { rerender } = render(panel("connections"));
+    expect(screen.getByTestId("topology-glance:connections")).toHaveTextContent("1 wired");
+    expect(screen.getByTestId("topology-glance:messages")).toHaveTextContent("1");
+    rerender(panel("graph"));
+    expect(screen.getByTestId("topology-node:commander")).toBeInTheDocument();
+    expect(screen.getByTestId("topology-edge:commander:triage:traffic")).toBeInTheDocument();
+    rerender(panel("graph", []));
+    expect(screen.queryByTestId("topology-edge:commander:triage:traffic")).toBeNull();
+    expect(screen.getByTestId("topology-edge:commander:triage:wired")).toBeInTheDocument();
+    rerender(panel("connections", []));
+    expect(screen.getByTestId("connection-picker")).toBeInTheDocument();
+    expect(screen.getByTestId("topology-glance:messages")).toHaveTextContent("0");
+  });
+
   test("forwards direct automatic resolution state to the connection roster", () => {
     render(
       <TopologyPanel
@@ -331,6 +379,82 @@ describe("TopologyPanel", () => {
     );
   });
 
+  test("a reconnect requiring approval can make an otherwise denied graph editable", () => {
+    const panel = (approval: boolean) => (
+      <TopologyPanel activity={[]} agents={[]} nodes={NODES} view="graph" onRequestMutation={vi.fn()}
+        management={{
+          ...management,
+          affordances: [
+            { edge: { from: "commander", to: "triage" }, state: "connected", actions: {} },
+            {
+              edge: { from: "commander", to: "responder" },
+              state: "degraded",
+              preferredAction: "reconnect",
+              actions: { reconnect: { state: approval ? "approval_required" : "denied" } },
+            },
+          ],
+        }}
+      />
+    );
+    const { rerender } = render(panel(false));
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-topology-editable", "false");
+    rerender(panel(true));
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-topology-editable", "true");
+  });
+
+  test("checks each proposed gesture against the first undirected grant and current receipts", () => {
+    const edge = { from: "commander", to: "responder" };
+    const reverse = { from: edge.to, to: edge.from };
+    const panel = (state: TopologyManagementState) => (
+      <TopologyPanel activity={[]} agents={[]} nodes={NODES} management={state}
+        view="graph" onRequestMutation={vi.fn()} />
+    );
+    const editable = () => screen.getByTestId("topology-dense-map").getAttribute("data-topology-editable");
+    const grants: TopologyManagementState["affordances"] = [
+      { edge, state: "degraded", actions: { connect: { state: "denied" } } },
+      { edge: reverse, state: "disconnected", actions: { connect: { state: "allowed" } } },
+    ];
+    const { rerender } = render(panel({ ...management, affordances: grants }));
+    expect(editable()).toBe("false");
+    const allowed: TopologyManagementState = {
+      ...management,
+      affordances: [
+        { ...grants[0], actions: { connect: { state: "approval_required" } } },
+        { ...grants[1], actions: {} },
+      ],
+    };
+    rerender(panel(allowed));
+    expect(editable()).toBe("true");
+    rerender(panel({ ...allowed, operations: [
+      { edge, action: "connect", status: "succeeded", operationId: "old" },
+      { edge: reverse, action: "connect", status: "queued", operationId: "new" },
+    ] }));
+    expect(editable()).toBe("false");
+    rerender(panel({ ...allowed, casScope: "mixed" }));
+    expect(editable()).toBe("false");
+  });
+
+  test("a denied later pair leaves earlier connected pairs available to the editability check", () => {
+    const first = { from: "commander", to: "triage" };
+    const last = { from: "responder", to: "triage" };
+    const state: TopologyManagementState = {
+      ...management,
+      affordances: [
+        { edge: last, state: "connected", actions: { disconnect: { state: "denied" } } },
+        { edge: { from: first.to, to: first.from }, state: "connected", actions: { disconnect: { state: "allowed" } } },
+      ],
+    };
+    const panel = (connected: boolean) => (
+      <TopologyPanel activity={[]} agents={[]} nodes={NODES} management={state}
+        links={[{ ...first, actual: connected }, { ...last, actual: true }]}
+        view="graph" onRequestMutation={vi.fn()} />
+    );
+    const { rerender } = render(panel(true));
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-topology-editable", "true");
+    rerender(panel(false));
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-topology-editable", "false");
+  });
+
   test("draws every relation on the query path, keyed by identity, and keeps the live signal", () => {
     const now = Date.now();
     const frames: ConsoleFrame[] = [
@@ -376,6 +500,60 @@ describe("TopologyPanel", () => {
     expect(screen.getByTestId("topology-glance:agents")).toHaveTextContent("4");
     expect(screen.getByTestId("topology-glance:connections")).toHaveTextContent("1 wired");
     expect(screen.queryByTestId("topology-empty-relations")).toBeNull();
+  });
+
+  test("a channel lists only its own route keys in order for each resolved recipient", () => {
+    const panel = (alias: string) => (
+      <TopologyPanel view="graph" activity={[]} agents={[]} nodes={NODES} routes={[
+        { key: "first", channel: "mail", recipient: "triage" },
+        { key: "other", channel: "sms", recipient: "triage" },
+        { key: "next", channel: "mail", recipient: "responder" },
+        { key: "last", channel: "mail", recipient: alias },
+      ]} routesAccess="loaded" />
+    );
+    const { rerender } = render(panel("ops:triage"));
+    pressNode("channel:mail");
+    const keys = () => Array.from(screen.getByTestId("topology-drawer")
+      .querySelectorAll(".topo-drawer__words"), row => row.textContent);
+    expect(keys()).toEqual(["first, last", "next"]);
+    rerender(panel("RESPONDER"));
+    expect(keys()).toEqual(["first", "next, last"]);
+  });
+
+  test("an open channel keeps focus on refresh and follows a renamed recipient", () => {
+    const agents: ConsoleAgent[] = [];
+    const routes = [{ key: "inbound", channel: "mail", recipient: "triage" }];
+    const panel = (nodes: ConsoleTopologyNode[]) => (
+      <TopologyPanel view="graph" activity={[]} agents={agents} nodes={nodes} routes={routes} routesAccess="loaded" />
+    );
+    const { rerender } = render(panel(NODES));
+    pressNode("channel:mail");
+    const peer = (name: string) => within(screen.getByTestId("topology-drawer")).getByRole("button", { name });
+    const button = peer("Triage");
+    button.focus();
+    rerender(panel(NODES));
+    expect(button).toHaveFocus();
+    rerender(panel(NODES.map(node => node.identity === "triage" ? { ...node, label: "Investigator" } : node)));
+    fireEvent.click(peer("Investigator"));
+    expect(screen.getByTestId("topology-drawer-connection:commander")).toBeInTheDocument();
+  });
+
+  test("keeps roster routes in the list and reveals just the selected member's route on the map", () => {
+    const routes = NODES.map(({ identity }) => ({
+      key: `mob.member.${identity}`, channel: "notification", recipient: identity!, managed: true,
+    }));
+    const panel = (view: "graph" | "list") => (
+      <TopologyPanel view={view} activity={[]} agents={[]} nodes={NODES} routes={routes} routesAccess="loaded" />
+    );
+    const { rerender } = render(panel("graph"));
+    const route = (id: string) => screen.queryByTestId(`topology-edge:channel:notification:${id}:route`);
+    expect(route("commander")).toBeNull();
+    rerender(panel("list"));
+    expect(screen.getByTestId("topology-list-row:responder")).toHaveTextContent("notification");
+    rerender(panel("graph"));
+    pressNode("commander");
+    expect(route("commander")).toBeInTheDocument();
+    expect(route("responder")).toBeNull();
   });
 
   test("explains an empty map instead of drawing nothing", () => {
@@ -448,6 +626,35 @@ describe("TopologyPanel", () => {
     fireEvent.click(screen.getByTestId("topology-edges:focus"));
     // Focus mode: with nothing hovered or selected no edge draws.
     expect(screen.queryByTestId("topology-edge:commander:triage:wired")).toBeNull();
+  });
+
+  test("updates role and cluster counts after switching views on the same graph", () => {
+    const nodes = Array.from({ length: 192 }, (_, i) => queryNode(`worker-${i}`, { group: `Group ${i % 16}` }));
+    const agents = nodes.map((_, i) => agent(`worker-${i}`));
+    const activity: ConsoleFrame[] = [];
+    const panel = (working: boolean) => (
+      <TopologyPanel
+        defaultView="roles"
+        nodes={nodes}
+        agents={agents}
+        activity={activity}
+        statusOf={(member) => ({ working: working && member.identity === "worker-0" })}
+      />
+    );
+    const { container, rerender } = render(panel(false));
+    const switchTo = (view: string) => fireEvent.click(screen.getByTestId(`topology-view:${view}`));
+    const group = () => screen.getByTestId("topology-group:Group 0");
+    switchTo("clusters");
+    expect(group()).not.toHaveTextContent("working");
+    switchTo("roles");
+    rerender(panel(true));
+    expect(container.querySelector(".topo-roletree__mob")).toHaveTextContent("1 working now");
+    switchTo("clusters");
+    expect(group()).toHaveTextContent("1 working");
+    rerender(panel(false));
+    expect(group()).not.toHaveTextContent("working");
+    switchTo("roles");
+    expect(container.querySelector(".topo-roletree__mob")).not.toHaveTextContent("working now");
   });
 
   test("keeps every cluster distinguishable and lets the operator choose lanes", () => {

@@ -177,12 +177,12 @@ function fakeTransport(frames: ConsoleFrame[]): FakeTransport {
   return fake;
 }
 
-function seedDockedChat(panelCount = 1): void {
+function seedDockedChat(panelCount = 1, backgroundTabs = 0): void {
   // Mirrors ConsoleApp's dock persistence key and ConsoleDockState shape so the
   // app restores focused chat panel(s) at mount: panel-1 for CHAT_IDENTITY,
   // further panels for the next agents in the roster, laid out as a grid.
   const key = `meta-console-dock-state:${JSON.stringify(["", "bench-principal"])}`;
-  const panels = Array.from({ length: panelCount }, (_, i) => {
+  const panels = Array.from({ length: panelCount + backgroundTabs }, (_, i) => {
     const identity = i === 0 ? CHAT_IDENTITY : agentRow(i).identity;
     return {
       id: `panel-${i + 1}`,
@@ -209,8 +209,13 @@ function seedDockedChat(panelCount = 1): void {
           second: panelCount > 3 ? { kind: "split", id: "right", direction: "vertical", first: leaf(1), second: leaf(3) } : leaf(1),
         };
   const state = {
-    tabs: [{ id: "tab-1", presetId: panelCount === 1 ? "single" : "grid", layout }],
-    panels,
+    tabs: [
+      ...panels.slice(panelCount).map((panel) => ({
+        id: `tab-${panel.id}`, presetId: "single", layout: { kind: "panel", panelId: panel.id },
+      })),
+      { id: "tab-1", presetId: panelCount === 1 ? "single" : "grid", layout },
+    ],
+    panels: [...panels.slice(panelCount), ...panels.slice(0, panelCount)],
     activeTabId: "tab-1",
     focusedPanelId: "panel-1",
   };
@@ -454,10 +459,13 @@ describe("console typing lag benchmark", () => {
   it("repairs a docked identity from its cursor when the stream reports a replay gap", async () => {
     const frames = transcript(CHAT_IDENTITY, 5);
     const transport = fakeTransport(frames);
-    const identityQueries: Array<{ mode?: string; after?: string }> = [];
+    const identityQueries: Array<{ mode?: string; after?: string; automatic?: boolean }> = [];
     const baseQuery = transport.queryTimeline;
     transport.queryTimeline = async (input) => {
-      if (input.identity === CHAT_IDENTITY) identityQueries.push({ mode: input.mode, after: input.after });
+      if (input.identity === CHAT_IDENTITY) {
+        identityQueries.push({ mode: input.mode, after: input.after, automatic: input.automatic });
+        if (input.mode === "since") throw Object.assign(new Error("stale cursor"), { timelineReplayUnavailable: true });
+      }
       return baseQuery(input);
     };
     seedDockedChat(1);
@@ -470,10 +478,47 @@ describe("console typing lag benchmark", () => {
     await act(async () => {
       transport.live?.({ id: "gap-1", event: "replay_unavailable", data: { reason: "source gap" } });
     });
-    await settle(() => identityQueries.length > before, "replay gap repair query");
-    const repair = identityQueries[identityQueries.length - 1];
-    expect(["since", "recent"]).toContain(repair.mode);
+    await settle(() => identityQueries.length >= before + 2, "replay gap repair and stale cursor fallback");
+    expect(identityQueries.slice(before)).toEqual([
+      { mode: "since", after: "console:10", automatic: true },
+      { mode: "recent", after: undefined, automatic: true },
+    ]);
     view.unmount();
+  }, 30_000);
+
+  it("repairs both visible chats first after a replay gap with older tabs docked", async () => {
+    const transport = fakeTransport([]);
+    const visible = [CHAT_IDENTITY, agentRow(1).identity];
+    const backgroundTabs = 8;
+    seedDockedChat(visible.length, backgroundTabs);
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    await settle(() => !!transport.live && visible.every(id => view.queryByTestId(`chat-pane:${id}`)), "visible split");
+    await flush();
+
+    // Two free request slots. A slow hidden chat holds its slot until
+    // released, so neither visible repair can afford to queue behind one.
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reads: string[] = [];
+    const query = transport.queryTimeline;
+    transport.queryTimeline = async input => {
+      if (!input.identity) return query(input);
+      reads.push(input.identity);
+      if (reads.length > 2 || !visible.includes(input.identity)) await held;
+      return { frames: transcript(input.identity, 1), available: true };
+    };
+    try {
+      await act(async () => {
+        transport.live?.({ id: "gap-split", event: "replay_unavailable", data: { reason: "source gap" } });
+      });
+      console.log("[typing-lag] visible repair positions", visible.map(id => reads.indexOf(id) + 1), "total", reads.length);
+      expect(reads.slice(0, 2)).toEqual(visible);
+      await settle(() => view.container.querySelectorAll(".conv-turn").length === 2, "visible repairs");
+    } finally {
+      await act(async () => { release(); });
+      view.unmount();
+    }
+    expect(reads.sort()).toEqual(Array.from({ length: visible.length + backgroundTabs }, (_, i) => agentRow(i).identity));
   }, 30_000);
 
   it("paces text and background activity, shows visible chat changes next frame and completions at once", async () => {
@@ -667,6 +712,19 @@ describe("console typing lag benchmark", () => {
       resetRenderCounts();
       await expectPacedText(" Destination confirmed.", "run-blank");
 
+      // Some providers close the reasoning block before the first newline.
+      await startReasoning("run-closed");
+      await live("reasoning_complete", { content: "Checking the package." }, CHAT_IDENTITY, "run-closed");
+      await animationFrame();
+      await live("text_delta", { delta: "\n" }, CHAT_IDENTITY, "run-closed");
+      await animationFrame();
+      resetRenderCounts();
+      await live("text_delta", "Ready for collection.", CHAT_IDENTITY, "run-closed");
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("\nReady for collection.");
+      resetRenderCounts();
+      await expectPacedText(" Bring your receipt.", "run-closed");
+
       await live("run_started", { input: { content: "When?" } }, CHAT_IDENTITY, "run-empty");
       await live("turn_started", {}, CHAT_IDENTITY, "run-empty");
       await animationFrame();
@@ -757,6 +815,72 @@ describe("console typing lag benchmark", () => {
     }
   }, 30_000);
 
+  it("moves a pending visible render to the hidden timer and cancels it on return or unmount", async () => {
+    const transport = fakeTransport(transcript(CHAT_IDENTITY, 5));
+    seedDockedChat(1);
+    const counts = installRenderCounts();
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const request = vi.spyOn(window, "requestAnimationFrame");
+    const cancel = vi.spyOn(window, "cancelAnimationFrame");
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const change = (state: "visible" | "hidden") => act(async () => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const token = (seq: number) => act(async () => {
+      transport.live?.({
+        id: `hide:${seq}`, event: "text_delta", identity: CHAT_IDENTITY,
+        interactionId: "hide-turn", timestampMs: 1_900_000_000_000 + seq,
+        cursor: `console:${900000 + seq}`, data: `token-${seq} `,
+      });
+    });
+    const flushes = () => counts["LiveRenderFlush"] ?? 0;
+    try {
+      await advance(500);
+      // React commits the transcript at the end of the first act. Drain its mount frames.
+      await advance(100);
+      expect(view.container.querySelectorAll(".conv-turn")).toHaveLength(5);
+      resetRenderCounts();
+      // Hold the first frame indefinitely, like a browser that suspended it.
+      request.mockImplementationOnce(() => -1);
+      await token(1);
+      await change("hidden");
+      await advance(100);
+      await token(2);
+      await advance(149);
+      expect(flushes()).toBe(0);
+      await advance(1);
+      expect(flushes()).toBe(1);
+      expect(view.container.textContent).toContain("token-1 token-2");
+      expect(cancel).toHaveBeenCalledWith(-1);
+
+      await change("visible");
+      // This time hide partway through the three-frame cadence.
+      await token(3);
+      await advance(16);
+      await change("hidden");
+      await change("visible");
+      expect(flushes()).toBe(2);
+      expect(view.container.textContent).toContain("token-3");
+      await advance(300);
+      expect(flushes()).toBe(2);
+
+      await token(4);
+      await change("hidden");
+      view.unmount();
+      await advance(300);
+      expect(flushes()).toBe(2);
+    } finally {
+      view.unmount();
+      request.mockRestore();
+      cancel.mockRestore();
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
   it("flushes coalesced frames on a bounded timer while the tab is hidden", async () => {
     const frames = transcript(CHAT_IDENTITY, 5);
     const transport = fakeTransport(frames);
@@ -777,6 +901,7 @@ describe("console typing lag benchmark", () => {
       };
       resetRenderCounts();
       await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
         transport.live?.({
           id: "hidden:1",
           event: "text_delta",

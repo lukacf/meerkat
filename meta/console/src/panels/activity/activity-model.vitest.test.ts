@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { createAgentDirectory } from "../../../../packages/console-components/src/panel-kit/agents";
+import { classifyFrame } from "../../lib/frame-classifier";
 import type { ConsoleFrame } from "../../types";
 import { forgetOwnSends, rememberOwnCallerScope, rememberOwnSend } from "../../lib/turn-origin";
 import { buildActivityEntries, createActivityProjection, createEntrySearch, entrySentence, mergeFrameSources } from "./activity-model";
@@ -138,6 +139,148 @@ describe("live activity projection", () => {
     expect(before[0].frames).toEqual([saved]);
     const fresh = frame("intake", "user_input", 3, { content: "New" });
     expect(project([fresh, live], [saved, fresh, first, live])[1]).toBe(after[0]);
+  });
+
+  it("reuses the ledger's saved answer without rereading its text on first open", () => {
+    let reads = 0;
+    const reply = frame("billing", "interaction_complete", 1, {
+      get result() { reads++; return "Checked the invoice."; },
+    });
+    const prepared = classifyFrame(reply);
+    reads = 0;
+    const [row] = createActivityProjection({ directory })([], [reply]);
+    expect(reads).toBe(0);
+    expect(row.classified).toBe(prepared);
+    expect(row.snippet).toBe("Checked the invoice.");
+  });
+
+  it("keeps directory-specific names on failures and peer sends after ledger ingestion", () => {
+    const names = createAgentDirectory([
+      { id: "intake", label: "Accounts" },
+      { id: "billing", label: "Billing", aliases: ["other"] },
+    ]);
+    const send = frame("intake", "tool_call_requested", 3, {
+      name: "send_message", id: "call", args: { peer_id: "other", body: "Check" },
+    });
+    const failed = frame("intake", "tool_execution_completed", 2, {
+      name: "send_message", id: "call", is_error: true, result: "Refused",
+    });
+    const problem = frame("intake", "tool_result_received", 1, {
+      name: "lookup", id: "lookup", is_error: true, result: "Offline",
+    });
+    const history = [send, failed, problem];
+    for (const item of history) classifyFrame(item);
+    const rows = createActivityProjection({ directory: names })([], history);
+    const message = rows.find(row => row.family === "message");
+    expect(message?.target).toBe("billing");
+    expect(message?.refused).toBe(true);
+    for (const item of [failed, problem]) {
+      const row = rows.find(entry => entry.frame === item)!;
+      expect(entrySentence(row, () => "Accounts")).toMatch(/^Accounts' /);
+    }
+  });
+
+  it("indexes only new history between agents and still resolves a later revision", () => {
+    let reads = 0;
+    const first = frame("intake", "member_ready", 10);
+    const last = frame("billing", "member_ready", 20);
+    const tracked = { ...first, get id() { reads++; return first.id; } };
+    const project = createActivityProjection({ directory });
+    const before = project([], [tracked, last]);
+    const page = Array.from({ length: 1_000 }, (_, i) => frame("support", "member_ready", i));
+    const history = [tracked, ...page, last];
+    reads = 0;
+    const after = project([], history);
+    expect(reads).toBe(0);
+    expect(after).toEqual(buildActivityEntries(history, { directory }));
+    expect(before.map(entry => entry.frame)).toEqual([tracked, last]);
+
+    const revised = { ...first, frameVersion: 2, timestampMs: NOW + 1 };
+    const next = [...history, ...page.slice(0, 200), revised];
+    expect(project([], next)).toEqual(buildActivityEntries(mergeFrameSources(next), { directory }));
+    expect(after.find(entry => entry.frame.id === first.id)?.frame).toBe(tracked);
+  });
+
+  it("resolves a large page with a late receipt without reindexing unrelated frames", () => {
+    let reads = 0;
+    const marker = frame("intake", "member_ready", 30);
+    const tracked = { ...marker, get id() { reads++; return marker.id; } };
+    const call = frame("intake", "tool_call_requested", 20, {
+      name: "send_message", id: "call", args: { peer_id: "peer-billing", body: "Ticket" },
+    });
+    const receipt = frame("intake", "tool_result_received", 18, {
+      name: "send_message", id: "call", result: JSON.stringify({ receipt: { envelope_id: "env" } }),
+    });
+    const notice = frame("billing", "system_notice", 17, {
+      blocks: [{ type: "comms", kind: "message", direction: "incoming", delivery_id: "env",
+        peer: { id: "peer-intake" }, content: [{ type: "text", text: "Different words" }] }],
+    });
+    const project = createActivityProjection({ directory });
+    const before = project([], [tracked, call, notice]);
+    const extra = Array.from({ length: 999 }, (_, i) => frame("support", "member_ready", i));
+    const history = [tracked, ...extra, receipt, call, notice];
+    reads = 0;
+    const after = project([], history);
+    expect(reads).toBe(0);
+    expect(after).toEqual(buildActivityEntries(history, { directory }));
+    expect(after.find(row => row.family === "message")?.frames).toEqual([call, notice]);
+    expect(before).toEqual(buildActivityEntries([tracked, call, notice], { directory }));
+    const refusal = { ...receipt, frameVersion: 2, data: { name: "send_message", id: "call", is_error: true } };
+    const revised = [...history, refusal];
+    expect(project([], revised)).toEqual(buildActivityEntries(mergeFrameSources(revised), { directory }));
+  });
+
+  it("keeps current copies when a large history page has only hidden receipts", () => {
+    const saved = frame("billing", "user_input", 30, { content: "First" }, { interactionId: "i" });
+    const live = frame("billing", "user_input", 29, { content: "Updated" }, { interactionId: "i" });
+    const hidden = Array.from({ length: 200 }, (_, i) => frame("intake", "tool_result_received", i,
+      { name: "send_message", id: "unmatched-" + i, result: "OK" }));
+    const project = createActivityProjection({ directory });
+    project([], [saved]);
+    const history = [saved, ...hidden];
+    expect(project([], history)).toEqual(buildActivityEntries(history, { directory }));
+    project([live], history);
+    const more = hidden.map(item => ({ ...item, id: item.id + "-next" }));
+    expect(project([live], [...more, ...history])).toEqual(buildActivityEntries([live, ...more, ...history], { directory }));
+  });
+
+  it("keeps prepared rows across history switches and releases departed rows on clear", () => {
+    const project = createActivityProjection({ directory });
+    const live = frame("intake", "member_ready", 1);
+    const saved = frame("billing", "user_input", 2, { content: "Check" });
+    const other = frame("support", "user_input", 3, { content: "Other" });
+    const before = project([live], [saved]);
+    const switched = project([live], [other]);
+    expect(switched[0]).toBe(before[0]);
+    expect(switched).toEqual(buildActivityEntries([live, other], { directory }));
+    const back = project([live], [saved]);
+    expect(back).toEqual(before);
+    expect(back[1]).toBe(before[1]);
+    expect(project([live])[0]).toBe(before[0]);
+    const restored = project([live], [saved]);
+    expect(restored[0]).toBe(before[0]);
+    expect(restored[1] === back[1]).toBe(false);
+    expect(restored).toEqual(before);
+  });
+
+  it("reuses frame keys during repeated message merges without losing newer versions", () => {
+    let reads = 0;
+    const first = frame("intake", "tool_call_requested", 20, {
+      name: "send_message", id: "call", args: { peer_id: "peer-billing", body: "Ticket" },
+    });
+    const tracked = { ...first, get id() { reads++; return first.id; } };
+    const receipt = frame("intake", "tool_result_received", 18, {
+      name: "send_message", id: "call", result: JSON.stringify({ receipt: { envelope_id: "env" } }),
+    });
+    const project = createActivityProjection({ directory });
+    project([], [tracked]);
+    const sent = project([], [tracked, receipt]);
+    const revised = { ...first, frameVersion: 2, timestampMs: NOW - 30_000 };
+    reads = 0;
+    const after = project([], [tracked, receipt, revised]);
+    expect(reads).toBe(0);
+    expect(after).toEqual(buildActivityEntries([revised, receipt], { directory }));
+    expect(sent.find(entry => entry.family === "message")?.frame).toBe(tracked);
   });
 
   it("reconciles trimmed, reordered and revised sources with visibility applied after version selection", () => {

@@ -61,8 +61,9 @@ export function reconcileAssistantMessageFrames(frames: ConsoleFrame[]): Console
   const snapshots = new Map<string, { cursor: bigint; snapshot: NonNullable<ReturnType<typeof assistantHistorySnapshot>>; conflict: boolean }>();
   for (const frame of frames) {
     const snapshot = assistantHistorySnapshot(frame);
+    if (!snapshot) continue;
     const cursor = assistantMessageCursorSequence(frame.cursor);
-    if (!snapshot || cursor === undefined) continue;
+    if (cursor === undefined) continue;
     const scope = snapshotScope(frame), previous = snapshots.get(scope);
     if (!previous || cursor > previous.cursor) snapshots.set(scope, { cursor, snapshot, conflict: false });
     else if (cursor === previous.cursor && (snapshot.observedThrough !== previous.snapshot.observedThrough
@@ -71,29 +72,42 @@ export function reconcileAssistantMessageFrames(frames: ConsoleFrame[]): Console
   }
   frames = frames.filter(frame => {
     if (frame.event === "assistant_history_snapshot") return false;
-    const id = assistantMessageId(frame), current = snapshots.get(snapshotScope(frame));
-    const snapshot = current && !current.conflict ? current.snapshot : undefined;
+    if (!snapshots.size) return true;
+    const id = assistantMessageId(frame);
+    if (!id) return true;
+    const current = snapshots.get(snapshotScope(frame));
+    if (!current || current.conflict) return true;
+    const snapshot = current.snapshot;
     const cursor = assistantMessageCursorSequence(frame.cursor);
     // A complete observation may invalidate only the console prefix it read.
     // Missing cursors and later live events remain provisional, never absent.
-    return !id || !snapshot || cursor === undefined || cursor > snapshot.observedThrough
+    return cursor === undefined || cursor > snapshot.observedThrough
       || snapshot.assistantMessageIds.has(id);
   });
   const canonical = new Map<string, ConsoleFrame[]>();
+  let needsPlacement = false;
   for (const frame of frames) {
+    if (frame.sourceKind !== "session_history") {
+      needsPlacement = true;
+      continue;
+    }
+    if (!isCanonicalAssistantMessage(frame)) continue;
     const key = assistantMessageKey(frame);
-    if (!key || !isCanonicalAssistantMessage(frame)) continue;
+    if (!key) continue;
     const rows = canonical.get(key) ?? [];
+    if (rows.length) needsPlacement = true;
     if (!rows.some(row => snapshotScope(row) === snapshotScope(frame))) rows.push(frame);
     canonical.set(key, rows);
   }
-  const canonicalFor = (frame: ConsoleFrame): ConsoleFrame | undefined => {
-    const key = assistantMessageKey(frame);
-    if (!key) return undefined;
+  // After snapshot filtering, a history-only page with unique canonical
+  // keys has no live slots to replace and no repeated rows to suppress.
+  if (!needsPlacement) return frames;
+
+  const canonicalFor = (frame: ConsoleFrame, key: string): ConsoleFrame | undefined => {
     const candidates = canonical.get(key)?.filter(row => !contextsConflict(row, frame)) ?? [];
+    if (candidates.length <= 1) return candidates[0];
     const exact = candidates.filter(row => snapshotScope(row) === snapshotScope(frame));
-    if (exact.length === 1) return exact[0];
-    return candidates.length === 1 ? candidates[0] : undefined;
+    return exact.length === 1 ? exact[0] : undefined;
   };
   const suppressed = new Set<ConsoleFrame>();
   const replacement = new Map<ConsoleFrame, ConsoleFrame>();
@@ -104,8 +118,9 @@ export function reconcileAssistantMessageFrames(frames: ConsoleFrame[]): Console
   for (const frame of frames) {
     const key = assistantMessageKey(frame);
     if (frame.sourceKind === "session_history") {
-      const row = canonicalFor(frame);
-      if (row && isCanonicalAssistantMessage(frame)) {
+      if (!key || !isCanonicalAssistantMessage(frame)) continue;
+      const row = canonicalFor(frame, key);
+      if (row) {
         if (placed.has(row)) suppressed.add(frame);
         else { replacement.set(frame, row); placed.add(row); }
       }
@@ -130,7 +145,7 @@ export function reconcileAssistantMessageFrames(frames: ConsoleFrame[]): Console
       continue;
     }
     if (!key) continue;
-    const row = canonicalFor(frame);
+    const row = canonicalFor(frame, key);
     if (row && CONTENT_EVENTS.has(frame.event)) {
       if (!placed.has(row)) { replacement.set(frame, row); placed.add(row); }
       else suppressed.add(frame);

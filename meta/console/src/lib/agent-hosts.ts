@@ -30,16 +30,21 @@ function indexHosts(agents: readonly ConsoleAgent[]) {
     if (!matches) index.set(name, [position]);
     else if (matches[matches.length - 1] !== position) matches.push(position);
   };
+  function addKey(key: string | undefined, position: number) {
+    if (!key) return;
+    if (nested.size) add(exact, key, position);
+    const lower = key.toLowerCase();
+    const short = compact(lower);
+    // Every loose lookup also checks its compact spelling. The compact
+    // list already contains every literal hit, unless that spelling is empty.
+    add(loose, short || lower, position);
+    longest = Math.max(longest, short.length);
+  }
   const priority = agents.map((agent, position) => {
-    for (const key of [agent.identity, agent.member_id, agent.agent_id]) {
-      if (!key) continue;
-      const lower = key.toLowerCase();
-      const short = compact(lower);
-      add(exact, key, position);
-      add(loose, lower, position);
-      add(loose, short, position);
-      longest = Math.max(longest, short.length);
-    }
+    const { identity, member_id, agent_id } = agent;
+    addKey(identity, position);
+    if (member_id !== identity) addKey(member_id, position);
+    if (agent_id !== identity && agent_id !== member_id) addKey(agent_id, position);
     const words = hints(agent);
     return workerWords(words) ? 2 : words.includes("commander") || words.includes("coordinator") ? 0 : 1;
   });
@@ -47,23 +52,35 @@ function indexHosts(agents: readonly ConsoleAgent[]) {
   function resolve(reference: string): readonly number[] {
     const known = matches.get(reference);
     if (known) return known;
-    const found = new Set<number>();
-    const include = (indices: number[] | undefined) => {
-      if (indices) for (const position of indices) found.add(position);
+    // Each list is already unique and in roster order. Only distinct
+    // matching lists need a union and sort.
+    let firstMatch: number[] | undefined;
+    let union: Set<number> | undefined;
+    const include = (positions: number[] | undefined) => {
+      if (!positions || positions === firstMatch) return;
+      if (!firstMatch) {
+        firstMatch = positions;
+        return;
+      }
+      union ??= new Set(firstMatch);
+      for (const position of positions) union.add(position);
     };
-    const lookup = memberReferenceKeys(reference, nested);
-    if (lookup.nested) {
+    const lookup = nested.size ? memberReferenceKeys(reference, nested) : null;
+    if (lookup?.nested) {
       // A member of a listed nested mob can only match inside that mob.
       for (const key of lookup.keys) include(exact.get(key));
     } else {
-      // Legacy peer references can carry a namespace and a suffix, or
-      // split the host's id across several adjacent tokens.
+      // Legacy references can split an id across adjacent tokens. Their
+      // full compact spelling is the sequence spanning all nonempty parts.
       const lower = reference.toLowerCase();
-      include(loose.get(lower));
-      include(loose.get(compact(lower)));
-      const tokens = lower.split(/[/:#\s]+/).filter(Boolean);
-      for (const token of tokens) include(loose.get(token));
-      const parts = tokens.map(compact).filter(Boolean);
+      const parts: string[] = [];
+      for (const token of lower.split(/[/:#\s]+/)) {
+        if (!token) continue;
+        const part = compact(token);
+        if (part) parts.push(part);
+        else include(loose.get(token));
+      }
+      if (!parts.length) include(loose.get(lower));
       for (let first = 0; first < parts.length; first++) {
         let sequence = "";
         for (let end = first; end < parts.length; end++) {
@@ -73,7 +90,7 @@ function indexHosts(agents: readonly ConsoleAgent[]) {
         }
       }
     }
-    const result = Array.from(found).sort((a, b) => a - b);
+    const result = union ? Array.from(union).sort((a, b) => a - b) : firstMatch ?? [];
     matches.set(reference, result);
     return result;
   }
@@ -100,8 +117,11 @@ export function isSpawnedDelegateLike(agent: ConsoleAgent, host: ConsoleAgent | 
 
 export function findSpawnHost(agent: ConsoleAgent, agents: readonly ConsoleAgent[], commander: ConsoleAgent | null): ConsoleAgent | null {
   const labels = agent.labels;
-  const worker = workerWords(hints(agent));
-  const explicit = worker && (labels?.delegate_host_identity || labels?.host_identity || labels?.parent_identity);
+  // Only worker-specific references or a commander fallback need the
+  // hints. A side chat or spawned child still resolves its direct parent.
+  const hostIdentity = labels?.delegate_host_identity || labels?.host_identity || labels?.parent_identity;
+  const worker = Boolean(commander || hostIdentity || agent.wired_to?.length) && workerWords(hints(agent));
+  const explicit = worker && hostIdentity;
   const wired = worker ? agent.wired_to : undefined;
   if (agent.side_chat_of || labels?.spawned_by || explicit || wired?.length) {
     let index = indices.get(agents);

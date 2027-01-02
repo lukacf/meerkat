@@ -79,29 +79,37 @@ function isRunTerminal(frame: ConsoleFrame): boolean {
  * `null` when no run is known to be active, so the console never offers to
  * stop a run it cannot name.
  */
-export function activeRunIdFromFrames(frames: readonly ConsoleFrame[]): string | null {
+export function activeRunIdFromFrames(
+  frames: readonly ConsoleFrame[],
+  // The caller must verify the sorted prefix is unchanged, including edits.
+  prefix?: { length: number; activeRunId: string | null },
+): string | null {
   // Every `run_started` that names its run replaces the active one, so only
   // the last of them and the frames after it decide: read back from the end
   // (the current run) instead of the whole timeline on every streamed token.
   let closesAny = false;
-  const closed = new Set<string>();
-  for (let i = frames.length - 1; i >= 0; i--) {
+  let closed: Set<string> | undefined;
+  // A tool update or streamed token cannot change which run owns Stop.
+  // Only starts and terminals in the appended suffix can supersede the prefix.
+  const start = prefix?.length ?? 0;
+  for (let i = frames.length - 1; i >= start; i--) {
     const frame = frames[i];
     if (frame.event === "run_started") {
       const runId = frameRunId(frame);
       if (!runId) continue;
       countRender("ActiveRunFramesRead", frames.length - i);
-      return closesAny || closed.has(runId) ? null : runId;
+      return closesAny || closed?.has(runId) ? null : runId;
     }
     if (isRunTerminal(frame)) {
       // A terminal without a run id closes whichever run is active.
       const runId = frameRunId(frame);
-      if (runId) closed.add(runId);
+      if (runId) (closed ??= new Set<string>()).add(runId);
       else closesAny = true;
     }
   }
-  countRender("ActiveRunFramesRead", frames.length);
-  return null;
+  countRender("ActiveRunFramesRead", frames.length - start);
+  const prior = prefix?.activeRunId;
+  return !prior || closesAny || closed?.has(prior) ? null : prior;
 }
 
 /** Validate the `meta/stop_member_run` result; fail closed on anything else. */

@@ -16,6 +16,7 @@ import {
   resolveConsoleMobChoice,
   topologyInMobs,
   writeConsoleMobView,
+  type ConsoleMobNode,
   type MemberDoor,
   AUTOMATIC,
   ConsoleMobNotLoadedError,
@@ -58,6 +59,7 @@ import {
   ConsoleDock,
   ConsoleSidebar,
   TopologyPanel,
+  type TopologyPanelProps,
   ConsoleWorkbench,
   ConsoleTransportStatus,
   useConsoleDockController,
@@ -98,11 +100,12 @@ import {
 } from "@console-core";
 
 import {
-  agentDirectoryEntry,
   agentDisplayTitle,
   buildConsoleIdentityAliasMap,
   canonicalConsoleIdentityFromMap,
+  internAgents,
   normalizeAgents,
+  prepareRosterNames,
   type ConsoleIdentityAliasMap,
 } from "./lib/agents";
 import {
@@ -170,7 +173,7 @@ import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
   executeConsoleTopologyMutation,
-  normalizeConsoleTopologyQuery,
+  prepareConsoleTopologyQuery,
   mergeTopologyOperationReceipt,
   pendingTopologyReceipt,
   resolveAmbiguousConsoleTopologyMutation,
@@ -261,6 +264,7 @@ import {
   type IdentityLogCore,
   createIdentityLogCore,
   cursorSeq,
+  extendTimelineCursors,
   hasSortedPrefix,
   mergeFrameUpdate,
   pushFrame,
@@ -283,6 +287,7 @@ import {
   quarantinedCount,
   visibleOverviewScopes,
   teamName,
+  type MemoryPanelProps,
   type MemoryRecordDetail,
 } from "./panels/MemoryPanel";
 import { TeamPanel } from "./panels/TeamPanel";
@@ -440,10 +445,11 @@ type MemoryPanelData = {
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
   detailLoading: boolean;
+  detailError: MemoryPanelProps["detailError"];
   unavailable: boolean;
   error: string | null;
-  /// A records listing has landed. Until then the records and realms are an
-  /// empty placeholder, which the panel may already be showing.
+  /// The first page can arrive before the complete panel snapshot.
+  recordsLoaded: boolean;
   loaded: boolean;
   /// Keyset cursor from the base records page.
   nextCursor: string | null;
@@ -510,6 +516,8 @@ interface IdentityLog extends IdentityLogCore {
   answerHandoff?: ConsoleFrame;
   busyFoldedThroughMs: number;
   busyFoldValid: boolean;
+  // The final frame in busy order can differ from the transcript's last row.
+  busyReplay?: { version: number; last: ConsoleFrame | undefined };
   /// Set when two member status polls in a row reported the member idle:
   /// every frame at or before this watermark is settled, and the busy and
   /// phase folds, including a full replay, read only newer frames (see
@@ -524,6 +532,8 @@ interface IdentityLog extends IdentityLogCore {
   /// A turn ended with this conversation closed. The live frames are
   /// already in the log. Fetch any extra saved records when opened.
   reconcileOnOpen?: boolean;
+  // Every append, in-place correction, trim and replay reset advances version.
+  workGraphCardsCheckedVersion?: number;
   oldestTimelineCursor?: string;
   latestTimelineCursor?: string;
   olderHistoryExhausted?: boolean;
@@ -718,6 +728,18 @@ function createIdempotencyKey(): string {
 
 function dockLayoutStorageKey(authorityScope: string): string {
   return `${DOCK_LAYOUT_STORAGE_PREFIX}:${authorityScope}`;
+}
+
+// Match saved targets only by their original roster keys. As in the old
+// per-panel scan, an alias shared by two rows belongs to the first one.
+function dockAgentsByKey(agents: ConsoleAgent[]): Map<string, ConsoleAgent> {
+  const byKey = new Map<string, ConsoleAgent>();
+  for (const agent of agents) {
+    for (const key of [agent.identity, agent.member_id, agent.agent_id]) {
+      if (key && !byKey.has(key)) byKey.set(key, agent);
+    }
+  }
+  return byKey;
 }
 
 function stableHash(value: string): string {
@@ -919,20 +941,6 @@ function isTerminalServerToolContentFrame(frame: ConsoleFrame): boolean {
 }
 
 // --- Event sets for the SSE handler ---
-/// Periodic experience refreshes rebuild every agent record. Keep unchanged
-/// records (and the list, when nothing changed) so the roster, transcripts
-/// and panels memoised on them do not re-render or re-derive.
-function internAgents(current: ConsoleAgent[], next: ConsoleAgent[]): ConsoleAgent[] {
-  const byKey = new Map(current.map((agent) => [JSON.stringify(agent), agent]));
-  let changed = next.length !== current.length;
-  const interned = next.map((agent, index) => {
-    const prior = byKey.get(JSON.stringify(agent));
-    if (!prior || prior !== current[index]) changed = true;
-    return prior ?? agent;
-  });
-  return changed ? interned : current;
-}
-
 const PANEL_ROUTABLE_EVENTS = new Set([
   // The live log needs the same boundaries as a replay. Without these,
   // summary chunks appear in replies and a retry appends to a stale draft.
@@ -1026,8 +1034,10 @@ function emptyMemoryPanelData(): MemoryPanelData {
     dreams: [],
     detail: null,
     detailLoading: false,
+    detailError: null,
     unavailable: false,
     error: null,
+    recordsLoaded: false,
     loaded: false,
     nextCursor: null,
     recordsDenied: false,
@@ -1103,6 +1113,25 @@ const HOME_GATEWAY_NAME = "This gateway";
 
 function DecisionLedgerView(source: DecisionLedgerSource) {
   return <DecisionLedgerPanel {...useDecisionLedger(source)} />;
+}
+
+// Filter only while the topology is mounted. Reusing these arrays keeps the
+// panel's graph stable when a picker selection changes within the same mob.
+function MobTopologyPanel({
+  nodes, agents, mobIds, mobTree, primaryMobId, ...panel
+}: TopologyPanelProps & {
+  mobIds: ReadonlySet<string> | null;
+  mobTree: readonly ConsoleMobNode[];
+  primaryMobId?: string;
+}) {
+  const shown = React.useMemo(() => topologyInMobs({
+    nodes,
+    agents,
+    mobIds,
+    primaryMobId,
+    listedMobIds: new Set(mobTree.map((mob) => mob.mobId)),
+  }), [nodes, agents, mobIds, primaryMobId, mobTree]);
+  return <TopologyPanel {...panel} nodes={shown.nodes} agents={shown.agents} />;
 }
 
 export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
@@ -1758,20 +1787,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = React.useState("");
   const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = React.useState("");
   const [agents, setAgents] = React.useState<ConsoleAgent[]>([]);
-  // Roster labels keyed by public alias (durable identity and member id), so
-  // transcript rows can name a peer the way the sidebar does.
-  const peerLabels = React.useMemo(() => {
-    const labels = new Map<string, string>();
-    for (const agent of agents) {
-      const label = agentDisplayTitle(agent);
-      if (!label) continue;
-      const identity = agent.identity?.trim();
-      if (identity) labels.set(identity, label);
-      const memberId = agent.member_id?.trim();
-      if (memberId && !labels.has(memberId)) labels.set(memberId, label);
-    }
-    return labels;
-  }, [agents]);
+  const { peerLabels, panelVisibleIdentities, watchedIdentities, directoryEntries, preparedName } =
+    React.useMemo(() => prepareRosterNames(agents), [agents]);
   const chatDisplayLabels = React.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
   const [draftByKey, setDraftByKey] = React.useState<Record<string, string>>(
     {},
@@ -1804,6 +1821,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     error: null,
   });
   const [memoryData, setMemoryData] = React.useState<MemoryPanelData>(emptyMemoryPanelData);
+  // A partial page belongs only to the visiting pane. Never install it as
+  // a completed read for other tools, counters, or cursor reuse.
+  const [openingPage, setOpeningPage] = React.useState<{ visit: string; data: WorkGraphPanelData } | null>(null);
+  const openingRows = openingPage?.visit === teamVisit ? openingPage.data : null;
+  const [historyPreview, setHistoryPreview] = React.useState<{
+    visit: string; page: WorkGraphPanelData["historyPreview"];
+  } | null>(null);
   const [workGraphData, setWorkGraphData] = React.useState<WorkGraphPanelData>(emptyWorkGraphPanelData);
   // What the WorkGraph reads remember between two of them: which panes asked
   // for finished items, whether the newest read asked for their rows, the
@@ -1817,11 +1841,20 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // Keep the window the person requested when including finished work.
   // Each scope still gets its own cursor. Changing teams resets the limit.
   const workGraphPages = React.useRef(initialWorkGraphPages());
+  const navigationFocus = useNavigationFocusSource();
+  // A link can open WorkGraph before its pane has mounted to tell us
+  // which item it wants. Carry that request into the opening read only.
+  const openingWorkItem = React.useRef<{ id: string; serial: number } | null>(null);
   const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
   const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
   const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
   const workGraphEventMarkRef = React.useRef<number | null | undefined>(undefined);
-  const workGraphActivityAskedRef = React.useRef(false);
+  // Zero until activity was requested. A later start can already cover
+  // the mark published while the snapshot counts were still pending.
+  const workGraphActivityReadsRef = React.useRef(0);
+  // A snapshot denial also invalidates activity reads already in flight
+  // or queued for this visit, even if access is restored before they finish.
+  const workGraphActivityEpochRef = React.useRef(0);
   React.useLayoutEffect(() => {
     // Never display a previous repository's cached data under a new scope,
     // including when that new scope fails to load or disappears.
@@ -1830,12 +1863,14 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     memoryDetailRequestRef.current += 1;
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
+    setOpeningPage(null);
+    setHistoryPreview(null);
     workGraphFinishedAskedRef.current = false;
     workGraphPages.current = initialWorkGraphPages();
     workGraphHeldIdsRef.current = new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = undefined;
-    workGraphActivityAskedRef.current = false;
+    workGraphActivityReadsRef.current = 0;
   }, [teamVisit]);
   const [topologyQueryResult, setTopologyQueryResult] = React.useState<unknown>(null);
   const [topologyCapabilities, setTopologyCapabilities] =
@@ -1848,7 +1883,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     React.useState("");
   const [selectedRosterMemberId, setSelectedRosterMemberId] =
     React.useState("");
-  const [loading, setLoading] = React.useState(true);
+  const [loadingExperience, setLoading] = React.useState(true);
   const [loadAttempt, retryLoad] = React.useReducer((attempt: number) => attempt + 1, 0);
   // Per-identity reactive flag for an in-flight initial session-history fetch, so
   // the chat pane can show a loading indicator instead of an empty "No messages
@@ -2003,13 +2038,18 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const mobOrdinalsRef = React.useRef<Map<string, number> | null>(null);
   if (!mobOrdinalsRef.current) mobOrdinalsRef.current = new Map();
   const mobOrdinals = mobOrdinalsRef.current;
-  const mobTree = React.useMemo(
-    () => consoleMobTree(consoleMobs, primaryMobId, {
-      creatorName: mobCreatorNamer(agents, nestedMobIds(consoleMobs, primaryMobId)),
+  const mobTree = React.useMemo(() => {
+    // A tree without a host identity needs no roster index. Build it
+    // only for the first creator lookup in this projection.
+    let nameCreator: ReturnType<typeof mobCreatorNamer> | undefined;
+    return consoleMobTree(consoleMobs, primaryMobId, {
+      creatorName(identity) {
+        nameCreator ??= mobCreatorNamer(agents, nestedMobIds(consoleMobs, primaryMobId));
+        return nameCreator(identity);
+      },
       ordinals: mobOrdinals,
-    }),
-    [agents, consoleMobs, mobOrdinals, primaryMobId],
-  );
+    });
+  }, [agents, consoleMobs, mobOrdinals, primaryMobId]);
   const mobTreeRef = React.useRef(mobTree);
   mobTreeRef.current = mobTree;
   // The launch mob by its name for people, for a sentence that names it.
@@ -2239,6 +2279,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   React.useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibilityChange = () => {
+      // A frame requested while visible can stay suspended for the whole
+      // hidden interval. Move that batch onto the same timer as new work.
+      if (document.visibilityState === "hidden" && renderScheduledRef.current?.kind === "raf") {
+        cancelScheduledRender();
+        forceRender();
+        return;
+      }
       if (document.visibilityState !== "visible") return;
       if (renderScheduledRef.current?.kind !== "timeout") return;
       cancelScheduledRender();
@@ -2249,7 +2296,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       document.removeEventListener("visibilitychange", onVisibilityChange);
       cancelScheduledRender();
     };
-  }, [cancelScheduledRender, flushScheduledRender]);
+  }, [cancelScheduledRender, flushScheduledRender, forceRender]);
   const stagedAttachmentsRef = React.useRef(stagedAttachmentsByIdentity);
   React.useEffect(() => {
     stagedAttachmentsRef.current = stagedAttachmentsByIdentity;
@@ -2359,7 +2406,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     );
     const runtimes = experience?.panel_runtimes;
     if (!runtimes) return <React.Fragment key={teamVisit}>{render(null)}</React.Fragment>;
-    const loaded = (kind === "memory" ? memoryDataRuntimeKey : workGraphDataRuntimeKey) === panelRuntimeKey;
+    const loaded = (kind === "memory" ? memoryDataRuntimeKey : workGraphDataRuntimeKey) === panelRuntimeKey
+      || (kind === "workgraph" && openingRows !== null);
     return (
       <TeamPanel
         name={`${kind === "memory" ? "Memory" : "Work Graph"} team`}
@@ -2671,6 +2719,14 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     return transition === false ? 1 : 0;
   }
 
+  function busyReplayOrder(a: ConsoleFrame, b: ConsoleFrame): number {
+    const timeDelta = (a.timestampMs || 0) - (b.timestampMs || 0);
+    if (timeDelta !== 0) return timeDelta;
+    const rankDelta = busyTransitionSortRank(a) - busyTransitionSortRank(b);
+    if (rankDelta !== 0) return rankDelta;
+    return (a.cursor || a.id || "").localeCompare(b.cursor || b.id || "");
+  }
+
   function applyBusyState(identity: string, nextBusy: boolean): void {
     const wasBusy = identityBusyRef.current[identity] === true;
     identityBusyRef.current[identity] = nextBusy;
@@ -2687,8 +2743,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   function updateBusyStateForFrame(
     identity: string,
     frame: ConsoleFrame,
+    added: boolean,
   ): void {
     const log = getOrCreateLog(identity);
+    const replay = log.busyReplay;
+    log.busyReplay = undefined;
     if (frame.event === "assistant_history_snapshot"
       || (frame.event === "frame_updated" && !log.busyFoldValid)) {
       recomputeBusyStateFromLog(identity);
@@ -2696,11 +2755,21 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
     if (!isAfterIdleWatermark(frame, log.idleSettledThrough)) return;
     const ts = frame.timestampMs ?? log.busyFoldedThroughMs;
-    if (!log.busyFoldValid || ts < log.busyFoldedThroughMs || frame.sourceKind === "session_history") {
+    // A single saved append can extend the replay if it comes last in
+    // both orders. Concurrent tools often share a timestamp. A stable
+    // sort keeps an equal key last because it also ends the transcript.
+    const history = frame.sourceKind === "session_history";
+    const extendsReplay = history && added && frame.event !== "frame_updated"
+      && !log.idleSettledThrough && replay?.version === log.version - 1
+      && log.sorted?.at(-1) === frame && (frame.timestampMs ?? 0) > 0
+      && (!replay.last || busyReplayOrder(replay.last, frame) <= 0);
+    if (!log.busyFoldValid || ts < log.busyFoldedThroughMs || (history && !extendsReplay)) {
       recomputeBusyStateFromLog(identity);
       return;
     }
-    if (!log.busyLifecycle.fold(frame)) return;
+    // A full replay advances the timestamp even for a row with no transition.
+    if (!log.busyLifecycle.fold(frame) && !extendsReplay) return;
+    if (extendsReplay) log.busyReplay = { version: log.version, last: frame };
     log.busyFoldedThroughMs = ts;
     identityLifecycleRef.current[identity] = {
       interactionOpen: log.busyLifecycle.interactionOpen,
@@ -2720,13 +2789,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     // this fold. Keep the cached transcript in timestamp and cursor order.
     const ordered = framesAfterIdleWatermark(sortedEvents(log), log.idleSettledThrough)
       .slice()
-      .sort((a, b) => {
-        const timeDelta = (a.timestampMs || 0) - (b.timestampMs || 0);
-        if (timeDelta !== 0) return timeDelta;
-        const rankDelta = busyTransitionSortRank(a) - busyTransitionSortRank(b);
-        if (rankDelta !== 0) return rankDelta;
-        return (a.cursor || a.id || "").localeCompare(b.cursor || b.id || "");
-      });
+      .sort(busyReplayOrder);
     for (const frame of ordered) {
       lifecycle.fold(frame);
       if (typeof frame.timestampMs === "number" && frame.timestampMs > foldedThrough) {
@@ -2734,6 +2797,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       }
     }
     log.busyLifecycle = lifecycle;
+    log.busyReplay = { version: log.version, last: ordered.at(-1) };
     log.busyFoldedThroughMs = foldedThrough;
     log.busyFoldValid = true;
     identityLifecycleRef.current[identity] = {
@@ -2808,10 +2872,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const previousLatest = log.latestTimelineCursor;
     const previousExhausted = log.olderHistoryExhausted;
     const previousExhaustedAtCursor = log.olderHistoryExhaustedAtCursor;
-    for (const frame of page.frames) {
-      log.oldestTimelineCursor = olderCursor(log.oldestTimelineCursor, frame.cursor);
-      log.latestTimelineCursor = newerCursor(log.latestTimelineCursor, frame.cursor);
-    }
+    extendTimelineCursors(log, page.frames);
     if (target.mode === "recent") {
       log.latestTimelineCursor = newerCursor(log.latestTimelineCursor, page.latestCursor);
       if (target.before) {
@@ -2845,6 +2906,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       log.olderHistoryExhausted !== false ||
       log.olderHistoryExhaustedAtCursor !== undefined;
     resetIdentityLogCore(log);
+    log.busyReplay = undefined;
     log.answerHandoff = undefined;
     log.busyFoldValid = false;
     log.oldestTimelineCursor = undefined;
@@ -3119,11 +3181,14 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }, cached?.derivation);
     // Visibility filtering belongs to this snapshot. Draft, layout and
     // connection changes must not allocate another transcript for ChatPane.
-    const conversationEntries = sanitizeConversationEntries(derivation.entries);
-    const activeRunId = cached && hasSortedPrefix(log, cached)
-      && sortedFrames.slice(cached.length).every(frame => frame.event === "text_delta")
-      ? cached.activeRunId
-      : activeRunIdFromFrames(sortedFrames);
+    // An identical delivered-send replay advances the log version but
+    // keeps the immutable entries. Preserve ChatPane's measured page key.
+    const conversationEntries = cached && cached.derivation.entries === derivation.entries
+      ? cached.conversationEntries : sanitizeConversationEntries(derivation.entries);
+    const activeRunId = activeRunIdFromFrames(
+      sortedFrames,
+      cached && hasSortedPrefix(log, cached) ? cached : undefined,
+    );
     const next = {
       version: log.version, length: sortedFrames.length, agent, sortedFrames, activeRunId,
       conversationEntries, derivation, agentKey, hasOlderHistory,
@@ -3447,6 +3512,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
 
   const initialTargetOpened = React.useRef(false);
   const dockLayoutHydrated = React.useRef(false);
+  const [dockReady, setDockReady] = React.useState(false);
   const dockLayoutRestored = React.useRef(false);
   const initialHistoryTarget = React.useRef<MetaDockTarget | null>(null);
   // The saved panes whose member the first roster did not list, by pane.
@@ -3490,17 +3556,38 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     [sendScope],
   );
 
-  // Start the focused chat's read when the roster has resolved its target.
-  // The dock effect joins it after mounting the pane. Keep the normal
-  // opening path while mob routing is unknown or depends on a hosted door.
-  function startInitialHistory(target: MetaDockTarget | null | undefined) {
+  // Start a selected chat's read once the roster has resolved its target.
+  // The dock effect joins it after mounting the pane.
+  function startVisibleHistory(target: MetaDockTarget | null | undefined, selectingTab = false) {
     if (target?.kind !== "agent-chat") return;
     const addressing = consoleTransport.mobAddressing;
-    if (addressing && (!addressing.answered || addressing.enabled)) return;
+    if (addressing && !addressing.answered) return;
     const identity = target.identity || target.memberId;
+    if (addressing?.enabled) {
+      // During a roster refresh the transport can already hold different
+      // doors from the page. Only overlap a tab switch for a listed member
+      // whose current, unambiguous hosted door agrees with this roster.
+      if (!selectingTab || !rosterIsWhole || experienceLoadInFlightRef.current
+        || addressing.listedSource !== experience || addressing.sharedKey(identity)
+        || addressing.heldBack(identity) || !addressing.door(identity).mobId
+        || !agents.some(agent => agent.identity === identity)) return;
+    }
     const log = getOrCreateLog(identity);
     if (log.hasServerLog !== null && !log.reconcileOnOpen) return;
     void refreshIdentityTimelineNow(identity, { automatic: true }).catch(() => {});
+  }
+
+  function selectWorkspaceTab(id: string) {
+    // Mounting the other half of a split can take a full transcript render.
+    // Start the selected tab's missing pages in the same turn as the click.
+    if (id !== dock.viewState.activeTabId) {
+      const tab = dock.viewState.tabs.find(tab => tab.id === id);
+      const selected = new Set(collectConsoleDockPanelIds(tab?.layout));
+      for (const panel of dock.viewState.panels) {
+        if (selected.has(panel.id)) startVisibleHistory(panel.target, true);
+      }
+    }
+    dock.selectTab(id);
   }
 
   // A layout effect, so the saved layout lands in a synchronous follow-up
@@ -3510,6 +3597,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   React.useLayoutEffect(() => {
     if (!experience || dockLayoutHydrated.current) return;
     dockLayoutHydrated.current = true;
+    setDockReady(true);
     try {
       const raw = localStorage.getItem(currentDockLayoutStorageKey);
       if (!raw) return;
@@ -3519,11 +3607,12 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       // Saved labels and targets are preferences, not current authority. A
       // different principal on the same runtime must not inherit a hidden
       // identity (or its draft) merely because the browser saved that pane.
+      const byKey = dockAgentsByKey(agents);
       restored.panels = restored.panels.map(panel => {
         const target = panel.target;
         if (!target || (target.kind !== "agent-chat" && target.kind !== "identity-inspect")) return panel;
         const identity = target.identity || target.memberId;
-        const agent = agents.find(agent => [agent.identity, agent.member_id, agent.agent_id].includes(identity));
+        const agent = byKey.get(identity);
         // The first roster of a stock connection may list the launch mob
         // alone: a pane whose member it does not list is remembered, and
         // gets its member back if the roster of every mob lists it.
@@ -3534,8 +3623,18 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       dockLayoutRestoring.current = true;
       dock.setState(restored);
       // The dock indexes panels by ID, keeping the last entry if saved IDs repeat.
-      const focused = restored.panels.slice().reverse().find(panel => panel.id === restored.focusedPanelId);
-      initialHistoryTarget.current = focused?.target ?? null;
+      const targets = new Map(restored.panels.map(panel => [panel.id, panel.target] as const));
+      const focused = restored.focusedPanelId ? targets.get(restored.focusedPanelId) : null;
+      if (focused?.kind === "agent-chat") {
+        initialHistoryTarget.current = focused;
+      } else {
+        // A control can have focus beside a chat. Start just the first visible
+        // chat and keep all other reads on the normal dock path.
+        const active = restored.tabs.find(tab => tab.id === restored.activeTabId);
+        initialHistoryTarget.current = collectConsoleDockPanelIds(active?.layout)
+          .map(id => targets.get(id))
+          .find(target => target?.kind === "agent-chat") ?? null;
+      }
     } catch {
       /* ignore corrupt saved layout */
     }
@@ -3776,48 +3875,58 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     agents: ConsoleAgent[],
     logVersionsAtRequest: Map<string, number>,
   ): void {
+    // On startup there may be no conversation to settle. Check again at
+    // receipt in case a log arrived while the roster was in flight.
+    if (!logVersionsAtRequest.size && !Object.keys(identityLogRef.current).length) return;
     let changed = false;
     const nowMs = idleSettleClock.now();
-    for (const agent of agents) {
-      for (const identity of new Set([agent.identity, agent.member_id, agent.agent_id])) {
-        if (!identity) continue;
-        const log = identityLogRef.current[identity];
-        if (!log) continue;
-        const suffix = `:agent-chat:${identity}`;
-        const sendInFlight =
-          [...sendingPanelsRef.current].some((panelKey) => panelKey.endsWith(suffix)) ||
-          Object.keys(optimisticUserByPanelKeyRef.current).some((panelKey) => panelKey.endsWith(suffix));
-        const panelPhase = Object.entries(phaseValueByKey.current).find(
-          ([panelKey, phase]) => panelKey.endsWith(suffix) && phase != null,
-        )?.[1] ?? null;
-        const decision = decideIdleSettlement({
-          agent,
-          logVersionAtRequest: logVersionsAtRequest.get(identity),
-          logVersionNow: log.version,
-          sendInFlight,
-          foldBusy: log.busyLifecycle.busy || isIdentityBusy(identity),
-          foldPhase: log.busyLifecycle.phase ?? panelPhase,
-          armed: log.idlePollArmed,
-          nowMs,
-        });
-        if (decision === "arm") log.idlePollArmed = { version: log.version, atMs: nowMs };
-        if (decision !== "settle") {
-          if (decision === "reset") log.idlePollArmed = undefined;
-          continue;
-        }
-        log.idlePollArmed = undefined;
-        const watermark = idleWatermarkFor(log.events);
-        if (!watermark) continue;
-        log.idleSettledThrough = watermark;
-        log.busyLifecycle = new ConsoleActivityProjection();
-        log.busyFoldedThroughMs = watermark.timestampMs;
-        log.busyFoldValid = true;
-        identityLifecycleRef.current[identity] = { interactionOpen: false, runOpen: false };
-        applyBusyState(identity, false);
-        clearPhaseForIdentity(identity);
-        maybeDrainHead(identity);
-        changed = true;
+    function settle(agent: ConsoleAgent, identity: string | undefined) {
+      if (!identity) return;
+      const log = identityLogRef.current[identity];
+      if (!log) return;
+      const suffix = `:agent-chat:${identity}`;
+      const sendInFlight =
+        [...sendingPanelsRef.current].some((panelKey) => panelKey.endsWith(suffix)) ||
+        Object.keys(optimisticUserByPanelKeyRef.current).some((panelKey) => panelKey.endsWith(suffix));
+      const panelPhase = Object.entries(phaseValueByKey.current).find(
+        ([panelKey, phase]) => panelKey.endsWith(suffix) && phase != null,
+      )?.[1] ?? null;
+      const decision = decideIdleSettlement({
+        agent,
+        logVersionAtRequest: logVersionsAtRequest.get(identity),
+        logVersionNow: log.version,
+        sendInFlight,
+        foldBusy: log.busyLifecycle.busy || isIdentityBusy(identity),
+        foldPhase: log.busyLifecycle.phase ?? panelPhase,
+        armed: log.idlePollArmed,
+        nowMs,
+      });
+      if (decision === "arm") log.idlePollArmed = { version: log.version, atMs: nowMs };
+      if (decision !== "settle") {
+        if (decision === "reset") log.idlePollArmed = undefined;
+        return;
       }
+      log.idlePollArmed = undefined;
+      const watermark = idleWatermarkFor(log.events);
+      if (!watermark) return;
+      log.idleSettledThrough = watermark;
+      log.busyLifecycle = new ConsoleActivityProjection();
+      log.busyFoldedThroughMs = watermark.timestampMs;
+      log.busyFoldValid = true;
+      identityLifecycleRef.current[identity] = { interactionOpen: false, runOpen: false };
+      applyBusyState(identity, false);
+      clearPhaseForIdentity(identity);
+      maybeDrainHead(identity);
+      changed = true;
+    }
+
+    // The three names often agree. Visit distinct names in their original
+    // order, once per agent, without allocating a Set for each roster row.
+    for (const agent of agents) {
+      const { identity, member_id, agent_id } = agent;
+      settle(agent, identity);
+      if (member_id !== identity) settle(agent, member_id);
+      if (agent_id !== identity && agent_id !== member_id) settle(agent, agent_id);
     }
     if (changed) forceRender();
   }
@@ -3996,10 +4105,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     // Each remembered pane's member now: its row, the saved pane for a
     // member of a mob that is not loaded, or nobody.
     const members = new Map<string, MetaDockTarget>();
+    const byKey = dockAgentsByKey(agents);
     for (const [panelId, saved] of remembered) {
       if (saved.kind !== "agent-chat" && saved.kind !== "identity-inspect") continue;
       const identity = saved.identity || saved.memberId;
-      const agent = agents.find((candidate) => [candidate.identity, candidate.member_id, candidate.agent_id].includes(identity));
+      const agent = byKey.get(identity);
       if (agent) members.set(panelId, saved.kind === "agent-chat" ? buildDockTarget(agent) : buildInspectTarget(agent));
       else if (addressing.heldBack(identity)) members.set(panelId, saved);
     }
@@ -4849,12 +4959,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       void voice.close();
     }
   }, [agents, consoleReadOnly, experience, hasVoiceHost, voice, voiceReadiness, voiceState.phase, voiceState.target]);
-  const normalizedTopology = React.useMemo(
-    () => normalizeConsoleTopologyQuery(topologyQueryResult, {
+  const topologyForSource = React.useMemo(
+    () => prepareConsoleTopologyQuery(topologyQueryResult, {
       agents,
       fallbackNodes: experience?.topology?.live_snapshot?.nodes || [],
       capabilities: topologyCapabilities,
-      connectionSourceId: topologyConnectionSourceId,
       operations: topologyOperations,
       consoleReadOnly,
     }),
@@ -4863,10 +4972,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       consoleReadOnly,
       experience?.topology?.live_snapshot?.nodes,
       topologyCapabilities,
-      topologyConnectionSourceId,
       topologyOperations,
       topologyQueryResult,
     ],
+  );
+  const normalizedTopology = React.useMemo(
+    () => topologyForSource?.(topologyConnectionSourceId) ?? null,
+    [topologyForSource, topologyConnectionSourceId],
   );
   // The views the console offers (lib/nav-controls.ts): Access for
   // administrators only, Memory when readable and, on a team runtime with
@@ -5087,6 +5199,9 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return;
     }
     const memoryTarget = controlWorkbenchTarget("memory");
+    // A retry of the first snapshot puts only its missing sections back
+    // into loading. Keep a stale snapshot and its warning until replaced.
+    setMemoryData(current => !current.loaded && current.error ? { ...current, error: null } : current);
     try {
       let records: MemoryPanelRecord[] = [];
       let realms: string[] = [];
@@ -5116,173 +5231,99 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         recordsDenied = true;
       }
 
-      // The unfiltered listing row-filters restricted scopes silently, so a
-      // one-row probe per restricted scope kind is the only way to render
-      // the spec'd access-denied Holdings row instead of the scope silently
-      // not existing. Skipped when the listing itself was denied.
-      let operatorScopeDenied = false;
-      let mobScopeDenied = false;
-      if (!recordsDenied) {
-        const probeScope = async (scope: "operator" | "mob"): Promise<boolean> => {
-          try {
-            await readTeamPanel(CONSOLE_COMMAND_NAMES.listMemoryRecords, memoryTarget, {
-              scope,
-              limit: 1,
-            });
-            return false;
-          } catch (err) {
-            if (memorySectionOutcome(err) === "denied") return true;
-            throw err;
-          }
-        };
-        [operatorScopeDenied, mobScopeDenied] = await Promise.all([
-          probeScope("operator"),
-          probeScope("mob"),
-        ]);
-      }
+      if (teamVisitRef.current !== teamVisit) return;
+      // The listing is already filtered by the server. Show it on first
+      // open, keeping badges, freshness and write actions behind the full
+      // read. Refreshes keep the last complete snapshot until they succeed.
+      setMemoryDataRuntimeKey(panelRuntimeKey);
+      setMemoryData((current) => current.loaded ? current : {
+        ...current, records, realms, nextCursor, recordsDenied, recordsLoaded: true,
+      });
 
-      let quarantineRecords: MemoryPanelRecord[] = [];
-      let quarantineDenied = false;
-      let pendingPromotions: MemoryPendingPromotion[] = [];
-      // The removal of a shared record, the purge of a retired record's
-      // content and the quarantine decision are offered only where the
-      // console advertises their methods; a capabilities failure leaves the
-      // records and the queue read-only. One read serves the three.
-      let advertisedMethods: readonly string[] = [];
-      try {
-        advertisedMethods = (await consoleTransport.capabilities()).methods;
-      } catch {
-        advertisedMethods = [];
-      }
-      const canRemoveSharedMemory = advertisedMethods.includes(
-        consoleCommandMethod(CONSOLE_COMMAND_NAMES.forgetMemoryInScope),
-      );
-      const canPurgeMemory = advertisedMethods.includes(
-        consoleCommandMethod(CONSOLE_COMMAND_NAMES.purgeMemoryRecord),
-      );
-      let canDecideQuarantine = false;
-      if (experience?.memory?.can_review_quarantine === true) {
-        // The decision is advertised only to reviewers on a mutable console.
-        canDecideQuarantine = advertisedMethods.includes(
-          consoleCommandMethod(CONSOLE_COMMAND_NAMES.decideMemoryQuarantine),
-        );
-        try {
-          const quarantineResult = (await readTeamPanel(
-            CONSOLE_COMMAND_NAMES.listMemoryQuarantine,
-            memoryTarget,
-          )) as MemoryPanelQuarantineResult | null;
-          quarantineRecords = quarantineResult?.records || [];
-          pendingPromotions = quarantineResult?.pending_promotions || [];
-        } catch (err) {
-          // A denied queue cannot be reported as empty, even when the
-          // experience advertised the reviewer grant before this read.
-          if (memorySectionOutcome(err) !== "denied") throw err;
-          quarantineDenied = true;
-          canDecideQuarantine = false;
-        }
-      }
-
-      let dreams: MemoryDreamRun[] = [];
-      let dreamsDenied = false;
-      let dreamsWithheld = false;
-      try {
-        const dreamsResult = (await readTeamPanel(
-          CONSOLE_COMMAND_NAMES.listMemoryDreams,
-          memoryTarget,
-        )) as MemoryPanelDreamsResult | null;
-        dreams = dreamsResult?.runs || [];
-        dreamsWithheld = dreamsResult?.withheld_by_access === true;
-      } catch (err) {
-        // Tolerate access-denied for dreams: leave the list empty but flagged.
-        if (memorySectionOutcome(err) !== "denied") throw err;
-        dreamsDenied = true;
-      }
-
-      // Phase-2 read surfaces, fetched in parallel with the same per-section
-      // -32030 tolerance: a denied surface renders "no access", never an
-      // indistinguishable empty section, and never aborts the panel load.
+      // A refusal is local to its section. Other failures still fail the
+      // refresh and leave the previous snapshot in place.
       const section = async <T,>(
         command: (typeof CONSOLE_COMMAND_NAMES)[keyof typeof CONSOLE_COMMAND_NAMES],
-        empty: T,
-        pick: (result: unknown) => T,
-      ): Promise<{ value: T; denied: boolean }> => {
+        params?: Record<string, unknown>,
+      ) => {
         try {
-          const result = await readTeamPanel(command, memoryTarget);
-          return { value: pick(result), denied: false };
+          const value = (await readTeamPanel(command, memoryTarget, params)) as T | null;
+          return { value, denied: false };
         } catch (err) {
           if (memorySectionOutcome(err) !== "denied") throw err;
-          return { value: empty, denied: true };
+          return { value: null, denied: true };
         }
       };
-      const [overview, proposals, injections, harvests, dreamRuns, auditVerdicts] =
-        await Promise.all([
-          section<MemoryPanelOverviewResult | null>(
-            CONSOLE_COMMAND_NAMES.getMemoryOverview,
-            null,
-            (result) => (result as MemoryPanelOverviewResult | null) ?? null,
-          ),
-          section<MemoryProposalEntry[]>(
-            CONSOLE_COMMAND_NAMES.listMemoryProposals,
-            [],
-            (result) => (result as MemoryPanelProposalsResult | null)?.proposals || [],
-          ),
-          section<MemoryLedgerEntry[]>(
-            CONSOLE_COMMAND_NAMES.listMemoryInjections,
-            [],
-            (result) => (result as MemoryPanelInjectionsResult | null)?.injections || [],
-          ),
-          section<MemoryHarvestEntry[]>(
-            CONSOLE_COMMAND_NAMES.listMemoryHarvests,
-            [],
-            (result) => (result as MemoryPanelHarvestsResult | null)?.harvests || [],
-          ),
-          section<{ runs: MemoryDreamRunSheet[]; withheld: boolean }>(
-            CONSOLE_COMMAND_NAMES.listMemoryDreamRuns,
-            { runs: [], withheld: false },
-            (result) => ({
-              runs: (result as MemoryPanelDreamRunsResult | null)?.runs || [],
-              withheld: (result as MemoryPanelDreamRunsResult | null)?.withheld_by_access === true,
-            }),
-          ),
-          section<MemoryAuditVerdictEntry[]>(
-            CONSOLE_COMMAND_NAMES.listMemoryAuditVerdicts,
-            [],
-            (result) => (result as MemoryPanelAuditVerdictsResult | null)?.verdicts || [],
-          ),
-        ]);
+      // The listing silently omits restricted scopes. A one-row probe
+      // distinguishes an inaccessible scope from an absent one in Holdings.
+      const probeScope = (scope: "operator" | "mob") => recordsDenied ? null
+        : section(CONSOLE_COMMAND_NAMES.listMemoryRecords, { scope, limit: 1 });
+      const capabilities = async (): Promise<readonly string[]> => {
+        try {
+          return (await consoleTransport.capabilities()).methods ?? [];
+        } catch {
+          return []; // A capabilities failure leaves all actions read-only.
+        }
+      };
+
+      // Keep the existing peak of six concurrent reads. The probes, queue
+      // and dreams are independent once the records method is known.
+      const [operator, mob, advertisedMethods, quarantine, dreams] = await Promise.all([
+        probeScope("operator"),
+        probeScope("mob"),
+        capabilities(),
+        experience?.memory?.can_review_quarantine === true
+          ? section<MemoryPanelQuarantineResult>(CONSOLE_COMMAND_NAMES.listMemoryQuarantine)
+          : null,
+        section<MemoryPanelDreamsResult>(CONSOLE_COMMAND_NAMES.listMemoryDreams),
+      ]);
+      const [overview, proposals, injections, harvests, dreamRuns, auditVerdicts] = await Promise.all([
+        section<MemoryPanelOverviewResult>(CONSOLE_COMMAND_NAMES.getMemoryOverview),
+        section<MemoryPanelProposalsResult>(CONSOLE_COMMAND_NAMES.listMemoryProposals),
+        section<MemoryPanelInjectionsResult>(CONSOLE_COMMAND_NAMES.listMemoryInjections),
+        section<MemoryPanelHarvestsResult>(CONSOLE_COMMAND_NAMES.listMemoryHarvests),
+        section<MemoryPanelDreamRunsResult>(CONSOLE_COMMAND_NAMES.listMemoryDreamRuns),
+        section<MemoryPanelAuditVerdictsResult>(CONSOLE_COMMAND_NAMES.listMemoryAuditVerdicts),
+      ]);
 
       if (teamVisitRef.current !== teamVisit) return;
-      setMemoryDataRuntimeKey(panelRuntimeKey);
       setMemoryData((current) => ({
         ...current,
         records,
         realms,
-        quarantineRecords,
-        quarantineDenied,
-        pendingPromotions,
-        dreams,
         nextCursor,
         recordsDenied,
-        dreamsDenied,
-        dreamsWithheld,
-        dreamRunsWithheld: dreamRuns.value.withheld,
-        operatorScopeDenied,
-        mobScopeDenied,
-        overview: overview.value,
+        recordsLoaded: true,
+        operatorScopeDenied: operator?.denied === true,
+        mobScopeDenied: mob?.denied === true,
+        quarantineRecords: quarantine?.value?.records || [],
+        pendingPromotions: quarantine?.value?.pending_promotions || [],
+        quarantineDenied: quarantine?.denied === true,
+        dreams: dreams.value?.runs || [],
+        dreamsDenied: dreams.denied,
+        dreamsWithheld: dreams.value?.withheld_by_access === true,
+        overview: overview.value ?? null,
         overviewDenied: overview.denied,
-        proposals: proposals.value,
+        proposals: proposals.value?.proposals || [],
         proposalsDenied: proposals.denied,
-        injections: injections.value,
+        injections: injections.value?.injections || [],
         injectionsDenied: injections.denied,
-        harvests: harvests.value,
+        harvests: harvests.value?.harvests || [],
         harvestsDenied: harvests.denied,
-        dreamRuns: dreamRuns.value.runs,
+        dreamRuns: dreamRuns.value?.runs || [],
         dreamRunsDenied: dreamRuns.denied,
-        auditVerdicts: auditVerdicts.value,
+        dreamRunsWithheld: dreamRuns.value?.withheld_by_access === true,
+        auditVerdicts: auditVerdicts.value?.verdicts || [],
         auditVerdictsDenied: auditVerdicts.denied,
-        canDecideQuarantine,
-        canRemoveSharedMemory,
-        canPurgeMemory,
+        canDecideQuarantine: quarantine?.denied === false && advertisedMethods.includes(
+          consoleCommandMethod(CONSOLE_COMMAND_NAMES.decideMemoryQuarantine),
+        ),
+        canRemoveSharedMemory: advertisedMethods.includes(
+          consoleCommandMethod(CONSOLE_COMMAND_NAMES.forgetMemoryInScope),
+        ),
+        canPurgeMemory: advertisedMethods.includes(
+          consoleCommandMethod(CONSOLE_COMMAND_NAMES.purgeMemoryRecord),
+        ),
         unavailable: false,
         error: null,
         loaded: true,
@@ -5295,7 +5336,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
         return;
       }
-      setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
+      setMemoryData((current) => ({ ...current, error: errorMessage(err) || "Memory could not be loaded." }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
@@ -5325,40 +5366,44 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   }, [teamVisit]);
   /// The ledger's events, read when a person asks for the activity or opens
   /// an item: never with the items, and never on a signal.
-  const readWorkGraphActivityData = React.useCallback(() => panelRefreshFlight(`workgraph-activity:${teamVisit}`, async () => {
-    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
-    const workGraphTarget = controlWorkbenchTarget("workgraph");
-    workGraphActivityAskedRef.current = true;
-    setWorkGraphData((current) => ({
-      ...current,
-      activity: { state: "reading", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
-    }));
-    try {
-      const activity = await readWorkGraphActivity(
-        async (params) => (await readTeamPanel(
-          CONSOLE_COMMAND_NAMES.workgraphEvents,
-          workGraphTarget,
-          params,
-        )) as WorkGraphEventsResult | null,
-        { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT },
-      );
-      if (teamVisitRef.current !== teamVisit) return;
+  const readWorkGraphActivityData = React.useCallback(() => {
+    const epoch = workGraphActivityEpochRef.current;
+    const isCurrent = () => teamVisitRef.current === teamVisit && workGraphActivityEpochRef.current === epoch;
+    return panelRefreshFlight(`workgraph-activity:${teamVisit}:${epoch}`, async () => {
+      if (emptyPanelRegistry || !isCurrent()) return;
+      const workGraphTarget = controlWorkbenchTarget("workgraph");
+      workGraphActivityReadsRef.current += 1;
       setWorkGraphData((current) => ({
         ...current,
-        events: activity.events,
-        activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart },
+        activity: { state: "reading", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
       }));
-    } catch {
-      if (teamVisitRef.current !== teamVisit) return;
-      // The events are optional beside the items: a refused or failed read
-      // leaves what was read before, and says that this read failed.
-      setWorkGraphData((current) => ({
-        ...current,
-        activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
-      }));
-    }
+      try {
+        const activity = await readWorkGraphActivity(
+          async (params) => !isCurrent() ? null : (await readTeamPanel(
+            CONSOLE_COMMAND_NAMES.workgraphEvents,
+            workGraphTarget,
+            params,
+          )) as WorkGraphEventsResult | null,
+          { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT },
+        );
+        if (!isCurrent()) return;
+        setWorkGraphData((current) => ({
+          ...current,
+          events: activity.events,
+          activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart },
+        }));
+      } catch {
+        if (!isCurrent()) return;
+        // The events are optional beside the items: a refused or failed read
+        // leaves what was read before, and says that this read failed.
+        setWorkGraphData((current) => ({
+          ...current,
+          activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null },
+        }));
+      }
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry]);
+  }, [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry]);
   /// `by` says what the refresh is for. A person's ("person": the refresh
   /// button, a change they made, a panel they opened, a change of layout)
   /// counts the finished items anew and reads the activity again when it
@@ -5370,7 +5415,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   /// again as well when the last count is a minute old, for the item that
   /// was created and finished between two reads. Only Load more ("more")
   /// may continue a snapshot from the current pane's last cursor.
-  const refreshWorkGraphData = React.useCallback((mode: WorkGraphReadMode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
+  const refreshWorkGraphData = React.useCallback((mode: WorkGraphReadMode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal, manualQueued) => {
     if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const latest = workGraphRefreshSequencer.begin();
@@ -5383,7 +5428,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     workGraphFinishedAskedRef.current = includeFailures ? "failed" : finished ? "history" : false;
     try {
       let read: WorkGraphPanelRead | null = null;
-      let denied = false;
+      let rowsPublished = false;
+      let activityReadsAtPublish = 0;
+      const publishRows = (rows: WorkGraphPanelRead) => {
+        if (!rowsPublished) activityReadsAtPublish = workGraphActivityReadsRef.current;
+        rowsPublished = true;
+        publish(rows);
+      };
       try {
         // A cursor walk includes links across pages. When a requested
         // history still has a cut, fetch the working set separately so
@@ -5403,6 +5454,24 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
             counts: by === "person" ? "always" : "changed",
             countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
+            initialCountsSuperseded: () => manualQueued() || workGraphFinishedWishesRef.current.size > 0,
+            onHistoryPreview: page => {
+              if (!isCurrent()) return;
+              setHistoryPreview(page && { visit: teamVisit, page });
+            },
+            onOpeningPage: page => {
+              if (!isCurrent()) return;
+              workGraphHeldIdsRef.current = new Set(
+                page?.items.map(item => item.id).filter((id): id is string => Boolean(id)),
+              );
+              setOpeningPage(page && {
+                visit: teamVisit,
+                data: { ...emptyWorkGraphPanelData(), ...page, opening: true, refreshing: true },
+              });
+            },
+            onInitialWorkingSet: publishRows,
+            onRefreshedWorkingSet: publishRows,
+            openingItem: openingWorkItem.current?.id,
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
               try {
@@ -5428,9 +5497,50 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         if (isCurrent()) workGraphFinishedAskedRef.current = false;
         // Access denied renders as "no access", never an empty graph.
         if (jsonRpcErrorCode(err) !== -32030) throw err;
-        denied = true;
       }
       if (!isCurrent()) return;
+      if (rowsPublished && read) {
+        // Only the counts changed. Keep the rows, drawer and activity
+        // as they were when the counts arrived.
+        workGraphReadMemoryRef.current = read.memory;
+        const { finishedCounts, ledger } = read;
+        if (finishedCounts) setWorkGraphData(current => current.items === ledger.items
+          ? { ...current, finishedCounts } : current);
+      } else {
+        activityReadsAtPublish = workGraphActivityReadsRef.current;
+        publish(read);
+      }
+      // Keep activity after the snapshot reads. Opening a drawer while
+      // counts are pending already reads activity against the new mark.
+      if (by === "person" && read && activityReadsAtPublish > 0
+        && workGraphActivityReadsRef.current === activityReadsAtPublish) {
+        void readWorkGraphActivityData().catch(() => {});
+      }
+    } catch (err) {
+      if (!isCurrent()) return;
+      setWorkGraphDataRuntimeKey(panelRuntimeKey);
+      // -32601 (method absent) and -32041 (workgraph_unavailable) both mean
+      // no WorkGraph service on this runtime; so does a missing capability
+      // advertisement (the headless layer throws before dispatch).
+      const code = jsonRpcErrorCode(err);
+      const capabilityMissing =
+        err instanceof Error && err.message.startsWith("Meta capability missing");
+      if (code === -32601 || code === -32041 || capabilityMissing) {
+        setWorkGraphData((current) => ({ ...current, unavailable: true, error: null }));
+        return;
+      }
+      setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
+    } finally {
+      if (isCurrent()) workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
+    }
+
+    function publish(read: WorkGraphPanelRead | null) {
+      const denied = read === null;
+      if (!isCurrent()) return;
+      if (denied) {
+        workGraphActivityEpochRef.current += 1;
+        workGraphActivityReadsRef.current = 0;
+      }
       const ledger = read?.ledger ?? null;
       if (ledger?.finishedHeld && !includeFailures
         && (!ledger.more || ledger.moved || !hasUnloadedFailures(ledger, read?.finishedCounts ?? null))) {
@@ -5479,26 +5589,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         denied,
         error: null,
       }));
-      // A person who asked for the activity before sees it as of their refresh.
-      if (by === "person" && !denied && workGraphActivityAskedRef.current) {
-        void readWorkGraphActivityData().catch(() => {});
-      }
-    } catch (err) {
-      if (!isCurrent()) return;
-      setWorkGraphDataRuntimeKey(panelRuntimeKey);
-      // -32601 (method absent) and -32041 (workgraph_unavailable) both mean
-      // no WorkGraph service on this runtime; so does a missing capability
-      // advertisement (the headless layer throws before dispatch).
-      const code = jsonRpcErrorCode(err);
-      const capabilityMissing =
-        err instanceof Error && err.message.startsWith("Meta capability missing");
-      if (code === -32601 || code === -32041 || capabilityMissing) {
-        setWorkGraphData((current) => ({ ...current, unavailable: true, error: null }));
-        return;
-      }
-      setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
-    } finally {
-      if (isCurrent()) workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, readWorkGraphActivityData]);
@@ -5542,6 +5632,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const kept = workGraphKeptItemsRef.current;
     if (itemId) kept.set(pane, itemId);
     else kept.delete(pane);
+    if (itemId && openingWorkItem.current) {
+      const requested = openingWorkItem.current.id;
+      openingWorkItem.current = null;
+      // The opening snapshot already asked for this item, including its
+      // by-id read if it falls outside the working set.
+      if (itemId === requested) return;
+    }
     if (itemId && !workGraphHeldIdsRef.current.has(itemId)) void refreshWorkGraphData("owed").catch(() => {});
   }, [refreshWorkGraphData]);
 
@@ -5603,7 +5700,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const loadMemoryRecordDetail = React.useCallback(
     async (realm: string | undefined, memoryId: string, preserveDetail = false) => {
       const request = ++memoryDetailRequestRef.current;
-      setMemoryData((current) => ({ ...current, detail: preserveDetail ? current.detail : null, detailLoading: true, error: null }));
+      setMemoryData((current) => ({ ...current, detail: preserveDetail ? current.detail : null, detailLoading: true, detailError: null }));
       try {
         const result = (await executeHeadlessCommand(
           CONSOLE_COMMAND_NAMES.getMemoryRecord,
@@ -5626,7 +5723,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           ...current,
           detail: preserveDetail ? current.detail : null,
           detailLoading: false,
-          error: errorMessage(err),
+          detailError: { realm, memoryId, message: errorMessage(err) || "Record could not be loaded." },
         }));
       }
     },
@@ -6121,6 +6218,15 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     panelRefreshMadeForRef.current = {
       accessScope, panelRuntimeKey, emptyPanelRegistry, workGraphOnScreen,
     };
+    if (!workGraphOnScreen || !layoutOnly) {
+      // A team picker can still be showing its loader when the person
+      // leaves. Never hand an unconsumed request to the next team.
+      if (openingWorkItem.current) navigationFocus.value.done(openingWorkItem.current.serial);
+      openingWorkItem.current = null;
+    } else if (!before.workGraphOnScreen) {
+      const request = navigationFocus.value.request;
+      if (!workGraphReadMemoryRef.current && request?.kind === "work-item") openingWorkItem.current = request;
+    }
     const opening = openingInspects.current;
     openingInspects.current = new Set();
     void refreshPanelDataRef.current({
@@ -6215,10 +6321,14 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     // listed as not loaded, and then not counted as made. It is made when
     // the list says otherwise (`mobDoorsKey` runs the effect again).
     if (consoleTransport.mobAddressing?.heldBack(identity) === true) return;
-    const shouldFetch = workGraphHydrationGateRef.current.shouldFetch(identity, {
-      workgraphAvailable: experience?.workgraph?.available === true,
-      hasCards: framesContainWorkGraphCards(getSortedFrames(identity)),
-    });
+    const workgraphAvailable = experience?.workgraph?.available === true;
+    const log = identityLogRef.current[identity];
+    // A tab switch revisits every saved chat. Only changed transcripts can
+    // introduce a card since the previous scan, including an older page.
+    if (!workgraphAvailable || !log || log.workGraphCardsCheckedVersion === log.version) return;
+    const hasCards = framesContainWorkGraphCards(sortedEvents(log));
+    log.workGraphCardsCheckedVersion = log.version;
+    const shouldFetch = workGraphHydrationGateRef.current.shouldFetch(identity, { workgraphAvailable, hasCards });
     if (!shouldFetch) return;
     try {
       // The cards are the chat's member's: the snapshot is read through that
@@ -6250,27 +6360,55 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
   }
 
+  // Hidden chats still contribute history to Today and Logs. Keep two
+  // background reads across dock changes, leaving connections for the
+  // active tab, the stream and user actions.
+  const backgroundHistory = React.useRef(new Map<string, Promise<void>>());
   React.useEffect(() => {
-    for (const panel of dock.viewState.panels) {
-      const target = panel.target as MetaDockTarget | null;
-      if (!target || target.kind !== "agent-chat") continue;
+    const visible = new Set(visiblePanelTargets);
+    const foreground = new Set<string>();
+    const background = new Set<string>();
+    const focused = dock.viewState.panels.find(panel => panel.id === dock.viewState.focusedPanelId)?.target;
+    if (focused?.kind === "agent-chat") foreground.add(focused.identity || focused.memberId);
+    for (const { target } of dock.viewState.panels) {
+      if (target?.kind !== "agent-chat") continue;
       const identity = target.identity || target.memberId;
-      const log = getOrCreateLog(identity);
-      // Reuse loaded history unless a terminal arrived while the chat
-      // was closed. Many such events owe just one read when it reopens.
-      if (log.hasServerLog !== null && !log.reconcileOnOpen) {
-        void hydrateWorkGraphCardsForIdentity(identity);
-        continue;
-      }
-      // A pane the browser restored is not a person's act: its first read
-      // waits while its member's mob is listed as not loaded, and is made
-      // once the list says otherwise (`mobDoorsKey`).
-      void refreshIdentityTimelineNow(identity, { automatic: true })
-        .then(() => hydrateWorkGraphCardsForIdentity(identity))
-        .catch(() => {});
+      if (visible.has(target)) foreground.add(identity);
+      else background.add(identity);
     }
+
+    async function read(identity: string) {
+      const log = getOrCreateLog(identity);
+      // Recheck at dispatch: a terminal refresh may have supplied the page
+      // while the chat waited. Automatic reads leave sleeping mobs alone.
+      if (log.hasServerLog === null || log.reconcileOnOpen) {
+        await refreshIdentityTimelineNow(identity, { automatic: true });
+      }
+      if (lifetimeRef.current.active && identityLogRef.current[identity] === log) {
+        await hydrateWorkGraphCardsForIdentity(identity);
+      }
+    }
+
+    for (const identity of foreground) {
+      background.delete(identity);
+      void read(identity).catch(() => {});
+    }
+
+    let stopped = false;
+    const active = backgroundHistory.current;
+    async function restoreHidden() {
+      for (const identity of background) {
+        if (active.has(identity)) continue;
+        if (active.size >= 2) await Promise.race(active.values());
+        if (stopped) return;
+        const task = read(identity).catch(() => {}).finally(() => active.delete(identity));
+        active.set(identity, task);
+      }
+    }
+    void restoreHidden();
+    return () => { stopped = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseUrl, dock.viewState.panels, forceRender, experience?.workgraph?.available, mobDoorsKey]);
+  }, [baseUrl, dock.viewState.panels, dock.viewState.focusedPanelId, visiblePanelTargets, forceRender, experience?.workgraph?.available, mobDoorsKey]);
 
   /// Repair one docked identity's log after the stream reported a replay
   /// gap: a `since` query from the newest known cursor, falling back to a
@@ -6380,13 +6518,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [memoryOnScreen, teamVisit]);
-  // Identities with a docked chat, read by the mount-scoped stream
-  // subscription when it repairs after a replay gap.
-  const dockedChatIdentitiesRef = React.useRef<string[]>([]);
-  dockedChatIdentitiesRef.current = dock.viewState.panels.flatMap((panel) => {
-    const target = panel.target as MetaDockTarget | null;
-    return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
-  });
   const visibleTargetsRef = React.useRef(visiblePanelTargets);
   visibleTargetsRef.current = visiblePanelTargets;
   // The WorkGraph panel is refreshed by its schedule while it is docked:
@@ -6440,17 +6571,23 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   })();
   const agentDirectory = React.useMemo(() => {
     const peerIds = timelineScope.ledger.peerIds();
-    const directory = createAgentDirectory(agents.map((agent) => {
-      const entry = agentDirectoryEntry(agent);
-      const ids = peerIds.get(agent.identity || agent.member_id || agent.agent_id) ?? [];
-      return ids.length ? { ...entry, aliases: [...entry.aliases, ...ids] } : entry;
+    const directory = createAgentDirectory(!peerIds.size ? directoryEntries : directoryEntries.map((entry, index) => {
+      const agent = agents[index];
+      const ids = peerIds.get(agent.identity || agent.member_id || agent.agent_id);
+      if (!ids?.length) return entry;
+      // Growing a copy with spread can retain spare capacity for every
+      // agent. Allocate the final length and leave the roster aliases intact.
+      const aliases = new Array<string | undefined>(entry.aliases.length + ids.length);
+      for (let i = 0; i < entry.aliases.length; i++) aliases[i] = entry.aliases[i];
+      for (let i = 0; i < ids.length; i++) aliases[entry.aliases.length + i] = ids[i];
+      return { ...entry, aliases };
     }));
     // The words the console hands on in place of a name whose team it was
     // not told are written as they are and open nothing, on every gateway.
     return { ...directory, plainWords: hostListAgentWordsOf, ...(namesCanBeOfSeveralTeams ? { opensKnownOnly: true } : {}) };
     // Read again whenever the ledger learns a peer id.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, timelineScope, ledgerPeersVersion, namesCanBeOfSeveralTeams]);
+  }, [agents, directoryEntries, timelineScope, ledgerPeersVersion, namesCanBeOfSeveralTeams]);
   // The directory as the pane of an agent behind one door reads it: the
   // whole directory for the launch mob's door, and for another mob's door
   // one in which a bare name is that door's agent (kept per door, so a pane
@@ -6544,7 +6681,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         const waiting = frame.event === "text_delta" &&
           identityLogRef.current[identity]?.busyLifecycle.phase === "waiting";
         const added = appendFrame(identity, frame, true);
-        updateBusyStateForFrame(identity, frame);
+        updateBusyStateForFrame(identity, frame, added);
         const log = identityLogRef.current[identity];
         const previous = log?.answerHandoff;
         const sameRun = !!previous && previous.runId === frame.runId
@@ -6560,6 +6697,9 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         if (added && log) {
           const start = frame.event === "run_started" && !!frame.runId && log.busyLifecycle.phase === "waiting";
           const continuing = sameRun && (frame.event === "reasoning_delta"
+            // The provider may close its reasoning block before a blank prefix.
+            || (frame.event === "reasoning_complete" && previous.event === "reasoning_delta"
+              && frame.sourceKind !== "session_history" && log.busyLifecycle.phase === "waiting")
             || (frame.event === "turn_started" && previous.event === "run_started"));
           log.answerHandoff = start || continuing || blank ? frame : undefined;
         }
@@ -6627,9 +6767,15 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       },
       () => {
         if (stopped) return;
-        // The stream resumed past a gap it could not replay; docked
-        // identities repair their own logs from their cursors, once.
-        for (const identity of new Set(dockedChatIdentitiesRef.current)) {
+        // Put the visible split first in the gateway's request queue. Take
+        // every docked chat's cursor now, before live frames can advance it.
+        const identities = new Set<string>();
+        const include = (target: MetaDockTarget | null) => {
+          if (target?.kind === "agent-chat") identities.add(target.identity || target.memberId);
+        };
+        for (const target of visibleTargetsRef.current) include(target);
+        for (const panel of dockRef.current.viewState.panels) include(panel.target as MetaDockTarget | null);
+        for (const identity of identities) {
           void repairIdentityAfterReplayGapRef.current(identity);
         }
       },
@@ -6661,7 +6807,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const target = initialHistoryTarget.current;
     if (!target) return;
     initialHistoryTarget.current = null;
-    startInitialHistory(target);
+    startVisibleHistory(target);
   });
 
   // Timer cleanup on unmount
@@ -7601,7 +7747,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const customPanels = panelState.panels;
   const panelDockRef = React.useRef(dock.openTarget);
   panelDockRef.current = dock.openTarget;
-  const panelVisibleIdentities = React.useMemo(() => agents.flatMap(agent => [agent.identity, agent.member_id, agent.agent_id]).filter((id): id is string => Boolean(id)), [agents]);
   const panelSelectionRef = React.useRef<string | null>(null);
   if (dock.focusedTarget?.kind === "agent-chat" && panelVisibleIdentities.includes(dock.focusedTarget.identity)) {
     panelSelectionRef.current = dock.focusedTarget.identity;
@@ -7999,7 +8144,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // Cross-panel navigation (spec A4.7): an entity's name in any panel opens
   // the entity. The openers read the console through a ref, so they stay one
   // object until the offered views change.
-  const navigationFocus = useNavigationFocusSource();
   const navigationHostRef = React.useRef<ConsoleNavigationHost<MetaDockTarget> | null>(null);
   navigationHostRef.current = {
     dockState: () => dockRef.current.state,
@@ -8031,16 +8175,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const consoleNavigation = React.useMemo(
     () => buildConsoleNavigation(() => navigationHostRef.current!, visibleControls),
     [visibleControls],
-  );
-  const watchedIdentities = React.useMemo(
-    () =>
-      new Set(
-        agents
-          .filter((agent) => agent.watched)
-          .map((agent) => agent.identity || agent.member_id)
-          .filter((value): value is string => Boolean(value)),
-      ),
-    [agents],
   );
   // The sidebar's inputs (B14). Lineage: the live snapshot drops
   // `labels.spawned_by` and the topology read keeps it, so the roster takes
@@ -8089,6 +8223,11 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       : railPresetsFromActivityFeed(activityFeedPresets)),
     [experience?.console_config?.rail?.filter_presets, activityFeedPresets],
   );
+
+  // Mount the workbench with its resolved dock in the synchronous follow-up
+  // commit. The global subscription and selected history can start before
+  // the first roster layout, without issuing a request during render.
+  const loading = loadingExperience || (!!experience && !error && !dockReady);
 
   // A gateway the host lists is shown under the strip from its first
   // moment: the person can go back to their own gateway while it loads, and
@@ -8816,23 +8955,19 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       // under it, or all of them, and its menu offers the choice.
       const teamKey = topologyTeamKey(experience);
       const chosenMob = chosenMobId ? mobTree.find((mob) => mob.mobId === chosenMobId) : undefined;
-      const shown = topologyInMobs({
-        nodes: normalizedTopology?.nodes || experience?.topology?.live_snapshot?.nodes || [],
-        agents,
-        mobIds: chosenMobIds,
-        primaryMobId: teamKey,
-        listedMobIds: new Set(mobTree.map((mob) => mob.mobId)),
-      });
       const shownTeamName = chosenMob
         ? mobFullName(chosenMob)
         : mobTree.length > 1
           ? "All mobs"
           : teamKey ? teamName(teamKey) : undefined;
       return (
-        <TopologyPanel
+        <MobTopologyPanel
           key={accessScope}
-          nodes={shown.nodes}
-          agents={shown.agents}
+          nodes={normalizedTopology?.nodes || experience?.topology?.live_snapshot?.nodes || []}
+          agents={agents}
+          mobIds={chosenMobIds}
+          mobTree={mobTree}
+          primaryMobId={teamKey}
           activity={liveFrames}
           activitySource={timelineScope.ledger}
           links={normalizedTopology?.links ?? null}
@@ -8898,6 +9033,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return (
         <RosterPanel
           agents={agents}
+          preparedName={preparedName}
           lineage={topologyLineage(topologyQueryResult)}
           agentListConfig={experience?.console_config?.agent_list}
           selectedMemberId={selectedRosterMemberId}
@@ -9016,11 +9152,13 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           dreams={memoryData.dreams}
           detail={memoryData.detail}
           detailLoading={memoryData.detailLoading}
+          detailError={memoryData.detailError}
           refreshing={manualMemory.refreshing}
           canReviewQuarantine={canReviewMemory}
           unavailable={memoryData.unavailable}
           error={memoryData.error}
           loaded={memoryData.loaded}
+          recordsLoaded={memoryData.recordsLoaded}
           nextCursor={memoryData.nextCursor}
           recordsDenied={memoryData.recordsDenied}
           dreamsDenied={memoryData.dreamsDenied}
@@ -9051,7 +9189,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           onSelectRecord={(realm, memoryId) => void loadMemoryRecordDetail(realm, memoryId)}
           onClearDetail={() => {
             memoryDetailRequestRef.current += 1;
-            setMemoryData((current) => ({ ...current, detail: null, detailLoading: false }));
+            setMemoryData((current) => ({ ...current, detail: null, detailLoading: false, detailError: null }));
           }}
           onQueryRecords={queryMemoryRecords}
           onLoadEvidence={loadMemoryEvidence}
@@ -9092,7 +9230,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return runtimeScopedPanel("workgraph", (runtimeControl) =>
         <WorkGraphPanel
           runtimeControl={runtimeControl}
-          data={workGraphData}
+          data={openingRows ?? (historyPreview?.visit === teamVisit && workGraphData.finishedHeld === false
+            ? { ...workGraphData, historyPreview: historyPreview.page } : workGraphData)}
           observer={experience?.workgraph?.can_manage === true ? workGraphClaimant?.trim() : undefined}
           updateWait={canManageWorkGraph && workUpdateOffered && workGraphData.supportsWaitNote === true && workGraphClaimant
             ? async request => {
@@ -9100,7 +9239,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
               return executeHeadlessCommand(CONSOLE_COMMAND_NAMES.workgraphUpdate,
                 controlWorkbenchTarget("workgraph"), request, { launchDoor: true });
             } : undefined}
-          canManage={canManageWorkGraph}
+          canManage={!openingRows && canManageWorkGraph}
           disposition={canManageWorkGraph && dispositionOffered && workGraphData.supportsDisposition === true && workGraphClaimant
             ? {
               principal: workGraphClaimant.trim(),
@@ -9118,7 +9257,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           onKeepItem={setWorkGraphKeptItem}
           onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}
-          onUnblock={canManageWorkGraph && workUnblockOffered ? ({ itemId, namespace, revision }) => {
+          onUnblock={!openingRows && canManageWorkGraph && workUnblockOffered ? ({ itemId, namespace, revision }) => {
             if (teamVisitRef.current !== teamVisit) return;
             if (revision === undefined) {
               void holdUnobservedWorkGraphAction({ id: itemId });
@@ -9458,7 +9597,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
             customPanels={customPanels}
             sidebarButtons={sidebarButtons}
             visibleControls={visibleControls}
-            onSelectTab={(id) => dock.selectTab(id)}
+            onSelectTab={selectWorkspaceTab}
             onCloseTab={(id) => dock.closeTab(id)}
             onCreateTab={() => dock.createTab({ blank: true })}
             onFocusPanel={(id) => dock.focusPanel(id)}

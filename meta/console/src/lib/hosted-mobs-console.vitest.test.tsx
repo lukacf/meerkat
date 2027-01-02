@@ -89,6 +89,61 @@ describe("a console on a gateway that hosts a second root", () => {
     expect({ mob_id: read?.params?.mob_id, identity: read?.params?.identity }).toEqual({ mob_id: HOSTED_MOB, identity: "reviewer" });
   });
 
+  it.each([
+    ["reviewer", "ready"],
+    ["support-lab/tester", "ready"],
+    ["reviewer", "refreshing"],
+    ["reviewer", "asleep"],
+    ["reviewer", "denied"],
+  ])("selects a saved hosted %s chat with its door %s while two launch chats are pending", async (atDoor, state) => {
+    const gateway = createTwoRootGateway();
+    const selected = `support/${atDoor}`;
+    const ids = ["planner", "reviewer", "research/scout", selected];
+    window.localStorage.setItem('meta-console-dock-state:["","console-storage:v1:two-root"]', JSON.stringify({
+      tabs: ids.map(id => ({ id, presetId: "single", layout: { kind: "panel", panelId: id } })),
+      panels: ids.map(id => ({
+        id, mode: "console", target: { id, kind: "agent-chat", memberId: id, identity: id, title: id },
+      })),
+      activeTabId: "planner", focusedPanelId: "planner",
+    }));
+    const reads: Array<{ door?: string; name: string; mounted: boolean }> = [];
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const fetchHistory: typeof fetch = async (input, init) => {
+      const request = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      if (request?.method === "meta/console/query_timeline" && request.params?.identity) {
+        const { identity: name, mob_id: door } = request.params;
+        reads.push({ door, name, mounted: !!screen.queryByTestId(`chat-pane:${selected}`) });
+        if (!door && name !== "planner") await pending;
+        if (door && state === "denied") return new Response("Forbidden", { status: 403 });
+      }
+      return gateway.fetch(input, init);
+    };
+    vi.stubGlobal("fetch", fetchHistory);
+    try {
+      render(<ConsoleApp baseUrl="" />);
+      const tab = await screen.findByTestId(`wstab:${selected}`);
+      await within(tab).findByText(atDoor === "reviewer" ? "Support reviewer" : "Tester");
+      expect(reads.map(read => read.name)).toEqual(ids.slice(0, 3));
+      if (state === "refreshing" || state === "asleep") {
+        // The transport receives a new list before the paired module read
+        // releases the new roster to the workspace.
+        gateway.clear();
+        gateway.set({ modulesHeld: true, hostedState: state === "asleep" ? "dormant" : "running" });
+        act(() => gateway.push({ identity: "planner", kind: "state_changed", payload: {} }));
+        await waitFor(() => expect(gateway.requests.some(r => r.route === "GET /console/modules")).toBe(true));
+      }
+      await act(async () => { fireEvent.click(within(tab).getByRole("tab")); });
+      expect(reads.slice(3)).toEqual(state === "asleep" ? [] : [
+        { door: HOSTED_MOB, name: atDoor, mounted: state === "refreshing" },
+      ]);
+      expect(gateway.wakes()).toBe(0);
+      expect(screen.queryByTestId(`chat-loading-history:${selected}`)).toBeNull();
+    } finally {
+      await act(async () => { finish(); gateway.releaseModules(); });
+    }
+  });
+
   it("keeps an open chat with a member of the hosted root when the page is loaded again", async () => {
     const gateway = createTwoRootGateway();
     await start(gateway);

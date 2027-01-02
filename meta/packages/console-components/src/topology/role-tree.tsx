@@ -14,7 +14,7 @@ import type { ConsoleTopologyAgentStatus } from "./types";
 import { topologyStatusPresentation } from "./view-model";
 
 interface RoleTreeProps {
-  graph: TopoGraph;
+  roles: ReturnType<typeof topologyRoles>;
   locate?: { id: string } | null;
   statusById: ReadonlyMap<string, ConsoleTopologyAgentStatus>;
   /** When given, agent chips are buttons that select the agent. */
@@ -36,29 +36,58 @@ function Chevron({ open }: { open: boolean }): React.JSX.Element {
   );
 }
 
+export function topologyRoles(graph: TopoGraph, statusById: ReadonlyMap<string, ConsoleTopologyAgentStatus>) {
+  // These counts belong to the same status snapshot as the sorted lists.
+  // Keep each visible agent in its role only.
+  let count = 0;
+  let rootWorking = 0;
+  const byRole = new Map<string, { agents: TopoAgent[]; working: number }>();
+  for (const agent of graph.agents) {
+    if (agent.kind === "external") continue;
+    const status = statusById.get(agent.id);
+    if (status?.retired) continue;
+    let group = byRole.get(agent.role);
+    if (!group) {
+      group = { agents: [agent], working: 0 };
+      byRole.set(agent.role, group);
+    } else {
+      group.agents.push(agent);
+    }
+    count++;
+    if (status?.working) {
+      group.working++;
+      rootWorking++;
+    }
+  }
+  const grouped = Array.from(byRole, ([role, group]) => {
+    group.agents.sort((left, right) => compareDisplayNames(left.label, right.label));
+    return [role, group.agents, group.working] as const;
+  }).sort(([left], [right]) => compareDisplayNames(left, right));
+  return { count, rootWorking, grouped };
+}
+
+// The observer lives until unmount, across many sets of role members.
+function useKeepFocusVisible(tree: React.RefObject<HTMLDivElement | null>) {
+  React.useEffect(() => {
+    const element = tree.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const resize = new ResizeObserver(() => {
+      const active = element.ownerDocument.activeElement;
+      if (active && element.contains(active)) active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    resize.observe(element);
+    return () => resize.disconnect();
+  }, [tree]);
+}
+
 export function RoleTree({
-  graph,
+  roles: { count, rootWorking, grouped },
   locate,
   statusById,
   onSelectAgent,
   teamName,
   teamKey,
 }: RoleTreeProps): React.JSX.Element {
-  const agents = React.useMemo(
-    () => graph.agents.filter((agent) => agent.kind !== "external" && !statusById.get(agent.id)?.retired),
-    [graph.agents, statusById],
-  );
-  const grouped = React.useMemo(() => {
-    const byRole = new Map<string, TopoAgent[]>();
-    for (const agent of agents) {
-      const list = byRole.get(agent.role);
-      if (list) list.push(agent);
-      else byRole.set(agent.role, [agent]);
-    }
-    for (const list of byRole.values()) list.sort((left, right) => compareDisplayNames(left.label, right.label));
-    return Array.from(byRole).sort(([left], [right]) => compareDisplayNames(left, right));
-  }, [agents]);
-
   const [rootOpen, setRootOpen] = React.useState(true);
   const [expanded, setExpanded] = React.useState(() => new Map<string, boolean>());
   const [pages, setPages] = React.useState(() => new Map<string, number>());
@@ -87,19 +116,7 @@ export function RoleTree({
     match.focus({ preventScroll: true });
     match.scrollIntoView?.({ block: "center", inline: "nearest" });
   });
-  React.useEffect(() => {
-    const element = tree.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const resize = new ResizeObserver(() => {
-      const active = element.ownerDocument.activeElement;
-      if (active && element.contains(active)) active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-    });
-    resize.observe(element);
-    return () => resize.disconnect();
-  }, []);
-  const working = (list: readonly TopoAgent[]) => list.filter((agent) => statusById.get(agent.id)?.working).length;
-  const rootWorking = working(agents);
-
+  useKeepFocusVisible(tree);
   return (
     <div ref={tree} className="topo-roletree" data-testid="topology-roles">
       <div className="topo-roletree__row">
@@ -112,19 +129,18 @@ export function RoleTree({
           <Chevron open={rootOpen} />
           <span className="topo-roletree__label" title={teamKey?.trim() || undefined}>{teamName?.trim() || "Team"}</span>
           <span className="topo-roletree__count">
-            {plural(agents.length, "agent")} · {plural(grouped.length, "role")}
+            {plural(count, "agent")} · {plural(grouped.length, "role")}
             {rootWorking ? ` · ${rootWorking} working now` : ""}
           </span>
         </button>
       </div>
-      {rootOpen && grouped.map(([role, list]) => {
+      {rootOpen && grouped.map(([role, list, busy]) => {
         const open = expanded.get(role) ?? list.length <= COLLAPSE_THRESHOLD;
         const pageCount = Math.ceil(list.length / PAGE_SIZE);
         const page = Math.min(pageCount - 1, pages.get(role) ?? 0);
         const first = page * PAGE_SIZE;
         const last = Math.min(list.length, first + PAGE_SIZE);
         const roleName = humanizeEnum(role) || role;
-        const busy = working(list);
         return (
           <div className="topo-roletree__section" key={role}>
             <button

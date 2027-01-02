@@ -81,7 +81,7 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
   const floorMs = options.floorMs ?? WORKGRAPH_REFRESH_FLOOR_MS;
   const activityFloorMs = options.activityFloorMs ?? WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS;
   const restFactor = options.restFactor ?? WORKGRAPH_REFRESH_REST_FACTOR;
-  let timer: { handle: unknown; at: number; kind: WorkGraphRefreshSignal } | null = null;
+  let timer: { handle: unknown; at: number } | null = null;
   let inFlight = false;
   let owed: WorkGraphRefreshSignal | null = null;
   // Whether a signal about the ledger came since the last refresh started:
@@ -105,7 +105,7 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
       clock.clear(timer.handle);
       timer = null;
     }
-    const planned = { handle: null as unknown, at, kind };
+    const planned = { handle: null as unknown, at };
     timer = planned;
     planned.handle = clock.set(() => {
       if (timer !== planned) return;
@@ -151,7 +151,9 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
       lastDuration = Math.max(0, durationMs);
       // A refresh planned before this one ended waits for the floor behind it.
       if (timer) {
-        const kind = timer.kind;
+        // An earlier activity timer can absorb a ledger signal without
+        // moving. Preserve that signal's priority when recalculating the floor.
+        const kind = ledgerSignalled ? "ledger" : "activity";
         clock.clear(timer.handle);
         timer = null;
         plan(kind);
@@ -179,7 +181,12 @@ export function createWorkGraphReadQueue(run: SingleFlight, runtimeKey: string) 
   let manual = false;
   let restart = false;
   let ledger = false;
-  return (mode: WorkGraphReadMode, changed: boolean, read: (by: WorkGraphReadMode, signal: boolean) => Promise<void>) => {
+  // During a read, manual describes the next queued request only.
+  const manualQueued = () => manual;
+  return (
+    mode: WorkGraphReadMode, changed: boolean,
+    read: (by: WorkGraphReadMode, signal: boolean, manualQueued: () => boolean) => Promise<void>,
+  ) => {
     manual ||= mode === "person";
     restart ||= mode !== "more";
     ledger ||= changed;
@@ -187,7 +194,7 @@ export function createWorkGraphReadQueue(run: SingleFlight, runtimeKey: string) 
       const by = manual ? "person" : restart ? "owed" : "more";
       const signal = ledger;
       manual = restart = ledger = false;
-      return read(by, signal);
+      return read(by, signal, manualQueued);
     });
   };
 }

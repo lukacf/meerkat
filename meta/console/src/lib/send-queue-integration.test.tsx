@@ -1,6 +1,7 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConsoleActivityProjection } from "@console-core";
 import { ConsoleApp } from "../ConsoleApp";
 import { createHttpConsoleTransport, type ConsoleCapabilities, type MetaConsoleTransport } from "./headless";
 import type { ConsoleAccessConfig, ConsoleFrame, ConsoleTimelineAccepted } from "../types";
@@ -99,6 +100,56 @@ describe("owner activity refresh", () => {
 });
 
 describe("stock durable queue integration", () => {
+  it("folds an ordered session history seed once and replays a tied start before its terminal", async () => {
+    const fake = transport(vi.fn());
+    const scope = { identity: "other", sourceKind: "session_history", status: "completed", data: {} };
+    const frames: ConsoleFrame[] = Array.from({ length: 100 }, (_, index) => ({
+      ...scope, id: "history-" + index, interactionId: "turn-" + Math.floor(index / 2),
+      event: index % 2 === 0 ? "user_input" : "text_complete", timestampMs: index + 1,
+    }));
+    // A saved assistant step can contain several concurrent tool calls.
+    const tools = Array.from({ length: 8 }, (_, i) => ({
+      ...scope, id: "tool-" + i, cursor: "console:" + (992 + i),
+      event: "tool_call_requested", timestampMs: 101, interactionId: "tools", runId: "batch",
+    }));
+    frames.push(...tools);
+    const fold = vi.spyOn(ConsoleActivityProjection.prototype, "fold");
+    const firstPage: string[][] = [];
+    let receive: ((frame: ConsoleFrame) => void) | undefined;
+    fake.queryTimeline = async input => ({ available: true, frames: input.identity ? [] : frames });
+    fake.subscribeTimeline = (_input, next) => {
+      receive = next;
+      firstPage.push(fold.mock.calls.filter(([frame]) => frame.identity === scope.identity).map(([frame]) => frame.id));
+      return () => {};
+    };
+    render(<ConsoleApp baseUrl="" storageNamespace="runtime/realm/principal" transport={fake} />);
+    await screen.findByTestId(`chat-composer:${identity}`);
+    await waitFor(() => expect(receive).toBeTypeOf("function"));
+    expect(firstPage[0]).toEqual(frames.map(frame => frame.id));
+
+    // Numeric transcript order and lexical replay order differ across a digit boundary.
+    fold.mockClear();
+    await act(async () => {
+      receive?.({ ...tools[0], id: "tool-next", cursor: "console:1000" });
+    });
+    const replay = fold.mock.calls.filter(([frame]) => frame.identity === scope.identity);
+    expect(replay.slice(-tools.length - 1).map(([frame]) => frame.id)).toEqual([
+      "tool-next", ...tools.map(frame => frame.id),
+    ]);
+
+    // A late start at the same timestamp must still sort before the terminal.
+    const tie = { ...scope, timestampMs: 102, interactionId: "tied", runId: "run" };
+    fold.mockClear();
+    await act(async () => {
+      receive?.({ ...tie, event: "run_completed", id: "terminal" });
+      receive?.({ ...tie, event: "run_started", id: "start" });
+      // The transcript now ends in a start, but the replay still ends in a terminal.
+      receive?.({ ...tie, event: "tool_call_requested", id: "tool" });
+    });
+    const calls = fold.mock.calls.filter(([frame]) => frame.identity === scope.identity);
+    expect(calls.slice(-3).map(([frame]) => frame.id)).toEqual(["start", "tool", "terminal"]);
+  });
+
   it.each(["interaction_complete", "interaction_failed"])("holds a queued send through an older run's %s and releases on the current run", async event => {
     const send = vi.fn(async input => ({ interaction_id: "new-work", identity: input.identity }));
     const fake = transport(send);

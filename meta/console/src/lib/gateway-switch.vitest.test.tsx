@@ -1142,3 +1142,84 @@ describe("two consoles on one page", () => {
     expect(consoleRequestCredentials(`${EAST}/console/experience`, consolePageOrigin())).toBeUndefined();
   });
 });
+
+describe("anonymous team ordinal lifetime", () => {
+  const A = "1f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+  const B = "6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+  const C = "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+  const teams = (...ids: string[]) => ({
+    topology: { live_snapshot: { mob_id: "ops-team", mobs: [
+      { mob_id: "ops-team", state: "running", member_count: 2 },
+      { mob_id: "research", parent_mob_id: "ops-team", host_identity: "planner", state: "running", member_count: 1 },
+      ...ids.map(mob_id => ({ mob_id, state: "running", member_count: 0 })),
+    ] } },
+  });
+  const displayed = (root: HTMLElement, id: string) =>
+    within(root).queryByTestId(`sidebar-mob-toggle:${id}`)?.querySelector(".sidebar__mob-label")?.textContent;
+  const expectNumber = (root: HTMLElement, id: string, n: number) =>
+    waitFor(() => expect(displayed(root, id)).toBe(`Team ${n}`));
+
+  it("keeps a returning team's number through roster reloads, but resets on a new storage scope", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const home = homeGateway(teams(A, B));
+      twoGateways(home, eastGateway());
+      const { container } = render(<ConsoleApp baseUrl="" />);
+      await expectNumber(container, B, 2);
+      const refresh = async (experience: Record<string, unknown>) => {
+        home.set({ experience });
+        await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      };
+      await refresh(teams(B, C));
+      await expectNumber(container, C, 3);
+      expect(displayed(container, A)).toBeUndefined();
+      await refresh(teams(C, A));
+      await expectNumber(container, A, 1);
+      expect(displayed(container, C)).toBe("Team 3");
+      await refresh({ ...teams(C, A), storage_scope: "console-storage:v1:replacement" });
+      await expectNumber(container, C, 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restarts numbering for a listed gateway and when switching back home", async () => {
+    const home = homeGateway({ gateways: [EAST_ENTRY], ...teams(A, B) });
+    twoGateways(home, eastGateway(teams(B, C)));
+    const { container } = render(<ConsoleApp baseUrl="" />);
+    await expectNumber(container, B, 2);
+    await show("east");
+    await expectNumber(container, B, 1);
+    await expectNumber(container, C, 2);
+    home.set({ experience: { gateways: [EAST_ENTRY], ...teams(B, C) } });
+    await show("home");
+    await homeIsShown();
+    await expectNumber(container, B, 1);
+    expect(screen.getByTestId("console-gateway-home").getAttribute("aria-current")).toBe("true");
+  });
+
+  it("isolates two consoles using the same storage and starts fresh after unmount", async () => {
+    const home = homeGateway(teams(A, B));
+    twoGateways(home, eastGateway());
+    const first = render(<ConsoleApp baseUrl="" />);
+    await expectNumber(first.container, B, 2);
+    home.set({ experience: teams(B, C) });
+    const second = render(<ConsoleApp baseUrl="" />);
+    await expectNumber(second.container, B, 1);
+    expect(displayed(first.container, B)).toBe("Team 2");
+    first.unmount();
+    const third = render(<ConsoleApp baseUrl="" />);
+    await expectNumber(third.container, B, 1);
+    expect(displayed(second.container, C)).toBe("Team 2");
+  });
+
+  it("starts fresh when the host changes the namespace on an existing root", async () => {
+    const home = homeGateway(teams(A, B));
+    twoGateways(home, eastGateway());
+    const app = render(<ConsoleApp baseUrl="" storageNamespace="first" />);
+    await expectNumber(app.container, B, 2);
+    home.set({ experience: teams(B, C) });
+    app.rerender(<ConsoleApp baseUrl="" storageNamespace="second" />);
+    await expectNumber(app.container, B, 1);
+  });
+});

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createIdentityLogCore,
+  extendTimelineCursors,
   hasSortedPrefix,
   insertSorted,
   mergeFrameUpdate,
@@ -16,6 +17,24 @@ function frame(id: string, timestampMs: number, extra: Partial<ConsoleFrame> = {
 }
 
 describe("identity log core", () => {
+  it("extends both paging bounds across unordered and repeated chat pages", () => {
+    const log = { oldestTimelineCursor: "console:005", latestTimelineCursor: "console:9" };
+    const page = (...cursors: (string | undefined)[]) =>
+      extendTimelineCursors(log, cursors.map((cursor, i) => frame(String(i), i, { cursor })));
+    page("console:9", "console:5", "", undefined, "opaque");
+    expect(log).toEqual({ oldestTimelineCursor: "console:005", latestTimelineCursor: "console:9" });
+    page("console:20", "console:003", "console:3", "console:13");
+    expect(log).toEqual({ oldestTimelineCursor: "console:003", latestTimelineCursor: "console:20" });
+  });
+
+  it("uses the last nonempty opaque cursor only until each bound becomes numeric", () => {
+    const log = { oldestTimelineCursor: "console:0", latestTimelineCursor: "start" };
+    extendTimelineCursors(log, ["first", "last", ""].map(cursor => frame(cursor, 1, { cursor })));
+    expect(log).toEqual({ oldestTimelineCursor: "console:0", latestTimelineCursor: "last" });
+    extendTimelineCursors(log, [frame("a", 5), frame("b", 3, { cursor: "opaque" })]);
+    expect(log).toEqual({ oldestTimelineCursor: "console:0", latestTimelineCursor: "console:5" });
+  });
+
   it("only reuses a folded prefix on a true append to the sorted view", () => {
     const log = createIdentityLogCore();
     const snapshot = () => ({ sortedFrames: sortedEvents(log), version: log.version, length: log.events.length });

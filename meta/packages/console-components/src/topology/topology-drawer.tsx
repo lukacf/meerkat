@@ -121,7 +121,7 @@ export function topologyNowLine(
   return { text: word, ...(since ? { detail: `last active ${since}` } : {}), live: false };
 }
 
-function label(graph: TopoGraph, id: string): string {
+function label(graph: Pick<TopoGraph, "byId" | "sources">, id: string): string {
   return graph.byId.get(id)?.label || graph.sources.find((source) => source.id === id)?.label || id;
 }
 
@@ -418,8 +418,26 @@ function EdgeDrawer(props: TopologyDrawerProps & { edge: TopoEdge }): React.JSX.
   );
 }
 
-function SourceDrawer(props: TopologyDrawerProps & { source: TopoSource }): React.JSX.Element {
-  const { source, graph } = props;
+// Traffic changes the edges, but not a channel's delivery list. Pass only
+// the stable lookup tables and callbacks needed to render the recipients.
+const SourceDrawer = React.memo(function SourceDrawer(
+  props: Pick<TopologyDrawerProps, "onSelect" | "onClose"> &
+    Pick<TopoGraph, "byId" | "sources" | "resolve"> & { source: TopoSource },
+): React.JSX.Element {
+  const { source, resolve } = props;
+  // A managed channel may feed every member. Group the channel's own
+  // routes once, keeping the order of delivery keys for each recipient.
+  const routeKeys = React.useMemo(() => {
+    const keys = new Map<string, string[]>();
+    for (const route of source.routes) {
+      const recipient = resolve(route.recipient);
+      if (recipient == null) continue;
+      const list = keys.get(recipient);
+      if (list) list.push(route.key);
+      else keys.set(recipient, [route.key]);
+    }
+    return keys;
+  }, [source.routes, resolve]);
   return (
     <DetailDrawer
       testId="topology-drawer"
@@ -432,11 +450,11 @@ function SourceDrawer(props: TopologyDrawerProps & { source: TopoSource }): Reac
           {source.recipients.map((recipient) => (
             <li key={recipient} className="topo-drawer__connection">
               <button type="button" className="topo-drawer__peer" onClick={() => props.onSelect({ kind: "agent", id: recipient })}>
-                <AgentAvatar name={label(graph, recipient)} size={18} />
-                {label(graph, recipient)}
+                <AgentAvatar name={label(props, recipient)} size={18} />
+                {label(props, recipient)}
               </button>
               <span className="topo-drawer__words">
-                {source.routes.filter((route) => graph.resolve(route.recipient) === recipient).map((route) => route.key).join(", ")}
+                {routeKeys.get(recipient)?.join(", ")}
               </span>
             </li>
           ))}
@@ -444,7 +462,7 @@ function SourceDrawer(props: TopologyDrawerProps & { source: TopoSource }): Reac
       </DrawerSection>
     </DetailDrawer>
   );
-}
+});
 
 function StoreDrawer(props: TopologyDrawerProps & { store: ConsoleTopologyStore }): React.JSX.Element {
   const { store } = props;
@@ -477,7 +495,16 @@ export function TopologyDrawer(props: TopologyDrawerProps): React.JSX.Element | 
   }
   if (target.kind === "source") {
     const source = graph.sources.find((candidate) => candidate.id === target.id);
-    return source ? <SourceDrawer {...props} source={source} /> : null;
+    return source ? (
+      <SourceDrawer
+        source={source}
+        byId={graph.byId}
+        sources={graph.sources}
+        resolve={graph.resolve}
+        onSelect={props.onSelect}
+        onClose={props.onClose}
+      />
+    ) : null;
   }
   const store = graph.stores.find((candidate) => `store:${candidate.id}` === target.id);
   return store ? <StoreDrawer {...props} store={store} /> : null;

@@ -19736,6 +19736,7 @@ button.signal__event:hover .signal__event-label {
   }
 }
 .conv-turn {
+  translate: var(--conv-return-translate, none);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -22801,14 +22802,12 @@ button.agent-connections__peer:focus-visible {
 .roster__cards {
   padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-5);
 }
-.roster__cards .roster__band {
-  padding-bottom: var(--_cc-sp-5);
-}
 .roster__cards .roster__group-head {
+  grid-column: 1 / -1;
   padding-block: 8px;
   margin: 0;
 }
-.roster__cards .roster__band:has([data-roster-index="0"]) > .roster__group-head {
+.roster__cards .roster__group-head[data-first] {
   padding-top: 0;
 }
 .roster__group-head {
@@ -22827,7 +22826,7 @@ button.agent-connections__peer:focus-visible {
 }
 .roster__grid {
   display: grid;
-  gap: var(--_cc-sp-5);
+  column-gap: var(--_cc-sp-5);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -22835,6 +22834,7 @@ button.agent-connections__peer:focus-visible {
 .roster__cell {
   display: flex;
   min-width: 0;
+  padding-bottom: var(--_cc-sp-5);
 }
 .roster__cell > .cc-entity {
   flex: 1 1 auto;

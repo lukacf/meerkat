@@ -17,6 +17,7 @@ import {
   normalizeTopologyOperationReceipt,
   parseConsoleTopologyEndpointKey,
   pendingTopologyReceipt,
+  prepareConsoleTopologyQuery,
   resolveAmbiguousConsoleTopologyMutation,
   topologyApplyParams,
   topologyAgentChatActions,
@@ -117,6 +118,39 @@ test("topology nodes name a nameless agent the way every surface does", () => {
   assert.equal(label("incident-commander"), "Incident Commander");
 });
 
+test("reversed observations update flags in place and avoid adding an unflagged pair twice", () => {
+  const a = { identity: "a|b" };
+  const b = { identity: "a", authority: "b" };
+  const c = { identity: "c:\u0000" };
+  const d = { identity: "d" };
+  const prepare = prepareConsoleTopologyQuery(query({
+    nodes: [a, b, c, d].map((endpoint) => ({ endpoint })),
+    edges: [
+      { edge: { a, b }, actual: true, suppressed: true },
+      { edge: { a, b: c }, actual: true },
+      { edge: { a: c, b: d } },
+      { edge: { a: b, b: a }, desired: true },
+    ],
+  }), { capabilities: editableCapabilities });
+  assert.ok(prepare);
+  const base = prepare();
+  const aId = endpointId(a.identity);
+  const bId = endpointId(b.identity, b.authority);
+  const cId = endpointId(c.identity);
+  const dId = endpointId(d.identity);
+  assert.equal(base.management.health, "degraded");
+  assert.deepEqual(base.management.affordances.map((grant) => grant.state), [
+    "degraded", "connected", "disconnected",
+  ]);
+  assert.deepEqual(base.links.map((link) => link.actual), [false, true]);
+  assert.deepEqual(base.nodes[0]?.wired_to, [bId, cId].sort());
+  const selected = prepare(cId);
+  assert.equal(selected.management.affordances.length, 4);
+  const pairs = selected.management.affordances.map(({ edge }) => [edge.from, edge.to]);
+  assert.deepEqual(pairs, [[aId, bId], [aId, cId], [cId, dId], [bId, cId]].map((pair) => pair.sort()));
+  assert.equal(prepare().management.affordances.length, 3);
+});
+
 test("topology query maps authoritative edges and intersects both endpoint grants", () => {
   const normalized = normalizeConsoleTopologyQuery(query(), {
     capabilities: editableCapabilities,
@@ -159,6 +193,107 @@ test("topology query maps authoritative edges and intersects both endpoint grant
     )?.actions.disconnect?.state,
     "denied",
   );
+});
+
+test("repeated links share endpoint keys only within their effective authority", () => {
+  const home = "ops|west";
+  const local = { identity: "peer/%" };
+  const remote = { identity: local.identity, authority: "other" };
+  const overlap = { identity: "west|peer/%", authority: "ops" };
+  const input = query({
+    authority: home,
+    nodes: [{ endpoint: local, affordances: { can_connect: true } }],
+    edges: [
+      { edge: { a: local, b: remote }, actual: true },
+      { edge: { a: remote, b: { ...local, authority: home } }, actual: true },
+      { edge: { a: overlap, b: remote }, actual: true },
+    ],
+  });
+  const result = normalizeConsoleTopologyQuery(input, { capabilities: editableCapabilities });
+  assert.ok(result);
+  const ids = [endpointId(local.identity, home), endpointId(remote.identity, "other"), endpointId(overlap.identity, "ops")];
+  assert.deepEqual(result.nodes.map((node) => node.identity), ids);
+  assert.deepEqual(result.nodes[1]?.wired_to, [ids[0], ids[2]].sort());
+  assert.equal(result.links.length, 2);
+  assert.ok(result.management.affordances.every((pair) => pair.actions.connect?.state === "denied"));
+});
+
+test("switching between linked and unlinked snapshots keeps each source in its own authority", () => {
+  const linked = prepareConsoleTopologyQuery(query({ authority: "team/a" }));
+  const unlinked = prepareConsoleTopologyQuery(query({ authority: "team/b", edges: [] }));
+  assert.ok(linked && unlinked);
+  const first = linked(endpointId("incident-commander", "team/a"));
+  const second = unlinked(endpointId("incident-commander", "team/b"));
+  assert.deepEqual(first.nodes[0]?.wired_to, [endpointId("payments-sre", "team/a")]);
+  assert.equal(second.nodes[0]?.identity, endpointId("incident-commander", "team/b"));
+  assert.deepEqual(second.nodes[0]?.wired_to, []);
+  assert.equal(second.links.length, 0);
+  assert.deepEqual(linked(null).nodes, first.nodes);
+});
+
+test("picker targets preserve observed pair order without adding graph links", () => {
+  const a = { identity: "incident-commander" };
+  const b = { identity: "payments-sre" };
+  const remote = { identity: "payments-sre", authority: "other" };
+  const result = normalizeConsoleTopologyQuery(query({
+    edges: [
+      { edge: { a, b }, declared: true },
+      { edge: { a: b, b: remote }, actual: true },
+      { edge: { a: b, b: a }, actual: true },
+    ],
+  }), { connectionSourceId: endpointId(a.identity), capabilities: editableCapabilities });
+  assert.ok(result);
+  const [first, second, localTarget, remoteTarget] = result.management.affordances;
+  assert.equal(result.management.affordances.length, 4);
+  assert.equal(result.links.length, 2);
+  assert.deepEqual(result.links.map(({ from, to }) => ({ from, to })), [first.edge, second.edge]);
+  assert.equal(first.state, "connected");
+  assert.equal(localTarget.actions.connect?.state, "allowed");
+  assert.equal(remoteTarget.actions.connect?.state, "denied");
+  assert.equal(remoteTarget.edge.to, endpointId(b.identity, "other"));
+});
+
+test("changing picker sources reuses the snapshot without keeping prior grants", () => {
+  const a = endpointId("incident-commander");
+  const b = endpointId("payments-sre");
+  const c = endpointId("api-investigator");
+  const select = prepareConsoleTopologyQuery(query(), { capabilities: editableCapabilities });
+  assert.ok(select);
+  const base = select(null);
+  const first = select(a);
+  const next = select(b);
+  for (const snapshot of [first, next, select(c)]) {
+    assert.equal(snapshot.nodes, base.nodes);
+    assert.equal(snapshot.links, base.links);
+    assert.equal(snapshot.management.operations, base.management.operations);
+    assert.equal(snapshot.management.affordances[0], base.management.affordances[0]);
+  }
+  assert.deepEqual(first.management.affordances.map(({ edge }) => edge), [
+    { from: a, to: b }, { from: c, to: a },
+  ]);
+  assert.deepEqual(next.management.affordances.map(({ edge }) => edge), [
+    { from: a, to: b }, { from: c, to: b },
+  ]);
+  assert.equal(next.management.affordances[1]?.actions.disconnect?.state, "denied");
+  assert.equal(select("missing"), base);
+  assert.equal(select(null).management.affordances.length, 1);
+});
+
+test("a new snapshot replaces receipts and permissions even at the same revision", () => {
+  const source = endpointId("incident-commander");
+  const initial = prepareConsoleTopologyQuery(query(), { capabilities: editableCapabilities });
+  const refreshed = prepareConsoleTopologyQuery(query(), {
+    capabilities: editableCapabilities,
+    consoleReadOnly: true,
+    operations: [{ operationId: "latest", action: "disconnect", status: "running" }],
+  });
+  assert.ok(initial && refreshed);
+  assert.equal(initial(source).management.affordances[1]?.actions.connect?.state, "allowed");
+  const current = refreshed(source).management;
+  assert.equal(current.operations?.[0]?.operationId, "latest");
+  assert.equal(current.policy.mode, "read_only");
+  assert.equal(current.affordances[1]?.actions.connect?.state, "denied");
+  assert.equal(prepareConsoleTopologyQuery(null), null);
 });
 
 test("topology query fails closed on missing endpoint affordances and global read-only", () => {

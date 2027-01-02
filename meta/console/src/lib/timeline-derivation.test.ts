@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { RealisticTimeline, assistantReply, type WireFrame } from "../perf/realistic-transcript";
 import { deriveTimelineEntries, timelineDerivationStats, type TimelineDerivation, type TimelineDerivationOptions } from "./adapters";
-import { createIdentityLogCore, pushFrame, sortedEvents } from "./identity-log";
+import { createIdentityLogCore, mergeFrameUpdate, pushFrame, sortedEvents } from "./identity-log";
 import { parseSseFrames } from "./network";
 import type { ConsoleAgent, ConsoleFrame } from "../types";
 import { reconcileRuntimeAppendFrames } from "../../../packages/console-core/src/runtime-append-projection";
@@ -291,4 +291,87 @@ test("extending a derivation never moves the boundary that holds older notices b
   const full = deriveTimelineEntries(agent, [...loaded, late], paged);
   assert.equal(shows(full), true, "the older chunk extends the loaded range past the notice");
   assert.deepEqual(deriveTimelineEntries(agent, [...loaded, late], paged, previous).entries, full.entries);
+});
+
+test("a repeated delivered send keeps the transcript and can still extend a live answer", () => {
+  const timeline = new RealisticTimeline(12);
+  const log = createIdentityLogCore();
+  const page = timeline.recent(200).frames;
+  const ingest = () => {
+    for (const frame of consoleFrames(page)) {
+      if (frame.event === "frame_updated") mergeFrameUpdate(log, (frame.data as { frame: ConsoleFrame }).frame);
+      else pushFrame(log, frame.id, frame);
+    }
+  };
+  ingest();
+  const first = deriveTimelineEntries(agent, sortedEvents(log), options);
+  const version = log.version;
+  ingest();
+  assert.ok(log.version > version);
+  const repeated = deriveTimelineEntries(agent, sortedEvents(log), options, first);
+  assert.equal(repeated.entries, first.entries);
+  assert.deepEqual(repeated.entries, deriveTimelineEntries(agent, sortedEvents(log), options).entries);
+
+  const stream = consoleFrames(timeline.streamReply("Some more words", 4));
+  const delta = stream.findIndex(frame => frame.event === "text_delta");
+  for (const frame of stream.slice(0, delta + 1)) pushFrame(log, frame.id, frame);
+  const open = deriveTimelineEntries(agent, sortedEvents(log), options, repeated);
+  ingest();
+  const next = stream[delta + 1];
+  assert.equal(next.event, "text_delta");
+  pushFrame(log, next.id, next);
+  const extended = deriveTimelineEntries(agent, sortedEvents(log), options, open);
+  assert.equal(open.resume, null);
+  assert.deepEqual(extended.entries, deriveTimelineEntries(agent, sortedEvents(log), options).entries);
+});
+
+test("a same-version send correction, ownership change or reordering still replays the log", () => {
+  const data = { content: "send", origin: "console", handling_mode: "queue" };
+  const send: ConsoleFrame = {
+    id: "one", timestampMs: 10, event: "user_input", sourceKind: "send", status: "delivered",
+    runtimeKey: "main", identity: "router:main", sessionId: "s", frameVersion: 2, data,
+  };
+  const other = { ...send, id: "two", timestampMs: 20 };
+  for (const change of [
+    { data: { ...data, content: "edit" } }, { data: { ...data, origin: "remote" } },
+    { data: { ...data, extra: undefined } }, { data: { ...data, attachments: [] } },
+    { runtimeKey: "other" }, { identity: "other" }, { sessionId: "other" }, { mobId: "other" },
+    { status: "rejected" }, { cursor: "console:3" }, { frameVersion: 3 }, { timestampMs: 30 },
+  ]) {
+    const first = deriveTimelineEntries(agent, [send, other], options);
+    const next = [{ ...send, ...change }, { ...other }].sort((a, b) => a.timestampMs! - b.timestampMs!);
+    const actual = deriveTimelineEntries(agent, next, options, first);
+    assert.ok(first.resume);
+    assert.deepEqual(actual.entries, deriveTimelineEntries(agent, next, options).entries);
+  }
+});
+
+test("a prepend repositions undated reasoning and keeps the new interaction minimum for the next delta", () => {
+  const frames: ConsoleFrame[] = [
+    { id: "steer", event: "user_input", interactionId: "second", timestampMs: 150, data: { content: "Steer" } },
+    { id: "answer", event: "text_delta", interactionId: "first", timestampMs: 200, cursor: "console:4", data: { delta: "A" } },
+    { id: "thought", event: "reasoning_complete", interactionId: " first ", data: { content: "Checking" } },
+  ];
+  const recent = deriveTimelineEntries(agent, frames, options);
+  assert.deepEqual(recent.resume?.fold.sortedFrames.map(frame => frame.id), ["steer", "thought", "answer"]);
+  const earlier: ConsoleFrame = {
+    id: "prompt", event: "user_input", interactionId: "first", timestampMs: 100, data: { content: "Start" },
+  };
+  const expanded = [earlier, ...frames];
+  const paged = deriveTimelineEntries(agent, expanded, options, recent);
+  assert.deepEqual(paged.resume?.fold.sortedFrames.map(frame => frame.id), ["prompt", "thought", "steer", "answer"]);
+  assert.equal(paged.resume?.interactionStartMs.get("first"), 100);
+  assert.equal(recent.resume?.interactionStartMs.get("first"), 200);
+  const next = [...expanded, { ...frames[1], id: "tail", timestampMs: 210, cursor: "console:5", data: { delta: "B" } }];
+  const streamed = deriveTimelineEntries(agent, next, options, paged);
+  assert.equal(paged.resume, null);
+  assert.deepEqual(streamed.entries, deriveTimelineEntries(agent, next, options).entries);
+});
+
+test("tied interaction timestamps preserve arrival order when a cursor is missing", () => {
+  const row: ConsoleFrame = { id: "a", event: "text_delta", timestampMs: 100, interactionId: "one", data: { delta: "A" } };
+  const input = [{ ...row, cursor: "console:2" }, { ...row, id: "b", sessionId: "other" },
+    { ...row, id: "c", cursor: "console:3" }];
+  const sorted = deriveTimelineEntries(agent, input, options).resume!.fold.sortedFrames;
+  for (let i = 0; i < input.length; i++) assert.equal(sorted[i], input[i]);
 });

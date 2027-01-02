@@ -62,7 +62,7 @@ async function mountedDeployment(initialReceipt, verify, fixture = {}) {
     HTMLElement: dom.window.HTMLElement, sessionStorage: dom.window.sessionStorage, localStorage: dom.window.localStorage,
     IS_REACT_ACT_ENVIRONMENT: true,
     setTimeout(callback, delay, ...args) {
-      if (delay !== 1500) return originalSetTimeout(callback, delay, ...args);
+      if (delay !== 1500 && delay !== 500) return originalSetTimeout(callback, delay, ...args);
       const token = { syntheticPoll: ++nextPoll };
       polls.set(token, () => callback(...args));
       return token;
@@ -200,6 +200,7 @@ async function mountedDeployment(initialReceipt, verify, fixture = {}) {
       failOptions(message) { optionsFailure = message; },
       returnStartResponse() { returnStartResponse = true; },
       loseStatusReads() { failStatusReads = true; },
+      pendingPolls: () => polls.size,
       holdStatusRead() { assert.equal(heldStatusRead, null); heldStatusRead = { resolve: null }; },
       async releaseStatusRead() {
         assert.equal(typeof heldStatusRead?.resolve, "function");
@@ -271,17 +272,19 @@ test("an unavailable status check labels saved installation details until a fres
 
 test("a held status recovery labels the retained stopped result while checking the admitted start", async () => {
   await mountedDeployment({ ...stopped, execution_mode: "background", detail: "This application is stopped." },
-    async ({ document, calls, button, loseStartResponse, holdStatusRead, releaseStatusRead }) => {
+    async ({ document, calls, button, loseStartResponse, holdStatusRead, releaseStatusRead, pendingPolls }) => {
       holdStatusRead();
       loseStartResponse();
       await act(async () => button("Start installed application").click());
       try {
+        assert.equal(pendingPolls(), 0, "A delayed status check must not overlap an automatic poll.");
         assert.equal(document.querySelector(".deployment-panel > h2").textContent, "Checking installation status");
         assert.ok([...document.querySelectorAll(".deployment-panel > p")]
           .some(node => node.textContent === "Last saved update: This application is stopped."));
         assert.equal(button("Start installed application").disabled, true);
         assert.equal(calls.filter(call => call.method === "POST").length, 1);
       } finally { await releaseStatusRead(); }
+      assert.equal(pendingPolls(), 1);
       assert.equal(document.querySelector(".deployment-panel > h2").textContent, "Your custom application is running");
       assert.equal(button("Stop application").disabled, true,
         "Fresh runtime status does not establish settlement of the original start command.");

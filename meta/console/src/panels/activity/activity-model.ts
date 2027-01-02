@@ -347,7 +347,7 @@ export function buildActivityEntries(frames: readonly ConsoleFrame[], options: B
   for (const frame of frames) {
     const atMs = frame.timestampMs;
     if (typeof atMs !== "number" || !Number.isFinite(atMs)) continue;
-    const classified = classifyFrame(frame, options.directory);
+    const classified = activityClassification(frame, options.directory);
     if (classified.internal && !options.includeInternal) continue;
     const message = messageEndOf(frame, classified, envelopes, refused);
     const candidate = Object.assign(plainEntry(frame, classified, atMs, message), {
@@ -396,6 +396,26 @@ interface PreparedEvent {
   entry?: ActivityEntry;
 }
 
+// The ledger has already classified most history without a directory.
+// Reuse those snippets and spans only for events whose keys and words do
+// not resolve names. Failures can use an agent's possessive display name.
+function activityClassification(frame: ConsoleFrame, directory?: AgentDirectory) {
+  switch (frame.event) {
+    case "interaction_started":
+    case "interaction_complete":
+    case "run_started":
+    case "run_completed":
+    case "turn_started":
+    case "turn_completed":
+    case "tool_execution_started":
+      return classifyFrame(frame);
+    case "tool_execution_completed":
+    case "tool_result_received":
+      if (recordOf(frame.data).is_error !== true) return classifyFrame(frame);
+  }
+  return classifyFrame(frame, directory);
+}
+
 function sourceKey(frame: ConsoleFrame) {
   return frame.id ? `${frame.id}\u0000${frame.event}` : consoleFrameRowKey(frame);
 }
@@ -403,8 +423,8 @@ function sourceKey(frame: ConsoleFrame) {
 /** An agent log can grow in the middle of the combined history, while
  * the live stream grows at the front. Only reuse a previous result if
  * every old frame is present, in the same order and by reference. */
-function additions(previous: readonly ConsoleFrame[], next: readonly ConsoleFrame[]) {
-  if (next.length < previous.length || next.length > previous.length + 128) return null;
+function additions(previous: readonly ConsoleFrame[], next: readonly ConsoleFrame[], limit = 128) {
+  if (next.length < previous.length || next.length > previous.length + limit) return null;
   const added: ConsoleFrame[] = [];
   if (previous !== next) {
     let i = 0;
@@ -424,8 +444,19 @@ const NO_FRAMES: readonly ConsoleFrame[] = [];
  * duplicate logical events still use the ordinary resolver together, in
  * their original order. Never mutate a published list or entry. */
 export function createActivityProjection(options: BuildActivityOptions = {}, visible?: (frame: ConsoleFrame) => boolean) {
-  const cache = new WeakMap<ConsoleFrame, PreparedEvent | null>();
+  let cache = new WeakMap<ConsoleFrame, PreparedEvent | null>();
+  // A page containing messages or corrections needs an ordered merge.
+  // Reuse the source keys of unchanged frames across those rebuilds.
+  let sourceKeys = new WeakMap<ConsoleFrame, string>();
+  function keyOf(frame: ConsoleFrame) {
+    const cached = sourceKeys.get(frame);
+    if (cached !== undefined) return cached;
+    const key = sourceKey(frame);
+    sourceKeys.set(frame, key);
+    return key;
+  }
   let related: ConsoleFrame[] = [];
+  let replacedCopies = false;
   let resolved: ActivityEntry[] = [];
   let last: { live: readonly ConsoleFrame[]; history: readonly ConsoleFrame[]; entries: ActivityEntry[] } | undefined;
   // Copies in source order. A null group may interact with other keys
@@ -441,7 +472,7 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
     if (visible && !visible(frame)) return null;
     const receipt = isSendResult(frame);
     if (!receipt && !Number.isFinite(frame.timestampMs)) return null;
-    const classified = classifyFrame(frame, options.directory);
+    const classified = activityClassification(frame, options.directory);
     // Even a result hidden as internal can alter a visible send.
     if (!receipt && classified.internal && !options.includeInternal) {
       cache.set(frame, null);
@@ -490,15 +521,25 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
     return found.size === moved.size ? next.slice(0, count) : null;
   }
 
-  function append(previous: ActivityEntry[], live: ConsoleFrame[], history: ConsoleFrame[], prepended: boolean) {
+  function append(previous: ActivityEntry[], live: ConsoleFrame[], history: ConsoleFrame[], prepended: boolean,
+    allHistory: readonly ConsoleFrame[]) {
     const fresh = new Map<string, PreparedEvent>();
     const added = indexSources([live, history]);
     const replace = new Set<string>();
+    // Only plain history insertions with unique sources preserve source order.
+    // A live replacement can have changed a group outside the last resolver.
+    const canResolvePage = !live.length && history.length > 128 && !replacedCopies
+      && last && seen.size === last.live.length + last.history.length && added.size === history.length;
+    let group: Set<ConsoleFrame> | undefined;
     for (const [key, frame] of added) {
       if (seen.has(key)) return null;
       const event = prepare(frame);
       if (!event) continue;
-      if (event.related || fresh.has(event.key)) return null;
+      if (fresh.has(event.key)) return null;
+      if (event.related) {
+        if (!canResolvePage || keys.has(event.key)) return null;
+        (group ??= new Set(related)).add(frame);
+      }
       if (keys.has(event.key)) {
         // A live copy ahead of saved history can change the winning
         // text or timestamp. Other insertion orders and receipts
@@ -510,9 +551,14 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
     }
     for (const [key, frame] of added) seen.set(key, frame);
     if (!fresh.size) return previous;
+    if (replace.size) replacedCopies = true;
     const rows: ActivityEntry[] = [];
     for (const event of fresh.values()) {
       if (event.sender) inputs.push(event);
+      if (event.related) {
+        keys.set(event.key, null);
+        continue;
+      }
       const old = keys.get(event.key);
       if (old) {
         const copies = Array.isArray(old) ? [event, ...old] : [event, old];
@@ -523,8 +569,21 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
         keys.set(event.key, event);
       }
     }
+    if (group) {
+      // A receipt can change an earlier row. Resolve all linked frames again
+      // in source order but keep the unrelated events and both indexes.
+      const together: ConsoleFrame[] = [];
+      for (const source of [last!.live, allHistory]) {
+        for (const frame of source) if (group.has(frame)) together.push(frame);
+      }
+      for (const row of resolved) replace.add(row.key);
+      related = together;
+      resolved = buildActivityEntries(together, options);
+      for (const row of resolved) rows.push(row);
+    }
     rows.sort(activityOrder);
     const rest = replace.size ? previous.filter(row => !replace.has(row.key)) : previous;
+    if (!rows.length) return rest;
     if (!rest.length || activityOrder(rows[rows.length - 1], rest[0]) < 0) return rows.concat(rest);
     return rest.concat(rows).sort(activityOrder);
   }
@@ -543,9 +602,12 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
     }
     if (last && !changedSender) {
       const first = additions(last.live, live) ?? rollover(last.live, live, history);
-      const second = first && additions(last.history, history);
+      // Today and Logs can receive four 1,000-frame history pages together.
+      // Let independent pages reuse the index just like small live updates.
+      const limit = last.history.length ? 4_000 : 128;
+      const second = first && additions(last.history, history, limit);
       const entries = first && second && append(last.entries, first, second,
-        first.every((frame, i) => frame === live[i]));
+        first.every((frame, i) => frame === live[i]), history);
       if (entries) {
         last = { live, history, entries };
         return entries;
@@ -554,7 +616,19 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
 
     const events: PreparedEvent[] = [];
     keys.clear();
-    seen = indexSources([live, history]);
+    replacedCopies = false;
+    // Other panels may keep old logs alive. Once history is cleared,
+    // release both caches while preserving unchanged live entries.
+    if (last?.history.length && !history.length) {
+      const kept = new WeakMap<ConsoleFrame, PreparedEvent | null>();
+      for (const frame of live) {
+        const event = cache.get(frame);
+        if (event !== undefined) kept.set(frame, event);
+      }
+      cache = kept;
+      sourceKeys = new WeakMap();
+    }
+    seen = indexSources([live, history], last?.history.length && history.length ? keyOf : sourceKey);
     inputs.length = 0;
     for (const frame of seen.values()) {
       const event = prepare(frame);
@@ -602,11 +676,11 @@ export function mergeFrameSources(...sources: ReadonlyArray<readonly ConsoleFram
   return [...indexSources(sources).values()];
 }
 
-function indexSources(sources: ReadonlyArray<readonly ConsoleFrame[] | null | undefined>) {
+function indexSources(sources: ReadonlyArray<readonly ConsoleFrame[] | null | undefined>, keyOf = sourceKey) {
   const byKey = new Map<string, ConsoleFrame>();
   for (const source of sources) {
     for (const frame of source ?? []) {
-      const key = sourceKey(frame);
+      const key = keyOf(frame);
       const held = byKey.get(key);
       if (!held || (frame.frameVersion ?? 0) > (held.frameVersion ?? 0)
         || ((frame.frameVersion ?? 0) === (held.frameVersion ?? 0) && (frame.updatedAtMs ?? 0) > (held.updatedAtMs ?? 0))) {

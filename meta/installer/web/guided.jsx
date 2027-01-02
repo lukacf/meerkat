@@ -56,7 +56,7 @@ import { SavedSetupBuildStatus } from "./saved-setup-build-status.jsx";
 import { captureSavedBuildNavigation, savedBuildNavigationMatches } from "./saved-build-navigation.mjs";
 import { rehearsalNavigationIntent } from "./rehearsal-panel.mjs";
 import { implementationCanDownload, implementationPackageUrl } from "./implementation-panel.mjs";
-import { packagePreparationReason, PACKAGE_REVISION_PROMPT } from "./package-availability.mjs";
+import { agentTeamAvailability, agentTeamPreparationReason, packagePreparationReason, PACKAGE_REVISION_PROMPT } from "./package-availability.mjs";
 import {
   createGuideStorage,
   GUIDE_CREATION_KEY,
@@ -346,8 +346,15 @@ export function guideStatusText({ state, error, appError, busy, ready, review, q
   const failure = savedGuideFailure(state);
   if (failure) return failure.detail || "The guide could not finish this response. Your saved setup is preserved. Retry when ready.";
   if (progress) return progress.title;
-  if (ready) return agentTeamAvailable ? "Plan accepted. Download your agent team, or build a custom application."
-    : "Plan accepted. Build your application to install it.";
+  if (ready) {
+    const canBuild = !packagePreparationReason(state);
+    const canExport = agentTeamAvailable && !agentTeamPreparationReason(state);
+    if (canExport && canBuild) return "Plan accepted. Download your agent team, or build a custom application.";
+    if (canExport) return "Plan accepted. Download your agent team.";
+    if (!canBuild) return "Plan accepted. Review the package requirements.";
+    return agentTeamAvailable ? "Plan accepted. Review the team package requirements or open the application builder."
+      : "Plan accepted. Build your application to install it.";
+  }
   if (review) return "Plan ready";
   if (state?.status === "refining") return "Your updated draft is saved. Keep refining it, or explore the next step below.";
   return question?.title || "Your guide is ready.";
@@ -560,7 +567,9 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
   const remaining = Array.isArray(state.readiness?.implementation_blockers) ? state.readiness.implementation_blockers : [];
   const optional = optionalExport || remaining.length > 0;
   const installationKnown = deploymentObservation === "known";
-  const packageReason = packagePreparationReason(state, plan);
+  const packageReason = agentTeamPreparationReason(state, plan);
+  const availability = agentTeamAvailability(state, plan);
+  const dockerPreferred = preferDocker(plan, availability);
   const content = <section className="setup-review-card setup-team-package" aria-label="Agent team package" ref={optional ? undefined : targetRef}>
     <span className="setup-eyebrow">{proposed ? "CURRENT PROPOSED PLAN" : "ACCEPTED PLAN"}</span>
     <h2>{packageReason ? "Your agent team design" : "Use your agent team"}</h2>
@@ -570,11 +579,11 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
         onClick={() => onRevise(PACKAGE_REVISION_PROMPT, { id: state.id, version: state.version })}>Revise with guide <Icon name="arrow" size={16} /></GuideRequestButton>}
     </div> : <><p>Use the Console with your agents, configured tools and permitted notes. Download this package without waiting for a custom application build.</p>
     {proposed && <p>This exports the current proposal, including its proposed defaults. Downloading does not accept the plan.</p>}</>}
-    {!dockerAtEntry && !packageReason && <DockerDeployment status={dockerStatus} plan={plan} Icon={Icon} disabled={blocked || packageBusy}
+    {!dockerAtEntry && !packageReason && <DockerDeployment status={dockerStatus} plan={plan} availability={availability} Icon={Icon} disabled={blocked || packageBusy}
       download={() => onPackage(true, "docker", state)} />}
-    {nativeTeamCanInstall(state) && onInstall && <button className={preferDocker(plan) ? "setup-action" : "setup-action primary"} disabled={blocked}
+    {nativeTeamCanInstall(state) && onInstall && <button className={dockerPreferred ? "setup-action" : "setup-action primary"} disabled={blocked}
       onClick={() => onInstall(state)}>{installationKnown ? "Install agent team" : "Review installation status"} <Icon name="arrow" size={16} /></button>}
-    <button className={`setup-action${preferDocker(plan) || nativeTeamCanInstall(state) && onInstall ? "" : " primary"}`} disabled={blocked || !!packageReason} onClick={() => { if (!packagePreparationReason(state, plan)) onPackage(true, "native", state); }}>
+    <button className={`setup-action${dockerPreferred || nativeTeamCanInstall(state) && onInstall ? "" : " primary"}`} disabled={blocked || !!packageReason} onClick={() => { if (!agentTeamPreparationReason(state, plan)) onPackage(true, "native", state); }}>
       {packageBusy ? "Preparing package..." : "Download agent team package"} <Icon name="download" size={16} />
     </button>
     {downloadedKey && downloadedKey === nativeTeamPackageKey(state) && <small className="setup-download-success" role="status"><Icon name="check" size={13} /> Package download started</small>}
@@ -2077,7 +2086,7 @@ export function GuidedSetup({
     const inputs = canonicalJson({ plan, brief: current.brief });
     const selectedImplementation = latestImplementation.current;
     const checkedApplication = !teamPlan && download && implementationCanDownload(selectedImplementation, current);
-    const packageReason = packagePreparationReason(current, plan);
+    const packageReason = teamPlan ? agentTeamPreparationReason(current, plan) : packagePreparationReason(current, plan);
     if (packageReason && !checkedApplication && !toolsOnly && !portable) { setError(packageReason); return; }
     const buildKey = (receipt) => canonicalJson({ build_id: receipt?.build_id, source_digest: receipt?.source_digest,
       package_sha256: receipt?.package_sha256 });
@@ -2161,6 +2170,7 @@ export function GuidedSetup({
       setValidation(result);
       if (result?.valid !== true) throw new Error("This plan could not be compiled. Review its validation before downloading.");
       if (result.package_availability?.available === false) throw new Error(result.package_availability.reason);
+      if (docker && result.package_availability?.docker_unavailable) throw new Error(result.package_availability.docker_unavailable);
       if (download) {
         const blob = await requestBlob(docker ? "/api/blueprint/docker" : "/api/blueprint/package", {
           method: "POST",
@@ -2413,7 +2423,7 @@ export function GuidedSetup({
   function revisePackagePlan(text, expected) {
     const current = latestState.current;
     if (current?.id !== expected?.id || current.version !== expected?.version ||
-        !packagePreparationReason(current) || processing.current || packagePreparing.current || loadGate.current.pending()) return;
+        (!packagePreparationReason(current) && !agentTeamPreparationReason(current)) || processing.current || packagePreparing.current || loadGate.current.pending()) return;
     setMobilePanel("chat");
     respond("chat", { text }, { preserveInput: true, expectedGuide: expected });
   }
@@ -2645,8 +2655,8 @@ export function GuidedSetup({
   } : null;
   const dockerStatus = dockerExport && dockerExport.key === nativeTeamPackageKey(state) ? dockerExport.status : null;
   const otherPackageBusy = packageBusy && dockerExport?.status !== "preparing";
-  const dockerAtEntry = !!(colonyPrimary && agentTeamAvailable && preferDocker(toolsPlan) &&
-    !packagePreparationReason(state, toolsPlan));
+  const teamAvailability = agentTeamAvailability(state, toolsPlan);
+  const dockerAtEntry = !!(colonyPrimary && agentTeamAvailable && preferDocker(toolsPlan, teamAvailability));
   const statusText = dockerAtEntry ? "Plan saved. Download the Docker deployment for your server or manage a colony on this computer."
     : colonyPrimary ? "Plan saved. Connect services or manage an existing colony on this computer."
     : guideStatusText({ state, error, appError, busy, ready, review, question, progress: primaryProgress, agentTeamAvailable });
@@ -2663,7 +2673,7 @@ export function GuidedSetup({
   const browserEntry = dockerAtEntry ? <div className="setup-server-entry">
     <h2>{toolsPlan.project.name}</h2>
     <div className="setup-server-actions">
-      <DockerDeployment compact plan={toolsPlan} Icon={Icon} disabled={blocked || !active} status={dockerStatus}
+      <DockerDeployment compact plan={toolsPlan} availability={teamAvailability} Icon={Icon} disabled={blocked || !active} status={dockerStatus}
         download={() => inspectPackage(true, "docker", state)} />
       {localEntry}
     </div>

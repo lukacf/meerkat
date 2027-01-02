@@ -4,6 +4,7 @@ from copy import deepcopy
 import pytest
 
 from launchkit import compiler
+from launchkit.blueprint import starter_blueprint
 from launchkit.projects import fingerprint
 from test_guide import complete_brief, fact, guide_client, start
 from test_meta_toolkit_initial_package import setup_spec
@@ -92,8 +93,34 @@ def test_saved_target_mismatch_remains_editable_through_normal_clarification(
     current = client.get("/api/guide/" + saved["id"]).json()
     assert current["proposal"]["target"] == corrected
     assert current["package_availability"]["available"] is True
+    assert current["package_availability"]["agent_team"] == compiler.package_availability(
+        current["proposal"], public_runtime=True)
+    assert current["package_availability"]["agent_team"]["available"] is False
     assert current["operation"]["status"] == "completed"
     assert len(agent.calls) == 1
+
+
+@pytest.mark.parametrize("selected_runtime", ["macos-arm64"], indirect=True)
+def test_selected_application_mismatch_keeps_the_public_team_export(guide_client, selected_runtime):
+    client, _, service = guide_client
+    service.package_runtime_provider = lambda state: selected_runtime
+    saved = start(client)
+    proposal = starter_blueprint().model_dump(mode="json")
+    proposal["target"] = "linux"
+    saved.update(proposal=proposal, status="review", stage="review", question=None,
+        brief=complete_brief("request"), messages=[{
+            "id": "request", "role": "user", "text": "Run my team on a Linux server."}])
+    saved = service.store.save(saved, saved["version"])
+    response = client.post(f"/api/guide/{saved['id']}/apply", json={"version": saved["version"]})
+    assert response.status_code == 200, response.text
+    accepted = response.json()
+    availability = accepted["package_availability"]
+    assert availability["status"] == "runtime-target-mismatch" and not availability["available"]
+    assert availability["source"] == "blueprint" and availability["blueprint_hash"] == fingerprint(proposal)
+    preview = client.post("/api/blueprint/validate", json=proposal).json()["package_availability"]
+    assert preview == {"available": True, "status": "ready", "reason": None}
+    assert availability["agent_team"] == preview
+    assert "still download the agent team package" in accepted["messages"][-1]["text"]
 
 
 @pytest.mark.parametrize("selected_runtime", ["linux-x86_64"], indirect=True)

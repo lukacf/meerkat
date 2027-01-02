@@ -204,12 +204,14 @@ def test_guide_recomputes_availability_after_exact_cloud_project_revision():
     pending = guide_package_availability(state)
     assert pending == {"guide_id": state["id"], "guide_version": 4, "source": "proposal",
         "blueprint_hash": fingerprint(plan), "available": False, "status": "pending-configuration",
+        "agent_team": compiler.package_availability(plan, public_runtime=True),
         "reason": compiler.GCP_PROJECT_PENDING}
     revised = deepcopy(plan)
     revised["gcp"]["project"] = "forge-cloud-123"
     state.update(version=5, proposal=revised, package_availability=pending)
     available = guide_package_availability(state)
     assert available == {"guide_id": state["id"], "guide_version": 5, "source": "proposal",
+        "agent_team": compiler.package_availability(revised, public_runtime=True),
         "blueprint_hash": fingerprint(revised), "available": True, "status": "ready", "reason": None}
     assert available["blueprint_hash"] != pending["blueprint_hash"]
     assert plan["gcp"]["project"] == ""

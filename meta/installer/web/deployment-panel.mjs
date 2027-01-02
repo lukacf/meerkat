@@ -1,5 +1,5 @@
 import { artifactIsCurrent } from "./artifact-current.mjs";
-import { packagePreparationReason } from "./package-availability.mjs";
+import { agentTeamPreparationReason } from "./package-availability.mjs";
 import { deploymentRequiredFields, deploymentRemovalKeys, deploymentFieldIssues } from "./deployment-configuration.mjs";
 const ACTIVE = new Set(["queued", "installing", "checking", "starting", "running", "stopping"]);
 
@@ -22,7 +22,7 @@ export function deploymentInstalledSourceKind(receipt, guideId) {
 export function nativeTeamCanInstall(guide) {
   return !!guide?.id && Number.isSafeInteger(guide.version) && guide.version >= 1 &&
     guide.status === "ready" && ["mac", "linux"].includes(guide.blueprint?.target) && !guide.proposal && guide.question == null &&
-    guide.readiness?.ready === true && guide.operation?.status !== "running" && !packagePreparationReason(guide);
+    guide.readiness?.ready === true && guide.operation?.status !== "running" && !agentTeamPreparationReason(guide);
 }
 
 /** Current source selection, never a fabricated application build. */

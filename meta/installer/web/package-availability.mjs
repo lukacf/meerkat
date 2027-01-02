@@ -10,8 +10,25 @@ export function packageAvailability(guide, plan = guide?.proposal || guide?.blue
   return value;
 }
 
+// Both public exports and native installation use the public Meta runtime.
+// The selected application's verdict is independent, even for the same plan.
+export function agentTeamAvailability(guide, plan) {
+  const value = packageAvailability(guide, plan)?.agent_team;
+  return typeof value?.available === "boolean" ? value : null;
+}
+
 export function packagePreparationReason(guide, plan) {
-  const value = packageAvailability(guide, plan);
+  return refusalReason(packageAvailability(guide, plan));
+}
+
+export function agentTeamPreparationReason(guide, plan) {
+  const verdict = agentTeamAvailability(guide, plan);
+  // Older hosts only returned one guard. Retain explicit holds, but never
+  // recommend Docker from an application-only success.
+  return verdict ? refusalReason(verdict) : packagePreparationReason(guide, plan);
+}
+
+function refusalReason(value) {
   return value?.available === false && typeof value.reason === "string" && value.reason.trim()
     ? value.reason : null;
 }

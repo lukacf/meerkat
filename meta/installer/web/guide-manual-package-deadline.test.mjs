@@ -72,7 +72,6 @@ async function manualExportRecovery(kind, scenario = null) {
     messages: [{ id: 'real-user', role: 'user', text: 'Prepare workshop handovers for our coordinators.' }],
     readiness: { ready: true, decision_blockers: [] }, capabilities: { available: true } });
   const a = guide('manual-export-a', 'Workshop A'), b = guide('manual-export-b', 'Workshop B');
-  if (docker) a.blueprint.target = 'linux';
   if (withoutGuide && scenario.endsWith('-edit')) {
     const status = scenario.endsWith('-failed-edit') ? 'failed' : 'interrupted';
     a.operation = { status, version: a.version, request_id: 'e'.repeat(64),
@@ -111,6 +110,13 @@ async function manualExportRecovery(kind, scenario = null) {
     if (plainColony) delete selectedPlan.requirements;
     delete a.package_availability;
     if (unsupportedColony) selectedPlan.agent_classes[0].tools.read_only = false;
+  }
+  if (docker) {
+    a.blueprint.target = 'linux';
+    a.package_availability = { guide_id: a.id, guide_version: a.version, blueprint_hash: 'f'.repeat(64),
+      source: 'blueprint', available: true, reason: null, agent_team: { available: true, reason: null } };
+    if (scenario === 'browser-docker-blocked')
+      a.package_availability.agent_team.docker_unavailable = 'Docker reserves CONSOLE_SPACE for the host.';
   }
   const publication = ['publication', 'omitted-publication', 'reassigned-publication'].includes(scenario) &&
     { role: 'service_connector', operation: 'build.publish',
@@ -346,11 +352,18 @@ async function manualExportRecovery(kind, scenario = null) {
       const entry = document.querySelector('[aria-label="Local colony setup"]');
       assert.match(entry.textContent, /Review access or reopen Meta Console/);
       assert.match(document.querySelector('.setup-visually-hidden[role="status"]').textContent,
-        docker ? /Plan saved\. Download the Docker deployment/ : /Plan saved\. Connect services or manage an existing colony/);
+        docker && !a.package_availability.agent_team.docker_unavailable ? /Plan saved\. Download the Docker deployment/ : /Plan saved\. Connect services or manage an existing colony/);
       assert.equal(entry.querySelectorAll('button').length, 1);
       assert.equal(calls.some(call => call.url.startsWith(colony)), false, 'Opening a saved plan does not poll the host');
       if (docker) {
         const buttons = [...document.querySelectorAll('button')].filter(button => button.textContent.includes('Download Docker deployment'));
+        if (scenario === 'browser-docker-blocked') {
+          assert.equal(buttons.length, 0);
+          assert.match(manual().textContent, /Docker reserves CONSOLE_SPACE/);
+          assert.equal(named('Download agent team package').disabled, false);
+          assert.equal(named('Connect services or manage colony').disabled, false);
+          return;
+        }
         assert.equal(buttons.length, 1);
         assert.ok(buttons[0].classList.contains('primary'));
         assert.ok(!buttons[0].closest('details:not([open])'), 'The server default must be visible before expanding extra options');
@@ -766,6 +779,8 @@ test('manual checked-application export recovers a held ZIP body without losing 
   () => manualExportRecovery('checked-application'));
 test('the browser offers Docker first for a Linux server team and keeps local management available',
   () => manualExportRecovery('docker', 'browser-linux'));
+test('the browser skips the Docker recommendation for a blocked Linux team and keeps both native actions',
+  () => manualExportRecovery('docker', 'browser-docker-blocked'));
 for (const [scenario, outcome] of [
   ['browser-plain', 'deploys the reviewed revision once, recovers a lost reply and confirms stop'],
   ['browser-reopen-without-guide', 'manages an accepted team without opening Guide settings when the Guide is offline'],

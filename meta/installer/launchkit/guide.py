@@ -655,6 +655,9 @@ implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.
 Knowledge service read access does not ingest data; understand what knowledge should be
 retained/shared and state its actual ingestion/hosting requirements later.
+Use package_availability for the selected application build. Check
+package_availability.agent_team separately for the public agent team download
+and installation. Its docker_unavailable reason applies only to Docker.
 When package_availability.design_constraints is present, respect that selected
 runtime's limits in the proposed roles, topology, instructions and requirements.
 When package_availability.source_authoring is present and the requested work needs setup, use that compiler-owned
@@ -858,17 +861,18 @@ def compact_guidance_context(context):
 
 
 def guide_package_availability(state, *, runtime_target=None, verified_artifacts=None):
-    """Bind the current compiler guard to this displayed canonical plan."""
-    from .compiler import package_availability
+    """Bind the application and public team checks to the same displayed plan."""
+    from .compiler import agent_team_package_availability, connect_route, package_availability
     source = "proposal" if state.get("proposal") else "blueprint"
     plan = state.get(source)
     if not plan:
         return None
+    spec = Blueprint.model_validate(plan)
     result = {"guide_id": state.get("id"), "guide_version": state.get("version"),
         "source": source, "blueprint_hash": fingerprint(plan),
-        **package_availability(plan, runtime_target=runtime_target, verified_artifacts=verified_artifacts)}
-    from .compiler import connect_route
-    if connect_route(plan, runtime_target):
+        **package_availability(spec, runtime_target=runtime_target, verified_artifacts=verified_artifacts)}
+    result["agent_team"] = agent_team_package_availability(spec)
+    if connect_route(spec, runtime_target):
         result["design_constraints"] = [
             "This selected Connect route denies ordinary peer messaging tools. "
             "Configured edges do not implement optional agent-to-agent delegation. "
@@ -1903,12 +1907,18 @@ class GuideService:
             state["readiness"] = review_readiness(state["brief"])
             state["completed_stages"] = _completed_groups(state["brief"], [])
             availability = await self.package_availability(state)
-            message = ("Your plan is accepted. " + availability["reason"]
-                       if availability and availability["available"] is False else
-                       "Your plan is accepted. Remaining application work is not implemented yet; "
-                       "build and check it before installing the application."
-                       if state["readiness"]["implementation_blockers"] else
-                       "Your plan is accepted. Review the installation steps, then download it for your chosen computer.")
+            team = availability["agent_team"]
+            if not availability["available"]:
+                message = "Your plan is accepted. " + availability["reason"]
+                if team["available"]:
+                    message += " You can still download the agent team package."
+            elif state["readiness"]["implementation_blockers"]:
+                message = ("Your plan is accepted. Remaining application work is not implemented yet; "
+                           "build and check it before installing the application.")
+            elif not team["available"]:
+                message = "Your plan is accepted. The agent team package is unavailable. " + team["reason"]
+            else:
+                message = "Your plan is accepted. Review the installation steps, then download it for your chosen computer."
             if self.local_colony_browser is not None and self.local_colony_browser():
                 from .local_team import preview_check
                 local = preview_check(state["blueprint"])

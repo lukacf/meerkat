@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { DeploymentActivity } from "./deployment-activity.jsx";
 import { request, requestBlob } from "./state.mjs";
 import { readDeploymentSetup } from "./deployment-setup-read.mjs";
-import { packagePreparationReason } from "./package-availability.mjs";
+import { agentTeamPreparationReason, packagePreparationReason } from "./package-availability.mjs";
 import { deploymentRequiredFields, deploymentFieldId, deploymentRemovableFields, deploymentFieldIssues } from "./deployment-configuration.mjs";
 import { deploymentCanPrepare, deploymentCanFreshInstall, deploymentFreshInstallRestriction, deploymentCanSubmit, deploymentConsole, deploymentIsActive,
   deploymentPhase, deploymentDiagnostic, deploymentUpdateDiagnostics, deploymentFailedAttempts, deploymentSettings, deploymentUrl, deploymentExecutionModes, deploymentHandoff,
@@ -106,7 +106,7 @@ export function DeploymentPanel({ state, plan, build, designBusy, pendingManual,
     observation: supportTracking.guideId === state.id ? supportTracking.observation : null });
   const reconnecting = connection.guideId === state.id && connection.unavailable;
   const active = deploymentIsActive(receipt), canPrepare = !managementOnly && deploymentCanPrepare(build, state, sourceKind);
-  const packageReason = packagePreparationReason(state);
+  const packageReason = nativeTeam ? agentTeamPreparationReason(state) : packagePreparationReason(state);
   const selectedOptions = deploymentSourceKind(options) === sourceKind ? options : null;
   const canInstall = !managementOnly && deploymentCanFreshInstall(build, state, selectedOptions), handoff = managementOnly ? null : deploymentHandoff(selectedOptions, build, state);
   const freshInstallRestriction = deploymentFreshInstallRestriction(build, state, selectedOptions);

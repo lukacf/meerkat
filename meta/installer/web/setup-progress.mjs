@@ -3,7 +3,7 @@ import { deploymentCanPrepare, deploymentConsole, nativeTeamCanInstall, deployme
 import { rehearsalActive, rehearsalCurrent, rehearsalCanContinue, applicationTrialMatches, applicationTrialRepair,
   applicationTrialEndToRepair } from './rehearsal-panel.mjs';
 import { inputKey } from './wizard-state.mjs';
-import { packagePreparationReason, PACKAGE_REVISION_PROMPT } from './package-availability.mjs';
+import { agentTeamPreparationReason, packagePreparationReason, PACKAGE_REVISION_PROMPT } from './package-availability.mjs';
 import { remoteReceiptOwned, remoteInstallAdmitted, remoteObservationAvailable, remoteNativeReady,
   remoteCloudRemoval, remotePhase } from './remote-deployment.mjs';
 
@@ -309,20 +309,26 @@ export function setupProgress(guide, { build, trial, deployment, remoteDeploymen
   if (cleanup) return cleanup;
   if (activeBuild && !implementationIsCurrent(build, guide)) return withActiveTrial(activeBuild);
   if (!implementationIsCurrent(build, guide)) {
-    const packageReason = packagePreparationReason(guide);
+    const applicationReason = packagePreparationReason(guide);
+    const needsBuild = setupNeedsApplicationBuild(guide, build, flags);
+    const offerTeam = agentTeamAvailable && nativeTeamPackagePlan(guide) && !needsBuild;
+    const packageReason = offerTeam ? agentTeamPreparationReason(guide) : applicationReason;
+    if (packageReason && offerTeam && !applicationReason) return { title: 'Your agent team package needs changes',
+      detail: packageReason, actions: [action('build', 'Open builder')], attention: true };
     if (packageReason) return { kind: 'package-pending', title: 'Your design is saved; package preparation is pending',
       detail: packageReason, actions: [], attention: true };
-    if (setupNeedsApplicationBuild(guide, build, flags)) return { title: 'Your application needs to be built',
+    if (needsBuild) return { title: 'Your application needs to be built',
       detail: 'Your current plan includes application work that the agent team package does not implement. Open the builder to create and check the application from this proposal.',
       actions: [action('build', guide.service_preparation ? 'Review build status' : 'Build application')] };
     // A Forge that offers no agent team package leads to the builder instead.
-    if (agentTeamAvailable && nativeTeamCanInstall(guide)) return { title: 'Your agent team is ready to install',
+    const optionalBuild = applicationReason ? [] : [action('build', 'Optional custom application')];
+    if (offerTeam && nativeTeamCanInstall(guide)) return { title: 'Your agent team is ready to install',
       detail: 'Check the selected destination, then set up private credentials and start the Console, agents and tools. No custom application build is needed.',
-      actions: [installAction('Install agent team', 'native-team'), action('package', 'Download package'),
-        action('build', 'Optional custom application')] };
-    if (agentTeamAvailable && nativeTeamPackagePlan(guide)) return { title: 'Your agent team package is available',
-      detail: 'Get the Console and team from your current plan. Use the builder when your outcomes need custom screens or application code.',
-      actions: [action('package', 'Get your agent team'), action('build', 'Optional custom application')] };
+      actions: [installAction('Install agent team', 'native-team'), action('package', 'Download package'), ...optionalBuild] };
+    if (offerTeam) return { title: 'Your agent team package is available',
+      detail: applicationReason ? 'Get the Console and team from your current plan.'
+        : 'Get the Console and team from your current plan. Use the builder when your outcomes need custom screens or application code.',
+      actions: [action('package', 'Get your agent team'), ...optionalBuild] };
     if (guide.readiness?.context_ready === true && (guide.readiness?.decision_blockers?.length || 0) > 0) return { kind: 'discovery', title: 'Resolve your open setup decisions',
       detail: 'Continue with the guide before exporting this team or starting a custom application.', actions: [] };
     if (guide.readiness?.context_ready === true) return { title: 'You can start building',

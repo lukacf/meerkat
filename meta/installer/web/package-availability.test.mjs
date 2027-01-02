@@ -17,7 +17,7 @@ const React = require('react'), { act } = React;
 const { JSDOM } = createRequire(join(web, '../../console/package.json'))('jsdom');
 const { renderToStaticMarkup } = require('react-dom/server');
 const built = await build({ stdin: { contents: `
-  export {GuidedSetup, NativeTeamPackage} from './guided.jsx';
+  export {GuidedSetup, NativeTeamPackage, guideStatusText} from './guided.jsx';
   export {GuideFileNotice, GuideRequestButton, guideFileNotice} from './guide-request-button.jsx';
   export {ImplementationPanel} from './implementation-panel.jsx';
   export {EvolvingPlan, AcquisitionReview} from './evolving-plan.jsx';
@@ -46,7 +46,7 @@ const bundleDirectory = await mkdtemp(join(tmpdir(), 'forge-package-controls-'))
 const bundlePath = join(bundleDirectory, 'controls.mjs');
 await writeFile(bundlePath, built.outputFiles[0].text);
 after(() => rm(bundleDirectory, {recursive:true, force:true}));
-const { GuidedSetup, NativeTeamPackage, ImplementationPanel, AcquisitionReview, EvolvingPlan,
+const { GuidedSetup, NativeTeamPackage, guideStatusText, ImplementationPanel, AcquisitionReview, EvolvingPlan,
   GuideFileNotice, GuideRequestButton, guideFileNotice,
   setupProgress, nativeTeamCanInstall, canonicalJson } = await import(pathToFileURL(bundlePath).href);
 const reason = 'This plan selects a connection setup helper. Installation support for that choice is not ready in this Forge build yet. Your proposed helper and tools are preserved. You can keep refining the design while support is completed.';
@@ -67,7 +67,8 @@ function fixture(selected = true, status = 'ready', mode = 'preparation') {
 function bind(state, blocked) {
   const plan=state.proposal||state.blueprint;
   state.package_availability={guide_id:state.id,guide_version:state.version,source:state.proposal?'proposal':'blueprint',
-    blueprint_hash:createHash('sha256').update(canonicalJson(plan)).digest('hex'),available:!blocked,status:blocked?'pending-integration':'ready',reason:blocked?reason:null};
+    blueprint_hash:createHash('sha256').update(canonicalJson(plan)).digest('hex'),agent_team:{available:!blocked,reason:blocked?reason:null},
+    available:!blocked,status:blocked?'pending-integration':'ready',reason:blocked?reason:null};
 }
 const byText=(document,text)=>[...document.querySelectorAll('button')].find(button=>button.textContent.includes(text));
 async function mounted(node, read, verify, state, files = []) {
@@ -185,8 +186,30 @@ test('server teams lead with a Docker export and retain the explicit native path
   });
   plan.knowledge.mode='local';
   bind(state,false);
+  state.package_availability.agent_team.docker_unavailable='Local knowledge runs its own Docker project.';
   const html=renderToStaticMarkup(render());
   assert.ok(html.includes('Local knowledge') && !html.includes('Download Docker deployment'));
+});
+
+test('the Guide applies a Docker refusal only to the reviewed plan and leaves native export available', async()=>{
+  const {state,plan} = fixture(false);
+  plan.target = 'linux';
+  plan.knowledge = {mode:'remote',space_env:'CONSOLE_SPACE'};
+  bind(state, false);
+  const reason = 'Docker reserves CONSOLE_SPACE for the host.';
+  state.package_availability.agent_team.docker_unavailable = reason;
+  const exports = [];
+  const render = () => React.createElement(NativeTeamPackage, {state,Icon,onPackage:(...args)=>exports.push(args)});
+  await mounted(render(),readControls(state),async(document,calls,rerender)=>{
+    assert.ok(document.body.textContent.includes(reason));
+    assert.ok(!byText(document,'Download Docker deployment'));
+    await act(async()=>byText(document,'Download agent team package').click());
+    assert.deepEqual(exports,[[true,'native',state]]);
+    state.version++;
+    await rerender(render());
+    assert.ok(!document.body.textContent.includes(reason));
+    assert.ok(!byText(document,'Download Docker deployment').classList.contains('primary'));
+  });
 });
 
 test('default unselected plan still offers package/install and admits its builder once',async()=>{
@@ -414,4 +437,46 @@ test('each guide action describes only its own current files and connection stat
     assert.equal(document.querySelector('.setup-guide-file-notice') === null, true);
     assert.deepEqual(calls, []);
   });
+});
+
+test('public runtime refusal holds both ZIPs and install without disabling the selected application', async()=>{
+  const {state,plan}=fixture(false);
+  const message='The public runtime does not list this model.';
+  state.package_availability.agent_team={available:false,reason:message};
+  const summary=guideStatusText({state,ready:true});
+  assert.doesNotMatch(summary,/Download/);
+  assert.match(summary,/package requirements/);
+  assert.equal(nativeTeamCanInstall(state),false);
+  const progress=setupProgress(state,{},{});
+  assert.equal(progress.detail,message);
+  assert.deepEqual(progress.actions.map(a=>a.target),['build']);
+  await mounted(React.createElement(React.Fragment,null,
+    React.createElement(NativeTeamPackage,{state,Icon,onPackage:()=>assert.fail(),onInstall:()=>assert.fail()}),
+    React.createElement(ImplementationPanel,{state,plan,Icon})),readControls(state),async document=>{
+    assert.ok(document.body.textContent.includes(message));
+    assert.equal(byText(document,'Download agent team package').disabled,true);
+    assert.ok(!byText(document,'Install agent team'));
+    assert.ok(!byText(document,'Download Docker deployment'));
+    assert.equal(byText(document,'Build application').disabled,false);
+  });
+});
+
+test('selected runtime mismatch leaves public packages and installation available', async()=>{
+  const {state,plan}=fixture(false);
+  plan.target='linux';
+  bind(state,false);
+  Object.assign(state.package_availability,{available:false,status:'runtime-target-mismatch',reason:'Select a different application runtime.'});
+  assert.equal(guideStatusText({state,ready:true}), 'Plan accepted. Download your agent team.');
+  assert.equal(nativeTeamCanInstall(state),true);
+  assert.deepEqual(setupProgress(state,{},{}).actions.map(a=>a.target),['deployment','package']);
+  await mounted(React.createElement(React.Fragment,null,
+    React.createElement(NativeTeamPackage,{state,Icon,onPackage:()=>{},onInstall:()=>{}}),
+    React.createElement(ImplementationPanel,{state,plan,Icon})),readControls(state),async document=>{
+    assert.equal(byText(document,'Download agent team package').disabled,false);
+    assert.equal(byText(document,'Install agent team').disabled,false);
+    assert.ok(byText(document,'Download Docker deployment').classList.contains('primary'));
+    assert.equal(byText(document,'Build application').disabled,true);
+  });
+  state.readiness.implementation_blockers=['Build a custom dashboard'];
+  assert.equal(setupProgress(state,{},{}).detail,state.package_availability.reason);
 });

@@ -1443,6 +1443,18 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .await
     }
 
+    async fn item_close_event(
+        &self,
+        work: &WorkItemRef,
+        revision: u64,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let work = work.clone();
+        hand_over(self, move |store| {
+            answered(store.item_close_event(&work, revision))
+        })
+        .await
+    }
+
     async fn item_revision_event_seq(
         &self,
         realm_id: &str,

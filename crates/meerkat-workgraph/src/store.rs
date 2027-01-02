@@ -1887,6 +1887,47 @@ pub trait WorkGraphStore: Send + Sync {
         Err(unsupported(self.kind()))
     }
 
+    /// Recover the item event committed in a holder's closure. Unlike a
+    /// recent mutation receipt, an undelivered order can be arbitrarily
+    /// old. The default pages the scoped ledger. Built-in stores select
+    /// the single event without decoding other items.
+    #[doc(hidden)]
+    async fn item_close_event(
+        &self,
+        work: &WorkItemRef,
+        revision: u64,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let mut filter = WorkGraphEventFilter {
+            realm_id: Some(work.realm_id.clone()),
+            namespace: Some(work.namespace.clone()),
+            limit: Some(READER_EVENT_BATCH),
+            ..Default::default()
+        };
+        loop {
+            let events = self.list_public_events(filter.clone()).await?;
+            let Some(last) = events.last() else {
+                return Ok(None);
+            };
+            let next = last
+                .seq
+                .filter(|seq| Some(*seq) > filter.after_seq)
+                .ok_or_else(|| {
+                    WorkGraphError::Store("item ledger cursor did not advance".into())
+                })?;
+            for event in events {
+                if is_item_close(&event, work, revision) {
+                    return Ok(Some(event));
+                }
+                if event.item_id.as_ref() == Some(&work.item_id)
+                    && event_item_revision(&event).is_some_and(|at| at > revision)
+                {
+                    return Ok(None);
+                }
+            }
+            filter.after_seq = Some(next);
+        }
+    }
+
     /// The sequence of the event that the write of `item_id` to `revision`
     /// appended, or `None` when the newest events hold no such event.
     ///
@@ -2163,6 +2204,14 @@ fn event_item_revision(event: &WorkGraphEvent) -> Option<u64> {
         .get("item")
         .and_then(|item| item.get("revision"))
         .and_then(serde_json::Value::as_u64)
+}
+
+pub(crate) fn is_item_close(event: &WorkGraphEvent, work: &WorkItemRef, revision: u64) -> bool {
+    event.kind == WorkGraphEventKind::Closed
+        && event.realm_id == work.realm_id
+        && event.namespace == work.namespace
+        && event.item_id.as_ref() == Some(&work.item_id)
+        && event_item_revision(event) == Some(revision)
 }
 
 /// Walk an item's events from the newest backwards and answer the sequence
@@ -5096,6 +5145,21 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             id,
         );
         Ok(audiences)
+    }
+
+    async fn item_close_event(
+        &self,
+        work: &WorkItemRef,
+        revision: u64,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .events
+            .iter()
+            .rev()
+            .map(|record| &record.event)
+            .find(|event| is_item_close(event, work, revision))
+            .cloned())
     }
 
     async fn item_revision_event_seq(
@@ -9885,6 +9949,35 @@ impl WorkGraphStore for OnThisThread<'_> {
                 },
                 id,
             )
+        })
+    }
+
+    async fn item_close_event(
+        &self,
+        work: &WorkItemRef,
+        revision: u64,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        self.with_observation(|conn| {
+            conn.query_row(
+                "SELECT seq, event_json FROM workgraph_events
+                 WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3
+                   AND event_kind = 'Closed'
+                   AND json_extract(event_json, '$.payload.item.revision') = ?4
+                 ORDER BY seq DESC LIMIT 1",
+                params![
+                    work.realm_id,
+                    work.namespace.as_str(),
+                    work.item_id.as_str(),
+                    revision
+                ],
+                |row| {
+                    let mut event = row_json::<WorkGraphEvent>(row, 1)?;
+                    event.seq = Some(row.get(0)?);
+                    Ok(event)
+                },
+            )
+            .optional()
+            .map_err(|err| WorkGraphError::Store(err.to_string()))
         })
     }
 

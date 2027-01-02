@@ -1309,7 +1309,7 @@ mod the_forwarders_of_the_store {
         let methods = methods();
         assert_eq!(
             methods.len(),
-            101,
+            102,
             "the methods of the trait this store implements"
         );
 

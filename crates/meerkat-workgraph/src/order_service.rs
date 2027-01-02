@@ -207,8 +207,8 @@ use crate::store::{
 };
 use crate::types::{
     ClaimWorkItemRequest, CloseWorkItemRequest, CreateWorkItemRequest, ReleaseWorkItemRequest,
-    WorkAdmission, WorkAdmissionKey, WorkEdge, WorkEdgeKind, WorkGraphEvent, WorkGraphEventKind,
-    WorkItem, WorkItemId, WorkOwner, WorkOwnerKey, WorkStatus,
+    WorkAdmission, WorkAdmissionKey, WorkEdge, WorkEdgeKind, WorkEvidenceRef, WorkGraphEvent,
+    WorkGraphEventKind, WorkItem, WorkItemId, WorkItemRef, WorkOwner, WorkOwnerKey, WorkStatus,
 };
 
 /// The answers about a new offer's acceptor that only the host has.
@@ -4633,6 +4633,88 @@ impl WorkGraphService {
         })
     }
 
+    /// The local evidence a holder bound to its closure, in request order.
+    /// Read the order as the bound actor. Only its stored closure and item
+    /// revision identify what was submitted, even after a later withdrawal
+    /// or reinstatement. The item audience still governs the evidence.
+    pub async fn order_closure_evidence(
+        &self,
+        id: &WorkOrderId,
+    ) -> Result<Vec<WorkEvidenceRef>, WorkOrderError> {
+        let order = self.get_order(id).await?;
+        let missing = || {
+            fault(format!(
+                "cannot establish the evidence at the closure of order {id}"
+            ))
+        };
+        if &order.id != id || order.state != WorkOrderState::Closed {
+            return Err(missing());
+        }
+        let closure = order.closure.as_ref().ok_or_else(missing)?;
+        let item_id = order.subject.item_id().ok_or_else(missing)?;
+        let revision = order
+            .decision(WorkOrderStep::Closure)
+            .filter(|decision| decision.input == WorkOrderInputKind::Close)
+            .and_then(|decision| decision.item_revision_after)
+            .ok_or_else(missing)?;
+        if closure.evidence.is_empty() {
+            return Ok(Vec::new());
+        }
+        let item = self
+            .get(
+                Some(order.realm_id.clone()),
+                Some(order.namespace.clone()),
+                item_id.clone(),
+            )
+            .await?;
+        let item = if item.revision == revision {
+            item
+        } else {
+            // Terminal items still take evidence. The close wrote this
+            // snapshot and the decision's revision in the same transaction.
+            let work = WorkItemRef {
+                realm_id: item.realm_id.clone(),
+                namespace: item.namespace.clone(),
+                item_id: item.id.clone(),
+            };
+            let event = self
+                .store()
+                .item_close_event(&work, revision)
+                .await?
+                .filter(|event| crate::store::is_item_close(event, &work, revision))
+                .ok_or_else(missing)?;
+            let closed: WorkItem =
+                serde_json::from_value(event.payload["item"].clone()).map_err(|_| missing())?;
+            if closed.id != item.id
+                || closed.realm_id != item.realm_id
+                || closed.namespace != item.namespace
+                || closed.revision != revision
+                || revision > item.revision
+                || !item.evidence_refs.starts_with(&closed.evidence_refs)
+            {
+                return Err(missing());
+            }
+            if !self.reader_is_given_after_reading(&work).await? {
+                return Err(
+                    WorkGraphError::not_found(work.realm_id, work.namespace, work.item_id).into(),
+                );
+            }
+            closed
+        };
+        closure
+            .evidence
+            .iter()
+            .map(|reference| {
+                let WorkOrderEvidenceRef::Item { evidence_id } = reference else {
+                    return Err(missing());
+                };
+                current_order_evidence(&item, evidence_id)
+                    .cloned()
+                    .ok_or_else(missing)
+            })
+            .collect()
+    }
+
     /// What closing an order does to its subject item. `item` is the
     /// subject as it was read for the lifecycle machine, which has found
     /// the holder holding it; `None` for a holder on the other side of an
@@ -4669,11 +4751,7 @@ impl WorkGraphService {
                 // closure carries none (the request's shape refuses it).
                 continue;
             };
-            let current =
-                item.evidence_refs.iter().enumerate().any(|(index, held)| {
-                    &held.id == evidence_id && !item.is_evidence_withdrawn(index)
-                });
-            if !current {
+            if current_order_evidence(item, evidence_id).is_none() {
                 return Err(WorkOrderRefusal::EvidenceUnknown {
                     evidence_id: evidence_id.clone(),
                 }
@@ -4910,6 +4988,17 @@ fn observed_from(
         });
     }
     Ok(next)
+}
+
+/// The first still-current occurrence of an id at this item revision.
+/// A withdrawal covers earlier occurrences only. An id may be used again.
+fn current_order_evidence<'a>(item: &'a WorkItem, id: &str) -> Option<&'a WorkEvidenceRef> {
+    item.evidence_refs
+        .iter()
+        .enumerate()
+        .find_map(|(index, held)| {
+            (held.id == id && !item.is_evidence_withdrawn(index)).then_some(held)
+        })
 }
 
 /// The receipt of the keyed input that took `step` on `order`.

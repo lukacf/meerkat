@@ -30,7 +30,61 @@ fn additions<T, U>(
     Some(added)
 }
 
+/// A small number of members left. Update retained values only after
+/// checking that every source key survives. No references outlive removal.
+fn refresh_shrinking_map<K: Ord + Clone, V: Eq + Clone>(
+    old: &mut BTreeMap<K, V>,
+    new: &BTreeMap<K, V>,
+) -> bool {
+    let missing = old.len() - new.len();
+    let mut removed = Vec::with_capacity(missing);
+    let mut replacements = Vec::new();
+    let mut source = new.iter().peekable();
+    for (key, slot) in old.iter_mut() {
+        if let Some((_, value)) = source.next_if(|(next, _)| *next == key) {
+            if slot != value {
+                replacements.push((slot, value));
+            }
+        } else if removed.len() < missing {
+            removed.push(key.clone());
+        } else {
+            return false;
+        }
+    }
+    for (slot, value) in replacements {
+        slot.clone_from(value);
+    }
+    for key in removed {
+        old.remove(&key);
+    }
+    true
+}
+
 fn refresh_map<K: Ord + Clone, V: Eq + Clone>(old: &mut BTreeMap<K, V>, new: &BTreeMap<K, V>) {
+    if old.len() == new.len() {
+        // Bindings and phases can change without changing the roster.
+        // Check all keys before writing. An unchanged map allocates nothing.
+        let mut replacements = Vec::new();
+        for ((old_key, old_value), (key, value)) in old.iter_mut().zip(new) {
+            if old_key != key {
+                old.clone_from(new);
+                return;
+            }
+            if old_value != value {
+                replacements.push((old_value, value));
+            }
+        }
+        for (slot, value) in replacements {
+            slot.clone_from(value);
+        }
+        return;
+    }
+    if old.len() > new.len() {
+        if old.len() - new.len() > old.len() / 32 || !refresh_shrinking_map(old, new) {
+            old.clone_from(new);
+        }
+        return;
+    }
     if let Some(added) = additions(old.iter(), new.iter(), |a, b| a == b) {
         old.extend(added.into_iter().map(|(k, v)| (k.clone(), v.clone())));
     } else {
@@ -39,6 +93,18 @@ fn refresh_map<K: Ord + Clone, V: Eq + Clone>(old: &mut BTreeMap<K, V>, new: &BT
 }
 
 fn refresh_set<T: Ord + Clone>(old: &mut BTreeSet<T>, new: &BTreeSet<T>) {
+    // A first wake can remove one identity and session from large sets.
+    // Reverse the subset check, then own the missing keys before removal.
+    if old.len() > new.len()
+        && old.len() - new.len() <= old.len() / 32
+        && let Some(missing) = additions(new.iter(), old.iter(), |a, b| a == b)
+    {
+        let keys: Vec<_> = missing.into_iter().cloned().collect();
+        for key in keys {
+            old.remove(&key);
+        }
+        return;
+    }
     if let Some(added) = additions(old.iter(), new.iter(), |a, b| a == b) {
         old.extend(added.into_iter().cloned());
     } else {
@@ -157,5 +223,98 @@ mod tests {
         assert_eq!(original, old[&3].as_ptr());
         next.clear();
         assert_eq!(old[&2], "second");
+    }
+
+    #[test]
+    fn owned_projection_reuses_unchanged_values_on_replacement() {
+        let mut old = (0..64)
+            .map(|key| (key, key.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let kept = old[&0].as_ptr();
+        let mut next = old.clone();
+        next.insert(63, "new binding".to_owned());
+        refresh_map(&mut old, &next);
+        assert_eq!(old, next);
+        assert_eq!(old[&0].as_ptr(), kept);
+        next.insert(1, "another".to_owned());
+        next.insert(63, "changed again".to_owned());
+        refresh_map(&mut old, &next);
+        assert_eq!(old, next);
+        assert_eq!(old[&0].as_ptr(), kept);
+        next.clear();
+        assert_eq!(old[&63], "changed again");
+    }
+
+    #[test]
+    fn owned_projection_reuses_surviving_set_members_only_for_a_subset() {
+        let mut published: BTreeSet<_> = (0..128).map(|i| format!("member-{i:03}")).collect();
+        let kept = published
+            .get("member-072")
+            .expect("retained member")
+            .as_ptr();
+        let mut next = published.clone();
+        for key in ["member-000", "member-016", "member-098", "member-127"] {
+            next.remove(key);
+        }
+        refresh_set(&mut published, &next);
+        assert_eq!(published, next);
+        assert_eq!(
+            published
+                .get("member-072")
+                .expect("retained member")
+                .as_ptr(),
+            kept
+        );
+
+        // A direct writer left the same count difference but a new key.
+        next.remove("member-021");
+        next.remove("member-122");
+        next.insert("member-128".to_string());
+        refresh_set(&mut published, &next);
+        assert_eq!(published, next);
+        next.clear();
+        assert!(published.contains("member-128"));
+    }
+
+    #[test]
+    fn owned_projection_refreshes_retained_members_during_removal() {
+        let mut map = (0..160)
+            .map(|i| (i.to_string(), format!("session-{i}")))
+            .collect::<BTreeMap<_, _>>();
+        let mut set = map.keys().cloned().collect::<BTreeSet<_>>();
+        let binding = map["4"].as_ptr();
+
+        let mut next = map.clone();
+        for id in ["0", "13", "5", "9"] {
+            next.remove(id);
+        }
+        let mut remaining = next.keys().cloned().collect();
+        refresh_map(&mut map, &next);
+        refresh_set(&mut set, &remaining);
+        assert_eq!(map, next);
+        assert_eq!(set, remaining);
+        assert_eq!(binding, map["4"].as_ptr());
+
+        next.remove("1");
+        next.remove("2");
+        next.insert("8".into(), "updated".into());
+        remaining.remove("1");
+        remaining.remove("2");
+        remaining.insert("new".into());
+        refresh_map(&mut map, &next);
+        refresh_set(&mut set, &remaining);
+        assert_eq!(map, next);
+        assert_eq!(set, remaining);
+        assert_eq!(binding, map["4"].as_ptr());
+        let mut swapped = next.clone();
+        swapped.remove("10");
+        swapped.remove("11");
+        swapped.insert("new".into(), "another".into());
+        refresh_map(&mut map, &swapped);
+        assert_eq!(map, swapped);
+        next.clear();
+        remaining.clear();
+        assert_eq!(map["8"], "updated");
+        assert!(set.contains("new"));
     }
 }

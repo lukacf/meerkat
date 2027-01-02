@@ -59,37 +59,58 @@ pub(super) fn owned_edge_candidates(
     state: &mob_dsl::MobMachineState,
     members: &[AgentIdentity],
 ) -> Vec<(AgentIdentity, AgentIdentity)> {
-    let seated_and_active = |identity: &mob_dsl::AgentIdentity| {
-        state.identity_to_runtime.contains_key(identity)
-            && MobMemberLifecycleProjection::is_active_machine_lifecycle(
-                &state.member_lifecycle_for_identity(identity),
-            )
-    };
-    let members: BTreeSet<mob_dsl::AgentIdentity> = members
-        .iter()
-        .map(mob_dsl::AgentIdentity::from_domain)
-        .collect();
+    if members.is_empty() || state.identity_edge_owners.is_empty() {
+        return Vec::new();
+    }
+    let members: std::collections::HashSet<&str> =
+        members.iter().map(AgentIdentity::as_str).collect();
     let mut pairs = Vec::new();
     for edge in state.identity_edge_owners.keys() {
-        if state.wiring_edges.contains(edge)
-            || !seated_and_active(&edge.a)
-            || !seated_and_active(&edge.b)
-        {
-            continue;
-        }
-        let (local, peer) = if members.contains(&edge.a) {
+        let (local, peer) = if members.contains(edge.a.0.as_str()) {
             (&edge.a, &edge.b)
-        } else if members.contains(&edge.b) {
+        } else if members.contains(edge.b.0.as_str()) {
             (&edge.b, &edge.a)
         } else {
             continue;
         };
+        if !pending_edge(state, edge) {
+            continue;
+        }
         pairs.push((
             AgentIdentity::from(local.0.as_str()),
             AgentIdentity::from(peer.0.as_str()),
         ));
     }
     pairs
+}
+
+fn pending_edge(state: &mob_dsl::MobMachineState, edge: &mob_dsl::WiringEdge) -> bool {
+    let seated_and_active = |identity: &mob_dsl::AgentIdentity| {
+        state.identity_to_runtime.contains_key(identity)
+            && MobMemberLifecycleProjection::is_active_machine_lifecycle(
+                &state.member_lifecycle_for_identity(identity),
+            )
+    };
+    !state.wiring_edges.contains(edge) && seated_and_active(&edge.a) && seated_and_active(&edge.b)
+}
+
+/// The watch only decides whether to wake the actor. Avoid copying the
+/// owners and building every pair while holding the watch read lock.
+fn has_pending_owned_edge(state: &mob_dsl::MobMachineState) -> bool {
+    let mut owners = None;
+    state.identity_edge_owners.iter().any(|(edge, owner)| {
+        if !pending_edge(state, edge) {
+            return false;
+        }
+        // MobMachine normally guarantees the owner is an endpoint. Keep
+        // the full owner-set semantics even outside that invariant.
+        if owner == &edge.a || owner == &edge.b {
+            return true;
+        }
+        let owners = owners
+            .get_or_insert_with(|| state.identity_edge_owners.values().collect::<BTreeSet<_>>());
+        owners.contains(&edge.a) || owners.contains(&edge.b)
+    })
 }
 
 /// The owners of every owned edge in `state`.
@@ -157,7 +178,7 @@ impl super::MobHandle {
     pub(super) async fn realize_owned_identity_edges(&self) {
         let pending = {
             let state = self.machine_state_watch_rx.borrow();
-            !owned_edge_candidates(&state, &edge_owners(&state)).is_empty()
+            has_pending_owned_edge(&state)
         };
         if !pending {
             return;
@@ -183,5 +204,75 @@ impl super::MobHandle {
                 );
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seated() -> mob_dsl::MobMachineState {
+        let mut state = mob_dsl::MobMachineAuthority::new().state().clone();
+        for name in ["a", "b", "c"] {
+            let runtime = mob_dsl::AgentRuntimeId(format!("{name}:0"));
+            state
+                .identity_to_runtime
+                .insert(mob_dsl::AgentIdentity::from(name), runtime.clone());
+            state.live_runtime_ids.insert(runtime);
+        }
+        for (left, right) in [("b", "c"), ("a", "b")] {
+            let edge = mob_dsl::WiringEdge::new(left.into(), right.into());
+            state.identity_edge_owners.insert(edge, right.into());
+        }
+        state
+    }
+
+    #[test]
+    fn owned_edge_candidates_preserve_local_precedence_and_edge_order() {
+        let state = seated();
+        assert_eq!(
+            owned_edge_candidates(&state, &["b".into(), "a".into(), "b".into()]),
+            vec![("a".into(), "b".into()), ("b".into(), "c".into())]
+        );
+        assert_eq!(
+            owned_edge_candidates(&state, &["b".into()]),
+            vec![("b".into(), "a".into()), ("b".into(), "c".into())]
+        );
+        assert!(owned_edge_candidates(&state, &[]).is_empty());
+    }
+
+    #[test]
+    fn owned_edge_watch_skips_wired_and_unavailable_members() {
+        let mut state = seated();
+        let check = |s: &mob_dsl::MobMachineState, expected| {
+            assert_eq!(has_pending_owned_edge(s), expected);
+            assert_eq!(
+                !owned_edge_candidates(s, &edge_owners(s)).is_empty(),
+                expected
+            );
+        };
+        check(&state, true);
+        state
+            .wiring_edges
+            .insert(mob_dsl::WiringEdge::new("a".into(), "b".into()));
+        check(&state, true);
+        state
+            .member_restore_failures
+            .insert("c".into(), "failed".into());
+        check(&state, false);
+        state.member_restore_failures.clear();
+        state
+            .pending_session_ingress_detach_runtime_ids
+            .insert(mob_dsl::AgentRuntimeId("b:0".into()));
+        check(&state, false);
+        state.pending_session_ingress_detach_runtime_ids.clear();
+        state
+            .identity_edge_owners
+            .insert(mob_dsl::WiringEdge::new("b".into(), "c".into()), "a".into());
+        check(&state, true);
+        state
+            .identity_edge_owners
+            .insert(mob_dsl::WiringEdge::new("a".into(), "b".into()), "a".into());
+        check(&state, false);
     }
 }

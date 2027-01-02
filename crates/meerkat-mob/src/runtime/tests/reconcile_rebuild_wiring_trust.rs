@@ -1186,8 +1186,10 @@ async fn a_wiring_call_that_arrives_while_the_retirement_starts_waits_for_it() {
     use crate::runtime::actor::retirement_stage_hold;
 
     let fixture = WiringFixture::create("rebuild-trust-wire-during-retire").await;
-    let adopted = seat(&fixture, "worker-a").await;
-    let peer = seat(&fixture, "worker-b").await;
+    // The test-only retirement hold is keyed by identity and stage across
+    // all mobs in this process. Reserve names unique to this fixture.
+    let adopted = seat(&fixture, "retire-wire-a").await;
+    let peer = seat(&fixture, "retire-wire-b").await;
 
     // The retirement's first stage is held: the pass has decided to retire
     // the member, and the member is not marked retiring yet.

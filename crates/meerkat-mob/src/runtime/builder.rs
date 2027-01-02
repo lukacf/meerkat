@@ -751,9 +751,15 @@ impl ResumeEventLog {
         mob_id: &MobId,
     ) -> (Self, Vec<crate::event::MobEvent>) {
         let last = first_read.last().cloned();
-        let (mob_events, other_mobs) = first_read
-            .into_iter()
-            .partition(|event| event.mob_id == *mob_id);
+        // A single-mob journal is already the vector the resume needs.
+        // Keep its allocation instead of moving every decoded event.
+        let (mob_events, other_mobs) = if first_read.iter().all(|event| event.mob_id == *mob_id) {
+            (first_read, Vec::new())
+        } else {
+            first_read
+                .into_iter()
+                .partition(|event| event.mob_id == *mob_id)
+        };
         (Self { last, other_mobs }, mob_events)
     }
 
@@ -2500,13 +2506,13 @@ fn apply_seeded_mob_signal_transition(
     signal: crate::machines::mob_machine::MobMachineSignal,
     context: &'static str,
 ) -> Result<crate::machines::mob_machine::MobMachineTransition, MobError> {
-    let signal_debug = format!("{signal:?}");
-    let transition = authority.apply_signal(signal).map_err(|error| {
+    // Dispatch consumes the signal. Keeping a copy for a possible rejection
+    // costs less than formatting every successful row during journal replay.
+    authority.apply_signal(signal.clone()).map_err(|error| {
         MobError::Internal(format!(
-            "MobMachine seeded authority ({context}) rejected {signal_debug}: {error}"
+            "MobMachine seeded authority ({context}) rejected {signal:?}: {error}"
         ))
-    })?;
-    Ok(transition)
+    })
 }
 
 fn seeded_effects_include_wiring_graph_change(
@@ -4256,9 +4262,9 @@ struct PlacedCarrierRecoveryPlan {
 
 #[cfg(feature = "runtime-adapter")]
 #[derive(Debug, Clone)]
-struct PlacedSpawnProjection {
+struct PlacedSpawnProjection<'a> {
     event_index: usize,
-    event: crate::event::MemberSpawnedEvent,
+    event: &'a crate::event::MemberSpawnedEvent,
     current_for_exact_generation: bool,
 }
 
@@ -4423,8 +4429,8 @@ fn classify_placed_spawn_recovery(
     events: &[crate::event::MobEvent],
     carriers: &[crate::store::MobPlacedSpawnCarrierRecord],
 ) -> Result<(PlacedCarrierRecoveryPlan, Vec<NewMobEvent>), MobError> {
-    let mut retire_indices = BTreeMap::<(String, u64), Vec<usize>>::new();
-    let mut retirement_started_keys = BTreeSet::<(String, u64)>::new();
+    let mut retire_indices = BTreeMap::<(&str, u64), Vec<usize>>::new();
+    let mut retirement_started_keys = BTreeSet::<(&str, u64)>::new();
     for (event_index, event) in events.iter().enumerate() {
         match &event.kind {
             MobEventKind::MemberRetired {
@@ -4433,7 +4439,7 @@ fn classify_placed_spawn_recovery(
                 ..
             } => {
                 retire_indices
-                    .entry((agent_identity.as_str().to_string(), generation.get()))
+                    .entry((agent_identity.as_str(), generation.get()))
                     .or_default()
                     .push(event_index);
             }
@@ -4442,36 +4448,64 @@ fn classify_placed_spawn_recovery(
                 generation,
                 ..
             } => {
-                retirement_started_keys
-                    .insert((agent_identity.as_str().to_string(), generation.get()));
+                retirement_started_keys.insert((agent_identity.as_str(), generation.get()));
             }
             _ => {}
         }
     }
 
+    // Only index identities with carriers. Duplicate carrier identities
+    // are rejected below before any of these counts are consulted.
+    #[derive(Default)]
+    struct ProjectableSpawns {
+        generation: u64,
+        has_exact_generation: bool,
+        current_count: usize,
+    }
+    let mut projectable = BTreeMap::new();
+    for record in carriers {
+        projectable.insert(
+            record.agent_identity.as_str(),
+            ProjectableSpawns {
+                generation: record.generation,
+                ..Default::default()
+            },
+        );
+    }
     let mut projections = Vec::new();
     let mut event_by_spawn_id = BTreeMap::<crate::ids::PlacedSpawnId, usize>::new();
     for (event_index, event) in events.iter().enumerate() {
         let MobEventKind::MemberSpawned(spawned) = &event.kind else {
             continue;
         };
-        let key = (
-            spawned.agent_identity.as_str().to_string(),
-            spawned.generation.get(),
-        );
+        let key = (spawned.agent_identity.as_str(), spawned.generation.get());
         let current_for_exact_generation = !retire_indices
             .get(&key)
             .is_some_and(|indices| indices.iter().any(|retire| *retire > event_index));
+        // Untagged rows can still conflict. Pending checks include
+        // retired generations, while committed checks count every
+        // current projectable row across generations, even duplicates.
+        if spawned.bridge_member_ref().is_some()
+            && let Some(rows) = projectable.get_mut(key.0)
+        {
+            rows.has_exact_generation |= rows.generation == key.1;
+            if current_for_exact_generation {
+                rows.current_count += 1;
+            }
+        }
+        // Only tagged rows need an exact link and an orphan check.
+        let Some(spawn_id) = spawned.placed_spawn_id() else {
+            continue;
+        };
         let projection_index = projections.len();
         projections.push(PlacedSpawnProjection {
             event_index,
-            event: spawned.clone(),
+            event: spawned,
             current_for_exact_generation,
         });
-        if let Some(spawn_id) = spawned.placed_spawn_id()
-            && event_by_spawn_id
-                .insert(spawn_id.clone(), projection_index)
-                .is_some()
+        if event_by_spawn_id
+            .insert(spawn_id.clone(), projection_index)
+            .is_some()
         {
             return Err(MobError::Internal(format!(
                 "duplicate placed MemberSpawned projection for spawn_id={spawn_id}"
@@ -4526,7 +4560,7 @@ fn classify_placed_spawn_recovery(
                 projection.event.generation.get()
             )));
         }
-        let exact_key = (record.agent_identity.clone(), record.generation);
+        let exact_key = (record.agent_identity.as_str(), record.generation);
         if let Some(projection) = exact_projection
             && retire_indices.get(&exact_key).is_some_and(|indices| {
                 indices
@@ -4539,19 +4573,7 @@ fn classify_placed_spawn_recovery(
                 record.spawn_id, record.agent_identity, record.generation
             )));
         }
-        let any_projectable_exact_tuple = projections.iter().any(|projection| {
-            projection.event.agent_identity.as_str() == record.agent_identity
-                && projection.event.generation.get() == record.generation
-                && projection.event.bridge_member_ref().is_some()
-        });
-        let current_projectable_same_identity = projections
-            .iter()
-            .filter(|projection| {
-                projection.current_for_exact_generation
-                    && projection.event.agent_identity.as_str() == record.agent_identity
-                    && projection.event.bridge_member_ref().is_some()
-            })
-            .collect::<Vec<_>>();
+        let rows = &projectable[exact_key.0];
         let terminal_retirement = if let Some(projection) = exact_projection {
             retire_indices.get(&exact_key).is_some_and(|indices| {
                 indices
@@ -4568,7 +4590,7 @@ fn classify_placed_spawn_recovery(
                 // later retirement cannot turn a never-committed attempt into
                 // valid history, and an untagged exact-tuple projection is not
                 // sufficient to prove a different attempt.
-                if exact_projection.is_some() || any_projectable_exact_tuple {
+                if exact_projection.is_some() || rows.has_exact_generation {
                     return Err(MobError::Internal(format!(
                         "Pending placed carrier spawn_id={} identity={} generation={} has a projectable MemberSpawned event",
                         record.spawn_id, record.agent_identity, record.generation
@@ -4590,14 +4612,12 @@ fn classify_placed_spawn_recovery(
                     )));
                 }
                 if let Some(projection) = exact_projection {
-                    validate_committed_placed_spawn_projection(&record, &projection.event)?;
+                    validate_committed_placed_spawn_projection(&record, projection.event)?;
                 }
                 if terminal_retirement {
                     PlacedCarrierRecoveryDisposition::CommittedCleanup
                 } else if let Some(projection) = exact_projection {
-                    if !projection.current_for_exact_generation
-                        || current_projectable_same_identity.len() != 1
-                    {
+                    if !projection.current_for_exact_generation || rows.current_count != 1 {
                         return Err(MobError::Internal(format!(
                             "committed placed carrier spawn_id={} has conflicting current MemberSpawned projections for identity '{}'",
                             record.spawn_id, record.agent_identity
@@ -4610,7 +4630,7 @@ fn classify_placed_spawn_recovery(
                     ));
                     PlacedCarrierRecoveryDisposition::CommittedCurrent
                 } else {
-                    if !current_projectable_same_identity.is_empty() {
+                    if rows.current_count != 0 {
                         return Err(MobError::Internal(format!(
                             "committed placed carrier spawn_id={} is missing its exact event but identity '{}' already has a current projectable MemberSpawned",
                             record.spawn_id, record.agent_identity
@@ -4731,11 +4751,7 @@ async fn prepare_placed_spawn_recovery(
             carriers.len()
         )));
     }
-    let epoch_start = mob_events
-        .iter()
-        .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
-        .map_or(0, |position| position + 1);
-    classify_placed_spawn_recovery(mob_id, &mob_events[epoch_start..], &carriers)
+    classify_placed_spawn_recovery(mob_id, &mob_events[initial_epoch_start..], &carriers)
 }
 
 /// How many seat rows a start of the mob would first write into its journal
@@ -5501,16 +5517,20 @@ fn seed_mob_authority_sync_from_journal_reporting(
                     .as_ref()
                     .map(super::actor::external_member_rebind_capability_from_member_ref)
                     .unwrap_or(mob_dsl::ExternalMemberRebindCapability::Unavailable);
-                apply_seeded_mob_input(
-                    authority,
-                    mob_dsl::MobMachineInput::SetExternalMemberRebindCapability {
-                        agent_identity: mob_dsl::AgentIdentity::from_domain(
-                            &member_spawned.agent_identity,
-                        ),
-                        capability: rebind_capability,
-                    },
-                    "recover_member_external_rebind_capability",
-                )?;
+                // Dispatch consumes the input. Rebuild it from the same immutable
+                // identity and capability only if a rejection needs a diagnostic.
+                let rebind_input = || mob_dsl::MobMachineInput::SetExternalMemberRebindCapability {
+                    agent_identity: mob_dsl::AgentIdentity::from_domain(
+                        &member_spawned.agent_identity,
+                    ),
+                    capability: rebind_capability,
+                };
+                mob_dsl::MobMachineMutator::apply(authority, rebind_input()).map_err(|error| {
+                    let input = rebind_input();
+                    MobError::Internal(format!(
+                        "MobMachine seeded authority (recover_member_external_rebind_capability) rejected {input:?}: {error}"
+                    ))
+                })?;
                 // A seat that created nothing: the member's session is
                 // unborn until its first wake creates it, whose own row
                 // (below) clears the fact durably.
@@ -5952,22 +5972,27 @@ struct RespawnTopologyLedger {
 /// generations (`RemoteHost*`) are a different counter and contribute nothing.
 pub(crate) fn identity_generation_highwaters(
     events: &[crate::event::MobEvent],
-) -> BTreeMap<crate::ids::AgentIdentity, crate::ids::Generation> {
-    let mut highwaters = BTreeMap::<crate::ids::AgentIdentity, crate::ids::Generation>::new();
-    let mut note = |identity: &crate::ids::AgentIdentity, generation: crate::ids::Generation| {
+) -> BTreeMap<&crate::ids::AgentIdentity, crate::ids::Generation> {
+    // The journal outlives the fold. Borrow each identity until we build
+    // its one recovery signal, even when many rows name the same member.
+    let mut highwaters = BTreeMap::<&crate::ids::AgentIdentity, crate::ids::Generation>::new();
+    let mut note = |identity, generation: crate::ids::Generation| {
         highwaters
-            .entry(identity.clone())
+            .entry(identity)
             .and_modify(|current| *current = (*current).max(generation))
             .or_insert(generation);
     };
     for event in events {
         match &event.kind {
             MobEventKind::MemberSpawned(spawned) => {
-                note(&spawned.agent_identity, spawned.generation);
-                note(
-                    &spawned.agent_runtime_id.identity,
-                    spawned.agent_runtime_id.generation,
-                );
+                let runtime = &spawned.agent_runtime_id;
+                if spawned.agent_identity == runtime.identity {
+                    note(&spawned.agent_identity, spawned.generation.max(runtime.generation));
+                } else {
+                    // Keep both fences even when a stored carrier disagrees.
+                    note(&spawned.agent_identity, spawned.generation);
+                    note(&runtime.identity, runtime.generation);
+                }
             }
             MobEventKind::MemberSessionBindingRecovered(recovered) => {
                 note(
@@ -6128,7 +6153,7 @@ fn recover_identity_generation_highwaters(
         apply_seeded_mob_signal(
             authority,
             mob_dsl::MobMachineSignal::RecoverIdentityGenerationHighwater {
-                agent_identity: mob_dsl::AgentIdentity::from_domain(&identity),
+                agent_identity: mob_dsl::AgentIdentity::from_domain(identity),
                 generation: mob_dsl::Generation::from_domain(generation),
             },
             "recover_identity_generation_highwater",
@@ -6529,8 +6554,10 @@ fn recover_pending_member_retirements(
 
     // The pairing of started and ended retirements is the roster module's:
     // a cold read of the stored roster marks the same retirements.
-    let completed = crate::roster::completed_retirements(events);
-    let pending_starts = crate::roster::pending_retirement_starts(events);
+    let crate::roster::RetirementReplay {
+        completed,
+        pending_starts,
+    } = crate::roster::retirement_replay(events);
     for (at, event) in events.iter().enumerate() {
         match &event.kind {
             MobEventKind::MemberRetirementStarted {
@@ -6649,8 +6676,7 @@ fn recover_pending_member_retirements(
                 fence_token,
                 generation,
             } => {
-                let key = (agent_identity.as_str().to_string(), generation.get());
-                if completed.contains(&key) {
+                if completed.contains(&(agent_identity.as_str(), *generation)) {
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -6670,8 +6696,7 @@ fn recover_pending_member_retirements(
                 fence_token,
                 generation,
             } => {
-                let key = (agent_identity.as_str().to_string(), generation.get());
-                if completed.contains(&key) {
+                if completed.contains(&(agent_identity.as_str(), *generation)) {
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -7180,9 +7205,22 @@ fn remote_turn_obligation_from_event(
     }
 }
 
-fn recover_remote_turn_outcome_custody(
+/// The first read and the repair tail both outlive custody validation. Keep
+/// their events borrowed, including local rows that custody will skip.
+#[cfg(feature = "runtime-adapter")]
+fn remote_turn_custody_epoch<'a>(
+    events: &'a [&'a crate::event::MobEvent],
+) -> &'a [&'a crate::event::MobEvent] {
+    let start = events
+        .iter()
+        .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
+        .map_or(0, |position| position + 1);
+    &events[start..]
+}
+
+fn recover_remote_turn_outcome_custody<'a>(
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
-    events: &[crate::event::MobEvent],
+    events: impl IntoIterator<Item = &'a crate::event::MobEvent>,
     intents: &[crate::run::MobRunRemoteTurnIntent],
     receipts: &[crate::run::MobRunRemoteTurnReceipt],
 ) -> Result<(), MobError> {
@@ -11507,24 +11545,16 @@ impl MobBuilder {
                 let remote_turn_later = resume_log.read_later(storage.events.as_ref()).await?;
                 let remote_turn_mob_events =
                     resume_log.mob_events_now(&mob_events, &remote_turn_later, &definition.id);
-                let remote_turn_epoch_start = remote_turn_mob_events
-                    .iter()
-                    .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
-                    .map_or(0, |position| position + 1);
-                let remote_turn_epoch_events = remote_turn_mob_events[remote_turn_epoch_start..]
-                    .iter()
-                    .copied()
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let remote_turn_epoch_events = remote_turn_custody_epoch(&remote_turn_mob_events);
                 #[cfg(test)]
                 record_start_log_read_for_test(
                     &definition.id,
                     "remote_turn_custody",
-                    remote_turn_epoch_events.iter(),
+                    remote_turn_epoch_events.iter().copied(),
                 );
                 recover_remote_turn_outcome_custody(
                     wiring.dsl_authority.as_mut(),
-                    &remote_turn_epoch_events,
+                    remote_turn_epoch_events.iter().copied(),
                     &remote_turn_material.intents,
                     &remote_turn_material.receipts,
                 )?;
@@ -12378,17 +12408,10 @@ impl MobBuilder {
             }
         }
 
-        let mut roster_entries = roster.list().cloned().collect::<Vec<_>>();
-        let member_bound_sessions = roster_entries
-            .iter()
+        let member_bound_sessions = roster
+            .list()
             .filter_map(|entry| entry.member_ref.bridge_session_id().cloned())
             .collect::<std::collections::HashSet<_>>();
-        // A fork-derived member seated with its source's overlay is restored
-        // with the overlay its source is restored with, so every source is
-        // restored before its forks (and a fork before the forks of it).
-        super::fork_build::order_fork_sources_first(&mut roster_entries, &definition.id, |entry| {
-            entry
-        });
         // The per-spawn overlay each member was restored with in this pass,
         // keyed by member: what a fork of that member is restored with.
         let mut restored_overlays: BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>> =
@@ -12516,13 +12539,8 @@ impl MobBuilder {
         // order. See `restore_resumed_members`. The members with a born
         // session are restored and applied first, the seats that built
         // nothing after them: see `unborn_seats_after_born_members`.
-        let restore_set = resume_restore_set(
-            &roster_entries,
-            roster,
-            dsl_authority.state(),
-            &definition.id,
-            &boot_plan.materialize,
-        );
+        let (restore_set, verify_entries) =
+            resume_restore_set(roster, dsl_authority.state(), &definition.id, &boot_plan);
         let (restore_set, unborn_seats) =
             unborn_seats_after_born_members(restore_set, dsl_authority.state());
         // The host's build preparer reads through this restore's own handle,
@@ -12606,8 +12624,7 @@ impl MobBuilder {
         // durable session cannot be resumed is Broken through the machine, as
         // an eager restore would leave it, with nothing materialized.
         verify_planned_dormant_members(
-            &boot_plan,
-            &roster_entries,
+            verify_entries,
             dsl_authority,
             tool_handle,
             &super::boot_plan::VerifiedPassContext {
@@ -14240,29 +14257,35 @@ pub(super) struct ResumeRestoreCandidate {
     pub(super) seat_as_adopted: bool,
 }
 
-/// The members a cold resume restores, in `entries`' order (every in-mob
-/// fork source before its forks): each member of `boot_set` that MobMachine
-/// binds to a session this controller hosts.
+/// Snapshot the entries this start restores or verifies before any restore
+/// writes to the roster. Order the full roster first so an unselected fork
+/// source still contributes to the order of its descendants. Only entries
+/// the machine selected need to outlive this borrow.
 ///
-/// `boot_set` is exactly the set the start's `PlanBootMaterialization`
-/// emitted (`MaterializeMember`, cause Boot): no shell predicate chooses a
-/// member. The set is decided once, from the recovered machine state,
-/// before any member is restored. No member's restore writes another
-/// member's placement or session binding, so this is the check the restore
-/// of each member made in its turn.
+/// The restore set contains the plan's materializations bound to a session
+/// this controller hosts. Verification reads the machine's session bindings
+/// later, after the restores, against the original roster entries.
 #[cfg(feature = "runtime-adapter")]
 fn resume_restore_set(
-    entries: &[RosterEntry],
     roster: &Roster,
     machine_state: &crate::machines::mob_machine::MobMachineState,
     mob_id: &MobId,
-    boot_set: &BTreeSet<AgentIdentity>,
-) -> Vec<ResumeRestoreCandidate> {
+    plan: &super::boot_plan::BootMaterializationPlan,
+) -> (Vec<ResumeRestoreCandidate>, Vec<RosterEntry>) {
+    if plan.materialize.is_empty() && plan.verify.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut entries = roster.list().collect::<Vec<_>>();
+    super::fork_build::order_fork_sources_first(&mut entries, mob_id, |entry| entry);
+    let mut verify = Vec::with_capacity(plan.verify.len().min(entries.len()));
     let mut bound_sessions = BTreeSet::new();
-    entries
-        .iter()
+    let restore = entries
+        .into_iter()
         .filter_map(|entry| {
-            if !boot_set.contains(&entry.agent_identity) {
+            if plan.verify.contains(&entry.agent_identity) {
+                verify.push(entry.clone());
+            }
+            if !plan.materialize.contains(&entry.agent_identity) {
                 // Dormant: materialized by its first delivery, never here.
                 return None;
             }
@@ -14288,7 +14311,8 @@ fn resume_restore_set(
                 seat_as_adopted: roster.seat_is_as_adopted(&entry.agent_identity),
             })
         })
-        .collect()
+        .collect();
+    (restore, verify)
 }
 
 /// Split a start's restore set into the members restored first and the
@@ -14343,19 +14367,17 @@ fn unborn_seats_after_born_members(
 /// provisioned or registered.
 #[cfg(feature = "runtime-adapter")]
 async fn verify_planned_dormant_members(
-    boot_plan: &super::boot_plan::BootMaterializationPlan,
-    entries: &[RosterEntry],
+    entries: Vec<RosterEntry>,
     authority: &mut crate::machines::mob_machine::MobMachineAuthority,
     tool_handle: &MobHandle,
     ctx: &super::boot_plan::VerifiedPassContext<'_>,
     successor_index: &mut Option<PersistedMemberSessionIndex>,
 ) -> Result<(), MobError> {
-    if boot_plan.verify.is_empty() {
+    if entries.is_empty() {
         return Ok(());
     }
     let targets = entries
-        .iter()
-        .filter(|entry| boot_plan.verify.contains(&entry.agent_identity))
+        .into_iter()
         .filter_map(|entry| {
             let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
             let session = authority.state().member_session_bindings.get(&identity)?;
@@ -14368,7 +14390,7 @@ async fn verify_planned_dormant_members(
                         ))
                     })
                     .map(|session_id| super::boot_plan::VerifiedMemberTarget {
-                        entry: entry.clone(),
+                        entry,
                         session_id,
                     }),
             )
@@ -18604,7 +18626,8 @@ mod tests {
                 ),
             });
         }
-        let entries = Roster::project(&events).list().cloned().collect::<Vec<_>>();
+        let roster = Roster::project(&events);
+        let entries = roster.list().cloned().collect::<Vec<_>>();
         assert_eq!(entries.len(), 6, "{entries:?}");
         let plan = super::super::boot_plan::apply_boot_materialization_plan(
             &mut recovered,
@@ -18626,6 +18649,30 @@ mod tests {
                 .cloned()
                 .expect("a session-bound member")
         };
+        // A partly dormant start snapshots just its restore and verify
+        // targets, both in roster order, before any session is rebound.
+        let selective = super::super::boot_plan::BootMaterializationPlan {
+            materialize: BTreeSet::from([
+                entries[3].agent_identity.clone(),
+                entries[1].agent_identity.clone(),
+            ]),
+            verify: BTreeSet::from([
+                entries[4].agent_identity.clone(),
+                entries[0].agent_identity.clone(),
+            ]),
+            ..Default::default()
+        };
+        let (restore, verify) = resume_restore_set(
+            &roster,
+            recovered.state(),
+            &MobId::from("restore-mob"),
+            &selective,
+        );
+        assert_eq!(restore.len(), 2);
+        assert_eq!(restore[0].entry, entries[1]);
+        assert_eq!(restore[1].entry, entries[3]);
+        assert_eq!(verify, [entries[0].clone(), entries[4].clone()]);
+
         // The open attempt resolves bound, then (readiness settled) Live.
         let resolve_revival = |authority: &mut mob_dsl::MobMachineAuthority,
                                entry: &RosterEntry| {
@@ -19952,6 +19999,83 @@ mod tests {
             run_id: RunId::new(),
             step_id: StepId::from("remote-step"),
         }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn resume_keeps_the_single_mob_journal_buffer() {
+        let mob_id = MobId::from("single-mob");
+        let events = vec![
+            test_event(&mob_id, 2, MobEventKind::MobReset),
+            test_event(&mob_id, 5, MobEventKind::MobReset),
+        ];
+        let buffer = events.as_ptr();
+        let (log, first) = ResumeEventLog::of_first_read(events, &mob_id);
+        assert_eq!(first.as_ptr(), buffer);
+        assert_eq!(first.len(), 2);
+        assert!(log.other_mobs.is_empty());
+        assert_eq!(log.last.as_ref().map(|event| event.cursor), Some(5));
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn remote_turn_custody_reads_the_borrowed_epoch_across_repair() {
+        let mob_id = MobId::from("remote-turn-repair");
+        let obligation = test_remote_turn_obligation();
+        let target = AgentRuntimeId::new(obligation.agent_identity.clone(), obligation.generation);
+        let (log, first) = ResumeEventLog::of_first_read(
+            vec![
+                // A stale ACK would conflict with the new epoch's Dispose.
+                test_event(
+                    &mob_id,
+                    1,
+                    MobEventKind::RemoteTurnOutcomeAcknowledged {
+                        obligation: obligation.clone(),
+                    },
+                ),
+                test_event(&mob_id, 2, MobEventKind::MobReset),
+                test_event(
+                    &mob_id,
+                    3,
+                    MobEventKind::StepTargetCompleted {
+                        run_id: obligation.run_id.clone(),
+                        step_id: obligation.step_id.clone(),
+                        target,
+                        output: Some(serde_json::json!({"answer": 42})),
+                        remote_turn_obligation: Some(obligation.clone()),
+                    },
+                ),
+            ],
+            &mob_id,
+        );
+        let later = LaterLogRead::Appended(vec![
+            test_event(&MobId::from("other"), 4, MobEventKind::MobReset),
+            test_event(
+                &mob_id,
+                5,
+                MobEventKind::RemoteTurnObligationRecorded {
+                    obligation: obligation.clone(),
+                },
+            ),
+            test_event(
+                &mob_id,
+                6,
+                MobEventKind::RemoteTurnOutcomeDisposed { obligation },
+            ),
+        ]);
+        let current = log.mob_events_now(&first, &later, &mob_id);
+        let epoch = remote_turn_custody_epoch(&current);
+        let LaterLogRead::Appended(tail) = &later else {
+            unreachable!()
+        };
+        assert_eq!(epoch.len(), 3);
+        assert!(std::ptr::eq(epoch[0], &raw const first[2]));
+        assert!(std::ptr::eq(epoch[1], &raw const tail[1]));
+        assert!(std::ptr::eq(epoch[2], &raw const tail[2]));
+        let mut authority = seed_mob_authority();
+        recover_remote_turn_outcome_custody(&mut authority, epoch.iter().copied(), &[], &[])
+            .expect("the repaired Record completes the public chain");
+        assert_eq!(authority.state().remote_turn_dispatch_sequence, 11);
     }
 
     #[test]
@@ -21762,6 +21886,52 @@ mod tests {
         let error = classify_placed_spawn_recovery(&definition.id, &events, &[record])
             .expect_err("Pending carrier plus spawn projection must fail closed");
         assert!(error.to_string().contains("Pending placed carrier"));
+    }
+
+    #[test]
+    fn placed_recovery_accounts_for_untagged_projectable_history() {
+        let definition = MobDefinition::explicit("untagged-placed-recovery");
+        let mob = &definition.id;
+        let identity = AgentIdentity::from("worker");
+        let first = Generation::INITIAL;
+        let carrier = |generation, committed| {
+            test_placed_carrier(
+                mob,
+                &identity,
+                generation,
+                FenceToken::new(71),
+                crate::ids::PlacedSpawnId::new(),
+                committed,
+            )
+        };
+        let mut local = exact_placed_spawned_event(mob, 1, &carrier(first, true));
+        let MobEventKind::MemberSpawned(spawned) = &mut local.kind else {
+            unreachable!()
+        };
+        spawned.placed_spawn_id = None;
+        let retired = retired_event(mob, 2, &identity, first);
+        let error = classify_placed_spawn_recovery(
+            mob,
+            &[local.clone(), retired.clone()],
+            &[carrier(first, false)],
+        )
+        .expect_err("a retired projectable seat still conflicts with its pending tuple");
+        assert!(error.to_string().contains("Pending placed carrier"));
+
+        let current = carrier(Generation::new(1), true);
+        let exact = exact_placed_spawned_event(mob, 3, &current);
+        let error = classify_placed_spawn_recovery(
+            mob,
+            &[local.clone(), exact.clone()],
+            std::slice::from_ref(&current),
+        )
+        .expect_err("a current seat in another generation is a conflict");
+        assert!(error.to_string().contains("conflicting current"));
+        let (plan, repairs) =
+            classify_placed_spawn_recovery(mob, &[local, retired, exact], &[current])
+                .expect("a retired older generation is no conflict");
+        assert_eq!(plan.current_committed_event_keys.len(), 1);
+        assert!(repairs.is_empty());
     }
 
     #[test]
@@ -23890,6 +24060,42 @@ mod tests {
             2,
             "a host binding generation is another counter: {highwaters:?}"
         );
+    }
+
+    #[test]
+    fn generation_highwaters_borrow_keys_in_identity_order_across_resets() {
+        let mob_id = &MobDefinition::explicit("generation-key-order").id;
+        let beta = AgentIdentity::from("beta");
+        let alpha = AgentIdentity::from("alpha");
+        let mut first = generation_test_spawned_event(mob_id, 1, &beta, 5);
+        let spawn = first.kind.member_spawned_mut().expect("spawn");
+        spawn.agent_runtime_id.generation = Generation::new(7);
+        let mut second = generation_test_spawned_event(mob_id, 3, &alpha, 1);
+        let spawn = second.kind.member_spawned_mut().expect("spawn");
+        spawn.agent_runtime_id =
+            AgentRuntimeId::new(AgentIdentity::from("gamma"), Generation::new(2));
+        let events = [
+            first,
+            test_event(mob_id, 2, MobEventKind::MobReset),
+            second,
+            generation_test_spawned_event(mob_id, 4, &beta, 0),
+        ];
+        let highwaters = identity_generation_highwaters(&events);
+        assert_eq!(
+            highwaters
+                .iter()
+                .map(|(id, g)| (id.as_str(), g.get()))
+                .collect::<Vec<_>>(),
+            [("alpha", 1), ("beta", 7), ("gamma", 2)]
+        );
+        for key in highwaters.keys() {
+            assert!(events.iter().any(|event| {
+                event.kind.member_spawned().is_some_and(|spawn| {
+                    std::ptr::eq(key.as_str(), spawn.agent_identity.as_str())
+                        || std::ptr::eq(key.as_str(), spawn.agent_runtime_id.identity.as_str())
+                })
+            }));
+        }
     }
 
     /// A resumed machine mints above every generation the whole history used,

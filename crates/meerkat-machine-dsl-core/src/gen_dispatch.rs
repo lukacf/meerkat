@@ -1476,8 +1476,10 @@ fn gen_update(update: &UpdateDef, prefix: FieldPrefix<'_>) -> TokenStream {
             let val = gen_expr(value, prefix);
             quote! { #state.#field.insert(#val); }
         }
+        // Removal only borrows the key. Trigger and for-each bindings
+        // already own it, even when later updates or effects use it again.
         UpdateDef::SetRemove { field, value } => {
-            let val = gen_expr(value, prefix);
+            let val = gen_receiver(value, prefix);
             quote! { #state.#field.remove(&#val); }
         }
         UpdateDef::MapInsert { field, key, value } => {
@@ -1486,7 +1488,7 @@ fn gen_update(update: &UpdateDef, prefix: FieldPrefix<'_>) -> TokenStream {
             quote! { #state.#field.insert(#k, #v); }
         }
         UpdateDef::MapRemove { field, key } => {
-            let k = gen_expr(key, prefix);
+            let k = gen_receiver(key, prefix);
             quote! { #state.#field.remove(&#k); }
         }
         UpdateDef::MapIncrement { field, key, amount } => {

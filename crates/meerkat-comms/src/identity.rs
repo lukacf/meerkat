@@ -257,17 +257,25 @@ impl Keypair {
     /// Load a keypair from a directory.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn load(dir: &Path) -> Result<Self, IdentityError> {
-        let mut secret_bytes = tokio::fs::read(dir.join("identity.key")).await?;
-        if secret_bytes.len() != 32 {
-            return Err(IdentityError::InvalidKeyLength {
-                expected: 32,
-                actual: secret_bytes.len(),
-            });
-        }
-        let mut secret = [0u8; 32];
-        secret.copy_from_slice(&secret_bytes);
-        secret_bytes.zeroize();
-        Ok(Self::from_secret(secret))
+        // Keep reconstruction with the file read. A buffered stream can
+        // then prepare independent identities concurrently even when one
+        // task polls every load.
+        let path = dir.join("identity.key");
+        tokio::task::spawn_blocking(move || {
+            let mut secret_bytes = std::fs::read(path)?;
+            if secret_bytes.len() != 32 {
+                return Err(IdentityError::InvalidKeyLength {
+                    expected: 32,
+                    actual: secret_bytes.len(),
+                });
+            }
+            let mut secret = [0u8; 32];
+            secret.copy_from_slice(&secret_bytes);
+            secret_bytes.zeroize();
+            Ok(Self::from_secret(secret))
+        })
+        .await
+        .map_err(|_| IdentityError::Io(std::io::Error::other("background task failed")))?
     }
 
     /// Load the keypair stored in `dir`, or generate one and store it there.

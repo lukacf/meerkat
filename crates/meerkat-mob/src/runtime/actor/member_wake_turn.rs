@@ -327,7 +327,6 @@ struct WakeRestoreInput {
         super::super::fork_build::FollowedSourceOverlay,
     )>,
     durable_endpoint: Option<mob_dsl::MemberPeerEndpoint>,
-    member_bound_sessions: HashSet<SessionId>,
     /// The bodies of the mob's shared Active operator-instruction records,
     /// for the snapshot a session this wake mints carries.
     operator_instruction_bodies:
@@ -625,16 +624,11 @@ impl MobActor {
             return;
         };
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(&identity);
-        let (machine_session_id, durable_endpoint, member_bound_sessions) = {
+        let (machine_session_id, durable_endpoint) = {
             let state = self.dsl_authority.state();
             (
                 state.member_session_bindings.get(&dsl_identity).cloned(),
                 state.member_peer_endpoints.get(&dsl_identity).cloned(),
-                state
-                    .member_session_bindings
-                    .values()
-                    .filter_map(|session| SessionId::parse(&session.0).ok())
-                    .collect::<HashSet<_>>(),
             )
         };
         let Some(machine_session_id) = machine_session_id else {
@@ -698,6 +692,7 @@ impl MobActor {
             }
             _ => None,
         };
+        let fence = MemberFence::exact(&entry);
         let input = WakeRestoreInput {
             definition: Arc::clone(&self.definition),
             session_service: Arc::clone(&self.session_service),
@@ -715,7 +710,7 @@ impl MobActor {
             host_build_preparation_bound: self.member_residency.wake_timeout,
             host_read_handle: self.member_wakes.host_read_handle.clone(),
             candidate: ResumeRestoreCandidate {
-                entry: entry.clone(),
+                entry,
                 machine_session_id,
                 in_turn: false,
                 seat_build,
@@ -727,7 +722,6 @@ impl MobActor {
             retained,
             followed,
             durable_endpoint,
-            member_bound_sessions,
             operator_instruction_bodies,
             operator_instruction_member_rows,
             events: Arc::clone(&self.events),
@@ -735,26 +729,19 @@ impl MobActor {
         };
         #[cfg(test)]
         let (probe_mob, probe_member) = (self.definition.id.clone(), identity.clone());
-        self.dispatch_member_wake_step(
-            run,
-            MemberFence::exact(&entry),
-            None,
-            "member_wake_restore",
-            async move {
-                #[cfg(test)]
-                let probed = enter_member_wake_restore_probe(&probe_mob, probe_member).await;
-                #[cfg(test)]
-                if probed.as_ref().is_some_and(|restore| restore.aborted) {
-                    return WakeStep::Planned(Box::new(Err(MobError::Internal(
-                        "the test probe ended this member wake restore at its start".to_string(),
-                    ))));
-                }
-                WakeStep::Planned(Box::new(
-                    meerkat_runtime::stack_relief::box_in_own_frame(|| plan_member_wake(input))
-                        .await,
-                ))
-            },
-        );
+        self.dispatch_member_wake_step(run, fence, None, "member_wake_restore", async move {
+            #[cfg(test)]
+            let probed = enter_member_wake_restore_probe(&probe_mob, probe_member).await;
+            #[cfg(test)]
+            if probed.as_ref().is_some_and(|restore| restore.aborted) {
+                return WakeStep::Planned(Box::new(Err(MobError::Internal(
+                    "the test probe ended this member wake restore at its start".to_string(),
+                ))));
+            }
+            WakeStep::Planned(Box::new(
+                meerkat_runtime::stack_relief::box_in_own_frame(|| plan_member_wake(input)).await,
+            ))
+        });
     }
 
     fn dispatch_member_wake_step<F>(
@@ -1353,7 +1340,7 @@ impl MobActor {
             self.dispatch_member_wake_readiness(run, rollback).await;
             return;
         }
-        let Some(entry) = self.roster.read().await.get(&run.identity).cloned() else {
+        let Some(fence) = self.member_wake_fence(&run.identity).await else {
             self.roll_back_member_wake(run, rollback);
             return;
         };
@@ -1378,7 +1365,7 @@ impl MobActor {
         let identity = run.identity.clone();
         self.dispatch_member_wake_step(
             run,
-            MemberFence::exact(&entry),
+            fence,
             rollback,
             "member_wake_instruction_epoch",
             async move {
@@ -1498,7 +1485,7 @@ impl MobActor {
             self.dispatch_member_wake_readiness(run, rollback).await;
             return;
         };
-        let Some(entry) = self.roster.read().await.get(&run.identity).cloned() else {
+        let Some(fence) = self.member_wake_fence(&run.identity).await else {
             self.roll_back_member_wake(run, rollback);
             return;
         };
@@ -1506,7 +1493,7 @@ impl MobActor {
         let identity = run.identity.clone();
         self.dispatch_member_wake_step(
             run,
-            MemberFence::exact(&entry),
+            fence,
             rollback,
             "member_wake_instruction_record",
             async move {
@@ -1557,6 +1544,45 @@ impl MobActor {
         );
     }
 
+    // A wake needs each external edge with its machine key in machine
+    // order. Build the descriptor once here, skipping the sorted, deduplicated
+    // list of descriptors used by the other restore paths.
+    fn member_wake_edges(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<VecDeque<super::wake_topology::WakeTopologyEdge>, MobError> {
+        let local = mob_dsl::AgentIdentity::from_domain(identity);
+        let mut remaining: VecDeque<_> = self
+            .machine_wired_local_peers(identity)
+            .into_iter()
+            .filter(|peer| peer != identity)
+            .map(|peer| {
+                let key = RespawnTopologyPeerId::from(peer.as_str());
+                let edge = MemberWiringEdge::Member(mob_dsl::WiringEdge::new(
+                    local.clone(),
+                    mob_dsl::AgentIdentity::from_domain(&peer),
+                ));
+                (super::super::handle::PeerTarget::Local(peer), key, edge)
+            })
+            .collect();
+        for edge in self
+            .dsl_authority
+            .state()
+            .external_peer_edges_by_key
+            .values()
+            .filter(|edge| edge.local == local)
+        {
+            let descriptor = Self::trusted_peer_descriptor_from_machine_endpoint(&edge.endpoint)?;
+            let key = RespawnTopologyPeerId::from(descriptor.peer_id.as_str());
+            remaining.push_back((
+                super::super::handle::PeerTarget::External(descriptor),
+                key,
+                MemberWiringEdge::External(edge.clone()),
+            ));
+        }
+        Ok(remaining)
+    }
+
     async fn member_wake_ready(
         &mut self,
         run: WakeRun,
@@ -1581,8 +1607,8 @@ impl MobActor {
             return;
         }
 
-        let plan = match self.machine_restore_wiring_plan(&run.identity) {
-            Ok(plan) => plan,
+        let remaining = match self.member_wake_edges(&run.identity) {
+            Ok(edges) => edges,
             Err(error) => {
                 self.roll_back_member_wake_provision(&run, rollback);
                 self.abandon_member_wake(
@@ -1594,51 +1620,6 @@ impl MobActor {
                 return;
             }
         };
-        let local = mob_dsl::AgentIdentity::from_domain(&run.identity);
-        let mut remaining: VecDeque<_> = plan
-            .local_peers
-            .into_iter()
-            .filter(|peer| peer != &run.identity)
-            .map(|peer| {
-                let key = RespawnTopologyPeerId::from(peer.as_str());
-                let edge = MemberWiringEdge::Member(mob_dsl::WiringEdge::new(
-                    local.clone(),
-                    mob_dsl::AgentIdentity::from_domain(&peer),
-                ));
-                (super::super::handle::PeerTarget::Local(peer), key, edge)
-            })
-            .collect();
-        // The member's external edges, keyed as MobMachine keys them.
-        let external_edges: Vec<mob_dsl::ExternalPeerEdge> = self
-            .dsl_authority
-            .state()
-            .external_peer_edges_by_key
-            .values()
-            .filter(|edge| edge.local == local)
-            .cloned()
-            .collect();
-        for edge in external_edges {
-            match Self::trusted_peer_descriptor_from_machine_endpoint(&edge.endpoint) {
-                Ok(descriptor) => {
-                    let key = RespawnTopologyPeerId::from(descriptor.peer_id.as_str());
-                    remaining.push_back((
-                        super::super::handle::PeerTarget::External(descriptor),
-                        key,
-                        MemberWiringEdge::External(edge),
-                    ));
-                }
-                Err(error) => {
-                    self.roll_back_member_wake_provision(&run, rollback);
-                    self.abandon_member_wake(
-                        &run,
-                        mob_dsl::MemberWakeAbandonKind::TopologyFailed,
-                        Some(format!("the woken member's wiring plan failed: {error}")),
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
         let chunk = self.wake_topology_chunk_size(remaining.len());
         self.advance_member_wake_topology(
             run,
@@ -1781,14 +1762,13 @@ impl MobActor {
                     Ok(prepared) => {
                         if let Some(prepared) = prepared.into_prepared() {
                             let continuation = self.realize_wiring_detached(*prepared);
-                            let Some(entry) = self.roster.read().await.get(&run.identity).cloned()
-                            else {
+                            let Some(fence) = self.member_wake_fence(&run.identity).await else {
                                 self.roll_back_member_wake(run, rollback);
                                 return;
                             };
                             self.dispatch_member_wake_step(
                                 run,
-                                MemberFence::exact(&entry),
+                                fence,
                                 rollback,
                                 "member_wake_topology",
                                 async move {
@@ -1826,7 +1806,7 @@ impl MobActor {
                 // Between two chunks the turn returns to the actor, which
                 // serves what waits for it before the next chunk.
                 topology.yield_due = false;
-                let Some(entry) = self.roster.read().await.get(&run.identity).cloned() else {
+                let Some(fence) = self.member_wake_fence(&run.identity).await else {
                     self.roll_back_member_wake(run, rollback);
                     return;
                 };
@@ -1834,7 +1814,7 @@ impl MobActor {
                 let hold = take_wake_topology_yield_hold_for_test(&run.identity);
                 self.dispatch_member_wake_step(
                     run,
-                    MemberFence::exact(&entry),
+                    fence,
                     rollback,
                     "member_wake_topology",
                     async move {
@@ -1882,10 +1862,15 @@ impl MobActor {
     /// in-process comms runtime, or none) is left as it is, and so is one
     /// released before.
     async fn release_restored_member_listeners(&self, identity: &AgentIdentity) {
-        let Some(entry) = self.roster.read().await.get(identity).cloned() else {
-            return;
-        };
-        release_listeners_of(self.provisioner.as_ref(), &entry.member_ref).await;
+        let member_ref = self
+            .roster
+            .read()
+            .await
+            .get(identity)
+            .map(|entry| entry.member_ref.clone());
+        if let Some(member_ref) = member_ref {
+            release_listeners_of(self.provisioner.as_ref(), &member_ref).await;
+        }
     }
 
     /// Waking -> Live, after readiness and topology settled (Live means
@@ -2397,13 +2382,22 @@ impl MobActor {
                 })
     }
 
+    // Read the current incarnation at each dispatch. Cloning the whole
+    // roster entry here would copy every peer for each single-edge step.
+    async fn member_wake_fence(&self, identity: &AgentIdentity) -> Option<MemberFence> {
+        self.roster
+            .read()
+            .await
+            .get(identity)
+            .map(MemberFence::exact)
+    }
+
     /// The exact fence of `identity`'s current incarnation, if it is seated.
     fn member_wake_fence_or_absent(&self, identity: &AgentIdentity) -> Option<MemberFence> {
         self.roster
             .try_read()
             .ok()
-            .and_then(|roster| roster.get(identity).cloned())
-            .map(|entry| MemberFence::exact(&entry))
+            .and_then(|roster| roster.get(identity).map(MemberFence::exact))
     }
 }
 
@@ -2493,7 +2487,6 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         retained,
         followed,
         durable_endpoint,
-        member_bound_sessions,
         operator_instruction_bodies,
         operator_instruction_member_rows,
         events,
@@ -2643,6 +2636,14 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
     let listed = session_service
         .list(meerkat_core::service::SessionQuery::default())
         .await?;
+    // Only the successor search must exclude every bound session. Use
+    // this wake's immutable fork so ordinary wakes never build that set.
+    let member_bound_sessions = base
+        .state()
+        .member_session_bindings
+        .values()
+        .filter_map(|session| SessionId::parse(&session.0).ok())
+        .collect::<HashSet<_>>();
     let index = PersistedMemberSessionIndex::scan(
         session_service.as_ref(),
         &listed,

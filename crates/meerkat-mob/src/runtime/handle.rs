@@ -11752,10 +11752,72 @@ impl MobHandle {
         &self,
         session_id: &SessionId,
     ) -> Option<(AgentIdentity, crate::Generation)> {
-        let roster = self.project_roster_snapshot_from_machine_state().await;
-        roster
-            .find_by_bridge_session_id(session_id)
-            .map(|entry| (entry.agent_identity.clone(), entry.generation))
+        let roster = self.roster.read().await;
+        let state = self.machine_state_watch_rx.borrow();
+        Self::project_session_member(&roster, &state, session_id)
+    }
+
+    // Match the projected roster's first bridge session in identity order.
+    // A read may ask for many sessions. Only the binding changes the match,
+    // so leave wiring, kickoff, peer projections and unrelated state alone.
+    // Neither read guard crosses an await or escapes this lookup.
+    fn project_session_member<'a>(
+        roster: &'a RosterAuthority,
+        state: &mob_dsl::MobMachineState,
+        session_id: &SessionId,
+    ) -> Option<(AgentIdentity, crate::Generation)> {
+        // Both maps order identities by the same string. Walk them together
+        // to avoid allocating lookup keys and cloning peer references.
+        let mut bindings = state.member_session_bindings.range(..).peekable();
+        let mut previous = None;
+        let mut matching = |entry: &'a RosterEntry| {
+            let identity = entry.agent_identity.as_str();
+            // A decoded entry can disagree with its map key. Seek again
+            // when the identities in the values repeat or go backwards.
+            let rewind = previous
+                .replace(identity)
+                .is_some_and(|last| last >= identity);
+            // Step past an isolated machine-only identity. Seek over
+            // longer gaps so a short roster need not scan a large prefix.
+            if rewind
+                || (bindings
+                    .next_if(|(id, _)| id.0.as_str() < identity)
+                    .is_some()
+                    && bindings
+                        .peek()
+                        .is_some_and(|(id, _)| id.0.as_str() < identity))
+            {
+                let start = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+                bindings = state.member_session_bindings.range(start..).peekable();
+            }
+            let current = bindings
+                .next_if(|(id, _)| id.0 == identity)
+                .and_then(|(_, session)| SessionId::parse(&session.0).ok());
+            // As in project_member_ref_session_binding, only a Session
+            // retains its structural anchor when no valid binding exists.
+            let projected = match &entry.member_ref {
+                crate::event::MemberRef::Session { session_id } => {
+                    Some(current.as_ref().unwrap_or(session_id))
+                }
+                crate::event::MemberRef::BackendPeer { .. } => current.as_ref(),
+            };
+            (projected == Some(session_id)).then_some(entry)
+        };
+        let mut rows = roster.list_all();
+        let mut found = rows.find_map(&mut matching)?;
+        // The full projection rekeys by the identity in each value. A
+        // later value can sort before this hit or replace it altogether.
+        // Only that exceptional case needs the ordered, last-value map.
+        if rows.any(|row| row.agent_identity <= found.agent_identity) {
+            let projected = roster
+                .list_all()
+                .map(|row| (&row.agent_identity, row))
+                .collect::<BTreeMap<_, _>>();
+            // The first key is at most the previous hit, so matching
+            // seeks back to the start of this ordered traversal.
+            found = projected.into_values().find_map(matching)?;
+        }
+        Some((found.agent_identity.clone(), found.generation))
     }
 
     /// Change-notification seam over the actor-published machine state.
@@ -13324,7 +13386,10 @@ impl MobHandle {
         // never crosses an await.
         let entries = {
             let machine_state = self.machine_state_watch_rx.borrow();
-            self.project_member_list_entries_from_machine_state(entries_by_identity, &machine_state)
+            Self::project_member_list_entries_from_machine_state(
+                entries_by_identity,
+                &machine_state,
+            )
         };
         entries
             .into_iter()
@@ -13412,7 +13477,7 @@ impl MobHandle {
         // Clone-free projection under the watch borrow (sync block only; the
         // guard must never cross an await).
         let machine_state = self.machine_state_watch_rx.borrow();
-        self.project_member_list_entries_from_machine_state(entries, &machine_state)
+        Self::project_member_list_entries_from_machine_state(entries, &machine_state)
     }
 
     /// Whether the kickoff phases of the member `identity` are told to its
@@ -13451,28 +13516,70 @@ impl MobHandle {
             .map(|entry| (entry.agent_identity.clone(), entry))
             .collect();
         let machine_state = self.machine_state_watch_rx.borrow();
-        Some(self.project_member_list_entries_from_machine_state(entries, &machine_state))
+        Some(Self::project_member_list_entries_from_machine_state(
+            entries,
+            &machine_state,
+        ))
     }
 
-    fn project_member_list_entries_from_machine_state(
-        &self,
+    pub(super) fn project_member_list_entries_from_machine_state(
         entries_by_identity: BTreeMap<AgentIdentity, RosterEntry>,
         machine_state: &mob_dsl::MobMachineState,
     ) -> Vec<MobMemberListEntry> {
-        machine_state
+        let mut entries = machine_state
             .identity_to_runtime
             .keys()
             .filter_map(|identity| {
-                Self::project_member_list_entry_from_machine_identity(
+                Self::project_member_list_entry_without_wiring(
                     identity,
-                    entries_by_identity.get(&AgentIdentity::from(identity.0.as_str())),
+                    entries_by_identity.get(identity.0.as_str()),
                     machine_state,
                 )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        Self::fill_member_list_wiring(&mut entries, machine_state);
+        entries
     }
 
-    pub(super) fn project_member_list_entry_from_machine_identity(
+    // Each projected machine identity owns one output set. Visit the
+    // edges once under this same state observation. A missing or skipped
+    // row can still be the peer named by a row that did project.
+    fn fill_member_list_wiring(
+        entries: &mut [MobMemberListEntry],
+        machine_state: &mob_dsl::MobMachineState,
+    ) {
+        if entries.is_empty()
+            || (machine_state.wiring_edges.is_empty()
+                && machine_state.external_peer_edges.is_empty())
+        {
+            return;
+        }
+        if let [entry] = entries {
+            entry.wired_to =
+                Self::machine_wired_to_for_identity(&entry.agent_identity, machine_state);
+            return;
+        }
+        let mut targets = entries
+            .iter_mut()
+            .map(|entry| (entry.agent_identity.as_str(), &mut entry.wired_to))
+            .collect::<HashMap<_, _>>();
+        let mut connect = |local: &mob_dsl::AgentIdentity, peer: &str| {
+            if let Some(peers) = targets.get_mut(local.0.as_str()) {
+                peers.insert(AgentIdentity::from(peer));
+            }
+        };
+        for edge in &machine_state.wiring_edges {
+            connect(&edge.a, &edge.b.0);
+            if edge.a != edge.b {
+                connect(&edge.b, &edge.a.0);
+            }
+        }
+        for edge in &machine_state.external_peer_edges {
+            connect(&edge.local, &edge.endpoint.name.0);
+        }
+    }
+
+    fn project_member_list_entry_without_wiring(
         identity: &mob_dsl::AgentIdentity,
         roster_entry: Option<&RosterEntry>,
         machine_state: &mob_dsl::MobMachineState,
@@ -13538,7 +13645,7 @@ impl MobHandle {
                 runtime_mode,
                 peer_id,
                 transport_public_key,
-                wired_to: Self::machine_wired_to_for_identity(&domain_identity, machine_state),
+                wired_to: BTreeSet::new(),
                 external_peer_specs: roster_entry
                     .map(|entry| entry.external_peer_specs.clone())
                     .unwrap_or_default(),
@@ -15183,7 +15290,10 @@ impl MobHandle {
         // never crosses an await.
         let entries = {
             let machine_state = self.machine_state_watch_rx.borrow();
-            self.project_member_list_entries_from_machine_state(entries_by_identity, &machine_state)
+            Self::project_member_list_entries_from_machine_state(
+                entries_by_identity,
+                &machine_state,
+            )
         };
         entries
             .into_iter()
@@ -26752,6 +26862,64 @@ mod tests {
     }
 
     #[test]
+    fn member_list_wiring_matches_individual_projection() {
+        let local = AgentIdentity::from("middle");
+        let authority =
+            seed_ready_wait_machine(&local, mob_dsl::SpawnPolicyRuntimeMode::TurnDriven);
+        let mut state = authority.state().clone();
+        for (left, right) in [
+            ("first", "middle"),
+            ("middle", "last"),
+            ("middle", "middle"),
+            ("absent", "middle"),
+        ] {
+            state.wiring_edges.insert(mob_dsl::WiringEdge::new(
+                mob_dsl::AgentIdentity::from(left),
+                mob_dsl::AgentIdentity::from(right),
+            ));
+        }
+        for (id, name) in [
+            ("middle", "first"),
+            ("middle", "outside"),
+            ("absent", "middle"),
+        ] {
+            state
+                .external_peer_edges
+                .insert(mob_dsl::ExternalPeerEdge::new(
+                    mob_dsl::AgentIdentity::from(id),
+                    mob_dsl::ExternalPeerEndpoint {
+                        name: mob_dsl::PeerName(name.to_owned()),
+                        ..Default::default()
+                    },
+                ));
+        }
+        let mut entries =
+            MobHandle::project_member_list_entries_from_machine_state(BTreeMap::new(), &state);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].wired_to,
+            MobHandle::machine_wired_to_for_identity(&local, &state)
+        );
+
+        // Include the other endpoints and an isolated identity in one pass.
+        for name in ["first", "last", "outside", "isolated"] {
+            let mut row = entries[0].clone();
+            row.agent_identity = AgentIdentity::from(name);
+            entries.push(row);
+        }
+        for row in &mut entries {
+            row.wired_to.clear();
+        }
+        MobHandle::fill_member_list_wiring(&mut entries, &state);
+        for row in &entries {
+            assert_eq!(
+                row.wired_to,
+                MobHandle::machine_wired_to_for_identity(&row.agent_identity, &state)
+            );
+        }
+    }
+
+    #[test]
     fn member_list_projection_is_seeded_by_machine_identity() {
         let mut authority = mob_dsl::MobMachineAuthority::new();
         let identity = AgentIdentity::from("worker");
@@ -26834,11 +27002,12 @@ mod tests {
         )
         .expect("commit spawn membership should admit");
 
-        let projected = MobHandle::project_member_list_entry_from_machine_identity(
-            &dsl_identity,
-            None,
+        let projected = MobHandle::project_member_list_entries_from_machine_state(
+            BTreeMap::new(),
             authority.state(),
         )
+        .into_iter()
+        .find(|entry| entry.agent_identity == identity)
         .expect("machine-owned identity should project without a roster row");
 
         assert_eq!(projected.agent_identity, identity);
@@ -27254,6 +27423,171 @@ mod tests {
             dispatch_admission_lineage: false,
             direct_member_fence: None,
         }
+    }
+
+    #[test]
+    fn session_member_matches_full_projection_across_rebinding_and_missing_peers() {
+        let first = AgentIdentity::from("a-worker");
+        let second = AgentIdentity::from("b-worker");
+        let local = ready_wait_test_entry(&first, MobRuntimeMode::TurnDriven);
+        let old = local.member_ref.bridge_session_id().unwrap().clone();
+        let remote = SessionId::new();
+        let new = SessionId::new();
+        let mut peer = ready_wait_test_entry(&second, MobRuntimeMode::TurnDriven);
+        peer.member_ref = MemberRef::BackendPeer {
+            peer_id: "test-peer".into(),
+            address: "https://peer.example.invalid/".into(),
+            pubkey: [7; 32],
+            bootstrap_token: None,
+            session_id: Some(remote.clone()),
+        };
+        let roster = RosterAuthority::from_roster(Roster::from_projected_entries([peer, local]));
+        let mut state = mob_dsl::MobMachineAuthority::new().state().clone();
+        for (a, b) in [
+            (None, None),
+            (Some(&new), None),
+            (None, Some(&new)),
+            (Some(&new), Some(&new)),
+            (Some(&remote), Some(&old)),
+        ] {
+            state.member_session_bindings.clear();
+            for (id, binding) in [(&first, a), (&second, b)] {
+                if let Some(session) = binding {
+                    state.member_session_bindings.insert(
+                        mob_dsl::AgentIdentity::from_domain(id),
+                        mob_dsl::SessionId(session.to_string()),
+                    );
+                }
+            }
+            let full = MobHandle::project_roster_from_machine_state(roster.snapshot(), &state);
+            for target in [&old, &remote, &new] {
+                let expected = full
+                    .find_by_bridge_session_id(target)
+                    .map(|entry| (entry.agent_identity.clone(), entry.generation));
+                assert_eq!(
+                    MobHandle::project_session_member(&roster, &state, target),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_member_uses_entry_identities_even_if_roster_keys_disagree() {
+        let mut roster = Roster::from_projected_entries(["a", "b", "c"].map(|name| {
+            ready_wait_test_entry(&AgentIdentity::from(name), MobRuntimeMode::TurnDriven)
+        }));
+        let first = AgentIdentity::from("z");
+        let next = AgentIdentity::from("a");
+        let stale = SessionId::new();
+        for (key, id) in [("a", &first), ("b", &next), ("c", &next)] {
+            let row = roster.get_mut(&AgentIdentity::from(key)).unwrap();
+            row.agent_identity = id.clone();
+            row.member_ref = MemberRef::from_bridge_session_id(stale.clone());
+        }
+        let roster = RosterAuthority::from_roster(roster);
+        let mut state = mob_dsl::MobMachineAuthority::new().state().clone();
+        let bound = SessionId::new();
+        for (id, session) in [(&first, SessionId::new()), (&next, bound.clone())] {
+            state.member_session_bindings.insert(
+                mob_dsl::AgentIdentity::from_domain(id),
+                mob_dsl::SessionId(session.to_string()),
+            );
+        }
+        assert_eq!(
+            MobHandle::project_session_member(&roster, &state, &bound),
+            Some((next, Generation::INITIAL))
+        );
+        assert_eq!(
+            MobHandle::project_session_member(&roster, &state, &stale),
+            None
+        );
+    }
+
+    #[test]
+    fn session_member_rekeys_and_keeps_the_last_duplicate_before_matching() {
+        let mut rows = Roster::from_projected_entries(["a", "b", "c"].map(|name| {
+            ready_wait_test_entry(&AgentIdentity::from(name), MobRuntimeMode::TurnDriven)
+        }));
+        let shared = SessionId::new();
+        let shadowed = SessionId::new();
+        for (key, name, generation, session) in [
+            ("a", "z", 1, &shared),
+            ("b", "a", 2, &shadowed),
+            ("c", "a", 3, &shared),
+        ] {
+            let row = rows.get_mut(&AgentIdentity::from(key)).unwrap();
+            row.agent_identity = AgentIdentity::from(name);
+            row.generation = Generation::new(generation);
+            row.member_ref = MemberRef::from_bridge_session_id(session.clone());
+        }
+        let roster = RosterAuthority::from_roster(rows);
+        let mut state = mob_dsl::MobMachineAuthority::new().state().clone();
+        let rebound = SessionId::new();
+        for binding in [None, Some("a"), Some("z")] {
+            if let Some(identity) = binding {
+                state.member_session_bindings.insert(
+                    mob_dsl::AgentIdentity::from(identity),
+                    mob_dsl::SessionId(rebound.to_string()),
+                );
+            }
+            let full = MobHandle::project_roster_from_machine_state(roster.snapshot(), &state);
+            for target in [&shared, &shadowed, &rebound] {
+                let expected = full
+                    .find_by_bridge_session_id(target)
+                    .map(|row| (row.agent_identity.clone(), row.generation));
+                assert_eq!(
+                    MobHandle::project_session_member(&roster, &state, target),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_member_skips_unseated_bindings_and_preserves_structural_fallback() {
+        let first = AgentIdentity::from("a");
+        let last = AgentIdentity::from("z");
+        let local = ready_wait_test_entry(&first, MobRuntimeMode::TurnDriven);
+        let anchor = local.member_ref.bridge_session_id().unwrap().clone();
+        let mut peer = ready_wait_test_entry(&last, MobRuntimeMode::TurnDriven);
+        let stale = SessionId::new();
+        peer.member_ref = MemberRef::BackendPeer {
+            peer_id: "test-peer".into(),
+            address: "https://peer.example.invalid/".into(),
+            pubkey: [7; 32],
+            bootstrap_token: None,
+            session_id: Some(stale.clone()),
+        };
+        let roster = RosterAuthority::from_roster(Roster::from_projected_entries([peer, local]));
+        let mut state = mob_dsl::MobMachineAuthority::new().state().clone();
+        for id in ["0", "a", "b", "c", "z"] {
+            let binding = if id == "a" || id == "z" {
+                "invalid".to_string()
+            } else {
+                stale.to_string()
+            };
+            state.member_session_bindings.insert(
+                mob_dsl::AgentIdentity::from(id),
+                mob_dsl::SessionId(binding),
+            );
+        }
+        assert_eq!(
+            MobHandle::project_session_member(&roster, &state, &stale),
+            None
+        );
+        assert_eq!(
+            MobHandle::project_session_member(&roster, &state, &anchor),
+            Some((first, Generation::INITIAL))
+        );
+        state.member_session_bindings.insert(
+            mob_dsl::AgentIdentity::from_domain(&last),
+            mob_dsl::SessionId(stale.to_string().to_uppercase()),
+        );
+        assert_eq!(
+            MobHandle::project_session_member(&roster, &state, &stale),
+            Some((last, Generation::INITIAL))
+        );
     }
 
     fn seed_ready_wait_machine(

@@ -321,6 +321,54 @@ async fn one_seat_batch_wires_a_member_and_a_helper_and_wakes_neither() {
     assert_eq!(mob.wired_rows().await.len(), 1);
 }
 
+/// Consecutive members share an ordered target list, but each excludes
+/// itself. A helper between members must keep its place in the journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_profile_seats_skip_self_and_keep_first_edge_order() {
+    let mut definition = member_helper_definition();
+    definition.wiring.role_wiring.push(RoleWiringRule {
+        a: ProfileName::from("member"),
+        b: ProfileName::from("member"),
+    });
+    let mob = WiringMob::new("seat-wiring-same-profile", definition, false).await;
+    let a = AgentIdentity::from("seat-a");
+    let b = AgentIdentity::from("seat-b");
+    let c = AgentIdentity::from("seat-c");
+    let helper = AgentIdentity::from("seat-helper");
+    mob.seat(vec![
+        spec("member", &c),
+        spec("member", &a),
+        spec("helper", &helper),
+        spec("member", &b),
+    ])
+    .await;
+
+    let expected = vec![
+        pair(&c, &helper),
+        pair(&c, &a),
+        pair(&c, &b),
+        pair(&a, &helper),
+        pair(&a, &b),
+        pair(&helper, &b),
+    ];
+    assert_eq!(mob.wired_rows().await, expected);
+    // Check the actual order in each row too. The seated member can
+    // sort after its peer, and wired_rows normalizes both ends on read.
+    let rows = mob
+        .events
+        .replay_all()
+        .await
+        .expect("read the journal")
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            MobEventKind::MembersWired { a, b } => Some((a.to_string(), b.to_string())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows, expected);
+    assert_eq!(mob.edges(), expected.into_iter().collect());
+}
+
 /// Seated members that wake trust each other: each one's wake realizes its
 /// own trust from MobMachine's declared edge, so once both are live the
 /// member trusts the helper's endpoint and the helper the member's.
@@ -364,6 +412,30 @@ async fn a_helper_seated_later_is_wired_to_the_seated_member() {
             Some(dsl::MemberMaterializationPhase::Dormant),
             "{identity} stays Dormant"
         );
+    }
+}
+
+/// A helper can sort before, between or after new members. Keep both
+/// the empty interval and the interval containing a prior pair in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_seat_batches_keep_every_new_pair_around_an_existing_edge() {
+    let mob = WiringMob::new("seat-wiring-interval", member_helper_definition(), false).await;
+    let helper = AgentIdentity::from("seat-m");
+    let prior = AgentIdentity::from("seat-d");
+    mob.seat(vec![spec("helper", &helper), spec("member", &prior)])
+        .await;
+    let mut expected = vec![pair(&prior, &helper)];
+    for names in [
+        ["seat-a", "seat-b", "seat-c"],
+        ["seat-cc", "seat-f", "seat-p"],
+        ["seat-x", "seat-y", "seat-z"],
+    ] {
+        let members = names.map(AgentIdentity::from);
+        mob.seat(members.iter().map(|id| spec("member", id)).collect())
+            .await;
+        expected.extend(members.iter().map(|id| pair(id, &helper)));
+        assert_eq!(mob.wired_rows().await, expected);
+        assert_eq!(mob.edges(), expected.iter().cloned().collect());
     }
 }
 

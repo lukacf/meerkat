@@ -1402,7 +1402,8 @@ and never serialized into durable job state. `ctx.requester` is the requester
 of the run that submitted the job (see below), recorded with the job, or
 `undefined` when that run had none.
 
-**Cancelling a job.** The SDK sends cancellation to the runner that started
+**Cancelling a job.** In SDK builds after 0.9.43, cancellation goes to the
+runner that started
 or adopted the active attempt, even if you registered a different runner
 under the same name. If the first lease renewal fails after adoption,
 the SDK keeps that runner and waits for a successful renewal before

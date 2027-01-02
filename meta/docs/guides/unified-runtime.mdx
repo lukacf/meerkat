@@ -854,7 +854,12 @@ if `report.mob_stop` is an error, `report.mob_terminal_shutdown` is
 root mob or stand down any durable child mobs it owns. The runtime logs one
 warning on that path, which says how the stop ended and what was skipped.
 
-Check `report.cleanup_completed()` before treating shutdown as successful.
+In 0.9.43, inspect the member report even if `mob_terminal_shutdown` is
+`Completed`. Receiving the report does not prove that the root actor exited
+or that another runtime can safely open the same store.
+
+**In builds after 0.9.43**, check `report.cleanup_completed()` before
+reusing the store.
 For the root mob, this requires `mob_terminal_shutdown` to be `Completed`
 with a clean Core member report. A pending unregister can keep the store
 in use even after the actor returns. A closed channel (`AlreadyShutDown`)

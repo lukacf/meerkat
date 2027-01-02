@@ -24,14 +24,14 @@ use crate::unified_runtime::types::UnifiedRuntimeReconcileEdgesReport;
 mod transaction;
 mod transaction_machine;
 use transaction::{Effect as TxEffect, Journal, Transaction, invalid_transition, terminal};
-pub(crate) use transaction::{EndpointBinding, PairReceipt};
+pub(crate) use transaction::{EndpointBinding, LocalReconnect, PairReceipt};
 mod coordinator;
 pub use coordinator::*;
 
 const MAX_POLICY_BATCH_SIZE: usize = 1024;
 const DEFAULT_RECEIPT_LIMIT: usize = 256;
 const DEFAULT_IDEMPOTENCY_HISTORY_LIMIT: usize = 4096;
-const TOPOLOGY_STATE_SCHEMA_VERSION: u32 = 1;
+const TOPOLOGY_STATE_SCHEMA_VERSION: u32 = 2;
 
 /// Whether the optional topology control plane may mutate desired state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,6 +412,29 @@ pub struct TopologyOperationReceipt {
     pub authority_revisions: BTreeMap<String, TopologyRevisionTransition>,
 }
 
+/// The complete request scope outlives the audit page and is independent
+/// of which physical operations reached an observable result. Only the
+/// receipt itself is a public response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ScopedReceipt {
+    #[serde(flatten)]
+    pub(crate) receipt: TopologyOperationReceipt,
+    #[serde(default)]
+    pub(crate) endpoints: BTreeSet<TopologyEndpoint>,
+}
+
+impl ScopedReceipt {
+    fn new(receipt: TopologyOperationReceipt, operations: &[TopologyMutation]) -> Self {
+        Self {
+            receipt,
+            endpoints: operations
+                .iter()
+                .flat_map(|op| [op.edge.a.clone(), op.edge.b.clone()])
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopologyRevisionTransition {
     pub base_revision: u64,
@@ -593,6 +616,48 @@ impl PendingTopologyPhase {
     }
 }
 
+/// Physical evidence for one local operation. An existing wire may belong
+/// to the host even when no declared or operator intent mentions it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RollbackWire {
+    pub(crate) edge: DesiredPeerEdge,
+    pub(crate) connected: bool,
+    pub(crate) managed: bool,
+    /// No after-state is known at write-ahead admission.
+    last_observed: Option<WireObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WireObservation {
+    status: TopologyEdgeResultStatus,
+    connected: bool,
+    error: Option<String>,
+}
+
+impl From<&TopologyEdgeResult> for WireObservation {
+    fn from(result: &TopologyEdgeResult) -> Self {
+        Self {
+            status: result.status,
+            connected: result.actual_after,
+            error: result.error.clone(),
+        }
+    }
+}
+
+impl RollbackWire {
+    pub(crate) async fn verify(
+        &self,
+        mob: &meerkat_mob::MobHandle,
+    ) -> Result<(), TopologyControlError> {
+        if edge_actual_state(mob, &self.edge).await? != (self.connected, self.connected) {
+            return Err(TopologyControlError::Actuator(
+                "the wire has not returned to its pre-operation state".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingTopologyOperation {
     operation_id: String,
@@ -612,6 +677,9 @@ struct PendingTopologyOperation {
     reason: Option<String>,
     operations: Vec<TopologyMutation>,
     phase: PendingTopologyPhase,
+    /// In operation order. Older journals hold intent alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rollback_wiring: Vec<RollbackWire>,
     /// Pre-operation intent. An `Applying` journal is not a commit record:
     /// crash recovery first restores this state, then reconciles physical
     /// wiring and closes the receipt as rolled back.
@@ -632,6 +700,16 @@ struct PendingTopologyOperation {
 }
 
 impl PendingTopologyOperation {
+    /// A failed apply records a result for each attempted operation, in
+    /// order. Recovery owes nothing for the untouched tail of the batch.
+    /// If interrupted before recording results, any edge may need undo.
+    fn recovery_operation_count(&self) -> usize {
+        self.rollback_wiring
+            .iter()
+            .rposition(|wire| wire.last_observed.is_some())
+            .map_or(self.operations.len(), |index| index + 1)
+    }
+
     /// The key this operation's idempotency entry is filed under, if any
     /// (see [`filing_key`]).
     fn idempotency_map_key(&self) -> Option<&str> {
@@ -678,7 +756,7 @@ struct TopologyIntentState {
     cross_additions: BTreeSet<TopologyEdge>,
     #[serde(default)]
     cross_suppressions: BTreeSet<TopologyEdge>,
-    receipts: VecDeque<TopologyOperationReceipt>,
+    receipts: VecDeque<ScopedReceipt>,
     #[serde(default)]
     operation_records: VecDeque<TopologyOperationRecord>,
     #[serde(default)]
@@ -696,6 +774,19 @@ struct TopologyIntentState {
     /// reconciliation converges that intent and closes the receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PendingTopologyOperation>,
+}
+
+impl TopologyIntentState {
+    fn rollback_wiring(&self) -> &[RollbackWire] {
+        match &self.pending {
+            Some(pending) if pending.phase == PendingTopologyPhase::RollingBack => {
+                &pending.rollback_wiring[..pending
+                    .recovery_operation_count()
+                    .min(pending.rollback_wiring.len())]
+            }
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,6 +1046,22 @@ impl TopologyController {
                 state.schema_version, TOPOLOGY_STATE_SCHEMA_VERSION
             )));
         }
+        if let Some(pending) = &state.pending
+            && (state.schema_version >= 2 || !pending.rollback_wiring.is_empty())
+        {
+            let authority = state.authority.as_deref().ok_or_else(invalid_transition)?;
+            if pending.operations.len() != pending.rollback_wiring.len()
+                || pending
+                    .operations
+                    .iter()
+                    .zip(&pending.rollback_wiring)
+                    .any(|(op, wire)| {
+                        op.edge.local_desired_edge(authority).as_ref() != Some(&wire.edge)
+                    })
+            {
+                return Err(invalid_transition());
+            }
+        }
         drop_unscoped_reserved_entries(&mut state.idempotency);
         normalize_operation_record_sequences(
             &mut state.operation_records,
@@ -969,7 +1076,7 @@ impl TopologyController {
         });
         reconcile_persisted_operation_records(
             &mut state.operation_records,
-            &state.receipts,
+            state.receipts.iter().map(|stored| &stored.receipt),
             pending_audit,
         );
         persist_state(path, &state)?;
@@ -1044,7 +1151,11 @@ impl TopologyController {
                 "topology state belongs to authority {existing:?}, not {authority:?}"
             )));
         }
-        state.schema_version = TOPOLOGY_STATE_SCHEMA_VERSION;
+        // An earlier pending journal has no physical witness. It keeps
+        // its original format until recovery closes it.
+        if state.pending.is_none() {
+            state.schema_version = TOPOLOGY_STATE_SCHEMA_VERSION;
+        }
         state.authority = Some(authority);
         self.persist_candidate(&state)?;
         *self.inner.state.write().await = state;
@@ -1143,6 +1254,12 @@ impl TopologyController {
                 edge,
             }],
             phase: PendingTopologyPhase::Applying,
+            rollback_wiring: vec![RollbackWire {
+                edge: connection.clone(),
+                connected: true,
+                managed: true,
+                last_observed: None,
+            }],
             rollback_additions: current.additions.clone(),
             rollback_suppressions: current.suppressions.clone(),
             rollback_cross_additions: current.cross_additions.clone(),
@@ -1183,6 +1300,7 @@ impl TopologyController {
         pending
             .operations
             .iter()
+            .take(pending.recovery_operation_count())
             .filter_map(|mutation| mutation.edge.local_desired_edge(authority))
             .map(|edge| {
                 let (a, b) = edge.endpoints();
@@ -1215,22 +1333,42 @@ impl TopologyController {
         &self,
         operation_id: &str,
     ) -> Result<TopologyOperationReceipt, TopologyControlError> {
+        Ok(self.scoped_operation(operation_id).await?.receipt)
+    }
+
+    pub(crate) async fn scoped_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<ScopedReceipt, TopologyControlError> {
         let _admission = self.mutation_guard().await;
         self.reconcile_operation_records_unlocked().await?;
         let state = self.inner.state.read().await;
-        if let Some(receipt) = state
+        if let Some(stored) = state
             .receipts
             .iter()
-            .find(|receipt| receipt.operation_id == operation_id)
-            .cloned()
+            .find(|stored| stored.receipt.operation_id == operation_id)
         {
-            return Ok(receipt);
+            let mut scoped = stored.clone();
+            if scoped.endpoints.is_empty() {
+                // A v1 receipt may stop at a failed edge. Only the complete
+                // audit request can supply the missing scope. Without one
+                // a caller with a restricted view cannot read this receipt.
+                scoped.endpoints.extend(
+                    state
+                        .operation_records
+                        .iter()
+                        .filter(|record| record.operation_id == operation_id)
+                        .flat_map(|record| &record.operations)
+                        .flat_map(|op| [op.edge.a.clone(), op.edge.b.clone()]),
+                );
+            }
+            return Ok(scoped);
         }
         state
             .pending
             .as_ref()
             .filter(|pending| pending.operation_id == operation_id)
-            .map(pending_receipt)
+            .map(|pending| ScopedReceipt::new(pending_receipt(pending), &pending.operations))
             .ok_or_else(|| TopologyControlError::OperationNotFound(operation_id.to_string()))
     }
 
@@ -1322,7 +1460,7 @@ impl TopologyController {
         let before = next.operation_records.clone();
         reconcile_persisted_operation_records(
             &mut next.operation_records,
-            &next.receipts,
+            next.receipts.iter().map(|stored| &stored.receipt),
             pending_audit
                 .as_ref()
                 .map(|(operation_id, audit_record_id, degraded)| {
@@ -1379,6 +1517,7 @@ impl TopologyController {
     pub(crate) async fn compose_declared(
         &self,
         declared: Vec<DesiredPeerEdge>,
+        restoring: &[RollbackWire],
     ) -> Vec<DesiredPeerEdge> {
         let state = self.inner.state.read().await;
         let mut desired = declared.into_iter().collect::<BTreeSet<_>>();
@@ -1386,12 +1525,38 @@ impl TopologyController {
         for suppressed in &state.suppressions {
             desired.remove(suppressed);
         }
+        // Only the rollback pass restores physical preimages. Committed
+        // intent, including any suppression, stays exactly as it was.
+        for wire in restoring {
+            if wire.connected {
+                desired.insert(wire.edge.clone());
+            } else {
+                desired.remove(&wire.edge);
+            }
+        }
         desired.into_iter().collect()
+    }
+
+    pub(crate) async fn rollback_wiring(&self) -> Vec<RollbackWire> {
+        self.inner.state.read().await.rollback_wiring().to_vec()
+    }
+
+    pub(crate) async fn restore_identity_management(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+    ) -> Result<(), TopologyControlError> {
+        let mut restored = Vec::new();
+        for wire in self.rollback_wiring().await {
+            restored.push((managed_peer_edge_from_desired(&wire.edge)?, wire.managed));
+        }
+        runtime.restore_peer_management(restored).await;
+        Ok(())
     }
 
     pub(crate) async fn compose_managed_peer_edges(
         &self,
         declared: &[crate::identity_first::ManagedPeerEdge],
+        restoring: &[RollbackWire],
     ) -> Result<Vec<crate::identity_first::ManagedPeerEdge>, TopologyControlError> {
         // Without the mob's operator intent the declared edges alone would
         // wire what an operator disconnected: refused, not guessed.
@@ -1403,7 +1568,7 @@ impl TopologyController {
                     .map_err(|error| TopologyControlError::InvalidRequest(error.to_string()))?,
             );
         }
-        self.compose_declared(desired)
+        self.compose_declared(desired, restoring)
             .await
             .into_iter()
             .map(|edge| {
@@ -1474,6 +1639,7 @@ impl TopologyController {
         &self,
         state: &mut TopologyIntentState,
         receipt: TopologyOperationReceipt,
+        operations: &[TopologyMutation],
         fingerprint: String,
         idempotency_map_key: Option<&str>,
     ) -> Result<(), TopologyControlError> {
@@ -1488,13 +1654,16 @@ impl TopologyController {
                 },
             );
         }
-        state.receipts.push_back(receipt);
+        state
+            .receipts
+            .push_back(ScopedReceipt::new(receipt, operations));
         while state.receipts.len() > policy.receipt_limit {
             let Some(evicted) = state.receipts.pop_front() else {
                 break;
             };
             // A receipt that no entry names compacts and removes nothing.
-            let Some(evicted_key) = filed_idempotency_key(&state.idempotency, &evicted) else {
+            let Some(evicted_key) = filed_idempotency_key(&state.idempotency, &evicted.receipt)
+            else {
                 continue;
             };
             let compacted = compacted_key_fingerprint(&evicted_key);
@@ -1597,6 +1766,7 @@ impl TopologyController {
         self.record_receipt(
             &mut state,
             receipt,
+            &pending.operations,
             pending.fingerprint,
             idempotency_map_key.as_deref(),
         )?;
@@ -1794,7 +1964,10 @@ impl TopologyRuntimeHandle {
                 return identity_reconcile_failure("discover", error.to_string());
             }
         };
-        let desired_edges = match controller.compose_managed_peer_edges(&provider_edges).await {
+        let desired_edges = match controller
+            .compose_managed_peer_edges(&provider_edges, &[])
+            .await
+        {
             Ok(edges) => edges,
             Err(error) => return recovery_failure_report(error),
         };
@@ -1868,7 +2041,10 @@ impl TopologyRuntimeHandle {
                 return identity_reconcile_failure("discover", error.to_string());
             }
         };
-        let desired_edges = match controller.compose_managed_peer_edges(&provider_edges).await {
+        let desired_edges = match controller
+            .compose_managed_peer_edges(&provider_edges, &controller.rollback_wiring().await)
+            .await
+        {
             Ok(edges) => edges,
             Err(error) => return recovery_failure_report(error),
         };
@@ -2031,6 +2207,13 @@ impl TopologyRuntimeHandle {
                     return identity_reconcile_failure("inspect_recovery", error.to_string());
                 }
             };
+            if recovery_complete
+                && let Err(error) = controller
+                    .restore_identity_management(&context.runtime)
+                    .await
+            {
+                return recovery_failure_report(error);
+            }
             if !recovery_complete {
                 for (a, b) in &pending_recovery_edges {
                     // An edge whose unwire Core refused is listed as that
@@ -2485,6 +2668,40 @@ impl TopologyRuntimeHandle {
         self.controller.upsert_operation_record(record).await
     }
 
+    /// Capture ownership alongside the same physical evidence the plan
+    /// was built from, under the topology admission guard and before IO.
+    async fn capture_wiring(
+        &self,
+        plan: &TopologyPlan,
+    ) -> Result<Vec<RollbackWire>, TopologyControlError> {
+        let managed = match &self.identity_context {
+            Some(context) => context
+                .runtime
+                .managed_peer_edges_snapshot()
+                .await
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            None => self.managed_edges.read().await.clone(),
+        };
+        plan.operations
+            .iter()
+            .map(|operation| {
+                let edge = operation
+                    .edge
+                    .local_desired_edge(&plan.authority)
+                    .ok_or_else(invalid_transition)?;
+                let (a, b) = edge.endpoints();
+                Ok(RollbackWire {
+                    managed: managed.contains(&(a.to_owned(), b.to_owned())),
+                    connected: operation.actual_before,
+                    last_observed: None,
+                    edge,
+                })
+            })
+            .collect()
+    }
+
     /// Apply `request`, keyed for idempotency by `scoped_key`, the key its
     /// caller's scope files it under.
     async fn apply_inner(
@@ -2567,8 +2784,8 @@ impl TopologyRuntimeHandle {
             let receipt = current
                 .receipts
                 .iter()
-                .find(|receipt| receipt.operation_id == record.operation_id)
-                .cloned()
+                .find(|stored| stored.receipt.operation_id == record.operation_id)
+                .map(|stored| stored.receipt.clone())
                 .ok_or_else(|| TopologyControlError::IdempotencyReceiptExpired {
                     key: request.idempotency_key.clone(),
                     operation_id: record.operation_id.clone(),
@@ -2706,6 +2923,7 @@ impl TopologyRuntimeHandle {
             self.controller.record_receipt(
                 &mut audited,
                 receipt.clone(),
+                &request.operations,
                 fingerprint,
                 Some(&scoped_key),
             )?;
@@ -2729,6 +2947,7 @@ impl TopologyRuntimeHandle {
             reason: request.reason.clone(),
             operations: request.operations.clone(),
             phase: PendingTopologyPhase::from_effect(initial)?,
+            rollback_wiring: self.capture_wiring(&plan).await?,
             rollback_additions: current.additions.clone(),
             rollback_suppressions: current.suppressions.clone(),
             rollback_cross_additions: current.cross_additions.clone(),
@@ -2737,6 +2956,7 @@ impl TopologyRuntimeHandle {
             last_recovery_error: None,
             recovery_attempts: 0,
         };
+        next.schema_version = TOPOLOGY_STATE_SCHEMA_VERSION;
         next.pending = Some(pending.clone());
         if let Some(record) = next
             .operation_records
@@ -2756,13 +2976,18 @@ impl TopologyRuntimeHandle {
                 failed = Some("cross-authority operation reached local actuator".to_string());
                 break;
             };
+            let mut reconnect = LocalReconnect::default();
             let (actual_before, physical) = if let Some(context) = self.identity_context.as_ref() {
                 let actual_before = planned.actual_before;
                 let managed_edge = managed_peer_edge_from_desired(&edge);
                 let physical = match managed_edge {
                     Ok(managed_edge) if planned.requires_physical_change => context
                         .runtime
-                        .mutate_managed_peer_edge_admitted(planned.action, &managed_edge)
+                        .mutate_managed_peer_edge_admitted(
+                            planned.action,
+                            &managed_edge,
+                            &mut reconnect,
+                        )
                         .await
                         .map(|()| true)
                         .map_err(|error| error.to_string()),
@@ -2779,8 +3004,8 @@ impl TopologyRuntimeHandle {
                             action: planned.action,
                             edge: planned.edge.clone(),
                             status: TopologyEdgeResultStatus::Failed,
-                            actual_before: false,
-                            actual_after: false,
+                            actual_before: planned.actual_before,
+                            actual_after: planned.actual_before,
                             error: Some(message.clone()),
                         });
                         failed = Some(message);
@@ -2790,16 +3015,16 @@ impl TopologyRuntimeHandle {
                 let actual_before = a_to_b && b_to_a;
                 let has_any_half = a_to_b || b_to_a;
                 let physical = match planned.action {
-                    TopologyAction::Connect if !actual_before => {
-                        reconnect_edge(&self.mob_handle, &edge, has_any_half)
-                            .await
-                            .map(|()| true)
-                    }
-                    TopologyAction::Reconnect => {
-                        reconnect_edge(&self.mob_handle, &edge, has_any_half)
-                            .await
-                            .map(|()| true)
-                    }
+                    TopologyAction::Connect if actual_before => Ok(false),
+                    TopologyAction::Connect | TopologyAction::Reconnect => reconnect
+                        .run(
+                            actual_before,
+                            has_any_half,
+                            unwire_edge(&self.mob_handle, &edge),
+                            wire_edge(&self.mob_handle, &edge),
+                        )
+                        .await
+                        .map(|()| true),
                     TopologyAction::Disconnect if has_any_half => {
                         unwire_edge(&self.mob_handle, &edge).await.map(|()| true)
                     }
@@ -2826,12 +3051,14 @@ impl TopologyRuntimeHandle {
                     });
                 }
                 Err(error) => {
+                    let (actual_before, actual_after) =
+                        reconnect.record_failure(edge, actual_before, &mut physical_changes);
                     results.push(TopologyEdgeResult {
                         action: planned.action,
                         edge: planned.edge.clone(),
                         status: TopologyEdgeResultStatus::Failed,
                         actual_before,
-                        actual_after: actual_before,
+                        actual_after,
                         error: Some(error.clone()),
                     });
                     failed = Some(error);
@@ -2848,8 +3075,13 @@ impl TopologyRuntimeHandle {
             // restart reconciliation to finish the rollback, not resurrect
             // the failed requested topology.
             let mut rollback_state = current.clone();
+            rollback_state.schema_version = TOPOLOGY_STATE_SCHEMA_VERSION;
             let mut rollback_pending = pending;
             rollback_pending.phase = PendingTopologyPhase::from_effect(applied)?;
+            for (wire, result) in rollback_pending.rollback_wiring.iter_mut().zip(&results) {
+                wire.connected = result.actual_before;
+                wire.last_observed = Some(result.into());
+            }
             rollback_pending.target_revision = current.revision;
             rollback_state.pending = Some(rollback_pending.clone());
             if let Some(record) = rollback_state
@@ -2872,17 +3104,22 @@ impl TopologyRuntimeHandle {
                 None => rollback_physical(&self.mob_handle, &physical_changes).await,
             };
             for result in &mut results {
-                if matches!(result.status, TopologyEdgeResultStatus::Applied) {
-                    if let Some((_, rollback_error)) = rollback_failures.iter().find(|(edge, _)| {
-                        result.edge.local_desired_edge(&snapshot.authority).as_ref() == Some(edge)
-                    }) {
-                        result.status = TopologyEdgeResultStatus::RollbackFailed;
-                        result.error = Some(rollback_error.clone());
-                    } else {
+                if let Some((_, rollback_error)) = rollback_failures.iter().find(|(edge, _)| {
+                    result.edge.local_desired_edge(&snapshot.authority).as_ref() == Some(edge)
+                }) {
+                    result.status = TopologyEdgeResultStatus::RollbackFailed;
+                    result.error = Some(rollback_error.clone());
+                } else {
+                    if matches!(result.status, TopologyEdgeResultStatus::Applied) {
                         result.status = TopologyEdgeResultStatus::RolledBack;
-                        result.actual_after = result.actual_before;
                     }
+                    result.actual_after = result.actual_before;
                 }
+            }
+            if let Some(context) = &self.identity_context {
+                self.controller
+                    .restore_identity_management(&context.runtime)
+                    .await?;
             }
             let rollback = transaction.reconciled(rollback_failures.is_empty())?;
             if rollback == TxEffect::KeepPending {
@@ -2890,6 +3127,9 @@ impl TopologyRuntimeHandle {
                     pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
                     pending.last_recovery_error =
                         Some("topology rollback reconciliation was incomplete".to_string());
+                    for (wire, result) in pending.rollback_wiring.iter_mut().zip(&results) {
+                        wire.last_observed = Some(result.into());
+                    }
                 }
                 if let Some(record) = rollback_state
                     .operation_records
@@ -2936,6 +3176,7 @@ impl TopologyRuntimeHandle {
             self.controller.record_receipt(
                 &mut rollback_state,
                 receipt.clone(),
+                &request.operations,
                 fingerprint,
                 Some(&scoped_key),
             )?;
@@ -2970,6 +3211,7 @@ impl TopologyRuntimeHandle {
         self.controller.record_receipt(
             &mut next,
             receipt.clone(),
+            &request.operations,
             fingerprint,
             Some(&scoped_key),
         )?;
@@ -3357,17 +3599,6 @@ async fn edge_actual_state(
     Ok((a_to_b, b_to_a))
 }
 
-async fn reconnect_edge(
-    handle: &meerkat_mob::MobHandle,
-    edge: &DesiredPeerEdge,
-    has_any_half: bool,
-) -> Result<(), String> {
-    if has_any_half {
-        unwire_edge(handle, edge).await?;
-    }
-    wire_edge(handle, edge).await
-}
-
 async fn wire_edge(handle: &meerkat_mob::MobHandle, edge: &DesiredPeerEdge) -> Result<(), String> {
     let (a, b) = edge.endpoints();
     let report = handle
@@ -3429,7 +3660,7 @@ async fn rollback_identity_physical(
         };
         if let Err(error) = context
             .runtime
-            .mutate_managed_peer_edge_admitted(action, &managed)
+            .mutate_managed_peer_edge_admitted(action, &managed, &mut LocalReconnect::default())
             .await
         {
             failures.push((edge.clone(), error.to_string()));
@@ -3595,9 +3826,9 @@ fn normalize_operation_record_sequences(
     *last_seq = next;
 }
 
-fn reconcile_persisted_operation_records(
+fn reconcile_persisted_operation_records<'a>(
     records: &mut VecDeque<TopologyOperationRecord>,
-    receipts: &VecDeque<TopologyOperationReceipt>,
+    receipts: impl IntoIterator<Item = &'a TopologyOperationReceipt> + Clone,
     pending: Option<(&str, &str, bool)>,
 ) {
     for record in records {
@@ -3620,7 +3851,8 @@ fn reconcile_persisted_operation_records(
             continue;
         }
         if let Some(receipt) = receipts
-            .iter()
+            .clone()
+            .into_iter()
             .find(|receipt| receipt.operation_id == record.operation_id)
         {
             let status = match receipt.status {
@@ -3759,17 +3991,18 @@ fn pending_receipt(pending: &PendingTopologyOperation) -> TopologyOperationRecei
         results: pending
             .operations
             .iter()
-            .map(|operation| TopologyEdgeResult {
-                action: operation.action,
-                edge: operation.edge.clone(),
-                status: if pending.last_recovery_error.is_some() {
-                    TopologyEdgeResultStatus::RollbackFailed
-                } else {
-                    TopologyEdgeResultStatus::Pending
-                },
-                actual_before: false,
-                actual_after: false,
-                error: pending.last_recovery_error.clone(),
+            // Older journals have no per-edge evidence to report.
+            .zip(&pending.rollback_wiring)
+            .filter_map(|(operation, wire)| {
+                let observed = wire.last_observed.as_ref()?;
+                Some(TopologyEdgeResult {
+                    action: operation.action,
+                    edge: operation.edge.clone(),
+                    status: observed.status,
+                    actual_before: wire.connected,
+                    actual_after: observed.connected,
+                    error: observed.error.clone(),
+                })
             })
             .collect(),
         authority_revisions: BTreeMap::new(),
@@ -3800,15 +4033,15 @@ fn terminal_receipt_from_pending(
         results: pending
             .operations
             .iter()
-            .map(|operation| TopologyEdgeResult {
+            // Older journals have no per-edge evidence to report.
+            .zip(&pending.rollback_wiring)
+            .take(pending.recovery_operation_count())
+            .map(|(operation, wire)| TopologyEdgeResult {
                 action: operation.action,
                 edge: operation.edge.clone(),
                 status: edge_status,
-                actual_before: false,
-                actual_after: matches!(
-                    operation.action,
-                    TopologyAction::Connect | TopologyAction::Reconnect
-                ),
+                actual_before: wire.connected,
+                actual_after: wire.connected,
                 error: error.clone(),
             })
             .collect(),
@@ -4019,6 +4252,7 @@ mod tests {
     struct RecoveryBridge {
         wires: AsyncMutex<BTreeSet<(AgentRuntimeId, AgentRuntimeId)>>,
         wire_calls: AtomicUsize,
+        refuse_next_wires: AtomicUsize,
         unwire_calls: AtomicUsize,
         /// Core's wakes (`ensure_member_live`) this bridge was asked for.
         wakes: AtomicUsize,
@@ -4054,6 +4288,7 @@ mod tests {
                         .collect(),
                 ),
                 wire_calls: AtomicUsize::new(0),
+                refuse_next_wires: AtomicUsize::new(0),
                 unwire_calls: AtomicUsize::new(0),
                 wakes: AtomicUsize::new(0),
                 refused_seats: std::sync::Mutex::new(BTreeSet::new()),
@@ -4306,6 +4541,13 @@ mod tests {
             b: &AgentRuntimeId,
         ) -> Result<(), BridgeError> {
             self.wire_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .refuse_next_wires
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(BridgeError::Mob("the wire is refused".to_string()));
+            }
             self.wires
                 .lock()
                 .await
@@ -4443,7 +4685,8 @@ mod tests {
         )?;
         {
             let mut state = controller.inner.state.write().await;
-            state.schema_version = TOPOLOGY_STATE_SCHEMA_VERSION;
+            // The first journal format had intent, but no physical evidence.
+            state.schema_version = 1;
             state.authority = Some(authority.to_string());
             state.revision = 1;
             match action {
@@ -4470,6 +4713,7 @@ mod tests {
                     edge: operation_edge,
                 }],
                 phase: PendingTopologyPhase::Applying,
+                rollback_wiring: Vec::new(),
                 rollback_additions: if action == TopologyAction::Disconnect {
                     BTreeSet::from([desired])
                 } else {
@@ -4789,6 +5033,7 @@ mod tests {
             reason: None,
             operations: Vec::new(),
             phase: PendingTopologyPhase::Applying,
+            rollback_wiring: Vec::new(),
             rollback_additions: BTreeSet::new(),
             rollback_suppressions: BTreeSet::new(),
             rollback_cross_additions: BTreeSet::new(),
@@ -4957,10 +5202,10 @@ mod tests {
         {
             let mut state = controller.inner.state.write().await;
             // A receipt recorded with no idempotency entry.
-            state.receipts.push_back(pending_receipt(&unscoped_pending(
-                "unfiled-op",
-                "unfiled-key",
-            )));
+            state.receipts.push_back(ScopedReceipt::new(
+                pending_receipt(&unscoped_pending("unfiled-op", "unfiled-key")),
+                &[],
+            ));
             // Its recovery files this receipt and evicts the first.
             state.pending = Some(unscoped_pending("pending-op", "pending-key"));
             controller.persist_candidate(&state).expect("persist");
@@ -5045,7 +5290,12 @@ mod tests {
             let mut state = controller.inner.state.write().await;
             state.suppressions.insert(declared.clone());
         }
-        assert!(controller.compose_declared(vec![declared]).await.is_empty());
+        assert!(
+            controller
+                .compose_declared(vec![declared], &[])
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -5225,7 +5475,7 @@ mod tests {
             Err(TopologyControlError::Persistence(_))
         ));
         assert!(matches!(
-            held.compose_managed_peer_edges(&[]).await,
+            held.compose_managed_peer_edges(&[], &[]).await,
             Err(TopologyControlError::Persistence(_))
         ));
         assert!(!held.keeps_durable_state());
@@ -5267,7 +5517,10 @@ mod tests {
             misplaced.available()
         );
         assert!(!misplaced.keeps_durable_state());
-        let composed = misplaced.compose_managed_peer_edges(&[]).await.map(|_| ());
+        let composed = misplaced
+            .compose_managed_peer_edges(&[], &[])
+            .await
+            .map(|_| ());
         assert!(
             says_only_that_the_state_was_not_opened(&composed),
             "a compose over a state file of another mob: {composed:?}"
@@ -5536,7 +5789,7 @@ mod tests {
         Ok(())
     }
 
-    /// Three identities the lazy roster pass seated, over a controller with
+    /// Identities the lazy roster pass seated, over a controller with
     /// no interrupted operation and a host with no topology provider: the
     /// reconcile takes its edges from the runtime's desired edges.
     struct ReportScene {
@@ -5553,6 +5806,7 @@ mod tests {
         let a = AgentIdentity::parse("domain:report-a")?;
         let b = AgentIdentity::parse("domain:report-b")?;
         let c = AgentIdentity::parse("domain:report-c")?;
+        let d = AgentIdentity::parse("domain:report-d")?;
         let controller = TopologyController::load_or_default(
             TopologyControlPolicy::default(),
             directory.join("topology.json"),
@@ -5560,7 +5814,7 @@ mod tests {
         let store = Arc::new(LocalContinuityStore::in_memory()?);
         let leases = Arc::new(LocalLeaseProvider::new());
         let mut seated = Vec::new();
-        for identity in [&a, &b, &c] {
+        for identity in [&a, &b, &c, &d] {
             seated.push((
                 identity.clone(),
                 AgentRuntimeId::parse(&format!("rt:{}:0", identity.as_str()))?,
@@ -5581,6 +5835,7 @@ mod tests {
             recovery_spec(a.clone()),
             recovery_spec(b.clone()),
             recovery_spec(c.clone()),
+            recovery_spec(d),
         ];
         crate::identity_first::lazy_register_flow(runtime.as_ref(), &roster, None).await?;
         runtime.set_topology_controller(controller.clone());
@@ -5601,6 +5856,444 @@ mod tests {
             b,
             c,
         })
+    }
+
+    async fn reconnect_host() -> Result<crate::UnifiedRuntime, Box<dyn std::error::Error>> {
+        let definition = meerkat_mob::MobDefinition::from_toml(&format!(
+            "[mob]\nid = \"reconnect-{}\"\n[profiles.worker]\nmodel = \"gpt-5.5\"\n[profiles.worker.tools]\ncomms = true\n",
+            uuid::Uuid::new_v4().simple()
+        ))?;
+        Ok(crate::UnifiedRuntime::builder()
+            .definition(definition)
+            .comms(true)
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build()
+            .await?)
+    }
+
+    async fn assert_receipt_scope(
+        handle: &TopologyRuntimeHandle,
+        operation_id: &str,
+        visible: &[&str],
+    ) {
+        use crate::access::{AccessControlConfig, AccessController, AccessRule};
+        let params = serde_json::json!({"operation_id": operation_id});
+        for (full_view, agents) in [(false, visible), (true, &["*"][..])] {
+            let view = AccessController::new(AccessControlConfig {
+                enabled: true,
+                admins: vec!["root".to_owned()],
+                rules: vec![
+                    AccessRule {
+                        id: "read".to_owned(),
+                        actions: vec!["agent.view".to_owned(), "topology.view".to_owned()],
+                        agents: agents.iter().map(|s| s.to_string()).collect(),
+                        ..AccessRule::default()
+                    },
+                    AccessRule {
+                        id: "audit".to_owned(),
+                        actions: vec!["topology.audit".to_owned()],
+                        agents: visible.iter().map(|s| s.to_string()).collect(),
+                        ..AccessRule::default()
+                    },
+                ],
+                ..AccessControlConfig::default()
+            })
+            .expect("access")
+            .view_for_subject(None);
+            let answer = crate::rpc::topology_methods::handle_operation(
+                handle,
+                serde_json::json!(1),
+                &params,
+                Some(&view),
+            )
+            .await;
+            if full_view {
+                let receipt = answer.result.expect("all endpoints visible");
+                assert!(
+                    receipt.get("actor").is_none(),
+                    "audit permission missing on one endpoint"
+                );
+            } else {
+                assert!(
+                    answer.error.is_some(),
+                    "receipt must require every endpoint"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_bulk_replays_each_inverse_and_checks_unattempted_endpoints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let scene = report_scene(temp.path()).await?;
+        let host = reconnect_host().await?;
+        let policy = TopologyControlPolicy {
+            allow_bulk: true,
+            max_batch_size: 3,
+            ..editable_policy()
+        };
+        scene.controller.set_policy(policy.clone())?;
+        scene
+            .controller
+            .bind_authority(host.mob_handle().mob_id().to_string())
+            .await?;
+        let mut handle = TopologyRuntimeHandle::new(
+            host.mob_handle(),
+            None,
+            Arc::default(),
+            scene.controller.clone(),
+            Some(crate::identity_first::PublicIdentityFirstContext::new(
+                Arc::new(scene.context),
+                host.mob_runtime().clone(),
+            )),
+            false,
+        );
+        let a = scene.bridge.core.live_member(&scene.a)?.expect("a");
+        for peer in [&scene.b, &scene.c] {
+            let member = scene.bridge.core.live_member(peer)?.expect("peer");
+            scene
+                .bridge
+                .wire_peer(&a.agent_runtime_id, &member.agent_runtime_id)
+                .await?;
+        }
+        let before = scene.bridge.wires().await;
+        let operation = |action, other: &str| TopologyMutation {
+            action,
+            edge: TopologyEdge::new(
+                TopologyEndpoint::local(scene.a.to_string()),
+                TopologyEndpoint::local(other),
+            )
+            .expect("edge"),
+        };
+        let request = TopologyApplyRequest {
+            expected_revision: 0,
+            idempotency_key: "mixed".to_string(),
+            operations: vec![
+                operation(TopologyAction::Disconnect, scene.c.as_str()),
+                operation(TopologyAction::Reconnect, scene.b.as_str()),
+                operation(TopologyAction::Connect, "domain:report-d"),
+            ],
+            reason: None,
+            risk_tier: None,
+        };
+        // The replacement and its inverse fail. The first operation's
+        // inverse succeeds, and no call reaches the last endpoint.
+        scene.bridge.refuse_next_wires.store(2, Ordering::SeqCst);
+        let failed = handle.apply(request.clone(), "operator").await?;
+        assert_eq!(failed.status, TopologyOperationStatus::PartialDegraded);
+        assert_eq!(failed.results.len(), 2);
+        assert_eq!(
+            failed.results[0].status,
+            TopologyEdgeResultStatus::RolledBack
+        );
+        assert_eq!(
+            failed.results[1].status,
+            TopologyEdgeResultStatus::RollbackFailed
+        );
+        scene.controller.close().await;
+        handle.controller =
+            TopologyController::load_or_default(policy, temp.path().join("topology.json"))?;
+        scene
+            .runtime
+            .set_topology_controller(handle.controller.clone());
+        let replay = handle.apply(request, "operator").await?;
+        assert_eq!(replay.results, failed.results);
+        let visible = [scene.a.as_str(), scene.b.as_str(), scene.c.as_str()];
+        assert_receipt_scope(&handle, &failed.operation_id, &visible).await;
+        assert!(handle.reconcile().await.is_complete());
+        assert_receipt_scope(&handle, &failed.operation_id, &visible).await;
+        let recovered = handle.controller.operation(&failed.operation_id).await?;
+        assert_eq!(recovered.results.len(), 2, "last edge was never attempted");
+        assert!(recovered.results.iter().all(|result| {
+            result.status == TopologyEdgeResultStatus::RolledBack
+                && result.actual_before
+                && result.actual_after
+        }));
+        assert_eq!(scene.bridge.wires().await, before);
+        drop(handle);
+        host.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_of_direct_members_owes_the_removed_wire()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = reconnect_host().await?;
+        let mob = host.mob_handle();
+        for name in ["domain:alice", "domain:bob"] {
+            Box::pin(mob.spawn_spec(meerkat_mob::SpawnMemberSpec::new(
+                "worker",
+                mob_member_id(name),
+            )))
+            .await?;
+        }
+        let edge = DesiredPeerEdge::new("domain:alice", "domain:bob")?;
+        wire_edge(&mob, &edge).await?;
+        let (ab, ba) = edge_actual_state(&mob, &edge).await?;
+        assert!(ab && ba);
+        let mut reconnect = LocalReconnect::default();
+        let refused = reconnect
+            .run(ab && ba, ab || ba, unwire_edge(&mob, &edge), async {
+                Err("replacement refused".to_owned())
+            })
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(edge_actual_state(&mob, &edge).await?, (false, false));
+        let mut changes = Vec::new();
+        assert_eq!(
+            reconnect.record_failure(edge.clone(), ab && ba, &mut changes),
+            (true, false)
+        );
+        let failures = rollback_physical(&mob, &changes).await;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(edge_actual_state(&mob, &edge).await?, (true, true));
+
+        // Lose the process between the removal and replacement. The new
+        // controller knows the physical state only through its journal.
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("direct.json");
+        let open = || -> Result<_, TopologyControlError> {
+            Ok(TopologyRuntimeHandle::new(
+                mob.clone(),
+                None,
+                Arc::default(),
+                TopologyController::load_or_default(editable_policy(), &path)?,
+                None,
+                false,
+            ))
+        };
+        let handle = open()?;
+        handle.controller.bind_authority(handle.authority()).await?;
+        let request = TopologyApplyRequest {
+            expected_revision: 0,
+            idempotency_key: "direct".to_owned(),
+            operations: vec![TopologyMutation {
+                action: TopologyAction::Reconnect,
+                edge: local_topology_edge(&handle.authority(), &edge)?,
+            }],
+            reason: None,
+            risk_tier: None,
+        };
+        let plan = plan_from_snapshot(&handle.query().await?, request.operations.clone());
+        let mut pending = unscoped_pending("interrupted-reconnect", &request.idempotency_key);
+        pending.operations = request.operations.clone();
+        pending.fingerprint = request_fingerprint(&request)?;
+        pending.rollback_wiring = handle.capture_wiring(&plan).await?;
+        let mut applying = handle.controller.inner.state.read().await.clone();
+        applying.pending = Some(pending);
+        let mut missing = applying.clone();
+        missing
+            .pending
+            .as_mut()
+            .expect("pending reconnect")
+            .rollback_wiring
+            .clear();
+        let broken = temp.path().join("incomplete.json");
+        persist_state(&broken, &missing)?;
+        assert!(matches!(
+            TopologyController::load_or_default(editable_policy(), &broken),
+            Err(TopologyControlError::Persistence(_))
+        ));
+        applying.revision = 1;
+        applying.additions.insert(edge.clone());
+        handle.controller.persist_candidate(&applying)?;
+        unwire_edge(&mob, &edge).await?;
+        drop(handle);
+        let reopened = open()?;
+        let interrupted = reopened.apply(request.clone(), "operator").await?;
+        assert_eq!(interrupted.status, TopologyOperationStatus::Pending);
+        assert!(
+            interrupted.results.is_empty(),
+            "no after-state was observed"
+        );
+        assert_receipt_scope(&reopened, &interrupted.operation_id, &["domain:alice"]).await;
+        assert!(reopened.reconcile().await.is_complete());
+        let replay = reopened.apply(request, "operator").await?;
+        assert_eq!(replay.status, TopologyOperationStatus::RolledBack);
+        assert!(replay.results[0].actual_before && replay.results[0].actual_after);
+        assert!(reopened.managed_edges.read().await.is_empty());
+        assert!(
+            reopened
+                .controller
+                .committed_intent()
+                .await
+                .additions
+                .is_empty()
+        );
+        assert!(reopened.reconcile().await.is_complete());
+        assert_eq!(edge_actual_state(&mob, &edge).await?, (true, true));
+        drop(reopened);
+        let legacy = restarted_pending_controller(
+            &temp.path().join("legacy.json"),
+            mob.mob_id().as_str(),
+            TopologyAction::Disconnect,
+            &AgentIdentity::parse("domain:alice")?,
+            &AgentIdentity::parse("domain:bob")?,
+        )
+        .await?;
+        let legacy =
+            TopologyRuntimeHandle::new(mob.clone(), None, Arc::default(), legacy, None, false);
+        assert!(legacy.reconcile().await.is_complete());
+        assert_receipt_scope(&legacy, "pending-Disconnect", &["domain:alice"]).await;
+        drop(legacy);
+        host.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_restores_the_old_wire_or_keeps_recovery_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        reconnect_with_identity_members(true).await?;
+        reconnect_with_identity_members(false).await
+    }
+
+    async fn reconnect_with_identity_members(
+        operator_added: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let scene = report_scene(temp.path()).await?;
+        let host = reconnect_host().await?;
+        scene.controller.set_policy(editable_policy())?;
+        scene
+            .controller
+            .bind_authority(host.mob_handle().mob_id().to_string())
+            .await?;
+        let mut handle = TopologyRuntimeHandle::new(
+            host.mob_handle(),
+            None,
+            Arc::default(),
+            scene.controller.clone(),
+            Some(crate::identity_first::PublicIdentityFirstContext::new(
+                Arc::new(scene.context),
+                host.mob_runtime().clone(),
+            )),
+            false,
+        );
+        let edge = TopologyEdge::new(
+            TopologyEndpoint::local(scene.a.to_string()),
+            TopologyEndpoint::local(scene.b.to_string()),
+        )?;
+        let request = |action, expected_revision, key: &str| TopologyApplyRequest {
+            expected_revision,
+            idempotency_key: key.to_string(),
+            operations: vec![TopologyMutation {
+                action,
+                edge: edge.clone(),
+            }],
+            reason: None,
+            risk_tier: None,
+        };
+        if operator_added {
+            handle
+                .apply(request(TopologyAction::Connect, 0, "connect"), "operator")
+                .await?;
+        } else {
+            let a = scene
+                .bridge
+                .core
+                .live_member(&scene.a)?
+                .expect("first member");
+            let b = scene
+                .bridge
+                .core
+                .live_member(&scene.b)?
+                .expect("second member");
+            scene
+                .bridge
+                .wire_peer(&a.agent_runtime_id, &b.agent_runtime_id)
+                .await?;
+            assert!(scene.runtime.managed_peer_edges_snapshot().await.is_empty());
+        }
+        let revision = u64::from(operator_added);
+        let before = scene.bridge.wires().await;
+        assert_eq!(before.len(), 1);
+
+        // A refused disconnect leaves no removal to compensate.
+        scene.bridge.refuse_unwires(true);
+        let failure = handle
+            .apply(
+                request(TopologyAction::Reconnect, revision, "no-removal"),
+                "operator",
+            )
+            .await
+            .expect_err("unwire refused");
+        assert_eq!(
+            failure.receipt().expect("apply receipt").status,
+            TopologyOperationStatus::RolledBack
+        );
+        assert_eq!(scene.bridge.wires().await, before);
+        assert_eq!(scene.bridge.wire_calls.load(Ordering::SeqCst), 1);
+        scene.bridge.refuse_unwires(false);
+
+        // The disconnect succeeds. Only the forward wire fails.
+        scene.bridge.refuse_next_wires.store(1, Ordering::SeqCst);
+        let failure = handle
+            .apply(
+                request(TopologyAction::Reconnect, revision, "once"),
+                "operator",
+            )
+            .await
+            .expect_err("reconnect failed");
+        let TopologyControlError::ApplyFailed { receipt, .. } = failure else {
+            return Err(failure.into());
+        };
+        assert_eq!(receipt.status, TopologyOperationStatus::RolledBack);
+        assert_eq!(
+            scene.bridge.wires().await,
+            before,
+            "a rollback restores the wire"
+        );
+        assert!(receipt.results[0].actual_before && receipt.results[0].actual_after);
+        assert!(!scene.controller.has_pending().await);
+        assert!(handle.reconcile().await.is_complete());
+        assert_eq!(scene.bridge.wires().await, before);
+        assert_eq!(
+            scene.runtime.managed_peer_edges_snapshot().await.len(),
+            usize::from(operator_added)
+        );
+
+        // Refuse both the forward wire and the inverse. The journal stays open.
+        scene.bridge.refuse_next_wires.store(2, Ordering::SeqCst);
+        let retry = request(TopologyAction::Reconnect, revision, "twice");
+        let receipt = handle.apply(retry.clone(), "operator").await?;
+        assert_eq!(receipt.status, TopologyOperationStatus::PartialDegraded);
+        assert_eq!(
+            receipt.results[0].status,
+            TopologyEdgeResultStatus::RollbackFailed
+        );
+        assert!(!receipt.results[0].actual_after);
+        assert!(scene.bridge.wires().await.is_empty());
+        assert!(scene.controller.has_pending().await);
+        scene.controller.close().await;
+        handle.controller = TopologyController::load_or_default(
+            editable_policy(),
+            temp.path().join("topology.json"),
+        )?;
+        scene
+            .runtime
+            .set_topology_controller(handle.controller.clone());
+        let pending = handle.apply(retry.clone(), "operator").await?;
+        assert!(pending.results[0].actual_before && !pending.results[0].actual_after);
+        assert!(handle.reconcile().await.is_complete());
+        assert!(!handle.controller.has_pending().await);
+        let replay = handle.apply(retry, "operator").await?;
+        assert_eq!(replay.status, TopologyOperationStatus::RolledBack);
+        assert!(replay.results[0].actual_before && replay.results[0].actual_after);
+        assert_eq!(handle.controller.revision().await, revision);
+        assert_eq!(
+            handle.controller.committed_intent().await.additions.len(),
+            usize::from(operator_added)
+        );
+        assert_eq!(
+            scene.runtime.managed_peer_edges_snapshot().await.len(),
+            usize::from(operator_added)
+        );
+        assert!(handle.reconcile().await.is_complete());
+        assert_eq!(scene.bridge.wires().await, before);
+        drop(handle);
+        host.shutdown().await;
+        Ok(())
     }
 
     /// An unwire Core refuses is the refused edge's own failure: the report
@@ -5783,7 +6476,11 @@ mod tests {
         .expect("edge");
 
         let error = runtime
-            .mutate_managed_peer_edge_admitted(TopologyAction::Connect, &edge)
+            .mutate_managed_peer_edge_admitted(
+                TopologyAction::Connect,
+                &edge,
+                &mut LocalReconnect::default(),
+            )
             .await
             .expect_err("a missing bridge must not report physical mutation success");
         assert!(error.to_string().contains("requires a session bridge"));

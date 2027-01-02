@@ -351,18 +351,15 @@ pub(crate) async fn handle_operation(
     else {
         return invalid_params(response_id, "operation_id required");
     };
-    match topology.controller().operation(operation_id).await {
-        Ok(mut receipt) => {
+    match topology.controller().scoped_operation(operation_id).await {
+        Ok(scoped) => {
+            let mut receipt = scoped.receipt;
             if let Some(view) = view {
-                let visible = receipt.results.iter().all(|result| {
-                    [&result.edge.a, &result.edge.b]
-                        .into_iter()
-                        .all(|endpoint| {
-                            view.can_view_name(endpoint.identity.as_str())
-                                && view
-                                    .allows_name(ACTION_TOPOLOGY_VIEW, endpoint.identity.as_str())
-                        })
-                });
+                let visible = !scoped.endpoints.is_empty()
+                    && scoped.endpoints.iter().all(|endpoint| {
+                        view.can_view_name(endpoint.identity.as_str())
+                            && view.allows_name(ACTION_TOPOLOGY_VIEW, endpoint.identity.as_str())
+                    });
                 if !visible {
                     return access_denied(
                         response_id,
@@ -373,7 +370,7 @@ pub(crate) async fn handle_operation(
                     );
                 }
             }
-            if !attribution_allowed_for_results(view, &receipt.results) {
+            if !attribution_allowed_for_endpoints(view, &scoped.endpoints) {
                 receipt.actor.clear();
             }
             success(response_id, receipt)
@@ -572,19 +569,16 @@ fn attribution_allowed_for_operations(
     })
 }
 
-fn attribution_allowed_for_results(
+fn attribution_allowed_for_endpoints(
     view: Option<&AccessView>,
-    results: &[crate::topology_control::TopologyEdgeResult],
+    endpoints: &std::collections::BTreeSet<crate::topology_control::TopologyEndpoint>,
 ) -> bool {
     view.is_none_or(|view| {
-        results.iter().all(|result| {
-            [&result.edge.a, &result.edge.b]
-                .into_iter()
-                .all(|endpoint| {
-                    view.can_view_name(endpoint.identity.as_str())
-                        && view.allows_name(ACTION_TOPOLOGY_AUDIT, endpoint.identity.as_str())
-                })
-        })
+        !endpoints.is_empty()
+            && endpoints.iter().all(|endpoint| {
+                view.can_view_name(endpoint.identity.as_str())
+                    && view.allows_name(ACTION_TOPOLOGY_AUDIT, endpoint.identity.as_str())
+            })
     })
 }
 
@@ -812,9 +806,14 @@ mod tests {
             }],
             authority_revisions: BTreeMap::new(),
         };
-        assert!(!attribution_allowed_for_results(
+        assert!(!attribution_allowed_for_endpoints(
             Some(&view_only),
-            &receipt.results
+            &[
+                receipt.results[0].edge.a.clone(),
+                receipt.results[0].edge.b.clone()
+            ]
+            .into_iter()
+            .collect()
         ));
         receipt.actor.clear();
         let serialized = serde_json::to_value(receipt).expect("serialize redacted receipt");

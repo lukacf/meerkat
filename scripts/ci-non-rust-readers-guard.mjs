@@ -21,8 +21,8 @@
 // concat!(env!("CARGO_MANIFEST_DIR"), "<literal>"). Any other include!()
 // form, an include!() whose file does not exist, and an
 // include_str!/include_bytes! argument it cannot resolve (other than a
-// concat! under OUT_DIR, which reads its own build script's output; build
-// scripts are scanned) are refused: the guard cannot claim a complete
+// single binary filename under OUT_DIR, whose build script is scanned
+// separately) are refused: the guard cannot claim a complete
 // inventory over source it did not read. References:
 //   - include_str!/include_bytes! of a literal or of
 //     concat!(env!("CARGO_MANIFEST_DIR"), "...") (symlinks resolved, so an
@@ -310,7 +310,7 @@ export function lexRust(text) {
     if (c === '"') {
       const startLine = line;
       const [content, end] = readQuoted(i);
-      tokens.push({ t: "str", v: content });
+      tokens.push({ t: "str", v: content, plain: end - i === content.length + 2 });
       lines.push(startLine);
       i = end;
       continue;
@@ -568,7 +568,7 @@ export function testRegions(tokens) {
 // The argument of `include!(...)`, `include_str!(...)` or `include_bytes!(...)`
 // whose `(` is at `open`: { kind: "literal", value } for a string literal,
 // { kind: "manifest", value } for concat!(env!("CARGO_MANIFEST_DIR"),
-// "<literal>"), { kind: "out-dir" } for a concat! under env!("OUT_DIR"),
+// "<literal>"), { kind: "out-dir" } for one binary file in Cargo's OUT_DIR,
 // else { kind: "unresolved" }. `form` is the argument's source text.
 export function includeArgument(tokens, open, match) {
   const close = match[open] > open ? match[open] : tokens.length - 1;
@@ -579,7 +579,16 @@ export function includeArgument(tokens, open, match) {
   if (shape === "concat ! ( env ! ( S ) , S )" || shape === "concat ! ( env ! ( S ) , S , )") {
     if (args[6].v === "CARGO_MANIFEST_DIR") return { kind: "manifest", value: args[9].v, form, close };
   }
-  if (/^concat ! \( env ! \( S \)( , S)+ ,? \)$/.test(shape) && args[6].v === "OUT_DIR") return { kind: "out-dir", form, close };
+  // An embedded binary in Cargo's output directory is produced by the
+  // build script, whose inputs are scanned separately. Do not normalize
+  // escapes, subdirectories or concatenated path segments into a filename.
+  if (
+    tokens[open - 2]?.v === "include_bytes" &&
+    !(tokens[open - 3]?.v === ":" && tokens[open - 4]?.v === ":") &&
+    shape === "concat ! ( env ! ( S ) , S )" &&
+    args[6].plain && args[6].v === "OUT_DIR" &&
+    args[9].plain && /^[/][A-Za-z0-9][A-Za-z0-9._-]*$/.test(args[9].v)
+  ) return { kind: "out-dir", form, close };
   return { kind: "unresolved", form, close };
 }
 
@@ -1180,7 +1189,7 @@ export function scanReferences(model, index) {
               source,
               line: tokens.lines[k],
               form: `${tok.v}!(${arg.form})`,
-              why: "the scan resolves a literal, concat!(env!(\"CARGO_MANIFEST_DIR\"), ...) or an OUT_DIR concat! only",
+              why: "the scan resolves a literal, concat!(env!(\"CARGO_MANIFEST_DIR\"), ...) or a single include_bytes! filename under OUT_DIR only",
               readers: new Set(),
             };
             for (const target of targets.keys()) entry.readers.add(`${pkg.name} ${target}`);

@@ -15,6 +15,27 @@ import {
   readerSelectionsFor,
 } from "./ci-non-rust-readers.mjs";
 
+import { buildIndex, includeArgument, lexRust } from "./ci-non-rust-readers-guard.mjs";
+
+// An output file can only stand in for the binary bytes a build generates.
+// Dynamic paths and generated Rust still have to fail the inventory scan.
+{
+  const kind = (source) => {
+    const tokens = lexRust(source);
+    return includeArgument(tokens, tokens.findIndex((t) => t.v === "("), buildIndex(tokens).match).kind;
+  };
+  const binary = 'include_bytes!(concat!(env!("OUT_DIR"), "/console-app.js.gz"))';
+  assert.equal(kind(binary), "out-dir");
+  for (const path of ["", "/", "/../file", "/sub/file", "/.", "/..", "/a\\x2fb", '/a", "/b']) {
+    assert.equal(kind(binary.replace("/console-app.js.gz", path)), "unresolved", path);
+  }
+  assert.equal(kind("other::" + binary), "unresolved");
+  assert.equal(kind(binary.replace("OUT_DIR", "OTHER_DIR")), "unresolved");
+  assert.equal(kind(binary.replace("include_bytes", "include")), "unresolved");
+  assert.equal(kind(binary.replace("include_bytes", "include_str")), "unresolved");
+  assert.equal(kind(binary.replace("OUT_DIR", "CARGO_MANIFEST_DIR")), "manifest");
+}
+
 const inventory = loadNonRustReaders();
 
 // Rows a path selects through its own inventory keys, leaving out the

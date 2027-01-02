@@ -334,7 +334,7 @@ test("a settled Start checks for readiness early and only a fresh running receip
     restoreStatusReads({ ...stopped, execution_mode: "background", status: "starting" });
     await act(async () => button("Start installed application").click());
     assert.equal(panel().dataset.deploymentStatus, "starting");
-    assert.equal(consoleLink(), null);
+    assert.equal(consoleLink() === null, true);
     const delay = nextDelay();
     restoreStatusReads();
     await poll({ ...healthyApplication, execution_mode: "background" });

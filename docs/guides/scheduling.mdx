@@ -1042,17 +1042,12 @@ then:
 JSON-RPC and the schedule tools have no conflict answer of REST's kind, so
 they answer as they did before.
 
-A refusal that no other writer caused is not taken this way, and the
-service tells the two apart by a read, not by the refusal's text: after a
-refusal it reads again what the operation was applied to, the schedule and,
-for an operation that plans (a resume, an update), the schedule's pending
-occurrences. Where either differs, another writer changed it, and the
-operation is applied again to what that writer left: another planner that
-planned the same due time first, for one, or a pending occurrence written
-for it straight through the store. Where both are as the operation read
-them, it was overtaken by nobody: the store refused the write for a reason
-of its own, and neither another attempt nor a repeat of the call can change
-that. The store's rule of one occurrence for one due time is such a reason,
+After a refusal the service reads the schedule again. For a resume or
+update it also rereads pending occurrences. An update also checks which
+attempts were in flight and whether dispatch had started. If any of those
+observations changed, the operation runs again on the new state. If they
+are unchanged, the service treats the refusal as a store constraint.
+The store's rule of one occurrence for one due time is such a reason,
 for the occurrences a resume or an update plans (it takes a revision that
 already holds an occurrence, no longer pending, for a due time after its
 planning cursor; the planner of this release writes a new occurrence only
@@ -1063,9 +1058,9 @@ answered at once, after the one commit, as the service's internal error
 reason: REST answers `500` `INTERNAL_ERROR`, JSON-RPC `-32603`, the
 schedule tools `-32000`. So `409` on REST says one thing only: another
 writer was faster every time, and the request can be made again. The
-driver's claim of a pending occurrence between an operation's read and its
-commit refuses nothing: the occurrence was read as pending, so its due time
-is not planned again.
+driver's claim of a pending occurrence alone does not prevent an update.
+If dispatch starts before a revise commits, the new revision must leave
+that due time out.
 
 Occurrence phase is more detailed:
 
@@ -1093,13 +1088,23 @@ is recorded in the stored target at the revision the schedule has.
 
 The new revision's first plan starts one minute before the time it is made
 (the revise, or the resume of a schedule revised while paused). A due time at
-which an older revision already started a delivery is not planned again: it
-keeps its one occurrence, the older revision's, and its one delivery (the
-one exception, a delivery whose lease lapsed before the revise, is under
-[Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)). A due
-time whose older occurrence had no delivery started (pending, or claimed with
-no dispatch yet) is planned again under the new revision. A schedule that is
-due once and has fired plans nothing when it is revised.
+which an older revision already started delivery keeps its original
+occurrence, even if the lease has since lapsed. The store checks again at
+commit in case a delivery started while the new revision was being planned.
+A due time that was only pending or claimed, with no dispatch in any
+attempt, is planned again under the new revision. A schedule that is due
+once and has fired plans nothing when it is revised.
+
+**Custom stores and upgrades.** The built-in driver records every dispatch.
+If you write occurrences directly, persist the dispatch receipts in the same
+transaction as the occurrence. Before inserting a new occurrence, check
+earlier revisions of that due time against their receipts. See
+`AuthorizedOccurrenceWrite::dispatch_receipts` and `due_time_taken_by`.
+
+An older custom writer may have saved a dispatch without its receipt.
+Once lease recovery clears the dispatch time, the store cannot distinguish
+that attempt from a claim that never sent anything. Reconcile those attempts
+with the target before changing the schedule.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 
@@ -1277,13 +1282,12 @@ ends `misfired`. When an earlier attempt did record its dispatch:
   policy applies as before: keeping crash recovery then needs
   `catch_up_within` with a window longer than the lease.
 
-A revise does not carry that evidence to the new revision. An occurrence
-whose delivery started, whose lease then lapsed and which is pending again
-when the schedule is revised counts, for the revise, as one with no delivery
-started: it is superseded, and the new revision plans its due time as a new
-occurrence with a delivery identity of its own. A target that admitted the
-earlier attempt can then receive that due time a second time. This is the
-at-least-once rule of a lost lease, and a revise does not narrow it.
+A revise checks dispatch and admission receipts across earlier attempts.
+After a lease lapse, a dispatch receipt still reserves that due time even
+when the target never confirmed admission. The revise supersedes the old
+occurrence and does not issue a second delivery identity for the same due
+time. An unconfirmed dispatch can therefore remain undelivered after a
+revise.
 
 With a runtime that keeps no store, an input that completed and was archived
 looks the same as one that was never admitted: a late redelivery with only a

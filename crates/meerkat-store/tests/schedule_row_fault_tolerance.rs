@@ -1594,3 +1594,254 @@ mod reclaimed_dispatch_session_binding {
         concurrent_dispatch_binding(Arc::new(store)).await;
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum DispatchWrite {
+    WithReceipt,
+    Transition,
+    Raw,
+    FoldedBatch,
+}
+
+/// Start the first attempt at its due time, 16 seconds ago. Its 15-second
+/// lease has already elapsed on the real store clock, inside both the
+/// 600-second catch-up window and a revise's one-minute planning window.
+async fn revise_after_reclaim(store: Arc<dyn ScheduleStore>, first: FirstAttempt) {
+    revise_after_reclaim_using(store, first, DispatchWrite::WithReceipt).await;
+}
+
+async fn revise_after_reclaim_using(
+    store: Arc<dyn ScheduleStore>,
+    first: FirstAttempt,
+    write: DispatchWrite,
+) {
+    use meerkat_schedule::{ScheduleStoreError, UpdateScheduleRequest};
+
+    let service = ScheduleService::new(store.clone());
+    let created = service
+        .create(CreateScheduleRequest {
+            trigger: TriggerSpec::Once {
+                due_at_utc: Utc::now() - Duration::seconds(16),
+            },
+            misfire_policy: MisfirePolicy::CatchUpWithin {
+                window_seconds: 600,
+            },
+            ..sample_schedule_request("reclaim before revise")
+        })
+        .await
+        .expect("one-off");
+    let id = &created.schedule_id;
+    let pending = service.list_occurrences(id).await.unwrap().pop().unwrap();
+    let due = pending.due_at_utc;
+    let occurrence_id = pending.occurrence_id.clone();
+    let token = uuid::Uuid::now_v7();
+    let claim = pending
+        .apply(OccurrenceLifecycleInput::Claim {
+            owner_id: "lost driver".into(),
+            at_utc: due,
+            lease_expires_at_utc: due + Duration::seconds(15),
+            claim_token: token,
+            admission_evidence: AdmissionEvidence::None,
+        })
+        .unwrap();
+    let claim_commit = store
+        .commit_occurrence_write(claim.into_authorized_write())
+        .await
+        .unwrap();
+    if !matches!(write, DispatchWrite::WithReceipt) {
+        let start = OccurrenceLifecycleInput::DispatchStarted {
+            correlation_id: Some(occurrence_id.to_string()),
+            at_utc: due,
+        };
+        let accepted = OccurrenceLifecycleInput::DispatchAccepted {
+            admission_outcome: DeliveryAdmissionOutcome::Accepted,
+            at_utc: due,
+        };
+        let wait = OccurrenceLifecycleInput::AwaitCompletion { at_utc: due };
+        let mut inputs = vec![start];
+        if first == FirstAttempt::DispatchAccepted {
+            inputs.push(accepted);
+        }
+        inputs.push(wait);
+        if matches!(write, DispatchWrite::FoldedBatch) {
+            let mut inputs = inputs.into_iter();
+            let mut folded = claim_commit
+                .successor()
+                .clone()
+                .apply(inputs.next().unwrap())
+                .unwrap();
+            for input in inputs {
+                let next = folded.occurrence().clone().apply(input).unwrap();
+                folded.absorb_followup(next).unwrap();
+            }
+            let _commits = store
+                .commit_occurrence_writes(vec![folded.into_authorized_write()])
+                .await
+                .unwrap();
+        } else {
+            for input in inputs {
+                let _commit = match write {
+                    DispatchWrite::Raw => {
+                        let row = current_occurrence(&*store, &occurrence_id).await;
+                        store
+                            .commit_occurrence_write(
+                                row.apply(input).unwrap().into_authorized_write(),
+                            )
+                            .await
+                            .unwrap()
+                    }
+                    _ => store
+                        .transition_occurrence_if_current(&occurrence_id, 1, Some(token), input)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                };
+            }
+        }
+    } else if first != FirstAttempt::Claimed {
+        let _start = store
+            .transition_occurrence_with_receipt_if_current(
+                &occurrence_id,
+                1,
+                Some(token),
+                OccurrenceLifecycleInput::DispatchStarted {
+                    correlation_id: Some(occurrence_id.to_string()),
+                    at_utc: due,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        if first == FirstAttempt::DispatchAccepted {
+            let _accepted = store
+                .transition_occurrence_with_receipt_if_current(
+                    &occurrence_id,
+                    1,
+                    Some(token),
+                    OccurrenceLifecycleInput::DispatchAccepted {
+                        admission_outcome: DeliveryAdmissionOutcome::Accepted,
+                        at_utc: due,
+                    },
+                    Some(RuntimeDeliveryOutcome::AdmissionAccepted),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let _wait = store
+            .transition_occurrence_if_current(
+                &occurrence_id,
+                1,
+                Some(token),
+                OccurrenceLifecycleInput::AwaitCompletion { at_utc: due },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    // The driver dies. The next one reclaims but has not redispatched.
+    let _scan = claim_due_in(&*store, Duration::seconds(15)).await;
+    let reclaimed = current_occurrence(&*store, &occurrence_id).await;
+    assert_eq!(reclaimed.phase, OccurrencePhase::Claimed);
+    assert_eq!(reclaimed.attempt_count, 2);
+    assert_eq!(reclaimed.dispatched_at_utc, None);
+
+    let receipts = store.list_receipts(&occurrence_id).await.unwrap();
+    for (stage, expected) in [
+        (
+            DeliveryReceiptStage::DispatchStarted,
+            first != FirstAttempt::Claimed,
+        ),
+        (
+            DeliveryReceiptStage::DispatchAccepted,
+            first == FirstAttempt::DispatchAccepted,
+        ),
+    ] {
+        assert_eq!(
+            receipts.iter().filter(|r| r.stage == stage).count(),
+            usize::from(expected),
+            "{write:?} must preserve each dispatch receipt exactly once"
+        );
+    }
+    let revise = |window_seconds| UpdateScheduleRequest {
+        misfire_policy: Some(MisfirePolicy::CatchUpWithin { window_seconds }),
+        ..UpdateScheduleRequest::default()
+    };
+    let revised = service.update(id, revise(601)).await.unwrap();
+    let history = service.list_occurrences(id).await.unwrap();
+    let old = history
+        .iter()
+        .find(|row| row.occurrence_id == occurrence_id)
+        .unwrap();
+    assert_eq!(old.phase, OccurrencePhase::Superseded);
+    assert_eq!(old.dispatched_at_utc, None);
+    if first == FirstAttempt::Claimed {
+        assert!(
+            history
+                .iter()
+                .any(|row| row.schedule_revision == revised.revision && row.due_at_utc == due)
+        );
+        return;
+    }
+    assert_eq!(
+        history.len(),
+        1,
+        "{first:?}: a lost lease cannot authorize another delivery"
+    );
+    // A second edit sees only the superseded row and its receipts.
+    let again = service.update(id, revise(602)).await.unwrap();
+    assert_eq!(service.list_occurrences(id).await.unwrap().len(), 1);
+
+    // A stale planner that missed the receipt must also lose at commit.
+    let duplicate =
+        Occurrence::planned_write_from_schedule(&again, again.next_occurrence_ordinal, due)
+            .unwrap();
+    assert!(matches!(
+        store.commit_occurrence_write(duplicate).await,
+        Err(ScheduleStoreError::Concurrency(_))
+    ));
+}
+
+#[tokio::test]
+async fn memory_revise_after_reclaim() {
+    for first in [
+        FirstAttempt::Claimed,
+        FirstAttempt::DispatchStarted,
+        FirstAttempt::DispatchAccepted,
+    ] {
+        revise_after_reclaim(Arc::new(MemoryScheduleStore::new()), first).await;
+    }
+}
+
+#[tokio::test]
+async fn sqlite_revise_after_reclaim() {
+    for first in [
+        FirstAttempt::Claimed,
+        FirstAttempt::DispatchStarted,
+        FirstAttempt::DispatchAccepted,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteScheduleStore::open(dir.path().join("revise.sqlite3")).unwrap();
+        revise_after_reclaim(Arc::new(store), first).await;
+    }
+}
+
+#[tokio::test]
+async fn raw_revise_after_reclaim() {
+    for write in [
+        DispatchWrite::Transition,
+        DispatchWrite::Raw,
+        DispatchWrite::FoldedBatch,
+    ] {
+        for first in [
+            FirstAttempt::DispatchStarted,
+            FirstAttempt::DispatchAccepted,
+        ] {
+            revise_after_reclaim_using(Arc::new(MemoryScheduleStore::new()), first, write).await;
+            let dir = tempfile::tempdir().unwrap();
+            let store = SqliteScheduleStore::open(dir.path().join("raw-revise.sqlite3")).unwrap();
+            revise_after_reclaim_using(Arc::new(store), first, write).await;
+        }
+    }
+}

@@ -179,7 +179,13 @@ async fn assert_transition_with_receipt_updates_occurrence_projection(
     assert_eq!(listed[0].last_receipt, Some(receipt.clone()));
 
     let receipts = store.list_receipts(&occurrence.occurrence_id).await?;
-    assert_eq!(receipts, vec![receipt]);
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.contains(&receipt));
+    assert!(
+        receipts
+            .iter()
+            .any(|row| row.stage == meerkat_schedule::DeliveryReceiptStage::DispatchStarted)
+    );
     Ok(())
 }
 

@@ -2431,6 +2431,25 @@ fn require_receipt_only_session_key_owns_runtime(
     Ok(())
 }
 
+// A provisional tail pins its exact committed base. Only an atomic run
+// rebase can move that base and carry the tail forward with it.
+fn ensure_whole_blob_cas_has_no_provisional_tail(
+    inner: &Inner,
+    runtime_id: &LogicalRuntimeId,
+) -> Result<(), RuntimeStoreError> {
+    if inner
+        .whole_blob_provisional_tails
+        .contains_key(&runtime_id.0)
+    {
+        return Err(RuntimeStoreError::SessionPersistenceAuthorityConflict {
+            runtime_id: runtime_id.to_string(),
+            detail: "snapshot CAS cannot bypass a store-owned WholeBlob provisional candidate"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn commit_prepared_whole_blob_snapshot_locked(
     inner: &mut Inner,
     runtime_id: &LogicalRuntimeId,
@@ -3139,16 +3158,7 @@ impl super::RuntimeSessionAuthorityOps for InMemoryRuntimeStore {
         if current.blob_sha256() == candidate_blob_sha256 {
             return Ok(WholeBlobSnapshotCasOutcome::Committed(current.clone()));
         }
-        if inner
-            .whole_blob_provisional_tails
-            .contains_key(&runtime_id.0)
-        {
-            return Err(RuntimeStoreError::SessionPersistenceAuthorityConflict {
-                runtime_id: runtime_id.to_string(),
-                detail: "snapshot CAS cannot bypass a store-owned WholeBlob provisional candidate"
-                    .to_string(),
-            });
-        }
+        ensure_whole_blob_cas_has_no_provisional_tail(&inner, runtime_id)?;
         ensure_compaction_intents_already_outboxed_list(
             &inner,
             runtime_id,
@@ -4007,13 +4017,12 @@ impl RuntimeStore for InMemoryRuntimeStore {
                         .to_string(),
             });
         }
+        ensure_whole_blob_cas_has_no_provisional_tail(&inner, runtime_id)?;
         // `PreparedWholeBlobRewriteStoreParts` is non-constructible outside the
         // core preparation module: its successor token was derived from these
         // exact shared bytes once before the CAS. Re-hashing the complete
         // successor here would turn the single prepared final-document hash
         // into a second O(document) pass without adding store-local authority.
-        // This lock still owns the only fact a backend must revalidate: the
-        // exact current predecessor (or exact already-landed successor).
         successor_catalog_entry.set_runtime_state(
             inner
                 .session_catalog
@@ -9588,6 +9597,17 @@ pub(crate) mod tests {
             std::slice::from_ref(&commit),
         )
         .unwrap();
+        // The rewrite proof alone cannot advance the base under a tail.
+        // The atomic rebase below must still find both exact predecessors.
+        assert!(matches!(
+            store
+                .commit_prepared_whole_blob_rewrite_boundary(
+                    &runtime_id,
+                    rebase.rewrite().store_parts()
+                )
+                .await,
+            Err(RuntimeStoreError::SessionPersistenceAuthorityConflict { .. })
+        ));
         let outcome = store
             .commit_prepared_whole_blob_run_rebase(&runtime_id, rebase.store_parts())
             .await
@@ -9600,6 +9620,17 @@ pub(crate) mod tests {
         assert_eq!(tail.base_blob_sha256(), committed.blob_sha256());
         assert_eq!(tail.run_id(), &run_id);
         assert_eq!(tail.candidate_sequence(), 1);
+        // An exact retry is read-only even with the restarted tail.
+        assert_eq!(
+            store
+                .commit_prepared_whole_blob_rewrite_boundary(
+                    &runtime_id,
+                    rebase.rewrite().store_parts()
+                )
+                .await
+                .unwrap(),
+            committed
+        );
         // The committed body carries no cursor; the tail's candidate does.
         let stored = store
             .load_committed_whole_blob_snapshot(&runtime_id)

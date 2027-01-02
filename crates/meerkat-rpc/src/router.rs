@@ -18232,6 +18232,62 @@ mod tests {
 
     #[cfg(feature = "comms")]
     #[tokio::test]
+    async fn live_adapter_does_not_forward_a_resumed_run() {
+        use meerkat_core::lifecycle::{
+            ConversationAppend, ConversationAppendRole, CoreRenderable, RunApplyBoundary, RunId,
+            RunPrimitive, RuntimeExecutionKind, StagedRunInput, run_primitive::RuntimeTurnMetadata,
+        };
+        let _projection_guard = crate::session_runtime::realtime_open_projection_test_guard().await;
+        let (router, session_id, commands) =
+            open_deferred_keep_alive_live_controller("live-controller-resume-test").await;
+        let primitive = |kind| {
+            RunPrimitive::StagedInput(StagedRunInput {
+                boundary: RunApplyBoundary::Immediate,
+                appends: vec![ConversationAppend {
+                    runtime_source: None,
+                    role: ConversationAppendRole::User,
+                    content: CoreRenderable::Text {
+                        text: "run the command".into(),
+                    },
+                    identity: None,
+                }],
+                contributing_input_ids: vec![meerkat_core::InputId::new()],
+                turn_metadata: Some(RuntimeTurnMetadata {
+                    execution_kind: Some(kind),
+                    ..Default::default()
+                }),
+            })
+        };
+        // A provisional cursor must be consumed by the native session.
+        // Neither a live command nor a live receipt may replace that apply.
+        let resume = primitive(RuntimeExecutionKind::ResumeRun);
+        let forwarded = router
+            .runtime
+            .try_forward_runtime_primitive_to_live_adapter(&session_id, RunId::new(), &resume)
+            .await
+            .unwrap();
+        assert!(forwarded.is_none());
+        assert!(commands.lock().await.is_empty());
+
+        // The same text on an ordinary turn proves the channel is active
+        // and the primitive still projects to a live command.
+        let fresh = primitive(RuntimeExecutionKind::ContentTurn);
+        let forwarded = router
+            .runtime
+            .try_forward_runtime_primitive_to_live_adapter(&session_id, RunId::new(), &fresh)
+            .await
+            .unwrap();
+        assert!(forwarded.is_some());
+        assert!(matches!(
+            commands.lock().await.as_slice(),
+            [meerkat_core::live_adapter::LiveAdapterCommand::SendInput {
+                chunk: meerkat_core::live_adapter::LiveInputChunk::Text { text }
+            }] if text == "run the command"
+        ));
+    }
+
+    #[cfg(feature = "comms")]
+    #[tokio::test]
     async fn live_peer_ingress_forwards_peer_message_to_active_live_adapter() {
         let _projection_guard = crate::session_runtime::realtime_open_projection_test_guard().await;
         let (router, session_id, command_log) =

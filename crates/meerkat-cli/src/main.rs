@@ -14754,6 +14754,19 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
 
     /// Every turn forwards the primitive's native work context into the
     /// session turn (see `apply`), as the shared runtime-backed executor does.
+    async fn require_input_resume(
+        &self,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        #[cfg(feature = "session-store")]
+        if let Some(service) = &self.persistent_service {
+            return service.require_input_resume(&self.session_id, run_id).await;
+        }
+        #[cfg(not(feature = "session-store"))]
+        let _ = run_id;
+        Err(meerkat_core::lifecycle::CoreExecutorError::Stopped)
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }
@@ -21098,6 +21111,14 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     ) -> Result<meerkat_mob::MemberSessionActivity, meerkat_core::service::SessionError> {
         meerkat_mob::MobSessionService::subscribe_session_activity(self.inner.as_ref(), session_id)
             .await
+    }
+
+    async fn require_input_resume(
+        &self,
+        session_id: &meerkat_core::SessionId,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        self.inner.require_input_resume(session_id, run_id).await
     }
 
     async fn append_system_notice_under_runtime_turn_boundary(

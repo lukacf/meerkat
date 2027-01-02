@@ -55,6 +55,7 @@ pub use custody_types::{
     ToolProcessSpawner,
 };
 pub use job_cancel_tool::ShellJobCancelTool;
+pub(crate) use job_manager::JobCall;
 pub use job_manager::{
     CancelJobDisposition, DurableShellJobRuntime, JobManager, MonitorRerunAdmission,
     MonitorRerunAnswer, MonitorStartOptions, SessionShellJobsEnd, ShellJobDeliveryProjector,

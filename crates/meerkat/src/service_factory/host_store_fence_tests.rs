@@ -874,6 +874,10 @@ enum ModelStep {
     /// Ask for one call of Core's `shell` tool under this call id, with the
     /// row's command ([`FenceControl::offer_shell`]).
     Shell(&'static str),
+    /// An unstaged image response with a shell and a sibling waiting for
+    /// its permit, so the run can suspend before its first checkpoint.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ShellImageWithSibling,
     /// Fail the request with an error the agent's loop does not retry (an
     /// invalid request).
     Refused,
@@ -988,6 +992,10 @@ impl LlmClient for FenceModel {
                     outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
                 }),
             ]));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if step == ModelStep::ShellImageWithSibling {
+            return shell_class::image_shell_response(&self.control, usage);
         }
         if let ModelStep::Shell(id) = step {
             let command = self.control.shell_command().unwrap_or_default();

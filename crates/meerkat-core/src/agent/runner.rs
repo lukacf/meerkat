@@ -675,6 +675,16 @@ where
         self.run_start_input_ids = input_ids;
     }
 
+    /// Stage custody evidence for a run restarting from its bound inputs.
+    /// The round owner selects only records belonging to that run.
+    pub fn set_run_start_interrupted_calls(
+        &mut self,
+        calls: &[crate::tool_process::InterruptedToolCall],
+    ) {
+        self.run_start_interrupted_calls.clear();
+        self.run_start_interrupted_calls.extend_from_slice(calls);
+    }
+
     pub fn set_active_transcript_identity(
         &mut self,
         transcript_identity: Option<TranscriptMessageIdentity>,
@@ -713,6 +723,7 @@ where
         self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
+        self.run_start_interrupted_calls.clear();
         self.pending_resumed_round = None;
         self.pending_resumed_no_action = None;
         self.round_commits = Default::default();
@@ -1452,7 +1463,7 @@ where
     }
 
     /// Observe each durable round commit, first and second, with the cursor
-    /// it wrote (a first commit's resume point is `ToolsPending`). Called
+    /// it wrote (a first commit stages the round's message). Called
     /// after the commit's checkpoint returned its receipt and before any tool
     /// of a first commit's round is admitted. The callback receives no
     /// authority and returns no decision.
@@ -3038,9 +3049,10 @@ where
     /// those), its round index, counters, usage account and the turn horizon
     /// it had used.
     ///
-    /// - At `ToolsPending` the round's staged assistant message is the
-    ///   round's model response: the model is not asked again, and the
-    ///   message's tool calls are dispatched again under their call ids, with
+    /// - At either tools-pending cursor the staged assistant message stands
+    ///   in for the model response. A refusal recorded before dispatch
+    ///   restores the original invalid-arguments error. The remaining
+    ///   calls are considered for replay under their original call ids, with
     ///   the same dedupe keys, each through the full admission path (pre- and
     ///   post-tool hooks, visibility, review; no earlier approval is reused).
     ///   A call that admission refuses now answers outcome-uncertain with the
@@ -3721,7 +3733,7 @@ where
         // A staged batch enters the same id-keyed dispatch path as a
         // live response. Check it before run admission, even on a direct
         // resume with no staged input ids.
-        if let crate::RunResumePoint::ToolsPending { assistant_message } = &cursor.resume_point {
+        if let Some(assistant_message) = cursor.resume_point.staged_message() {
             super::validate_tool_batch_identity(&assistant_message.blocks, &[]).map_err(
                 |error| AgentError::InternalError(format!("invalid staged tool batch: {error}")),
             )?;
@@ -4126,6 +4138,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             latest_run_checkpoint_receipt: None,
             round_commits: Default::default(),
             run_start_input_ids: Vec::new(),
+            run_start_interrupted_calls: Vec::new(),
             pending_resumed_round: None,
             pending_resumed_no_action: None,
             tool_application_observations: Default::default(),

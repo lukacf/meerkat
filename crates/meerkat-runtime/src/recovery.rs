@@ -65,6 +65,7 @@ use meerkat_core::lifecycle::InputId;
 use meerkat_core::lifecycle::core_executor::BoundSessionCommit;
 use meerkat_core::lifecycle::run_primitive::RunApplyBoundary;
 use meerkat_core::lifecycle::run_receipt::RunBoundaryReceipt;
+use meerkat_core::session::StagedToolRound;
 use meerkat_core::session_document::{
     DurableHeadRelation, DurableTailRecoveryClass as ClassifiedRecoveryClass, DurableTailRunCursor,
     DurableTailStopReason, RunIdCardinality, SessionDocumentEffect, SessionDocumentKey,
@@ -72,10 +73,10 @@ use meerkat_core::session_document::{
 };
 use meerkat_core::session_store::PreparedHeadCanonicalMutation;
 use meerkat_core::types::SessionId;
-use meerkat_core::types::{BlockAssistantMessage, MessageTimestamp, ToolResult};
+use meerkat_core::types::{MessageTimestamp, ToolResult};
 use meerkat_core::{
-    Message, RunCheckpointAuthority, RunCheckpointReceipt, RunId, RunResumePoint, Session,
-    StopReason, SystemNoticeKind, SystemNoticeMessage, ToolError,
+    Message, RunCheckpointAuthority, RunCheckpointReceipt, RunId, Session, StopReason,
+    SystemNoticeKind, SystemNoticeMessage, ToolError,
 };
 use sha2::{Digest, Sha256};
 
@@ -511,7 +512,7 @@ fn observe_run_cursor(
             cursor.run_id
         )));
     }
-    if let RunResumePoint::ToolsPending { assistant_message } = &cursor.resume_point {
+    if let Some(assistant_message) = cursor.resume_point.staged_message() {
         let Some(staged_message_id) = assistant_message.assistant_message_id.as_ref() else {
             return Ok((DurableTailRunCursor::Disagrees, false));
         };
@@ -887,10 +888,10 @@ const INTERRUPTED_CALL_REASON: &str = "the run was interrupted after this call w
 /// The staged message of a ToolsPending run cursor that agrees with the
 /// tail: the round's first commit put it in the cursor, and its second commit
 /// never put it in the transcript. `None` for any other cursor.
-fn agreeing_staged_message(
+fn agreeing_staged_round(
     head: &Session,
     run_cursor: DurableTailRunCursor,
-) -> Result<Option<BlockAssistantMessage>, DurableTailRecoveryError> {
+) -> Result<Option<StagedToolRound>, DurableTailRecoveryError> {
     if run_cursor != DurableTailRunCursor::Agrees {
         return Ok(None);
     }
@@ -906,10 +907,7 @@ fn agreeing_staged_message(
                 "an agreeing run cursor is missing from the head".to_string(),
             )
         })?;
-    Ok(match cursor.resume_point {
-        RunResumePoint::ToolsPending { assistant_message } => Some(assistant_message),
-        RunResumePoint::AwaitingModel => None,
-    })
+    Ok(cursor.resume_point.into_staged_round())
 }
 
 /// The operator's reason on the calls `resolve-held-tail` answers.
@@ -1013,8 +1011,11 @@ fn operator_staged_calls_placeable(head: &Session) -> Result<(), DurableTailReco
              the cursor may stage: {error}"
         ))
     })?;
-    match cursor.map(|cursor| cursor.resume_point) {
-        Some(RunResumePoint::ToolsPending { assistant_message })
+    match cursor
+        .as_ref()
+        .and_then(|cursor| cursor.resume_point.staged_message())
+    {
+        Some(assistant_message)
             if assistant_message.has_tool_calls()
                 && assistant_message.assistant_message_id.is_none() =>
         {
@@ -1033,8 +1034,8 @@ fn operator_staged_calls_placeable(head: &Session) -> Result<(), DurableTailReco
 /// The calls of a staged message may have run, so dropping the cursor alone
 /// would hide them and the next turn could repeat their side effects. The
 /// staged message is written into the transcript, followed by one error
-/// result per call: `ToolError::OutcomeUncertain`, the result a resumed round
-/// gives a call it does not run again. Then the interrupted notice is
+/// result per call. A recorded argument refusal proves the call never ran.
+/// The other calls receive `ToolError::OutcomeUncertain`. The interrupted notice is
 /// appended. Every added row is stamped from durable rows only, so every
 /// process builds the same document; the caller's adoption of the head state
 /// then drops the run cursor.
@@ -1044,7 +1045,7 @@ fn operator_staged_calls_placeable(head: &Session) -> Result<(), DurableTailReco
 /// and the candidate. Returns the calls answered as outcome unknown.
 fn close_interrupted_run(
     recovered: &mut Session,
-    staged: Option<&BlockAssistantMessage>,
+    staged: Option<&StagedToolRound>,
     dangling_tool_use_ids: &[String],
     durable_tail_timestamp: MessageTimestamp,
     closer: InterruptedRunCloser<'_>,
@@ -1092,17 +1093,27 @@ fn close_interrupted_run(
     }
     if let Some(staged) = staged {
         let results: Vec<ToolResult> = staged
+            .assistant_message
             .tool_calls()
-            .map(|call| outcome_unknown_result(call.id, call.name, reason))
+            .map(|call| {
+                if let Some(refusal) = staged.refused_arguments.get(call.id) {
+                    return meerkat_core::ops::terminal_tool_outcome_for_error(
+                        call.id,
+                        refusal.before_dispatch_error(call.name),
+                    )
+                    .result;
+                }
+                closed_call_ids.push(call.id.to_owned());
+                outcome_unknown_result(call.id, call.name, reason)
+            })
             .collect();
         if results.is_empty() {
             return Err(DurableTailRecoveryError::InvalidEvidence(
                 "a ToolsPending run cursor stages a message without tool calls".to_string(),
             ));
         }
-        closed_at = closed_at.max(staged.created_at);
-        closed_call_ids.extend(results.iter().map(|result| result.tool_use_id.clone()));
-        recovered.push(Message::BlockAssistant(staged.clone()));
+        closed_at = closed_at.max(staged.assistant_message.created_at);
+        recovered.push(Message::BlockAssistant(staged.assistant_message.clone()));
         recovered.push(Message::ToolResults {
             results,
             created_at: closed_at,
@@ -1113,6 +1124,16 @@ fn close_interrupted_run(
              committed. Recovery preserved every durable message, closed the run as \
              InterruptedByRecovery, and did not requeue its input. Continue from a new turn."
             .to_string(),
+        InterruptedRunCloser::Operator { candidate_id }
+            if staged.is_some_and(|round| !round.refused_arguments.is_empty()) =>
+        {
+            format!(
+                "An operator resolved the held run with resolve-held-tail (candidate {candidate_id}). \
+             Recovery kept every durable message and restored calls refused before dispatch. \
+             Calls that may have run were answered as outcome unknown. The run was closed as \
+             interrupted and its input was not requeued. Continue from a new turn."
+            )
+        }
         InterruptedRunCloser::Operator { candidate_id } => format!(
             "A previous run was held for recovery because its durable evidence was ambiguous. \
              An operator resolved it with resolve-held-tail (candidate {candidate_id}): every \
@@ -1403,7 +1424,7 @@ fn prepare_head_canonical_recovery_candidate_in(
             if matches!(closer, InterruptedRunCloser::Operator { .. }) {
                 operator_staged_calls_placeable(physical_head)?;
             }
-            let staged = agreeing_staged_message(physical_head, observation.run_cursor)?;
+            let staged = agreeing_staged_round(physical_head, observation.run_cursor)?;
             close_interrupted_run(
                 &mut recovered,
                 staged.as_ref(),
@@ -1689,7 +1710,7 @@ fn prepare_whole_blob_recovery_candidate_in(
             if matches!(closer, InterruptedRunCloser::Operator { .. }) {
                 operator_staged_calls_placeable(&recovered)?;
             }
-            let staged = agreeing_staged_message(&recovered, observation.run_cursor)?;
+            let staged = agreeing_staged_round(&recovered, observation.run_cursor)?;
             close_interrupted_run(
                 &mut recovered,
                 staged.as_ref(),
@@ -5238,11 +5259,11 @@ mod store_authority_tests {
     use crate::store::{
         CommittedWholeBlobProvisionalTail, CommittedWholeBlobSnapshot, WholeBlobStoreAuthority,
     };
-    use meerkat_core::WholeBlobProvisionalTailAuthority;
     use meerkat_core::types::{
         AssistantBlock, BlockAssistantMessage, TranscriptMessageIdentity, UserMessage,
         message_timestamp_now,
     };
+    use meerkat_core::{RunResumePoint, WholeBlobProvisionalTailAuthority};
 
     fn applied_row(
         input: crate::input::Input,
@@ -6150,6 +6171,64 @@ mod store_authority_tests {
             "the interrupted repair a retired runtime would commit carries no cursor"
         );
         assert_staged_calls_closed(&candidate.recovered, &staged_tool_call_message(&run_id));
+    }
+
+    #[test]
+    fn staged_refusal_survives_both_continuation_and_interrupted_repair() {
+        let run_id = RunId::new();
+        let input_id = InputId::new();
+        let mut message = staged_tool_call_message(&run_id);
+        message.blocks.push(AssistantBlock::ToolUse {
+            id: "refused".to_owned(),
+            name: "search".to_owned(),
+            args: serde_json::value::RawValue::from_string("{}".to_owned()).unwrap(),
+            meta: None,
+        });
+        let point = RunResumePoint::stage_tools(
+            message,
+            BTreeMap::from([(
+                "refused".to_owned(),
+                meerkat_core::ToolArgumentsRefusal::ReservedKey,
+            )]),
+        )
+        .unwrap();
+        let (committed, provisional) = whole_blob_cursor_fixture(
+            run_id.clone(),
+            Vec::new(),
+            Some(cursor(&run_id, vec![input_id.clone()], point.clone())),
+        );
+        let RecoveryCandidatePreparation::Prepared(candidate) =
+            prepare_whole_blob_recovery_candidate(
+                committed,
+                Some(provisional),
+                &bound(&run_id, &[input_id]),
+            )
+            .unwrap()
+        else {
+            panic!("expected a continuable staged round");
+        };
+        let continuation = candidate.continuation.as_ref().unwrap();
+        let restored = continuation.candidate.try_run_cursor().unwrap().unwrap();
+        assert_eq!(restored.resume_point, point);
+        assert_eq!(candidate.closed_call_ids, vec!["call-staged".to_owned()]);
+        let [
+            ..,
+            Message::ToolResults { results, .. },
+            Message::SystemNotice(_),
+        ] = candidate.recovered.messages()
+        else {
+            panic!("expected interrupted repair to answer both calls");
+        };
+        assert_eq!(results.len(), 2);
+        for (result, id, code) in [
+            (&results[0], "call-staged", "outcome_uncertain"),
+            (&results[1], "refused", "invalid_arguments"),
+        ] {
+            assert_eq!(result.tool_use_id, id);
+            assert!(result.is_error);
+            let payload: serde_json::Value = serde_json::from_str(&result.text_content()).unwrap();
+            assert_eq!(payload["error"], code);
+        }
     }
 
     /// The interrupted document of a ToolsPending tail ends with the staged

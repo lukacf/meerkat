@@ -102,6 +102,7 @@ fn write_prior_record_in(
         host,
         environment,
         tool_call_id: Some("call-prior".to_owned()),
+        tool_round: None,
         spawner: ToolProcessSpawner::ShellCall,
         run_id: None,
         phase,
@@ -2180,7 +2181,28 @@ async fn a_resumed_runs_own_exit_marker_becomes_its_interrupted_evidence() {
         .unwrap();
     let run = meerkat_core::RunId::new();
     let mut leader = spawn_group("exec sleep 60");
-    let reservation = own_spawned(&custody, "call-ran", &run, &leader).await;
+    let key = meerkat_core::ToolCallDedupeKey::new(
+        run.clone(),
+        7,
+        "call-ran",
+        "shell",
+        &serde_json::value::to_raw_value(&serde_json::json!({"command": "exec sleep 60"})).unwrap(),
+    )
+    .unwrap();
+    let round = meerkat_core::tool_process::ToolProcessRound::new(&key, None);
+    let mut reservation = custody
+        .reserve_for_identity(SpawnIdentity {
+            spawner: ToolProcessSpawner::ShellCall,
+            tool_call_id: Some(&key.call_id),
+            run_id: Some(&run),
+            tool_round: Some(round.clone()),
+        })
+        .await
+        .unwrap();
+    reservation
+        .record_spawned(leader.id() as i32)
+        .await
+        .unwrap();
     kill_test_group(leader.id() as i32);
     leader.wait().unwrap();
     reservation.settle().await;
@@ -2198,6 +2220,7 @@ async fn a_resumed_runs_own_exit_marker_becomes_its_interrupted_evidence() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].run_id, run);
     assert_eq!(calls[0].tool_call_id.as_deref(), Some("call-ran"));
+    assert_eq!(calls[0].tool_round, Some(round));
     assert_eq!(calls[0].cessation, ToolProcessCessation::ExitedBeforeCommit);
     assert_eq!(calls[0].settlement, InterruptedToolSettlement::Pending);
     assert!(

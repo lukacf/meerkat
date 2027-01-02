@@ -781,6 +781,13 @@ impl meerkat_core::lifecycle::CoreExecutor for MachineManagedPostStopExecutor {
         self.inner.state_first_dispatch(run_id, first_dispatch)
     }
 
+    async fn require_input_resume(
+        &self,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        self.inner.require_input_resume(run_id).await
+    }
+
     fn supports_work_authorization(&self) -> bool {
         self.inner.supports_work_authorization()
     }

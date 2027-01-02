@@ -50287,6 +50287,122 @@ impl meerkat_core::tool_process::InterruptedToolEvidence for OneOwedNoticeEviden
     }
 }
 
+/// Both reattachment and post-terminal settlement classify these records
+/// before allowing the transcript to decide whether an answer exists.
+fn scoped_shell_exit() -> (
+    meerkat_core::BlockAssistantMessage,
+    meerkat_core::types::SystemNoticeRecord,
+) {
+    use meerkat_core::tool_process::{
+        InterruptedToolCall, InterruptedToolSettlement, ToolProcessCessation, ToolProcessRound,
+        ToolProcessSpawner,
+    };
+    let run_id = RunId::new();
+    let args = serde_json::value::to_raw_value(&serde_json::json!({"command": "true"})).unwrap();
+    let key =
+        meerkat_core::ToolCallDedupeKey::new(run_id.clone(), 1, "fc_0", "shell", &args).unwrap();
+    let mut issued = meerkat_core::BlockAssistantMessage::new(
+        vec![meerkat_core::AssistantBlock::ToolUse {
+            id: key.call_id.clone(),
+            name: "shell".into(),
+            args,
+            meta: None,
+        }],
+        meerkat_core::StopReason::ToolUse,
+    );
+    issued.identity = issued.identity.with_run_id(run_id.clone());
+    issued.assistant_message_id =
+        Some(serde_json::from_str(r#""00000000-0000-4000-8000-000000000001""#).unwrap());
+    let call = InterruptedToolCall {
+        entry_id: uuid::Uuid::new_v4(),
+        run_id,
+        tool_call_id: Some(key.call_id.clone()),
+        tool_round: Some(ToolProcessRound::new(&key, issued.assistant_message_id)),
+        spawner: ToolProcessSpawner::ShellCall,
+        cessation: ToolProcessCessation::ExitedBeforeCommit,
+        settlement: InterruptedToolSettlement::Pending,
+    };
+    let mut calls = Vec::new();
+    let mut moot = Vec::new();
+    InterruptedToolNotices::collect_completed_run([&call], &mut calls, &mut moot);
+    assert!(
+        moot.is_empty(),
+        "run termination cannot prove this call was answered"
+    );
+    let notices = InterruptedToolNotices {
+        evidence: Arc::new(OneOwedNoticeEvidence {
+            calls: StdMutex::new(vec![call.clone()]),
+        }),
+        calls,
+    };
+    let (notice, entries) = notices.run_notices().pop().expect("foreground exit notice");
+    assert_eq!(entries, vec![call.entry_id]);
+    (issued, notice)
+}
+
+#[test]
+fn scoped_shell_exit_survives_a_regenerated_response() {
+    use meerkat_core::service::AppendSystemContextStatus;
+    use meerkat_core::{Message, Session, ToolResult};
+
+    let (mut regenerated, notice) = scoped_shell_exit();
+    // The new response can omit the call altogether or answer the same
+    // provider id in a different assistant message.
+    let mut no_call = Session::new();
+    let mut answer = meerkat_core::BlockAssistantMessage::new(
+        vec![meerkat_core::AssistantBlock::Text {
+            text: "done".to_owned(),
+            meta: None,
+        }],
+        meerkat_core::StopReason::EndTurn,
+    );
+    answer.identity = regenerated.identity.clone();
+    no_call.push(Message::BlockAssistant(answer));
+    assert_eq!(
+        no_call.append_system_notice_once(notice.clone()),
+        AppendSystemContextStatus::Applied
+    );
+
+    regenerated.assistant_message_id =
+        Some(serde_json::from_str(r#""00000000-0000-4000-8000-000000000002""#).unwrap());
+    let mut session = Session::new();
+    session.push(Message::BlockAssistant(regenerated));
+    session.push(Message::tool_results(vec![ToolResult::new(
+        "fc_0".into(),
+        "regenerated answer".into(),
+        false,
+    )]));
+    assert_eq!(
+        session.append_system_notice_once(notice.clone()),
+        AppendSystemContextStatus::Applied
+    );
+    // Crash after append, before acknowledgement.
+    assert_eq!(
+        session.append_system_notice_once(notice),
+        AppendSystemContextStatus::Duplicate
+    );
+}
+
+#[test]
+fn scoped_shell_exit_with_exact_committed_result_owes_no_notice() {
+    use meerkat_core::service::AppendSystemContextStatus;
+    use meerkat_core::{Message, Session, ToolResult};
+
+    let (issued, notice) = scoped_shell_exit();
+    let mut session = Session::new();
+    session.push(Message::BlockAssistant(issued));
+    session.push(Message::tool_results(vec![ToolResult::new(
+        "fc_0".into(),
+        "committed answer".into(),
+        false,
+    )]));
+    assert_eq!(
+        session.append_system_notice_once(notice),
+        AppendSystemContextStatus::Duplicate
+    );
+    assert_eq!(session.messages().len(), 2);
+}
+
 /// Interrupted-run evidence that records every run it is told resumes.
 #[derive(Default)]
 struct ResumeRecordingEvidence {
@@ -50337,8 +50453,300 @@ impl meerkat_core::tool_process::InterruptedToolEvidence for ResumeRecordingEvid
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(run_id.clone());
-        Ok(Vec::new())
+        Ok(vec![meerkat_core::tool_process::InterruptedToolCall {
+            entry_id: uuid::Uuid::new_v4(),
+            run_id: run_id.clone(),
+            tool_call_id: Some("first".into()),
+            tool_round: None,
+            spawner: meerkat_core::tool_process::ToolProcessSpawner::ShellCall,
+            cessation: meerkat_core::tool_process::ToolProcessCessation::ExitedBeforeCommit,
+            settlement: meerkat_core::tool_process::InterruptedToolSettlement::Pending,
+        }])
     }
+}
+
+/// RPC can spawn a promotion and the promotion can spawn the actual
+/// apply. Both can outlive the executor, even across a registration change.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn input_resume_children_require_their_dispatch_but_direct_applies_do_not() {
+    let machine = MeerkatMachine::ephemeral();
+    let session = SessionId::new();
+    let run = RunId::new();
+    assert!(
+        machine
+            .input_resume_evidence(&session, &run)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+    bindings
+        .interrupted_tool_evidence()
+        .install(Arc::new(ResumeRecordingEvidence::default()));
+    assert!(machine.current_run(&session).await.is_none());
+    assert!(
+        machine
+            .input_resume_evidence(&session, &run)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let driver = machine
+        .sessions
+        .read()
+        .await
+        .get(&session)
+        .unwrap()
+        .driver
+        .clone();
+    {
+        let mut entry = driver.lock().await;
+        driver::machine_begin_run(&mut entry, run.clone()).unwrap();
+    }
+    let dispatch = machine
+        .bind_input_resume_evidence(&session, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    // Do not even start the inner task until the test releases the promotion.
+    let promotion = || {
+        let machine = machine.clone();
+        let session = session.clone();
+        let run = run.clone();
+        async move {
+            let (release, ready) = tokio::sync::oneshot::channel();
+            let child = MeerkatMachine::spawn_runtime_apply(async move {
+                ready.await.unwrap();
+                MeerkatMachine::spawn_runtime_apply(async move {
+                    machine.input_resume_evidence(&session, &run).await
+                })
+                .await
+                .unwrap()
+            });
+            (release, child)
+        }
+    };
+    let (release, live) = dispatch.apply(promotion()).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        live.await.unwrap().unwrap().unwrap().calls(),
+        dispatch.evidence.calls()
+    );
+
+    let (release_rebound, late_rebound) = dispatch.apply(promotion()).await;
+    let (release_replaced, late_replaced) = dispatch.apply(promotion()).await;
+    drop(dispatch);
+    let rebound = machine
+        .bind_input_resume_evidence(&session, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    release_rebound.send(()).unwrap();
+    assert!(matches!(
+        late_rebound.await.unwrap(),
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+    drop(rebound);
+    {
+        let mut entry = driver.lock().await;
+        driver::machine_apply_run_return_projection(
+            &mut entry,
+            &run,
+            driver::RunReturnDisposition::Rollback,
+        )
+        .unwrap();
+    }
+    unregister_until_terminal(&machine, &session).await.unwrap();
+    let _replacement = machine.prepare_bindings(session.clone()).await.unwrap();
+    release_replaced.send(()).unwrap();
+    assert!(matches!(
+        late_replaced.await.unwrap(),
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+    assert!(
+        machine
+            .input_resume_evidence(&session, &RunId::new())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn input_resume_evidence_lasts_one_dispatch_and_settles_custody_once() {
+    let machine = MeerkatMachine::ephemeral();
+    let session_id = SessionId::new();
+    let bindings = machine.prepare_bindings(session_id.clone()).await.unwrap();
+    let evidence = Arc::new(ResumeRecordingEvidence::default());
+    bindings
+        .interrupted_tool_evidence()
+        .install(evidence.clone());
+    let driver = machine
+        .sessions
+        .read()
+        .await
+        .get(&session_id)
+        .unwrap()
+        .driver
+        .clone();
+    let run = RunId::new();
+    {
+        let mut entry = driver.lock().await;
+        crate::meerkat_machine::driver::machine_begin_run(&mut entry, run.clone())
+            .expect("registered session begins a run");
+    }
+    assert!(
+        machine
+            .input_resume_evidence(&session_id, &run)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A restart before the first checkpoint can still be an ordinary
+    // ContentTurn with projectable text. Only the bound evidence changes.
+    use meerkat_core::lifecycle::{
+        ConversationAppend, ConversationAppendRole, CoreRenderable, RuntimeExecutionKind,
+        StagedRunInput, run_primitive::RuntimeTurnMetadata,
+    };
+    let text = RunPrimitive::StagedInput(StagedRunInput {
+        boundary: RunApplyBoundary::Immediate,
+        appends: vec![ConversationAppend {
+            runtime_source: None,
+            role: ConversationAppendRole::User,
+            content: CoreRenderable::Text {
+                text: "run the command".into(),
+            },
+            identity: None,
+        }],
+        contributing_input_ids: vec![InputId::new()],
+        turn_metadata: Some(RuntimeTurnMetadata {
+            execution_kind: Some(RuntimeExecutionKind::ContentTurn),
+            ..Default::default()
+        }),
+    });
+    assert_eq!(
+        machine
+            .runtime_apply_route(&session_id, &run, &text)
+            .await
+            .unwrap(),
+        RuntimeApplyRoute::LiveEligible
+    );
+    let dispatch = machine
+        .bind_input_resume_evidence(&session_id, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dispatch
+            .apply(machine.runtime_apply_route(&session_id, &run, &text))
+            .await
+            .unwrap(),
+        RuntimeApplyRoute::NativeResume
+    );
+    let read = machine
+        .input_resume_evidence(&session_id, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.calls(), dispatch.evidence.calls());
+    assert_eq!(*evidence.resumed.lock().unwrap(), [run.clone()]);
+    assert!(matches!(
+        ColdTerminalRecoveryExecutor
+            .require_input_resume(&run)
+            .await,
+        Err(CoreExecutorError::Stopped)
+    ));
+
+    // Like the service task spawned by RPC, this read is first polled
+    // after the apply guard is gone, while the run is still current.
+    let late = machine.input_resume_evidence(&session_id, &run);
+    drop(dispatch);
+    assert_eq!(machine.current_run(&session_id).await.as_ref(), Some(&run));
+    assert!(matches!(
+        late.await,
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+    assert!(matches!(
+        machine.runtime_apply_route(&session_id, &run, &text).await,
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+    // A committed round changes the next resume to a cursor, even on this
+    // same run. It must not consult the expired input dispatch above.
+    let RunPrimitive::StagedInput(mut cursor) = text else {
+        unreachable!()
+    };
+    cursor.turn_metadata.as_mut().unwrap().execution_kind = Some(RuntimeExecutionKind::ResumeRun);
+    assert_eq!(
+        machine
+            .runtime_apply_route(&session_id, &run, &RunPrimitive::StagedInput(cursor))
+            .await
+            .unwrap(),
+        RuntimeApplyRoute::NativeResume
+    );
+    // Keeping a prior read does not extend the executor's lifetime.
+    assert_eq!(read.calls().len(), 1);
+
+    // A real rebind of the same suspended run does ask custody again.
+    let rebound = machine
+        .bind_input_resume_evidence(&session_id, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    let reread = machine
+        .input_resume_evidence(&session_id, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(read.calls()[0].entry_id, reread.calls()[0].entry_id);
+    assert_eq!(
+        *evidence.resumed.lock().unwrap(),
+        [run.clone(), run.clone()]
+    );
+    drop(rebound);
+
+    let successor = RunId::new();
+    {
+        let mut entry = driver.lock().await;
+        crate::meerkat_machine::driver::machine_apply_run_return_projection(
+            &mut entry,
+            &run,
+            crate::meerkat_machine::driver::RunReturnDisposition::Rollback,
+        )
+        .expect("return the first run");
+        crate::meerkat_machine::driver::machine_begin_run(&mut entry, successor.clone())
+            .expect("the successor begins");
+    }
+    assert!(
+        machine
+            .input_resume_evidence(&session_id, &successor)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let next = machine
+        .bind_input_resume_evidence(&session_id, &successor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        machine.input_resume_evidence(&session_id, &run).await,
+        Err(RuntimeDriverError::StaleAuthority { .. })
+    ));
+    assert_eq!(
+        machine
+            .input_resume_evidence(&session_id, &successor)
+            .await
+            .unwrap()
+            .unwrap()
+            .calls(),
+        next.evidence.calls()
+    );
+    assert_eq!(
+        *evidence.resumed.lock().unwrap(),
+        [run.clone(), run, successor]
+    );
 }
 
 /// The resumed round's read of its run's custody evidence settles only the
@@ -50390,6 +50798,7 @@ impl OnceOwedNoticeSource {
             entry_id: uuid::Uuid::new_v4(),
             run_id: RunId::new(),
             tool_call_id: None,
+            tool_round: None,
             spawner: meerkat_core::tool_process::ToolProcessSpawner::ShellCall,
             cessation: meerkat_core::tool_process::ToolProcessCessation::AlreadyExited,
             settlement: meerkat_core::tool_process::InterruptedToolSettlement::Pending,
@@ -50423,6 +50832,7 @@ impl meerkat_core::tool_process::InterruptedToolEvidenceSource for OnceOwedNotic
 /// transcript-notice endpoint.
 struct CountingNoticeHandle {
     recorded: tokio::sync::watch::Sender<usize>,
+    fail_next: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -50433,6 +50843,11 @@ impl meerkat_core::lifecycle::core_executor::CoreExecutorTranscriptNoticeHandle
         &self,
         _record: meerkat_core::types::SystemNoticeRecord,
     ) -> Result<(), CoreExecutorError> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(CoreExecutorError::Internal(
+                "transient notice append failure".into(),
+            ));
+        }
         self.recorded.send_modify(|count| *count += 1);
         Ok(())
     }
@@ -50440,7 +50855,7 @@ impl meerkat_core::lifecycle::core_executor::CoreExecutorTranscriptNoticeHandle
 
 /// An executor whose transcript-notice endpoint counts recorded notices.
 struct NoticeCountingExecutor {
-    handle: Arc<dyn meerkat_core::lifecycle::core_executor::CoreExecutorTranscriptNoticeHandle>,
+    handle: Arc<CountingNoticeHandle>,
 }
 
 impl NoticeCountingExecutor {
@@ -50448,7 +50863,10 @@ impl NoticeCountingExecutor {
         let (recorded, count) = tokio::sync::watch::channel(0);
         (
             Self {
-                handle: Arc::new(CountingNoticeHandle { recorded }),
+                handle: Arc::new(CountingNoticeHandle {
+                    recorded,
+                    fail_next: AtomicBool::new(false),
+                }),
             },
             count,
         )
@@ -50462,6 +50880,11 @@ impl CoreExecutor for NoticeCountingExecutor {
         run_id: RunId,
         primitive: RunPrimitive,
     ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        assert_eq!(
+            *self.handle.recorded.borrow(),
+            1,
+            "the notice must be committed before apply"
+        );
         ColdTerminalRecoveryExecutor.apply(run_id, primitive).await
     }
 
@@ -50477,7 +50900,7 @@ impl CoreExecutor for NoticeCountingExecutor {
         &self,
     ) -> Option<Arc<dyn meerkat_core::lifecycle::core_executor::CoreExecutorTranscriptNoticeHandle>>
     {
-        Some(Arc::clone(&self.handle))
+        Some(self.handle.clone())
     }
 }
 
@@ -50530,6 +50953,64 @@ async fn notice_recorded_within(
     tokio::time::timeout(within, recorded.wait_for(|count| *count >= 1))
         .await
         .is_ok_and(|changed| changed.is_ok())
+}
+
+/// The loop gets its first wake before it receives the batch. Even with
+/// input waiting, the first turn must wait through a transient write error.
+#[tokio::test]
+async fn interrupted_notice_must_commit_before_queued_input() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register");
+    machine
+        .set_interrupted_tool_evidence_source(Arc::new(OnceOwedNoticeSource::owing_one_notice()));
+    let (_, waiter) = machine
+        .accept_input_with_completion(&session_id, make_prompt("queued"))
+        .await
+        .expect("queue input");
+    let (executor, recorded) = NoticeCountingExecutor::new();
+    executor.handle.fail_next.store(true, Ordering::SeqCst);
+    let EnsureRuntimeExecutorAttachment::Pending(pending) = machine
+        .ensure_session_with_executor_factory(session_id.clone(), move |_| Box::new(executor))
+        .await
+        .expect("pending attachment")
+    else {
+        panic!("unexpected existing attachment")
+    };
+    let (handoff, release_handoff) =
+        machine.arm_attachment_interrupted_notice_handoff_test_hook(session_id.clone());
+    let (empty, release_empty) =
+        machine.arm_runtime_loop_after_empty_interrupted_notice_check_test_hook(session_id.clone());
+    let mut parked = machine.runtime_loop_parked();
+    let interleave = async {
+        handoff.await.expect("attachment handoff");
+        empty.await.expect("early loop wake");
+        drop(release_empty);
+        parked
+            .wait_for(|sessions| sessions.contains(&session_id))
+            .await
+            .expect("loop parks");
+        assert_eq!(*recorded.borrow(), 0);
+        drop(release_handoff);
+    };
+    let (committed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(pending.commit(), interleave)
+    })
+    .await
+    .expect("published loop waits for the notice handoff");
+    let witness = committed.expect("commit attachment");
+    tokio::time::timeout(Duration::from_secs(10), waiter.expect("completion").wait())
+        .await
+        .expect("turn finishes after retry")
+        .expect("input consumed");
+    assert_eq!(*recorded.borrow(), 1);
+    machine
+        .unregister_executor_attachment_if_current(&witness)
+        .await
+        .expect("clean attachment");
 }
 
 /// A replacement that owes interrupted-run notices and fences its

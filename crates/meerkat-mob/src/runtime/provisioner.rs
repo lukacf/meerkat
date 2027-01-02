@@ -15070,6 +15070,15 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
         self.stated_first_dispatch.state(run_id, first_dispatch);
     }
 
+    async fn require_input_resume(
+        &self,
+        run_id: &meerkat_core::RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        self.session_service
+            .require_input_resume(&self.bridge_session_id, run_id)
+            .await
+    }
+
     fn supports_work_authorization(&self) -> bool {
         true
     }

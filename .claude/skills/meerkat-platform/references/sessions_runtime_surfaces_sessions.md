@@ -424,12 +424,13 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   tool call without its result. The final round (no tool calls) ends with the
   normal end-of-run save, which clears the cursor. Structured-output
   extraction takes no round commits. A failed round commit ends the run; a
-  failed first commit dispatches nothing. Exceptions: a round whose model
-  response contains an image (the cursor cannot hold images), and a round
-  with a tool call whose arguments use a reserved key (an object key that
-  begins with `$serde_json::private::`; the call gets a tool error and is not
-  run), take only the second commit; a crash during the tools of such a
-  round re-asks the model for that round.
+  failed first commit dispatches nothing. When arguments contain a key
+  beginning with `$serde_json::private::` or nest more than 96 levels deep,
+  the first commit records the refusal and omits those arguments. A restart
+  restores the call's `invalid_arguments` error and applies normal replay
+  rules to its siblings. A response containing an image still takes only
+  the second commit because the cursor cannot hold images. A crash during
+  those tools asks the model again for that round.
 - Cost: `sqlite` (HeadCanonical) writes the round's rows; `jsonl` and
   host-store realms (WholeBlob) write the whole session document at each
   commit, so the bytes grow with the square of the tool rounds. A compaction

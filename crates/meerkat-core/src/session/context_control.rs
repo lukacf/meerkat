@@ -139,11 +139,7 @@ impl ContextControlAuditRecord {
 
     fn valid_for(&self, session_id: &SessionId) -> bool {
         self.session_id == *session_id
-            && self.request_digest.len() == 64
-            && self
-                .request_digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && super::is_canonical_sha256_hex(&self.request_digest)
             && (!matches!(
                 self.outcome,
                 ContextControlAuditOutcome::Appended { .. }

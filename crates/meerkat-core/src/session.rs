@@ -4036,6 +4036,141 @@ impl From<session_document::SessionDocumentLifecycle> for SessionLifecycleTermin
     }
 }
 
+/// The first commit of a round with refusals. A distinct cursor tag keeps
+/// readers predating this contract from dispatching the sanitized calls.
+/// Every call is witnessed in order, including legitimate empty arguments.
+/// Missing or misaligned entries make the cursor unreadable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "StagedCallRecord")]
+pub struct StagedRefusalRound(StagedCallRecord);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct StagedCallRecord {
+    assistant_message: BlockAssistantMessage,
+    calls: Vec<(String, StagedArguments)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StagedArguments {
+    Accepted,
+    Refused(crate::ToolArgumentsRefusal),
+}
+
+/// A malformed first commit cannot establish which calls could have run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StagedToolRoundError {
+    #[error("invalid staged call identity")]
+    InvalidIdentity,
+    #[error("staged call dispositions disagree with the assistant message")]
+    MismatchedCalls,
+    #[error("a refused staged call still has arguments")]
+    UnsanitizedArguments,
+    #[error("a staged refusal record has no refusal")]
+    MissingRefusal,
+}
+
+impl TryFrom<StagedCallRecord> for StagedRefusalRound {
+    type Error = StagedToolRoundError;
+
+    fn try_from(record: StagedCallRecord) -> Result<Self, Self::Error> {
+        crate::agent::validate_tool_batch_identity(&record.assistant_message.blocks, &[])
+            .map_err(|_| StagedToolRoundError::InvalidIdentity)?;
+        let mut calls = record.assistant_message.tool_calls();
+        let mut has_refusal = false;
+        for (id, disposition) in &record.calls {
+            let Some(call) = calls.next().filter(|call| call.id == id.as_str()) else {
+                return Err(StagedToolRoundError::MismatchedCalls);
+            };
+            if let StagedArguments::Refused(_) = disposition {
+                if call.args.get() != "{}" {
+                    return Err(StagedToolRoundError::UnsanitizedArguments);
+                }
+                has_refusal = true;
+            }
+        }
+        if calls.next().is_some() {
+            return Err(StagedToolRoundError::MismatchedCalls);
+        }
+        if !has_refusal {
+            return Err(StagedToolRoundError::MissingRefusal);
+        }
+        Ok(Self(record))
+    }
+}
+
+/// The model response and calls proven never to have entered admission.
+/// Both continuation and interrupted repair consume this same projection.
+#[derive(Debug)]
+pub struct StagedToolRound {
+    pub assistant_message: BlockAssistantMessage,
+    pub refused_arguments: BTreeMap<String, crate::ToolArgumentsRefusal>,
+}
+
+impl RunResumePoint {
+    /// Stage the sanitized response before admitting any calls. Keep the
+    /// existing durable representation for responses with no refusals.
+    pub fn stage_tools(
+        assistant_message: BlockAssistantMessage,
+        mut refused_arguments: BTreeMap<String, crate::ToolArgumentsRefusal>,
+    ) -> Result<Self, StagedToolRoundError> {
+        if refused_arguments.is_empty() {
+            return Ok(Self::ToolsPending { assistant_message });
+        }
+        let calls = assistant_message
+            .tool_calls()
+            .map(|call| {
+                let disposition = refused_arguments
+                    .remove(call.id)
+                    .map_or(StagedArguments::Accepted, StagedArguments::Refused);
+                (call.id.to_owned(), disposition)
+            })
+            .collect();
+        if !refused_arguments.is_empty() {
+            return Err(StagedToolRoundError::MismatchedCalls);
+        }
+        StagedRefusalRound::try_from(StagedCallRecord {
+            assistant_message,
+            calls,
+        })
+        .map(Self::ToolsPendingWithRefusals)
+    }
+
+    /// The message carried by a first commit, for identity and tail checks.
+    pub fn staged_message(&self) -> Option<&BlockAssistantMessage> {
+        match self {
+            Self::ToolsPending { assistant_message } => Some(assistant_message),
+            Self::ToolsPendingWithRefusals(round) => Some(&round.0.assistant_message),
+            Self::AwaitingModel => None,
+        }
+    }
+
+    /// Take the first commit. Legacy calls have no pre-admission refusal
+    /// evidence, even when a newer reader refuses their arguments.
+    pub fn into_staged_round(self) -> Option<StagedToolRound> {
+        match self {
+            Self::ToolsPending { assistant_message } => Some(StagedToolRound {
+                assistant_message,
+                refused_arguments: BTreeMap::new(),
+            }),
+            Self::ToolsPendingWithRefusals(round) => Some(StagedToolRound {
+                assistant_message: round.0.assistant_message,
+                refused_arguments: round
+                    .0
+                    .calls
+                    .into_iter()
+                    .filter_map(|(id, disposition)| match disposition {
+                        StagedArguments::Accepted => None,
+                        StagedArguments::Refused(reason) => Some((id, reason)),
+                    })
+                    .collect(),
+            }),
+            Self::AwaitingModel => None,
+        }
+    }
+}
+
 /// Where a resumed run re-enters its loop.
 ///
 /// A durable session commits every inner-loop round twice: once after the
@@ -4055,9 +4190,32 @@ pub enum RunResumePoint {
         /// The round's assistant message as the model returned it.
         assistant_message: BlockAssistantMessage,
     },
+    /// The response includes calls refused before admission. Recovery
+    /// restores their errors and applies normal replay rules to siblings.
+    ToolsPendingWithRefusals(StagedRefusalRound),
     /// The round's tool results are committed, or the run has not called the
     /// model yet. A resumed run makes the next model call.
     AwaitingModel,
+}
+
+/// Which identity a detached submission under [`crate::IdempotencyScope::ToolCall`]
+/// might already have used in this run. A cursor from before the round-key
+/// contract cannot prove how many rounds ran after its last checkpoint.
+/// Only a fresh run establishes a new submission contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallSubmissionVersion {
+    /// An earlier dispatch may have persisted a call id alone.
+    #[default]
+    Unversioned,
+    /// Submissions use the full [`ToolCallDedupeKey`].
+    RoundV1,
+}
+
+impl ToolCallSubmissionVersion {
+    fn is_unversioned(&self) -> bool {
+        *self == Self::Unversioned
+    }
 }
 
 /// Run-scoped loop state a resumed run restores.
@@ -4074,6 +4232,13 @@ pub enum RunResumePoint {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunLoopCarryOver {
+    /// Kept across a resume even if a model response had no first commit
+    /// and must be requested again. Its calls may already have run.
+    #[serde(
+        default,
+        skip_serializing_if = "ToolCallSubmissionVersion::is_unversioned"
+    )]
+    pub tool_call_submission_version: ToolCallSubmissionVersion,
     /// Model calls the run has completed.
     #[serde(default)]
     pub turn_count: u32,
@@ -4257,6 +4422,14 @@ impl ToolCallDedupeKey {
             call_digest: tool_call_digest(tool_name, arguments)?,
         })
     }
+}
+
+/// Unprefixed SHA-256 as stored in tool call keys and context audit records.
+pub(crate) fn is_canonical_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Domain prefix of [`tool_call_digest`]: it names the digest and its
@@ -7947,11 +8120,38 @@ impl Session {
             return crate::service::AppendSystemContextStatus::Duplicate;
         }
         let duplicate = self.messages().iter().any(|message| {
-            matches!(
-                message,
-                Message::SystemNotice(existing)
-                    if existing.kind == notice.kind && existing.blocks == notice.blocks
-            )
+            let Message::SystemNotice(existing) = message else {
+                return false;
+            };
+            if existing.kind != notice.kind {
+                return false;
+            }
+            if existing.blocks == notice.blocks {
+                return true;
+            }
+            // A process store may acknowledge one record at a time. A crash
+            // midway leaves a subset of a notice already committed with its
+            // requests. Match each typed block once, including repeated hooks.
+            if notice.kind != crate::types::SystemNoticeKind::ToolProcessRecovery
+                || notice.blocks.is_empty()
+                || notice.blocks.len() > existing.blocks.len()
+            {
+                return false;
+            }
+            let mut recorded: Vec<_> = existing.blocks.iter().collect();
+            notice.blocks.iter().all(|block| {
+                if !matches!(
+                    block,
+                    crate::types::SystemNoticeBlock::ToolProcessInterrupted { .. }
+                ) {
+                    return false;
+                }
+                let Some(index) = recorded.iter().position(|entry| *entry == block) else {
+                    return false;
+                };
+                recorded.swap_remove(index);
+                true
+            })
         });
         if duplicate {
             return crate::service::AppendSystemContextStatus::Duplicate;
@@ -7967,7 +8167,8 @@ impl Session {
     /// that had already completed, and the transcript answers that call: an
     /// assistant message of the block's run asked for the call, and the tool
     /// results that follow that message hold the call's result. Tool call ids
-    /// can repeat across runs, so the call is matched within its run. A
+    /// can repeat within one run. Only an exact issuing message proves
+    /// which call the transcript answered. A
     /// background job, a monitor or a command hook outlives the call that
     /// started it (that call's result says nothing about how its process
     /// ended), and a block that settled its run's inputs restores the run's
@@ -7975,6 +8176,7 @@ impl Session {
     fn answers_interrupted_shell_call(&self, block: &crate::types::SystemNoticeBlock) -> bool {
         let crate::types::SystemNoticeBlock::ToolProcessInterrupted {
             run_id,
+            assistant_message_id: Some(assistant_message_id),
             tool_call_id: Some(tool_call_id),
             spawner: crate::tool_process::ToolProcessSpawner::ShellCall,
             disposition: crate::tool_process::InterruptedToolRunDisposition::RunCompleted,
@@ -7983,14 +8185,23 @@ impl Session {
         else {
             return false;
         };
+        // Compaction or an unstaged response can leave just one visible
+        // answer for an id that occurred several times. Never infer the
+        // issuing message from that answer alone.
+        let mut questions = 0;
+        let mut answered = false;
         let mut asked = false;
         for message in self.messages() {
             match message {
                 Message::BlockAssistant(answer) => {
                     asked = answer.identity.run_id.as_ref() == Some(run_id)
+                        && answer.assistant_message_id == Some(*assistant_message_id)
                         && answer
                             .tool_calls()
                             .any(|call| call.id == tool_call_id.as_str());
+                    if asked {
+                        questions += 1;
+                    }
                 }
                 Message::ToolResults { results, .. }
                     if asked
@@ -7998,12 +8209,12 @@ impl Session {
                             .iter()
                             .any(|result| result.tool_use_id == *tool_call_id) =>
                 {
-                    return true;
+                    answered = true;
                 }
                 _ => {}
             }
         }
-        false
+        answered && questions == 1
     }
 
     /// Clone the active ordered transcript for a model request.
@@ -12145,6 +12356,7 @@ mod tests {
                 SystemNoticeBlock::ToolProcessInterrupted {
                     run_id,
                     tool_call_id: Some("call-1".to_owned()),
+                    assistant_message_id: None,
                     spawner: ToolProcessSpawner::ShellCall,
                     cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
                     disposition: InterruptedToolRunDisposition::InputsSettled {
@@ -12201,6 +12413,8 @@ mod tests {
             StopReason::ToolUse,
         );
         asked.identity = asked.identity.with_run_id(run_id.clone());
+        let origin = crate::types::AssistantMessageId::mint();
+        asked.assistant_message_id = Some(origin);
         session.push(Message::BlockAssistant(asked));
         session.push(Message::tool_results(vec![ToolResult::new(
             "call-1".to_string(),
@@ -12211,6 +12425,7 @@ mod tests {
             SystemNoticeBlock::ToolProcessInterrupted {
                 run_id: run_id.clone(),
                 tool_call_id: Some(tool_call_id.to_string()),
+                assistant_message_id: Some(origin),
                 spawner,
                 cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
                 disposition: InterruptedToolRunDisposition::RunCompleted,
@@ -12249,6 +12464,7 @@ mod tests {
         let settled = SystemNoticeBlock::ToolProcessInterrupted {
             run_id,
             tool_call_id: Some("call-1".to_string()),
+            assistant_message_id: None,
             spawner: ToolProcessSpawner::ShellCall,
             cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
             disposition: InterruptedToolRunDisposition::InputsSettled {
@@ -12266,6 +12482,13 @@ mod tests {
             ])),
             crate::service::AppendSystemContextStatus::Applied
         );
+        assert_eq!(
+            session.append_system_notice_once(notice(vec![job.clone(), settled.clone()])),
+            crate::service::AppendSystemContextStatus::Duplicate,
+            "a partially acknowledged notice still accounts for the remaining processes"
+        );
+        let text = job.model_projection_text();
+        assert!(!text.contains("stopped abruptly") && !text.contains("Nothing was re-run"));
         let expected = vec![other_run, unanswered, job, settled];
         let messages = session.messages();
         assert_eq!(messages.len(), transcript + 1, "one notice");
@@ -12274,6 +12497,76 @@ mod tests {
                 if recorded.blocks == expected),
             "only the answered call's block is left out: {:?}",
             messages[transcript]
+        );
+    }
+
+    #[test]
+    fn an_answer_in_another_round_cannot_discharge_shell_custody() {
+        use crate::types::{AssistantMessageId, SystemNoticeBlock, SystemNoticeMessage};
+        let mut session = Session::new();
+        let run_id = crate::RunId::new();
+        let first = AssistantMessageId::mint();
+        let second = AssistantMessageId::mint();
+        let mut asked = BlockAssistantMessage::new(
+            vec![AssistantBlock::ToolUse {
+                id: "reused".to_string(),
+                name: "shell".to_string(),
+                args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                meta: None,
+            }],
+            StopReason::ToolUse,
+        );
+        asked.identity = asked.identity.with_run_id(run_id.clone());
+        asked.assistant_message_id = Some(first);
+        session.push(Message::BlockAssistant(asked.clone()));
+        session.push(Message::tool_results(vec![ToolResult::new(
+            "reused".to_string(),
+            "first round only".to_string(),
+            false,
+        )]));
+        let notice = |origin| {
+            let block: SystemNoticeBlock = serde_json::from_value(serde_json::json!({
+                "type": "tool_process_interrupted",
+                "run_id": run_id,
+                "assistant_message_id": origin,
+                "tool_call_id": "reused",
+                "spawner": { "kind": "shell_call" },
+                "cessation": { "kind": "already_exited" },
+                "disposition": { "kind": "run_completed" }
+            }))
+            .unwrap();
+            SystemNoticeMessage::tool_process_interrupted(vec![block]).into()
+        };
+        assert_eq!(
+            session.append_system_notice_once(notice(Some(first))),
+            crate::service::AppendSystemContextStatus::Duplicate
+        );
+        assert_eq!(
+            session.append_system_notice_once(notice(Some(second))),
+            crate::service::AppendSystemContextStatus::Applied
+        );
+        // A compacted transcript can retain just the answer of a later
+        // round. Without an issuing message id it proves no discharge.
+        let mut one_visible = session.clone();
+        assert_eq!(
+            one_visible.append_system_notice_once(notice(None)),
+            crate::service::AppendSystemContextStatus::Applied
+        );
+        assert_eq!(
+            one_visible.append_system_notice_once(notice(None)),
+            crate::service::AppendSystemContextStatus::Duplicate
+        );
+        asked.assistant_message_id = Some(second);
+        session.push(Message::BlockAssistant(asked));
+        session.push(Message::tool_results(vec![ToolResult::new(
+            "reused".to_string(),
+            "second round".to_string(),
+            false,
+        )]));
+        assert_eq!(
+            session.append_system_notice_once(notice(None)),
+            crate::service::AppendSystemContextStatus::Applied,
+            "a legacy record with two possible answers remains ambiguous"
         );
     }
 

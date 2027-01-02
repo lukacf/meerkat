@@ -30,7 +30,8 @@ use crate::reserved_json_key::{JsonEntryFault, MAX_JSON_NESTING};
 const RESERVED_KEY_NAMESPACE: &str = crate::reserved_json_key::RESERVED_JSON_KEY_NAMESPACE;
 
 /// Why a tool call's arguments were refused where they entered the session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ToolArgumentsRefusal {
     /// An object in the arguments uses a key in the namespace the JSON layer
@@ -44,6 +45,12 @@ pub enum ToolArgumentsRefusal {
 }
 
 impl ToolArgumentsRefusal {
+    /// The definitive result for a call refused before admission, including
+    /// when recovery must finish the round from that recorded decision.
+    pub fn before_dispatch_error(&self, name: &str) -> crate::ToolError {
+        crate::ToolError::invalid_arguments(name, self.to_string())
+    }
+
     /// The refusal of arguments held as a JSON value: `Some` when an object
     /// in them, at any depth, uses a reserved key, or when their arrays and
     /// objects nest deeper than [`crate::MAX_JSON_NESTING`].

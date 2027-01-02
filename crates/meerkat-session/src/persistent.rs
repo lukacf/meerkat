@@ -1877,7 +1877,8 @@ impl HeldCheckpointCursor {
         match session.try_run_cursor() {
             Ok(None) => Self::Absent,
             Ok(Some(cursor)) => match cursor.resume_point {
-                meerkat_core::RunResumePoint::ToolsPending { .. } => Self::ToolsPending,
+                meerkat_core::RunResumePoint::ToolsPending { .. }
+                | meerkat_core::RunResumePoint::ToolsPendingWithRefusals(_) => Self::ToolsPending,
                 meerkat_core::RunResumePoint::AwaitingModel => Self::AwaitingModel,
             },
             Err(_) => Self::Unreadable,
@@ -18099,6 +18100,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if !Self::runtime_turn_failure_replays_inputs(error) {
             return ReplayedRunTail::NotReplayed;
         }
+        // An expired apply must not discard a tail under a successor.
+        let resumed = resumed || !matches!(self.input_resume_evidence(id, run_id).await, Ok(None));
         let runtime_id = Self::runtime_id_for_session(id);
         // `Ok(None)`: the store holds no provisional tail. `Err`: the reason a
         // tail stands that this discard did not remove.
@@ -18518,7 +18521,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .runtime_turn_run_context(id, &run_id, &req, &contributing_input_ids)
             .await
             .map_err(|error| (error, None))?;
-        let resumed_interrupted_calls = run_context.resume_interrupted_calls.clone();
         if run_context.resume_receipt.is_none() {
             let _ = self
                 .discard_stale_live_session_if_needed(id, LiveStalenessPosition::TurnBoundaryHeld)
@@ -18545,22 +18547,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let guard = self.rebase_failure_guard(id, &run_id).await;
         let failed_run_id = run_id.clone();
         let outcome = match result.map_err(SessionError::Agent) {
-            Ok(run_result) => {
-                let output = self
-                    .build_runtime_output_after_live_mutation(
-                        id,
-                        run_id,
-                        boundary,
-                        contributing_input_ids,
-                        Some(CoreApplyTerminal::RunResult(Box::new(run_result))),
-                    )
-                    .await;
-                if output.is_ok() {
-                    self.acknowledge_resumed_run_interrupted_calls(id, &resumed_interrupted_calls)
-                        .await;
-                }
-                output.map_err(|error| (error, None))
-            }
+            Ok(run_result) => self
+                .build_runtime_output_after_live_mutation(
+                    id,
+                    run_id,
+                    boundary,
+                    contributing_input_ids,
+                    Some(CoreApplyTerminal::RunResult(Box::new(run_result))),
+                )
+                .await
+                .map_err(|error| (error, None)),
             Err(SessionError::Agent(meerkat_core::error::AgentError::NoPendingBoundary)) => self
                 .build_runtime_output_after_live_mutation(
                     id,
@@ -18702,7 +18698,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let run_context = self
             .runtime_turn_run_context(id, &run_id, &req, &contributing_input_ids)
             .await?;
-        let resumed_interrupted_calls = run_context.resume_interrupted_calls.clone();
         if run_context.resume_receipt.is_none() {
             let _ = self
                 .discard_stale_live_session_if_needed(id, LiveStalenessPosition::TurnBoundaryHeld)
@@ -18735,20 +18730,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let failed_run_id = run_id.clone();
         let outcome = match result.map_err(SessionError::Agent) {
             Ok(run_result) => {
-                let output = self
-                    .build_runtime_output_after_live_mutation(
-                        id,
-                        run_id,
-                        boundary,
-                        contributing_input_ids,
-                        Some(CoreApplyTerminal::RunResult(Box::new(run_result))),
-                    )
-                    .await;
-                if output.is_ok() {
-                    self.acknowledge_resumed_run_interrupted_calls(id, &resumed_interrupted_calls)
-                        .await;
-                }
-                output
+                self.build_runtime_output_after_live_mutation(
+                    id,
+                    run_id,
+                    boundary,
+                    contributing_input_ids,
+                    Some(CoreApplyTerminal::RunResult(Box::new(run_result))),
+                )
+                .await
             }
             Err(SessionError::Agent(meerkat_core::error::AgentError::NoPendingBoundary)) => {
                 self.build_runtime_output_after_live_mutation(
@@ -18820,6 +18809,37 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
+    /// Confirm that this service can supply the current run's process
+    /// evidence through its private turn context, before executor apply.
+    pub async fn require_input_resume(
+        &self,
+        id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+        match self.input_resume_evidence(id, run_id).await {
+            Ok(Some(_)) => Ok(()),
+            _ => Err(meerkat_core::lifecycle::CoreExecutorError::Stopped),
+        }
+    }
+
+    async fn input_resume_evidence(
+        &self,
+        id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<Option<meerkat_runtime::meerkat_machine::InputResumeEvidence>, SessionError> {
+        let Some(owner) = self.runtime_owner() else {
+            return Ok(None);
+        };
+        owner
+            .input_resume_evidence(id, run_id)
+            .await
+            .map_err(|error| {
+                SessionError::runtime_executor_stopped(format!(
+                    "cannot establish process evidence for run {run_id} of session {id}: {error}"
+                ))
+            })
+    }
+
     /// The runtime facts the session task hands to the agent with one
     /// runtime-dispatched turn: the run, the inputs the runtime bound to it,
     /// and, for a resumed run, the provisional checkpoint receipt its actor
@@ -18831,35 +18851,31 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         req: &StartTurnRequest,
         contributing_input_ids: &[InputId],
     ) -> Result<RuntimeTurnRunContext, SessionError> {
-        let (resume_receipt, resume_interrupted_calls) = if Self::is_resumed_run_dispatch(req) {
+        // Only a cursor resume needs a receipt. A run restarting from
+        // inputs has its own execution kind and appends its inputs normally.
+        let resume_receipt = if Self::is_resumed_run_dispatch(req) {
             self.reseed_live_actor_for_resumed_run(id, run_id).await?;
-            let receipt = self.resumed_run_checkpoint_receipt(id, run_id).await?;
-            let adapter = self
-                .runtime_adapter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            // Only this run's calls, from the session's process-custody
-            // evidence: an earlier run's interrupted calls were never this
-            // run's to answer. Evidence that cannot be read holds the run: the
-            // executor stops with the run's provisional tail kept, and nothing
-            // requeues or replays the run's inputs, so the round whose calls
-            // may have run is not planned again. The stop ends those inputs,
-            // so the next start repairs the run from its tail as interrupted.
-            let interrupted_calls = match adapter {
-                Some(adapter) => adapter
-                    .resumed_run_interrupted_tool_calls(id, run_id)
-                    .await
-                    .map_err(|error| {
-                        SessionError::runtime_executor_stopped(format!(
-                            "resumed run {run_id} of session {id} is held: its tool-process custody evidence cannot be read: {error}; the run is repaired at the next start"
-                        ))
-                    })?,
-                None => Vec::new(),
-            };
-            (Some(receipt), interrupted_calls)
+            Some(self.resumed_run_checkpoint_receipt(id, run_id).await?)
         } else {
-            (None, Vec::new())
+            None
+        };
+        // A cursor resume asks custody here. A restart from inputs takes
+        // the runtime's existing snapshot in one lookup. The executor can
+        // time out while an RPC child is waiting to enter this method.
+        let resume_interrupted_calls = if resume_receipt.is_none() {
+            self.input_resume_evidence(id, run_id)
+                .await?
+                .map(|snapshot| snapshot.calls().to_vec())
+                .unwrap_or_default()
+        } else if let Some(adapter) = self.runtime_owner() {
+            adapter
+                .resumed_run_interrupted_tool_calls(id, run_id)
+                .await
+                .map_err(|error| SessionError::runtime_executor_stopped(format!(
+                    "resumed run {run_id} of session {id} is held: its tool-process custody evidence cannot be read: {error}; the run is repaired at the next start"
+                )))?
+        } else {
+            Vec::new()
         };
         Ok(RuntimeTurnRunContext {
             run_id: Some(run_id.clone()),
@@ -18867,30 +18883,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             resume_receipt,
             resume_interrupted_calls,
         })
-    }
-
-    /// Acknowledge the process-custody evidence of the interrupted calls a
-    /// resumed run's round answered, once the run has ended with that round's
-    /// results committed and its output built: they told the model, so the
-    /// evidence owes it no notice of its own.
-    async fn acknowledge_resumed_run_interrupted_calls(
-        &self,
-        id: &SessionId,
-        calls: &[meerkat_core::tool_process::InterruptedToolCall],
-    ) {
-        if calls.is_empty() {
-            return;
-        }
-        let adapter = self
-            .runtime_adapter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(adapter) = adapter {
-            adapter
-                .acknowledge_resumed_run_interrupted_tool_calls(id, calls)
-                .await;
-        }
     }
 
     fn is_resumed_run_dispatch(req: &StartTurnRequest) -> bool {

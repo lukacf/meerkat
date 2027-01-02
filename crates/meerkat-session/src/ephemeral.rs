@@ -4591,6 +4591,21 @@ pub trait SessionAgent: Send {
     /// without durable round commits ignores it.
     fn set_run_start_input_ids(&mut self, _input_ids: Vec<meerkat_core::lifecycle::InputId>) {}
 
+    /// Supply the interrupted calls of a run starting again from its inputs.
+    /// A session agent that cannot account for those calls must refuse the
+    /// turn before it can repeat one of them.
+    fn set_run_start_interrupted_calls(
+        &mut self,
+        calls: &[meerkat_core::tool_process::InterruptedToolCall],
+    ) -> Result<(), meerkat_core::error::AgentError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        Err(meerkat_core::error::AgentError::ConfigError(
+            "this session agent cannot restart a run with interrupted processes".to_string(),
+        ))
+    }
+
     /// Stage skill references to resolve and inject on the next turn.
     fn set_skill_references(&mut self, refs: Option<Vec<meerkat_core::skills::SkillKey>>);
 
@@ -12857,6 +12872,21 @@ async fn session_task<A: SessionAgent>(
                 // a direct turn names none, which also clears the previous
                 // run's.
                 agent.set_run_start_input_ids(run_start_input_ids);
+                // A cursor resume passes its calls with the receipt.
+                // An input restart uses the same private runtime facts.
+                let interrupted = if resume_target.is_none() {
+                    resume_interrupted_calls.as_slice()
+                } else {
+                    &[]
+                };
+                if let Err(error) = agent.set_run_start_interrupted_calls(interrupted) {
+                    restore_deferred_turn_inputs(&deferred_turn_state, consumed_deferred_inputs);
+                    abort_admitted_turn(&control);
+                    let _ = result_tx.send(SessionTurnExecutionOutcome::without_machine_terminal(
+                        Err(error),
+                    ));
+                    continue;
+                }
                 if let Err(error) = agent.set_turn_tool_overlay(turn_tool_overlay) {
                     restore_deferred_turn_inputs(&deferred_turn_state, consumed_deferred_inputs);
                     abort_admitted_turn(&control);

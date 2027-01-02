@@ -53,7 +53,7 @@
 ))]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use meerkat::surface::{
@@ -158,6 +158,7 @@ mod tests {
         tool_calls: AtomicUsize,
         requests: AtomicUsize,
         requests_seeing_notice: AtomicUsize,
+        notices_seen: Mutex<Vec<Vec<SystemNoticeBlock>>>,
     }
 
     impl ScriptedShellClient {
@@ -172,6 +173,7 @@ mod tests {
                 tool_calls: AtomicUsize::new(0),
                 requests: AtomicUsize::new(0),
                 requests_seeing_notice: AtomicUsize::new(0),
+                notices_seen: Mutex::default(),
             }
         }
     }
@@ -184,15 +186,22 @@ mod tests {
 
         fn stream<'a>(&'a self, request: &'a LlmRequest) -> meerkat_llm_core::LlmStream<'a> {
             self.requests.fetch_add(1, Ordering::SeqCst);
-            let sees_notice = request.messages.iter().any(|message| {
-                matches!(
-                    message,
+            let notices = request
+                .messages
+                .iter()
+                .filter_map(|message| match message {
                     Message::SystemNotice(notice)
-                        if notice.kind == SystemNoticeKind::ToolProcessRecovery
-                )
-            });
+                        if notice.kind == SystemNoticeKind::ToolProcessRecovery =>
+                    {
+                        Some(notice.blocks.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let sees_notice = !notices.is_empty();
             if sees_notice {
                 self.requests_seeing_notice.fetch_add(1, Ordering::SeqCst);
+                self.notices_seen.lock().unwrap().extend(notices);
             }
             let answered = sees_notice
                 || request
@@ -892,10 +901,21 @@ mod tests {
         );
 
         assert_eq!(tool_runs(root), 1, "the interrupted call ran again");
-        assert_eq!(
-            record_count(&scope_dir(root, session_id)),
-            0,
-            "the custody evidence is acknowledged"
+        // The run has committed. Its next pre-dequeue pass checks the
+        // committed transcript before acknowledging the shell evidence.
+        let scope = scope_dir(root, session_id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while record_count(&scope) != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the custody evidence is acknowledged");
+        assert!(
+            interrupted_notice_blocks(service, session_id)
+                .await
+                .is_empty(),
+            "the answered shell still owes no notice after acknowledgement"
         );
         // The killed tool's delayed effect never happens: its shell is gone.
         assert_tool_processes_gone(root).await;
@@ -1000,21 +1020,24 @@ mod tests {
         gateway_sigkill_mid_tool(Profile::WholeBlob).await;
     }
 
-    /// Process-custody evidence of one interrupted shell call of a run that
-    /// ended before this incarnation and that the transcript does not answer
-    /// (the run is not in it), kept as a durable store keeps it: until
-    /// acknowledged.
+    /// Process-custody evidence kept until acknowledged. Covers both
+    /// previously ended runs and a run about to resume from a checkpoint.
     struct EndedRunEvidence {
         calls: Mutex<Vec<InterruptedToolCall>>,
+        refuse_next_read: AtomicBool,
+        refused_reads: AtomicUsize,
     }
 
     impl EndedRunEvidence {
         fn owing(run_id: &RunId) -> Self {
             Self {
+                refuse_next_read: AtomicBool::new(false),
+                refused_reads: AtomicUsize::new(0),
                 calls: Mutex::new(vec![InterruptedToolCall {
                     entry_id: uuid::Uuid::new_v4(),
                     run_id: run_id.clone(),
                     tool_call_id: Some(TOOL_CALL_ID.to_string()),
+                    tool_round: None,
                     spawner: ToolProcessSpawner::ShellCall,
                     cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
                     settlement: InterruptedToolSettlement::Pending,
@@ -1032,7 +1055,25 @@ mod tests {
         async fn interrupted_calls(
             &self,
         ) -> Result<Vec<InterruptedToolCall>, InterruptedToolEvidenceError> {
+            if self.refuse_next_read.swap(false, Ordering::SeqCst) {
+                self.refused_reads.fetch_add(1, Ordering::SeqCst);
+                return Err(InterruptedToolEvidenceError {
+                    reason: "transient custody read failure".to_owned(),
+                });
+            }
             Ok(self.calls.lock().unwrap().clone())
+        }
+
+        async fn run_resumes(
+            &self,
+            run_id: &RunId,
+        ) -> Result<Vec<InterruptedToolCall>, InterruptedToolEvidenceError> {
+            let calls = self.interrupted_calls().await?;
+            self.refuse_next_read.store(true, Ordering::SeqCst);
+            Ok(calls
+                .into_iter()
+                .filter(|call| &call.run_id == run_id)
+                .collect())
         }
 
         async fn mark_inputs_settled(
@@ -1040,7 +1081,7 @@ mod tests {
             _entry_ids: &[uuid::Uuid],
             _inputs: &InterruptedRunInputs,
         ) -> Result<(), InterruptedToolEvidenceError> {
-            panic!("an ended run has no in-flight input to settle")
+            panic!("the attachment must leave a resumable run's inputs to its owner")
         }
 
         async fn acknowledge(
@@ -1185,6 +1226,7 @@ mod tests {
         let expected = vec![vec![SystemNoticeBlock::ToolProcessInterrupted {
             run_id: ended_run,
             tool_call_id: Some(TOOL_CALL_ID.to_string()),
+            assistant_message_id: None,
             spawner: ToolProcessSpawner::ShellCall,
             cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
             disposition: InterruptedToolRunDisposition::RunCompleted,
@@ -1217,6 +1259,148 @@ mod tests {
     async fn an_idle_session_records_the_notice_when_its_loop_checked_before_the_handoff_whole_blob()
      {
         idle_session_records_the_owed_notice_once(Profile::WholeBlob).await;
+    }
+
+    /// A crash while awaiting the next model response leaves an answered
+    /// foreground call and an interrupted hook of the same run. The old
+    /// foreground record has no issuing message. Even a single visible
+    /// result cannot prove that it belongs to that record.
+    async fn resume_with_interrupted_hook(profile: Profile, response: OnAnswered) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let (session_id, input_id) = crash_gateway_mid_tool(root, profile).await;
+        run_child_until(root, PHASE_RESUME_THEN_DIE, "answered").await;
+
+        let fails = matches!(response, OnAnswered::ModelError);
+        let client = Arc::new(ScriptedShellClient::with(tool_command(root), response));
+        let (service, adapter) = build_service_with(root, Arc::clone(&client), false).await;
+        let run_id = tail_run(&service, &session_id).await.expect("open run");
+        let evidence = Arc::new(EndedRunEvidence::owing(&run_id));
+        let shell_end = if fails {
+            ToolProcessCessation::ExitedBeforeCommit
+        } else {
+            ToolProcessCessation::KilledByRecovery { members: 1 }
+        };
+        evidence.calls.lock().unwrap()[0].cessation = shell_end;
+        let hook = ToolProcessSpawner::CommandHook {
+            hook_id: "post-tool".to_string(),
+        };
+        evidence.calls.lock().unwrap().push(InterruptedToolCall {
+            entry_id: uuid::Uuid::new_v4(),
+            run_id: run_id.clone(),
+            tool_call_id: None,
+            tool_round: None,
+            spawner: hook.clone(),
+            cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
+            settlement: InterruptedToolSettlement::Pending,
+        });
+        // Attachment already owes the model another run's notice. The
+        // resumed run must neither consume that record nor lose its own.
+        let prior_run = RunId::new();
+        let prior_job = ToolProcessSpawner::BackgroundJob {
+            job_id: "earlier-job".to_string(),
+        };
+        evidence.calls.lock().unwrap().push(InterruptedToolCall {
+            entry_id: uuid::Uuid::new_v4(),
+            run_id: prior_run.clone(),
+            tool_call_id: Some(TOOL_CALL_ID.to_string()),
+            tool_round: None,
+            spawner: prior_job.clone(),
+            cessation: ToolProcessCessation::AlreadyExited,
+            settlement: InterruptedToolSettlement::Pending,
+        });
+        adapter.set_interrupted_tool_evidence_source(Arc::new(EndedRunEvidenceSource(Arc::clone(
+            &evidence,
+        ))));
+        let resume = service
+            .load_committed_session_tolerating_tail(&session_id)
+            .await
+            .expect("load after restart")
+            .expect("session survives the crash");
+        materialize(&service, &adapter, resume).await;
+        if fails {
+            // A failed resumed run may have no backlog. Its notices must be
+            // recorded even if no new input arrives to wake the loop.
+            tokio::time::timeout(RUN_BOUND, async {
+                while evidence.unacknowledged() != 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("failed run accounts for its processes");
+            let input = adapter
+                .input_state(&session_id, &input_id)
+                .await
+                .expect("read input")
+                .expect("known input");
+            assert!(input.seed.terminal_outcome.is_some());
+            assert_eq!(input.seed.last_run_id.as_ref(), Some(&run_id));
+            assert_eq!(answers(&service, &session_id).await, 0);
+        } else {
+            wait_for_the_resumed_run_to_end(root, &service, &adapter, &session_id, &input_id).await;
+            prompt_and_wait(&adapter, &session_id, NEXT_PROMPT).await;
+        }
+
+        assert_eq!(evidence.refused_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(evidence.unacknowledged(), 0);
+        let notices = interrupted_notice_blocks(&service, &session_id).await;
+        if !fails {
+            assert_eq!(
+                *client.notices_seen.lock().unwrap(),
+                notices,
+                "the first new model request sees both notices after retry"
+            );
+        }
+        assert_eq!(notices.len(), 2, "one notice per run: {notices:?}");
+        assert!(notices.contains(&vec![
+            SystemNoticeBlock::ToolProcessInterrupted {
+                run_id: run_id.clone(),
+                tool_call_id: Some(TOOL_CALL_ID.to_string()),
+                assistant_message_id: None,
+                spawner: ToolProcessSpawner::ShellCall,
+                cessation: shell_end,
+                disposition: InterruptedToolRunDisposition::RunCompleted,
+            },
+            SystemNoticeBlock::ToolProcessInterrupted {
+                run_id,
+                tool_call_id: None,
+                assistant_message_id: None,
+                spawner: hook,
+                cessation: ToolProcessCessation::KilledByRecovery { members: 1 },
+                disposition: InterruptedToolRunDisposition::RunCompleted,
+            },
+        ]));
+        assert!(
+            notices.contains(&vec![SystemNoticeBlock::ToolProcessInterrupted {
+                run_id: prior_run,
+                tool_call_id: Some(TOOL_CALL_ID.to_string()),
+                assistant_message_id: None,
+                spawner: prior_job,
+                cessation: ToolProcessCessation::AlreadyExited,
+                disposition: InterruptedToolRunDisposition::RunCompleted,
+            }])
+        );
+        assert_eq!(
+            client.requests_seeing_notice.load(Ordering::SeqCst),
+            usize::from(!fails)
+        );
+        assert_eq!(client.tool_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resumed_run_records_interrupted_process_notice() {
+        resume_with_interrupted_hook(Profile::HeadCanonical, OnAnswered::Answer).await;
+    }
+
+    #[tokio::test]
+    async fn resumed_run_records_interrupted_process_notice_after_model_error() {
+        resume_with_interrupted_hook(Profile::HeadCanonical, OnAnswered::ModelError).await;
+    }
+
+    #[cfg(feature = "jsonl-store")]
+    #[tokio::test]
+    async fn resumed_run_records_interrupted_process_notice_whole_blob() {
+        resume_with_interrupted_hook(Profile::WholeBlob, OnAnswered::Answer).await;
     }
 
     /// Crash window: the incarnation that resumed the run committed the

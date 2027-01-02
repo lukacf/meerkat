@@ -121,6 +121,10 @@ impl Process {
                 .project_root(&project)
                 .shell(true)
                 .runtime_root(&runtime_root);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if client.script.first() == Some(&ModelStep::ShellImageWithSibling) {
+                config.tools.max_concurrent = 1;
+            }
             config.shell.program = "sh".to_string();
             config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
             #[cfg(any(target_os = "linux", target_os = "macos"))]

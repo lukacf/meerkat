@@ -2267,6 +2267,14 @@ pub trait CoreExecutor: Send + Sync {
         let _ = (run_id, first_dispatch);
     }
 
+    /// Require the upcoming apply to honor process evidence of this run
+    /// when restarting from its inputs. Only an executor whose actual turn
+    /// owner supplies that evidence may accept. A decorator forwards this
+    /// to the same executor that applies the run.
+    async fn require_input_resume(&self, _run_id: &RunId) -> Result<(), CoreExecutorError> {
+        Err(CoreExecutorError::Stopped)
+    }
+
     /// Explicit support for forwarding the native work context into every
     /// model/tool boundary. The runtime refuses governed admission when the
     /// selected executor does not implement this contract.

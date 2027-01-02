@@ -49,7 +49,8 @@ fn mock_usage() -> Usage {
 
 /// Calls one tool on each of its first `TOOL_TURNS` ordinary requests, then
 /// answers. A compaction summary request gets a short summary.
-struct ToolLoopClient {
+#[derive(Default)]
+pub(super) struct ToolLoopClient {
     ordinary_calls: AtomicUsize,
 }
 
@@ -135,7 +136,7 @@ impl AgentToolDispatcher for ProbeTool {
 /// everything else it is given becomes one summary row. Inside a run with
 /// nothing before it, the agent folds the run's completed rounds itself and
 /// does not call this rebuild.
-struct EveryBoundaryCompactor;
+pub(super) struct EveryBoundaryCompactor;
 
 impl Compactor for EveryBoundaryCompactor {
     fn should_compact(&self, ctx: &CompactionContext) -> bool {
@@ -248,7 +249,8 @@ fn cursor_rebased(session: &Session) -> Option<bool> {
 fn cursor_point(session: &Session) -> Option<(u64, CursorPoint)> {
     let cursor = session.try_run_cursor().expect("the cursor decodes")?;
     let point = match cursor.resume_point {
-        meerkat_core::RunResumePoint::ToolsPending { .. } => CursorPoint::ToolsPending,
+        meerkat_core::RunResumePoint::ToolsPending { .. }
+        | meerkat_core::RunResumePoint::ToolsPendingWithRefusals(_) => CursorPoint::ToolsPending,
         meerkat_core::RunResumePoint::AwaitingModel => CursorPoint::AwaitingModel,
     };
     Some((cursor.round, point))
@@ -421,9 +423,7 @@ async fn run_long_compacting_run(
     }
     let mut agent = builder
         .build_standalone(
-            Arc::new(ToolLoopClient {
-                ordinary_calls: AtomicUsize::new(0),
-            }),
+            Arc::new(ToolLoopClient::default()),
             Arc::new(ProbeTool {
                 tools: Arc::from([Arc::new(ToolDef::new(
                     "probe",

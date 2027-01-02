@@ -138,6 +138,7 @@ use meerkat_core::types::SessionId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::custody_spawn::SpawnIdentity;
 pub use super::custody_types::{
     ForeignIncarnationLiveness, ProcessCustodyError, ProcessCustodyRecoveryReport,
     ProcessCustodySweepReport, RecoveredToolProcess, ScopeSweep, ToolProcessCessation,
@@ -1053,6 +1054,8 @@ struct CustodyRecord {
     environment: HostEnvironment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_round: Option<meerkat_core::tool_process::ToolProcessRound>,
     #[serde(default)]
     spawner: ToolProcessSpawner,
     /// The run the process was spawned in, when known.
@@ -1184,9 +1187,26 @@ impl ProcessCustody {
         program: &OsStr,
         args: &[OsString],
     ) -> Result<(PreparedCustodySpawn, tokio::process::Command), ProcessCustodyError> {
-        let prepared = self
-            .prepare_gated_spawn(spawner, tool_call_id, run_id)
-            .await?;
+        self.prepare_spawn_for_identity(
+            SpawnIdentity {
+                spawner,
+                tool_call_id,
+                run_id,
+                tool_round: None,
+            },
+            program,
+            args,
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_spawn_for_identity(
+        self: &Arc<Self>,
+        identity: SpawnIdentity<'_>,
+        program: &OsStr,
+        args: &[OsString],
+    ) -> Result<(PreparedCustodySpawn, tokio::process::Command), ProcessCustodyError> {
+        let prepared = self.prepare_gated_for_identity(identity).await?;
         let mut command = prepared
             .gate
             .command_argv(program, args)
@@ -1204,19 +1224,52 @@ impl ProcessCustody {
         tool_call_id: Option<&str>,
         run_id: Option<&meerkat_core::RunId>,
     ) -> Result<PreparedCustodySpawn, ProcessCustodyError> {
-        let reservation = self.reserve(spawner, tool_call_id, run_id).await?;
+        self.prepare_gated_for_identity(SpawnIdentity {
+            spawner,
+            tool_call_id,
+            run_id,
+            tool_round: None,
+        })
+        .await
+    }
+
+    pub(super) async fn prepare_gated_for_identity(
+        self: &Arc<Self>,
+        identity: SpawnIdentity<'_>,
+    ) -> Result<PreparedCustodySpawn, ProcessCustodyError> {
+        let reservation = self.reserve_for_identity(identity).await?;
         let gate = SpawnGate::new(reservation.entry_id())
             .map_err(|error| ProcessCustodyError::io("create spawn gate", error))?;
         Ok(PreparedCustodySpawn { reservation, gate })
     }
 
     /// Reserve custody for one tool process before it is spawned.
+    #[cfg(test)]
     pub(super) async fn reserve(
         self: &Arc<Self>,
         spawner: ToolProcessSpawner,
         tool_call_id: Option<&str>,
         run_id: Option<&meerkat_core::RunId>,
     ) -> Result<CustodyReservation, ProcessCustodyError> {
+        self.reserve_for_identity(SpawnIdentity {
+            spawner,
+            tool_call_id,
+            run_id,
+            tool_round: None,
+        })
+        .await
+    }
+
+    async fn reserve_for_identity(
+        self: &Arc<Self>,
+        identity: SpawnIdentity<'_>,
+    ) -> Result<CustodyReservation, ProcessCustodyError> {
+        let SpawnIdentity {
+            spawner,
+            tool_call_id,
+            run_id,
+            tool_round,
+        } = identity;
         let record = CustodyRecord {
             version: RECORD_VERSION,
             entry_id: Uuid::new_v4(),
@@ -1225,6 +1278,7 @@ impl ProcessCustody {
             host: self.incarnation.host,
             environment: self.incarnation.environment,
             tool_call_id: tool_call_id.map(str::to_owned),
+            tool_round,
             spawner,
             run_id: run_id.cloned(),
             phase: CustodyPhase::Reserved,
@@ -2068,6 +2122,7 @@ fn interrupted_call(record: &CustodyRecord) -> Option<InterruptedToolCall> {
         entry_id: record.entry_id,
         run_id: record.run_id.clone()?,
         tool_call_id: record.tool_call_id.clone(),
+        tool_round: record.tool_round.clone(),
         spawner: record.spawner.clone(),
         cessation: *cessation,
         settlement: settlement.clone(),

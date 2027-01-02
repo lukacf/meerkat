@@ -8,6 +8,7 @@
 
 import type {
   AssistantImageId,
+  AssistantMessageId,
   AuthBindingRef,
   BackgroundJobTerminalStatus,
   BindingId,
@@ -388,34 +389,6 @@ export interface AssistantImageEvent {
   revised_prompt: RevisedPromptDisposition;
   width: number;
 }
-
-/**
- * Session-scoped identity of one committed assistant message occurrence.
- *
- * The agent loop mints this id when a provider turn starts, before any
- * streamed delta, and stamps the same value on every live event for that
- * message (`turn_started`, `text_delta`, `text_complete`, `reasoning_*`,
- * `server_tool_content`, `assistant_image_appended`, `turn_completed`) and on
- * the canonical [`BlockAssistantMessage`] it commits. A consumer joins live
- * rows to history by this id alone; it never has to compare text or rank.
- *
- * The value is opaque. It is never derived from content, so two
- * byte-identical answers always carry different ids, and it is not a
- * timestamp: native builds happen to mint UUIDv7 while browser builds mint
- * UUIDv4, so ordering by the id is meaningless. Only `meerkat-core` mints
- * ids; other crates copy and compare them. Persisted and wire values
- * round-trip verbatim through serde.
- *
- * Retries of the same provider turn (same-model, empty-output, stall,
- * timeout, model fallback, and a re-poll after compaction) reuse the id, so
- * an id is on at most one committed message. Rows a live display-text drain
- * commits get their own id when committed. Messages written before this
- * field existed, rows the realtime transcript materializer commits (they
- * pair with the live transport's realtime observations through
- * [`RealtimeMessageOrigin::provider_item_ids`]), and compaction summaries
- * carry none.
- */
-export type AssistantMessageId = string;
 
 /**
  * Opaque identifier for an input accepted by the runtime layer.

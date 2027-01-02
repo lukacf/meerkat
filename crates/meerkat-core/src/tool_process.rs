@@ -271,13 +271,38 @@ pub enum InterruptedToolRunDisposition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unrestored: Vec<InterruptedInputKind>,
     },
-    /// The run had already completed; only the process outlived it. Nothing
-    /// was re-run or settled.
+    /// The run has ended by the time the notice is recorded. Its inputs
+    /// are already settled. This says nothing about the run's outcome or
+    /// whether it resumed before it ended.
     RunCompleted,
     /// A disposition recorded by a newer version that this version does not
     /// recognize.
     #[serde(other)]
     Unknown,
+}
+
+/// The round-specific part of a process's dispatch identity. Together with
+/// its run and call id this preserves the submission key. The assistant
+/// message id joins the call to its answer even after transcript compaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolProcessRound {
+    pub round: u64,
+    pub call_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_id: Option<crate::AssistantMessageId>,
+}
+
+impl ToolProcessRound {
+    pub fn new(
+        key: &crate::ToolCallDedupeKey,
+        assistant_message_id: Option<crate::AssistantMessageId>,
+    ) -> Self {
+        Self {
+            round: key.round,
+            call_digest: key.call_digest.clone(),
+            assistant_message_id,
+        }
+    }
 }
 
 /// Durable evidence that a tool process of this session ceased while the run
@@ -293,6 +318,9 @@ pub struct InterruptedToolCall {
     pub run_id: RunId,
     /// Provider tool-call id of the interrupted call, when known.
     pub tool_call_id: Option<String>,
+    /// Absent for older records and processes started outside a tool round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_round: Option<ToolProcessRound>,
     pub spawner: ToolProcessSpawner,
     pub cessation: ToolProcessCessation,
     pub settlement: InterruptedToolSettlement,
@@ -358,7 +386,7 @@ pub trait InterruptedToolEvidence: Send + Sync {
     /// own owner and stays with it, and the call that started it is
     /// deliberately left out of the evidence: the job outlives its call, so
     /// the resumed round dispatches the call again, and the job's
-    /// `JobSubmissionKey` (the session and the call id) dedupes that dispatch
+    /// `JobSubmissionKey` (the session and the round's call key) dedupes that dispatch
     /// to the running job.
     ///
     /// The default is the run's [`Self::interrupted_calls`], for a store whose
@@ -442,6 +470,7 @@ mod tests {
         let block = SystemNoticeBlock::ToolProcessInterrupted {
             run_id: RunId::new(),
             tool_call_id: Some("call-1".to_owned()),
+            assistant_message_id: None,
             spawner: ToolProcessSpawner::BackgroundJob {
                 job_id: "job-1".to_owned(),
             },

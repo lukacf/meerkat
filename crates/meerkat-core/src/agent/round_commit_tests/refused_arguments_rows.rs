@@ -121,9 +121,82 @@ async fn a_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error
     );
 }
 
+/// Stop inside a comms send, after the dispatcher recorded it. Even if a
+/// sibling's arguments were refused, the durable tail must remember the send.
+/// A restart answers both calls without asking the model to regenerate them.
+#[tokio::test]
+async fn a_refused_sibling_preserves_the_interrupted_send_across_restart() {
+    let send = ToolDef::new(
+        "send_message",
+        "sends to a peer",
+        serde_json::json!({ "type": "object" }),
+    )
+    .with_provenance(crate::ToolProvenance::new(
+        crate::ToolSourceKind::Comms,
+        "comms",
+    ));
+    let mut defs = RecordingTools::probes();
+    defs.push(send);
+    let mut stopped = stop_inside_first_round(
+        vec![
+            ("bad", "probe", RESERVED_ARGUMENTS),
+            (
+                "sent",
+                "send_message",
+                r#"{"peer_id":"peer","body":"start","handling_mode":"queue"}"#,
+            ),
+        ],
+        defs.clone(),
+        "send_message",
+    )
+    .await;
+    assert_eq!(stopped.first_keys.len(), 1);
+    assert_eq!(stopped.first_keys[0].0, "sent");
+    let bytes = serde_json::to_string(&stopped.tail).unwrap();
+    assert!(!bytes.contains("private-notes"));
+    assert!(!bytes.contains("private::RawValue"));
+    stopped.tail = serde_json::from_str(&bytes).unwrap();
+    stopped.cursor = cursor_of(&stopped.tail).expect("the checkpoint survives a store round trip");
+
+    let tools = RecordingTools::new(defs, None);
+    let agent = resume_to_its_end(&stopped, &tools, RecordingCheckpointer::new(), Vec::new()).await;
+    assert!(tools.dispatched().is_empty());
+    assert!(tools.plans_resolved().is_empty());
+    let results = tool_results(agent.session());
+    assert_eq!(results.len(), 2);
+    for (result, id, code) in [
+        (&results[0], "bad", "invalid_arguments"),
+        (&results[1], "sent", "outcome_uncertain"),
+    ] {
+        assert_eq!(result.tool_use_id, id);
+        assert!(result.is_error);
+        let payload: serde_json::Value = serde_json::from_str(&result.text_content()).unwrap();
+        assert_eq!(payload["error"], code);
+    }
+    assert_names_the_reserved_key_only(&results[0].text_content());
+    assert_eq!(stored_arguments(agent.session(), "bad"), "{}");
+}
+
+#[tokio::test]
+async fn a_refused_sibling_cannot_bypass_a_missing_checkpoint_receipt() {
+    let client = ScriptedClient::new(refused_round());
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let mut agent = build_agent(
+        fresh_session(),
+        &client,
+        &tools,
+        Some(RecordingCheckpointer::without_receipts()),
+        true,
+        None,
+    )
+    .await;
+    assert!(agent.run("start".into()).await.is_err());
+    assert!(tools.dispatched().is_empty());
+}
+
 /// A durable round with such a call commits: what it commits reads back,
 /// keeps an empty argument object for the refused call and its error
-/// result, and stages nothing a restart could dispatch.
+/// result, and stages the refusal before the sibling runs.
 #[tokio::test]
 async fn a_durable_round_with_a_call_refused_for_a_reserved_key_commits_and_reads_back() {
     let client = ScriptedClient::new(refused_round());
@@ -155,13 +228,17 @@ async fn a_durable_round_with_a_call_refused_for_a_reserved_key_commits_and_read
         let cursor = read_back
             .try_run_cursor()
             .expect("the committed cursor decodes");
-        assert!(
-            !matches!(
-                cursor.map(|cursor| cursor.resume_point),
-                Some(RunResumePoint::ToolsPending { .. })
-            ),
-            "commit {index} stages no round: a refused call is never dispatched after a restart"
-        );
+        if index == 0 {
+            let point = cursor.expect("a first commit").resume_point;
+            let round = point.into_staged_round().expect("the round was staged");
+            assert_eq!(
+                round.refused_arguments,
+                std::collections::BTreeMap::from([(
+                    "call-1".to_owned(),
+                    crate::ToolArgumentsRefusal::ReservedKey
+                )]),
+            );
+        }
         for row in assistant_rows(&read_back) {
             for call in row.tool_calls() {
                 assert!(
@@ -232,15 +309,10 @@ async fn a_call_dispatched_outside_a_round_with_a_reserved_key_is_answered_by_a_
     }
 }
 
-/// A run killed inside a round with such a call continues under the same
-/// run id by asking the model again. The round takes no first commit, so
-/// the run's latest checkpoint is the round before it; the model answers
-/// the round anew, the refused call of that answer gets its tool error, and
-/// no refused call is dispatched in either run. Every commit of both runs
-/// reads back.
+/// A legitimate empty object beside a refused call still dispatches on
+/// restart, under exactly the same call identity and dedupe key.
 #[tokio::test]
-async fn a_run_killed_inside_a_round_with_a_refused_call_continues_under_its_run_id_by_asking_the_model_again()
- {
+async fn a_refused_sibling_preserves_the_original_dedupe_key_after_restart() {
     fn reads_back_without_a_reserved_key(commits: &[(Session, RunCheckpointReceipt)], run: &str) {
         for (index, (session, _)) in commits.iter().enumerate() {
             let written = serde_json::to_string(session).expect("the committed session serializes");
@@ -268,10 +340,10 @@ async fn a_run_killed_inside_a_round_with_a_refused_call_continues_under_its_run
             .collect()
     }
 
-    // Round 0 commits as any round. Round 1 holds the refused call beside a
-    // call that never returns: the run is killed while that call runs.
+    // The provider reuses call-2 in round 1 beside a refused call. The run
+    // is killed while the accepted sibling runs, before its process starts.
     let client = ScriptedClient::new(vec![
-        Step::Tools(vec![("call-0", "probe", "{}")]),
+        Step::Tools(vec![("call-2", "probe", "{}")]),
         Step::Tools(vec![
             ("call-1", "probe", RESERVED_ARGUMENTS),
             ("call-2", "probe2", "{}"),
@@ -291,27 +363,30 @@ async fn a_run_killed_inside_a_round_with_a_refused_call_continues_under_its_run
     run_until_stopped(agent.run("start".into()), &tools.entered).await;
     assert_eq!(
         dispatched_ids(&tools),
-        vec!["call-0".to_string(), "call-2".to_string()],
+        vec!["call-2".to_string(), "call-2".to_string()],
         "the run was killed inside the round, while the call beside the refused one ran"
     );
 
     let (tail, receipt) = checkpointer.tail();
-    let cursor = cursor_of(&tail).expect("the round before left the run's cursor");
-    assert_eq!(cursor.round, 0);
-    assert!(
-        matches!(cursor.resume_point, RunResumePoint::AwaitingModel),
-        "the round with the refused call staged nothing: {:?}",
-        cursor.resume_point
-    );
+    let cursor = cursor_of(&tail).expect("the mixed round wrote its cursor");
+    assert_eq!(cursor.round, 1);
+    // Round 0 left a custody entry. It cannot answer the sibling in round 1.
+    let prior = tools.dispatched()[0].1.clone().unwrap();
+    let interrupted = serde_json::from_value(serde_json::json!({
+        "entry_id": uuid::Uuid::new_v4(),
+        "run_id": prior.run_id,
+        "tool_call_id": prior.call_id,
+        "tool_round": { "round": prior.round, "call_digest": prior.call_digest },
+        "spawner": { "kind": "shell_call" },
+        "cessation": { "kind": "already_exited" },
+        "settlement": { "settlement": "pending" }
+    }))
+    .unwrap();
+    let original = tools.dispatched().pop().unwrap();
+    assert!(original.1.is_some());
     reads_back_without_a_reserved_key(&checkpointer.commits(), "the killed run");
 
-    let client = ScriptedClient::new(vec![
-        Step::Tools(vec![
-            ("call-1-again", "probe", RESERVED_ARGUMENTS),
-            ("call-2-again", "probe2", "{}"),
-        ]),
-        Step::Answer("done"),
-    ]);
+    let client = ScriptedClient::new(vec![Step::Answer("done")]);
     let tools = RecordingTools::new(RecordingTools::probes(), None);
     let checkpointer = RecordingCheckpointer::new();
     let mut agent = build_agent(
@@ -325,14 +400,14 @@ async fn a_run_killed_inside_a_round_with_a_refused_call_continues_under_its_run
     .await;
     let (tx, mut rx) = mpsc::channel(1024);
     let result = agent
-        .resume_run(cursor.clone(), receipt, Some(tx), None, Vec::new())
+        .resume_run(cursor.clone(), receipt, Some(tx), None, vec![interrupted])
         .await
         .expect("the run continues to its end");
     assert_eq!(result.text, "done");
     assert_eq!(
         client.calls(),
-        2,
-        "the model is asked again for the round, then once more after it"
+        1,
+        "the model is asked only after the staged round"
     );
     let events = drain(&mut rx);
     assert!(
@@ -340,23 +415,68 @@ async fn a_run_killed_inside_a_round_with_a_refused_call_continues_under_its_run
             events.first(),
             Some(AgentEvent::RunResumed {
                 run_id,
-                resume_point: meerkat_core::RunResumePointKind::AwaitingModel,
+                resume_point: meerkat_core::RunResumePointKind::ToolsPending,
                 ..
             }) if *run_id == cursor.run_id
         ),
         "the run continues under its run id: {events:?}"
     );
-    assert_eq!(
-        dispatched_ids(&tools),
-        vec!["call-2-again".to_string()],
-        "the refused call of the round's new answer is not dispatched either"
-    );
+    assert_eq!(tools.dispatched(), vec![original]);
     let results = tool_results(agent.session());
-    let refused = result_of(&results, "call-1-again");
+    let refused = result_of(&results, "call-1");
     assert!(refused.is_error);
     assert_names_the_reserved_key_only(&refused.text_content());
-    assert!(!result_of(&results, "call-2-again").is_error);
+    let siblings: Vec<_> = results
+        .iter()
+        .filter(|r| r.tool_use_id == "call-2")
+        .collect();
+    assert_eq!(siblings.len(), 2);
+    assert!(siblings.iter().all(|r| !r.is_error));
     reads_back_without_a_reserved_key(&checkpointer.commits(), "the continued run");
+}
+
+#[test]
+fn staged_refusal_requires_a_complete_ordered_record_and_distinct_wire_tag() {
+    let message = BlockAssistantMessage::new(
+        vec![tool_use("a", "probe", "{}"), tool_use("b", "probe2", "{}")],
+        StopReason::ToolUse,
+    );
+    let point = RunResumePoint::stage_tools(
+        message.clone(),
+        std::collections::BTreeMap::from([(
+            "a".to_owned(),
+            crate::ToolArgumentsRefusal::NestedTooDeep,
+        )]),
+    )
+    .unwrap();
+    let written = serde_json::to_value(&point).unwrap();
+    assert_eq!(written["kind"], "tools_pending_with_refusals");
+    assert_eq!(
+        serde_json::from_value::<RunResumePoint>(written.clone()).unwrap(),
+        point
+    );
+    let mut missing = written.clone();
+    missing["calls"].as_array_mut().unwrap().remove(0);
+    let mut swapped = written.clone();
+    swapped["calls"].as_array_mut().unwrap().swap(0, 1);
+    let mut unproven = written.clone();
+    unproven["calls"][0][1] = serde_json::json!("accepted");
+    let mut unsanitized = written;
+    unsanitized["assistant_message"]["blocks"][0]["data"]["args"] = serde_json::json!({"x": 1});
+    for invalid in [missing, swapped, unproven, unsanitized] {
+        assert!(serde_json::from_value::<RunResumePoint>(invalid).is_err());
+    }
+
+    let legacy = serde_json::json!({"kind": "tools_pending", "assistant_message": message});
+    let restored: RunResumePoint = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&restored).unwrap(), legacy);
+    assert!(
+        restored
+            .into_staged_round()
+            .unwrap()
+            .refused_arguments
+            .is_empty()
+    );
 }
 
 /// A call the response itself reports as refused, whose block holds `null`
@@ -795,6 +915,7 @@ async fn a_staged_call_with_process_custody_and_a_reserved_key_is_answered_as_un
             entry_id: uuid::Uuid::new_v4(),
             run_id: stopped.cursor.run_id.clone(),
             tool_call_id: Some("call-1".to_string()),
+            tool_round: None,
             spawner: crate::tool_process::ToolProcessSpawner::ShellCall,
             cessation,
             settlement: crate::tool_process::InterruptedToolSettlement::Pending,

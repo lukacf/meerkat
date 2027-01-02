@@ -2220,6 +2220,41 @@ mod tests {
         let admitted = durable_admission(&runtime_adapter, &session_id, &first)
             .await
             .expect("the ordinary delivery's input is indexed under its key");
+        // The busy probe cannot say whether this is the input that ran.
+        // A different key must not create a second input in this session.
+        let busy = exact_session_occurrence(&session_id, 3);
+        let absent = adapter
+            .deliver_existing_occurrence(
+                &busy,
+                &ScheduleDeliveryIdentity::for_occurrence(&busy),
+                ExistingDelivery::UnprovenBusy,
+            )
+            .await
+            .expect("busy lookup of an unrelated key");
+        assert!(matches!(
+            absent,
+            ExistingDeliveryAnswer::NotAdmittedWhileBusy
+        ));
+        assert_eq!(
+            durable_admission(&runtime_adapter, &session_id, &busy).await,
+            None
+        );
+
+        let found = adapter
+            .deliver_existing_occurrence(&first, &first_identity, ExistingDelivery::UnprovenBusy)
+            .await
+            .expect("busy lookup of the original key");
+        let ExistingDeliveryAnswer::Dispatch(original) = found else {
+            panic!("the busy lookup lost the original admission");
+        };
+        assert_eq!(
+            original.receipt.runtime_outcome,
+            Some(RuntimeDeliveryOutcome::AdmissionDeduplicated)
+        );
+        assert_eq!(
+            durable_admission(&runtime_adapter, &session_id, &first).await,
+            Some(admitted.clone())
+        );
         let answer = adapter
             .deliver_existing_occurrence(&first, &first_identity, ExistingDelivery::Admitted)
             .await

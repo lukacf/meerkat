@@ -594,6 +594,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `TargetProbeBusyExistingRedelivery`
   - anchors: (unclaimed)
   - scenarios: `occurrence_recorded_dispatch_reclaim`
+- `TargetProbeBusyCheckAdmission`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_recorded_dispatch_reclaim`
 - `TargetProbeBusySkipByPolicy`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -613,6 +616,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: `occurrence_recorded_dispatch_reclaim`
 - `ReclaimExhaustedAfterUnprovenDispatch`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_recorded_dispatch_reclaim`
+- `BusyNotAdmittedFromDispatching`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_recorded_dispatch_reclaim`
+- `BusyNotAdmittedAfterSupersession`
   - anchors: (unclaimed)
   - scenarios: `occurrence_recorded_dispatch_reclaim`
 - `UnprovenLateNotAdmittedFromClaimed`
@@ -794,6 +803,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResidentSessionResolved`
   - anchors: (unclaimed)
   - scenarios: `occurrence_resident_session`
+- `CheckBusyAdmission`
+  - anchors: (unclaimed)
+  - scenarios: `occurrence_recorded_dispatch_reclaim`
 
 ### Invariants
 - `live_claim_requires_owner`

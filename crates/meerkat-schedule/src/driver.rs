@@ -260,6 +260,9 @@ pub trait ScheduleTargetDelivery: Send + Sync {
                 .await
                 .map(ExistingDeliveryAnswer::Dispatch),
             ExistingDelivery::UnprovenLate => Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline),
+            ExistingDelivery::UnprovenBusy => Err(ScheduleDomainError::DeliveryRepairDeferred {
+                detail: "target cannot look up an earlier admission while busy".into(),
+            }),
         }
     }
 }
@@ -289,6 +292,9 @@ pub enum ExistingDelivery {
     /// [`ExistingDeliveryAnswer::NotAdmittedPastDeadline`], and the
     /// occurrence ends misfired.
     UnprovenLate,
+    /// The target is busy inside the window. Look up this delivery key
+    /// without admitting a new input. Defer if the lookup is unavailable.
+    UnprovenBusy,
 }
 
 /// The answer of [`ScheduleTargetDelivery::deliver_existing_occurrence`].
@@ -300,6 +306,9 @@ pub enum ExistingDeliveryAnswer {
     /// For [`ExistingDelivery::UnprovenLate`]: the target never admitted the
     /// delivery, and admitted nothing now.
     NotAdmittedPastDeadline,
+    /// The busy target found no input for this key. Its active work belongs
+    /// to another delivery.
+    NotAdmittedWhileBusy,
 }
 
 #[derive(Debug, Clone)]
@@ -503,7 +512,7 @@ enum ClaimedOccurrenceDispatchState {
 }
 
 enum TargetProbeResolution {
-    Continue(Box<Occurrence>),
+    Continue(Box<Occurrence>, Option<ExistingDelivery>),
     Terminalized,
     StaleClaim,
 }
@@ -532,6 +541,7 @@ enum ClaimedDispatchStart {
     Started {
         dispatch_commit: crate::OccurrenceTransitionCommit,
         delivery_identity: ScheduleDeliveryIdentity,
+        existing: Option<ExistingDelivery>,
     },
     /// The occurrence ended, or left this claim's hands, before any dispatch.
     Ended { terminalized: bool },
@@ -929,6 +939,7 @@ impl ScheduleDriver {
             Ok(ClaimedDispatchStart::Started {
                 dispatch_commit,
                 delivery_identity,
+                existing,
             }) => {
                 self.deliver_started_dispatch(
                     dispatch_commit,
@@ -1089,11 +1100,11 @@ impl ScheduleDriver {
             }
         };
 
-        let occurrence = match self
+        let (occurrence, existing) = match self
             .resolve_target_probe(occurrence, store_now_utc, existing)
             .await?
         {
-            TargetProbeResolution::Continue(occurrence) => *occurrence,
+            TargetProbeResolution::Continue(occurrence, existing) => (*occurrence, existing),
             TargetProbeResolution::Terminalized => {
                 return Ok(ClaimedDispatchStart::Ended { terminalized: true });
             }
@@ -1108,7 +1119,7 @@ impl ScheduleDriver {
             .resolve_condition(occurrence, store_now_utc, existing)
             .await?
         {
-            TargetProbeResolution::Continue(occurrence) => *occurrence,
+            TargetProbeResolution::Continue(occurrence, _) => *occurrence,
             TargetProbeResolution::Terminalized => {
                 return Ok(ClaimedDispatchStart::Ended { terminalized: true });
             }
@@ -1147,6 +1158,7 @@ impl ScheduleDriver {
         Ok(ClaimedDispatchStart::Started {
             dispatch_commit,
             delivery_identity,
+            existing,
         })
     }
 
@@ -1296,7 +1308,17 @@ impl OccurrenceDispatcher {
                 }
                 match answer {
                     Ok(ExistingDeliveryAnswer::Dispatch(dispatch)) => Ok(dispatch),
-                    Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline) => {
+                    Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline)
+                        if existing == ExistingDelivery::UnprovenBusy =>
+                    {
+                        Err(ScheduleDomainError::DeliveryRepairDeferred {
+                            detail: "target did not confirm a busy admission lookup".into(),
+                        })
+                    }
+                    Ok(
+                        ExistingDeliveryAnswer::NotAdmittedPastDeadline
+                        | ExistingDeliveryAnswer::NotAdmittedWhileBusy,
+                    ) => {
                         let terminalized = self
                             .resolve_existing_delivery_not_admitted(
                                 dispatching,
@@ -1756,6 +1778,7 @@ impl OccurrenceDispatcher {
     }
 
     /// The target holds no admission of a redelivery that had to find one.
+    /// Inside the window a busy target then skips this delivery.
     /// An unproven late one ends misfired, as the misfire policy ends a late
     /// occurrence the target never started; nothing was delivered. An
     /// admitted one answering so breaks the trait's contract (it must find
@@ -1767,6 +1790,9 @@ impl OccurrenceDispatcher {
         store_now_utc: DateTime<Utc>,
     ) -> Result<bool, ScheduleDomainError> {
         let lifecycle = match existing {
+            ExistingDelivery::UnprovenBusy => OccurrenceLifecycleInput::ResolveBusyNotAdmitted {
+                at_utc: store_now_utc,
+            },
             ExistingDelivery::UnprovenLate => {
                 OccurrenceLifecycleInput::ResolveUnprovenLateNotAdmitted {
                     admission_evidence: AdmissionEvidence::Started,
@@ -1860,7 +1886,10 @@ impl ScheduleDriver {
         };
         let effect_is_valid = match commit.successor().phase {
             OccurrencePhase::Claimed => {
-                commit.effects().is_empty() && commit.supersession_acks().is_empty()
+                matches!(
+                    commit.effects(),
+                    [] | [OccurrenceLifecycleEffect::CheckBusyAdmission]
+                ) && commit.supersession_acks().is_empty()
             }
             OccurrencePhase::Skipped => commit
                 .effects()
@@ -1885,7 +1914,15 @@ impl ScheduleDriver {
         let updated = commit.successor().clone();
 
         match updated.phase {
-            OccurrencePhase::Claimed => Ok(TargetProbeResolution::Continue(Box::new(updated))),
+            OccurrencePhase::Claimed => {
+                let mode = match commit.effects() {
+                    [OccurrenceLifecycleEffect::CheckBusyAdmission] => {
+                        Some(ExistingDelivery::UnprovenBusy)
+                    }
+                    _ => existing,
+                };
+                Ok(TargetProbeResolution::Continue(Box::new(updated), mode))
+            }
             OccurrencePhase::Skipped | OccurrencePhase::Misfired => {
                 Ok(TargetProbeResolution::Terminalized)
             }
@@ -1928,11 +1965,17 @@ impl ScheduleDriver {
         existing: Option<ExistingDelivery>,
     ) -> Result<TargetProbeResolution, ScheduleDomainError> {
         if existing.is_some() {
-            return Ok(TargetProbeResolution::Continue(Box::new(occurrence)));
+            return Ok(TargetProbeResolution::Continue(
+                Box::new(occurrence),
+                existing,
+            ));
         }
         let schedule = self.service.get(&occurrence.schedule_id).await?;
         let Some(name) = schedule.condition().cloned() else {
-            return Ok(TargetProbeResolution::Continue(Box::new(occurrence)));
+            return Ok(TargetProbeResolution::Continue(
+                Box::new(occurrence),
+                existing,
+            ));
         };
         if occurrence.attempt_count > 1 {
             let receipts = self.store.list_receipts(&occurrence.occurrence_id).await?;
@@ -1940,7 +1983,10 @@ impl ScheduleDriver {
                 receipts.iter().map(|receipt| receipt.stage),
             );
             if earlier_attempts != AdmissionEvidence::None {
-                return Ok(TargetProbeResolution::Continue(Box::new(occurrence)));
+                return Ok(TargetProbeResolution::Continue(
+                    Box::new(occurrence),
+                    existing,
+                ));
             }
         }
         let cannot_check = |why: &str| {
@@ -1970,7 +2016,10 @@ impl ScheduleDriver {
             .occurrence()
             .phase;
         match decided_phase {
-            OccurrencePhase::Claimed => Ok(TargetProbeResolution::Continue(Box::new(occurrence))),
+            OccurrencePhase::Claimed => Ok(TargetProbeResolution::Continue(
+                Box::new(occurrence),
+                existing,
+            )),
             OccurrencePhase::Skipped => {
                 let Some(commit) = self
                     .store
@@ -2602,6 +2651,7 @@ async fn terminalize_occurrence_inner(
         &lifecycle,
         OccurrenceLifecycleInput::Supersede { .. }
             | OccurrenceLifecycleInput::ResolveUnprovenLateNotAdmitted { .. }
+            | OccurrenceLifecycleInput::ResolveBusyNotAdmitted { .. }
     );
     // The same transaction screens the original attempt and token, applies
     // the transition, and uses its effects to decide whether to append a
@@ -9132,6 +9182,7 @@ mod tests {
                     occurrence_id: occurrence.occurrence_id.clone(),
                     reason: "the admitted input is no longer known".to_string(),
                 }),
+                ExistingDelivery::UnprovenBusy => Ok(ExistingDeliveryAnswer::NotAdmittedWhileBusy),
                 _ => Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline),
             }
         }
@@ -9484,6 +9535,135 @@ mod tests {
             wait_for_occurrence_phase(&service, &schedule_id, OccurrencePhase::Completed).await?;
         assert_eq!(completed.attempt_count, 2);
         assert_eq!(completed.failure_class, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_window_busy_reclaim_retries_only_the_lookup_after_a_deferral()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let mut request = skip_once_request("busy-lookup", Duration::seconds(1));
+        request.overlap_policy = OverlapPolicy::SkipIfRunning;
+        let schedule = service.create(request).await?;
+        let _first = claim_and_start_dispatch_without_waiter(&store, Duration::zero()).await?;
+        let delivery = Arc::new(DeferringDelivery::deferring(0, 1));
+        let driver = restarted_driver_onto_a_busy_target(&service, &store, delivery.clone());
+        driver.tick_once().await?;
+        let skipped =
+            wait_for_occurrence_phase(&service, &schedule.schedule_id, OccurrencePhase::Skipped)
+                .await?;
+        assert_eq!(skipped.attempt_count, 2);
+        assert_eq!(
+            skipped.failure_class,
+            Some(OccurrenceFailureClass::TargetBusy)
+        );
+        assert_eq!(delivery.existing_asks.load(Ordering::SeqCst), 2);
+        assert!(delivery.fresh_asks().is_empty());
+        Ok(())
+    }
+
+    // A pin is recorded before target admission. A restart can find the
+    // same session running unrelated work even though this key never ran.
+    #[tokio::test]
+    async fn in_window_busy_reclaim_never_submits_fresh_to_the_pinned_session()
+    -> Result<(), ScheduleDomainError> {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let service = ScheduleService::new(store.clone());
+        let delivery = Arc::new(ExistingOnlyKeyedDelivery::default());
+        let schedule = service
+            .create(resident_probe_request(MissingTargetPolicy::Skip))
+            .await?;
+        let first =
+            claim_and_start_dispatch_without_waiter(&store, Duration::milliseconds(1)).await?;
+        let at = first.dispatched_at_utc.expect("first dispatch");
+        let token = first.claim_token().expect("live dispatch");
+        let pin = first
+            .resolve_resident_session(token, Some(&SessionId::new()), false, at)
+            .expect("pin before admission")
+            .into_authorized_write();
+        let _ = store.commit_occurrence_write(pin).await?;
+        // Only the first lease needs to elapse. Its owner made no submission.
+        sleep(std::time::Duration::from_millis(2)).await;
+        let driver = restarted_driver_onto_a_busy_target(&service, &store, delivery.clone());
+        driver.tick_once().await?;
+        let row = the_occurrence(&service, &schedule.schedule_id).await?;
+        assert!(row.has_resident_session());
+        assert!(delivery.keyed.admissions.lock().await.is_empty());
+        assert_eq!(row.phase, OccurrencePhase::Skipped);
+        assert_eq!(row.failure_class, Some(OccurrenceFailureClass::TargetBusy));
+        Ok(())
+    }
+
+    // The process lost the admission reply. The active input can be this
+    // occurrence's own input, or unrelated work. Only the target can tell.
+    #[tokio::test]
+    async fn in_window_busy_reclaim_checks_the_original_input_before_skipping()
+    -> Result<(), ScheduleDomainError> {
+        for admitted in [true, false] {
+            let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+            let service = ScheduleService::new(store.clone());
+            let delivery = Arc::new(ExistingOnlyKeyedDelivery::default());
+            let mut request = skip_once_request("busy-reclaim", Duration::seconds(1));
+            request.misfire_policy = MisfirePolicy::CatchUpWithin {
+                window_seconds: 300,
+            };
+            request.overlap_policy = OverlapPolicy::SkipIfRunning;
+            let TargetBinding::Session(binding) = &request.target else {
+                panic!("prompt fixture")
+            };
+            request.target = TargetBinding::session(SessionTargetBinding::ExactSession {
+                session_id: SessionId::new(),
+                action: binding.action().clone(),
+            });
+            let schedule = service.create(request).await?;
+            // Expire the lease at claim time so recovery needs no wall-clock sleep.
+            let first = claim_and_start_dispatch_without_waiter(&store, Duration::zero()).await?;
+            let identity = ScheduleDeliveryIdentity::for_occurrence(&first);
+            if admitted {
+                drop(delivery.keyed.deliver_occurrence(&first, &identity).await?);
+            }
+
+            let driver = restarted_driver_onto_a_busy_target(&service, &store, delivery.clone());
+            let report = driver.tick_once().await?;
+            assert_eq!(report.fault_count(), 0);
+            let reclaimed = the_occurrence(&service, &schedule.schedule_id).await?;
+            assert_eq!(reclaimed.attempt_count, 2);
+            assert_eq!(
+                delivery.existing_calls.lock().await.as_slice(),
+                &[ExistingDelivery::UnprovenBusy]
+            );
+            if !admitted {
+                assert_eq!(reclaimed.phase, OccurrencePhase::Skipped);
+                assert_eq!(
+                    reclaimed.failure_class,
+                    Some(OccurrenceFailureClass::TargetBusy)
+                );
+                assert!(delivery.keyed.admissions.lock().await.is_empty());
+                continue;
+            }
+            assert_eq!(reclaimed.phase, OccurrencePhase::AwaitingCompletion);
+            assert_eq!(
+                delivery.keyed.admissions.lock().await.as_slice(),
+                &[
+                    RuntimeDeliveryOutcome::AdmissionAccepted,
+                    RuntimeDeliveryOutcome::AdmissionDeduplicated
+                ]
+            );
+            delivery
+                .keyed
+                .settle(
+                    &identity.idempotency_key,
+                    DeliveryTerminal::runtime_completion(
+                        RuntimeCompletionOutcome::Completed,
+                        None,
+                        None,
+                    ),
+                )
+                .await;
+            wait_for_occurrence_phase(&service, &schedule.schedule_id, OccurrencePhase::Completed)
+                .await?;
+        }
         Ok(())
     }
 
@@ -10514,10 +10694,14 @@ mod tests {
                     assert_eq!(stored.phase, fresh_phase);
                     continue;
                 }
-                assert!(
-                    matches!(result, ClaimedDispatchStart::Started { .. }),
-                    "{probe:?} {evidence:?}"
-                );
+                let ClaimedDispatchStart::Started { existing, .. } = result else {
+                    panic!("dispatch expected for {probe:?} {evidence:?}")
+                };
+                if evidence == AdmissionEvidence::Started
+                    && matches!(probe, TargetProbeOutcome::Busy { .. })
+                {
+                    assert_eq!(existing, Some(ExistingDelivery::UnprovenBusy));
+                }
                 assert_eq!(stored.phase, OccurrencePhase::Dispatching);
                 assert!(!stored.has_resident_session());
                 let token = stored.claim_token().expect("live dispatch token");
@@ -11119,11 +11303,15 @@ mod tests {
                     .deliver_occurrence(occurrence, identity)
                     .await
                     .map(ExistingDeliveryAnswer::Dispatch),
-                ExistingDelivery::UnprovenLate if self.admitted_behind_a_lost_reply => self
-                    .completing
-                    .deliver_occurrence(occurrence, identity)
-                    .await
-                    .map(ExistingDeliveryAnswer::Dispatch),
+                ExistingDelivery::UnprovenLate | ExistingDelivery::UnprovenBusy
+                    if self.admitted_behind_a_lost_reply =>
+                {
+                    self.completing
+                        .deliver_occurrence(occurrence, identity)
+                        .await
+                        .map(ExistingDeliveryAnswer::Dispatch)
+                }
+                ExistingDelivery::UnprovenBusy => Ok(ExistingDeliveryAnswer::NotAdmittedWhileBusy),
                 ExistingDelivery::UnprovenLate => {
                     Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline)
                 }

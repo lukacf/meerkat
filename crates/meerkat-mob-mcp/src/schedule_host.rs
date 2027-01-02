@@ -2117,7 +2117,10 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
             )
             .await?
         else {
-            return Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline);
+            return Ok(match existing {
+                ExistingDelivery::UnprovenBusy => ExistingDeliveryAnswer::NotAdmittedWhileBusy,
+                _ => ExistingDeliveryAnswer::NotAdmittedPastDeadline,
+            });
         };
         self.deliver_mob_target_with_wake(
             occurrence,
@@ -2200,7 +2203,10 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
             )
             .await?
         else {
-            return Ok(Some(ExistingDeliveryAnswer::NotAdmittedPastDeadline));
+            return Ok(Some(match existing {
+                ExistingDelivery::UnprovenBusy => ExistingDeliveryAnswer::NotAdmittedWhileBusy,
+                _ => ExistingDeliveryAnswer::NotAdmittedPastDeadline,
+            }));
         };
         Ok(self
             .deliver_identity_target_with_wake(

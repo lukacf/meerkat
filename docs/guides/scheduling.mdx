@@ -1263,6 +1263,12 @@ ends `misfired`. When an earlier attempt did record its dispatch:
   (see [Meta scheduling](/meta/concepts/scheduling)). A custom
   target delivery that keeps the default redelivery relies on its own
   durable deduplication of the delivery identity.
+- With only a recorded dispatch start inside the catch-up window, a busy
+  target under `skip_if_running` checks the original delivery key. If the
+  target finds the input, the occurrence follows its outcome. If the target
+  confirms that it has no matching input, the occurrence ends `skipped`
+  with `target_busy`. A deferred lookup retries with the same key and cannot
+  submit new work while the target is busy.
 - With only a recorded dispatch start, a reclaim past the deadline asks the
   target, a busy one too, whether it admitted the delivery. If it did, the
   occurrence records that input's outcome; if not, it ends `misfired`, and

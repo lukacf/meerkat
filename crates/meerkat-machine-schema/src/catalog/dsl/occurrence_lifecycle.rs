@@ -101,6 +101,11 @@ machine! {
             // an earlier, unproven dispatch is not permission to choose anew.
             resident_session_id: Option<SessionId>,
             resident_binding_open: bool,
+            // The claim may retry a dispatch with no recorded admission.
+            // If a busy probe bars a fresh run, check that dispatch first.
+            unproven_in_window: bool,
+            // Only a committed busy probe permits a negative lookup to skip.
+            busy_lookup_only: bool,
         }
 
         init(Pending) {
@@ -152,6 +157,8 @@ machine! {
             condition_not_met = false,
             resident_session_id = None,
             resident_binding_open = false,
+            unproven_in_window = false,
+            busy_lookup_only = false,
         }
 
         terminal [Completed, Skipped, Misfired, Superseded, DeliveryFailed]
@@ -414,6 +421,7 @@ machine! {
                 existing_only: bool,
                 now_utc_ms: u64
             },
+            ResolveBusyNotAdmitted { at_utc_ms: u64 },
         }
 
         effect OccurrenceLifecycleEffect {
@@ -504,6 +512,7 @@ machine! {
             // A repeat keeps the original claim, identity and delivery mode.
             DeferredRedriveClassified { allowed: bool },
             ResidentSessionResolved { session_id: Option<SessionId>, observe_only: bool },
+            CheckBusyAdmission,
         }
 
         helper is_live_claim_phase(phase: OccurrenceLifecycleState) -> bool {
@@ -602,6 +611,7 @@ machine! {
         disposition DueReclaimExhausted => local seam NoOwnerRealization,
         // The driver mirrors these to choose the redelivery: one that may
         // only find the earlier admission, never admit fresh.
+        disposition CheckBusyAdmission => local seam SurfaceResultAlignment,
         disposition ReclaimedAfterAdmission => local seam SurfaceResultAlignment,
         disposition ReclaimedAfterUnprovenDispatch => local seam SurfaceResultAlignment,
         disposition OccurrenceTerminalityClassified => local seam NoOwnerRealization,
@@ -871,6 +881,7 @@ machine! {
                     || trigger == OccurrenceLifecycleInputVariant::ResolveRuntimeCompletion
                     || trigger == OccurrenceLifecycleInputVariant::ResolveDeliveryCompletionFailure
                     || trigger == OccurrenceLifecycleInputVariant::ResolveDeliveryFailure
+                    || trigger == OccurrenceLifecycleInputVariant::ResolveBusyNotAdmitted
                     || trigger == OccurrenceLifecycleInputVariant::ResolveTargetProbe
                     || trigger == OccurrenceLifecycleInputVariant::ResolveDueMisfire
                     || trigger == OccurrenceLifecycleInputVariant::ResolveReclaimExhausted
@@ -1675,6 +1686,8 @@ machine! {
                 && admission_evidence != AdmissionEvidence::Accepted
             }
             update {
+                self.busy_lookup_only = false;
+                self.unproven_in_window = admission_evidence == AdmissionEvidence::Started;
                 self.resident_binding_open = admission_evidence == AdmissionEvidence::Unrecorded && self.resident_session_id == None;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
@@ -1716,6 +1729,8 @@ machine! {
                 && (at_utc_ms <= self.misfire_deadline_utc_ms || self.attempt_count < 5)
             }
             update {
+                self.busy_lookup_only = false;
+                self.unproven_in_window = false;
                 self.resident_binding_open = false;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
@@ -1760,6 +1775,8 @@ machine! {
                 && self.attempt_count < 5
             }
             update {
+                self.busy_lookup_only = false;
+                self.unproven_in_window = false;
                 self.resident_binding_open = false;
                 self.claimed_by = Some(owner_id);
                 self.lease_expires_at_utc_ms = Some(lease_expires_at_utc_ms);
@@ -2183,10 +2200,26 @@ machine! {
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
             guard "existing_redelivery" {
                 redelivery != ClaimRedelivery::Ordinary
-                || self.resident_session_id != None
-                || (resident_identity && self.resident_binding_open == false)
+                || (self.unproven_in_window == false
+                    && (self.resident_session_id != None
+                        || (resident_identity && self.resident_binding_open == false)))
             }
             to Claimed
+        }
+
+        // The running input may be the one whose admission reply was lost.
+        // No new work is permitted on this busy target.
+        transition TargetProbeBusyCheckAdmission {
+            on input ResolveTargetProbe { outcome, redelivery, detail, at_utc_ms, resident_identity }
+            guard { self.lifecycle_phase == Phase::Claimed }
+            guard "busy" { outcome == OccurrenceTargetProbeOutcome::Busy }
+            guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
+            guard "unproven_retry" {
+                redelivery == ClaimRedelivery::Ordinary && self.unproven_in_window
+            }
+            update { self.busy_lookup_only = true; }
+            to Claimed
+            emit CheckBusyAdmission
         }
 
         transition TargetProbeBusySkipByPolicy {
@@ -2196,6 +2229,7 @@ machine! {
             guard "skip_if_running" { self.overlap_policy == OverlapPolicy::SkipIfRunning }
             guard "ordinary_claim" {
                 redelivery == ClaimRedelivery::Ordinary
+                && self.unproven_in_window == false
                 && self.resident_session_id == None
                 && (resident_identity == false || self.resident_binding_open)
             }
@@ -2369,6 +2403,40 @@ machine! {
             }
             to Misfired
             emit Misfired
+        }
+
+        // The target looked up the delivery key and found no matching
+        // input. The busy probe therefore concerned other work.
+        transition BusyNotAdmittedFromDispatching {
+            on input ResolveBusyNotAdmitted { at_utc_ms }
+            guard {
+                self.lifecycle_phase == Phase::Dispatching
+                && self.busy_lookup_only
+                && self.overlap_policy == OverlapPolicy::SkipIfRunning
+                && self.receipt_stage == Some(DeliveryReceiptStage::DispatchStarted)
+            }
+            update {
+                self.failure_detail = Some("target busy");
+                self.failure_class = Some(OccurrenceFailureClass::TargetBusy);
+                self.completed_at_utc_ms = Some(at_utc_ms);
+                self.receipt_recorded_at_utc_ms = Some(at_utc_ms);
+                self.receipt_stage = Some(DeliveryReceiptStage::Skipped);
+                self.receipt_failure_class = Some(OccurrenceFailureClass::TargetBusy);
+                self.receipt_detail = Some("target busy");
+                self.claimed_by = None;
+                self.lease_expires_at_utc_ms = None;
+                self.claim_token = None;
+                self.delivery_correlation_id = None;
+            }
+            to Skipped
+            emit Skipped
+        }
+
+        transition BusyNotAdmittedAfterSupersession {
+            on input ResolveBusyNotAdmitted { at_utc_ms }
+            guard { self.lifecycle_phase == Phase::Superseded && self.busy_lookup_only }
+            update {}
+            to Superseded
         }
 
         // --- Unproven late redelivery not admitted ---
@@ -2695,6 +2763,7 @@ machine! {
                 && now_utc_ms < self.lease_expires_at_utc_ms.get("value")
                 && now_utc_ms <= self.misfire_deadline_utc_ms
                 && redelivery != ClaimRedelivery::AfterUnprovenDispatch
+                && self.busy_lookup_only == (redelivery == ClaimRedelivery::BusyLookup)
             }
             to Dispatching
             emit DeferredRedriveClassified { allowed: true }
@@ -2710,6 +2779,7 @@ machine! {
                     || self.lease_expires_at_utc_ms.get("value") <= now_utc_ms
                     || self.misfire_deadline_utc_ms < now_utc_ms
                     || redelivery == ClaimRedelivery::AfterUnprovenDispatch
+                    || self.busy_lookup_only != (redelivery == ClaimRedelivery::BusyLookup)
                 )
             }
             to Dispatching
@@ -3237,6 +3307,8 @@ pub enum ClaimRedelivery {
     AfterAdmission,
     /// The claim emitted ReclaimedAfterUnprovenDispatch.
     AfterUnprovenDispatch,
+    /// The busy probe requires an existing-only lookup inside the window.
+    BusyLookup,
 }
 
 /// Pure observation of the owning schedule's lifecycle phase, extracted by the

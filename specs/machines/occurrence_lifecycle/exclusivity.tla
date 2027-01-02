@@ -33,6 +33,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordReplacedDueTimes " \o IF (
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveCondition " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyDeferredRedrive " \o IF ((0..2) # {} /\ (ClaimRedeliveryValues) # {} /\ (ClaimTokenValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveResidentSession " \o IF ((0..2) # {} /\ (BOOLEAN) # {} /\ (ClaimTokenValues) # {} /\ (OptionSessionIdValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveBusyNotAdmitted " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
@@ -400,39 +401,39 @@ GuardEnabled_ClassifyTransitionFailureNotLeaseHoldingDeliveryFailed(refusal_kind
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalPending(refusal_kind, trigger) ==
     /\ phase = "Pending"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalClaimed(refusal_kind, trigger) ==
     /\ phase = "Claimed"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalDispatching(refusal_kind, trigger) ==
     /\ phase = "Dispatching"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalAwaitingCompletion(refusal_kind, trigger) ==
     /\ phase = "AwaitingCompletion"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalCompleted(refusal_kind, trigger) ==
     /\ phase = "Completed"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalSkipped(refusal_kind, trigger) ==
     /\ phase = "Skipped"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalMisfired(refusal_kind, trigger) ==
     /\ phase = "Misfired"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalSuperseded(refusal_kind, trigger) ==
     /\ phase = "Superseded"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureNotLiveForTerminalDeliveryFailed(refusal_kind, trigger) ==
     /\ phase = "DeliveryFailed"
-    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue")))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
+    /\ ((IF (trigger = "Complete") THEN TRUE ELSE (IF (trigger = "ResolveRuntimeCompletion") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryCompletionFailure") THEN TRUE ELSE (IF (trigger = "ResolveDeliveryFailure") THEN TRUE ELSE (IF (trigger = "ResolveBusyNotAdmitted") THEN TRUE ELSE (IF (trigger = "ResolveTargetProbe") THEN TRUE ELSE (IF (trigger = "ResolveDueMisfire") THEN TRUE ELSE (IF (trigger = "ResolveReclaimExhausted") THEN TRUE ELSE (IF (trigger = "ResolveUnprovenLateNotAdmitted") THEN TRUE ELSE (IF (trigger = "Supersede") THEN TRUE ELSE (trigger = "SupersedeByLaterDue"))))))))))) /\ (IF (refusal_kind = "GuardRejected") THEN TRUE ELSE (refusal_kind = "NoMatchingTransition")))
 
 GuardEnabled_ClassifyTransitionFailureStaleCompletionArrivalRejectedPending(refusal_kind, trigger) ==
     /\ phase = "Pending"
@@ -782,13 +783,19 @@ GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_ide
     /\ phase = "Claimed"
     /\ (outcome = "Busy")
     /\ (overlap_policy = "SkipIfRunning")
-    /\ (IF (redelivery # "Ordinary") THEN TRUE ELSE (IF (resident_session_id # None) THEN TRUE ELSE (resident_identity /\ (resident_binding_open = FALSE))))
+    /\ (IF (redelivery # "Ordinary") THEN TRUE ELSE ((unproven_in_window = FALSE) /\ (IF (resident_session_id # None) THEN TRUE ELSE (resident_identity /\ (resident_binding_open = FALSE)))))
+
+GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery) ==
+    /\ phase = "Claimed"
+    /\ (outcome = "Busy")
+    /\ (overlap_policy = "SkipIfRunning")
+    /\ ((redelivery = "Ordinary") /\ unproven_in_window)
 
 GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity) ==
     /\ phase = "Claimed"
     /\ (outcome = "Busy")
     /\ (overlap_policy = "SkipIfRunning")
-    /\ ((redelivery = "Ordinary") /\ (resident_session_id = None) /\ (IF (resident_identity = FALSE) THEN TRUE ELSE resident_binding_open))
+    /\ ((redelivery = "Ordinary") /\ (unproven_in_window = FALSE) /\ (resident_session_id = None) /\ (IF (resident_identity = FALSE) THEN TRUE ELSE resident_binding_open))
 
 GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity) ==
     /\ phase = "Claimed"
@@ -818,6 +825,14 @@ GuardEnabled_ReclaimExhaustedAfterAdmission(admission_evidence, at_utc_ms) ==
 GuardEnabled_ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, at_utc_ms) ==
     /\ phase = "Pending"
     /\ ((due_at_utc_ms <= at_utc_ms) /\ (misfire_deadline_utc_ms < at_utc_ms) /\ (attempt_count >= 5) /\ (admission_evidence = "Started"))
+
+GuardEnabled_BusyNotAdmittedFromDispatching ==
+    /\ phase = "Dispatching"
+    /\ (busy_lookup_only /\ (overlap_policy = "SkipIfRunning") /\ (receipt_stage = Some("DispatchStarted")))
+
+GuardEnabled_BusyNotAdmittedAfterSupersession ==
+    /\ phase = "Superseded"
+    /\ busy_lookup_only
 
 GuardEnabled_UnprovenLateNotAdmittedFromClaimed(admission_evidence, at_utc_ms) ==
     /\ phase = "Claimed"
@@ -882,11 +897,11 @@ GuardEnabled_ResolveBoundResidentSession(arg_claim_token, now_utc_ms) ==
 
 GuardEnabled_DeferredRedriveAllowed(arg_claim_token, redelivery, now_utc_ms) ==
     /\ phase = "Dispatching"
-    /\ ((claim_token = Some(arg_claim_token)) /\ (lease_expires_at_utc_ms # None) /\ (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)) /\ (now_utc_ms <= misfire_deadline_utc_ms) /\ (redelivery # "AfterUnprovenDispatch"))
+    /\ ((claim_token = Some(arg_claim_token)) /\ (lease_expires_at_utc_ms # None) /\ (now_utc_ms < (IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None)) /\ (now_utc_ms <= misfire_deadline_utc_ms) /\ (redelivery # "AfterUnprovenDispatch") /\ (busy_lookup_only = (redelivery = "BusyLookup")))
 
 GuardEnabled_DeferredRedriveStopped(arg_claim_token, redelivery, now_utc_ms) ==
     /\ phase = "Dispatching"
-    /\ (IF (claim_token # Some(arg_claim_token)) THEN TRUE ELSE (IF (lease_expires_at_utc_ms = None) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None) <= now_utc_ms) THEN TRUE ELSE (IF (misfire_deadline_utc_ms < now_utc_ms) THEN TRUE ELSE (redelivery = "AfterUnprovenDispatch")))))
+    /\ (IF (claim_token # Some(arg_claim_token)) THEN TRUE ELSE (IF (lease_expires_at_utc_ms = None) THEN TRUE ELSE (IF ((IF "value" \in DOMAIN lease_expires_at_utc_ms THEN lease_expires_at_utc_ms["value"] ELSE None) <= now_utc_ms) THEN TRUE ELSE (IF (misfire_deadline_utc_ms < now_utc_ms) THEN TRUE ELSE (IF (redelivery = "AfterUnprovenDispatch") THEN TRUE ELSE (busy_lookup_only # (redelivery = "BusyLookup")))))))
 
 GuardEnabled_LeaseExpiredFromClaimed ==
     /\ phase = "Claimed"
@@ -2268,7 +2283,7 @@ Checked_DeliveryFailureScheduleMandateUnavailable(reason, detail, at_utc_ms) ==
 
 Checked_TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeReadyClaimed(outcome)
-    /\ IF ((GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2276,7 +2291,7 @@ Checked_TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms, resident
 
 Checked_TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)
-    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2284,15 +2299,23 @@ Checked_TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms, r
 
 Checked_TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)
-    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms, resident_identity)
             /\ ambiguous_transition' = FALSE
 
+Checked_TargetProbeBusyCheckAdmission(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
+    /\ GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ TargetProbeBusyCheckAdmission(outcome, redelivery, detail, at_utc_ms, resident_identity)
+            /\ ambiguous_transition' = FALSE
+
 Checked_TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)
-    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2300,7 +2323,7 @@ Checked_TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms, resi
 
 Checked_TargetProbeMissingBoundResident(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)
-    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeMissingBoundResident(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2308,7 +2331,7 @@ Checked_TargetProbeMissingBoundResident(outcome, redelivery, detail, at_utc_ms, 
 
 Checked_TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)
-    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2316,7 +2339,7 @@ Checked_TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms, r
 
 Checked_TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity) ==
     /\ GuardEnabled_TargetProbeMissingMisfireByPolicy(outcome, resident_identity)
-    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)))
+    /\ IF ((GuardEnabled_TargetProbeReadyClaimed(outcome)) \/ (GuardEnabled_TargetProbeBusyAllowedByPolicy(outcome)) \/ (GuardEnabled_TargetProbeBusyExistingRedelivery(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeBusyCheckAdmission(outcome, redelivery)) \/ (GuardEnabled_TargetProbeBusySkipByPolicy(outcome, redelivery, resident_identity)) \/ (GuardEnabled_TargetProbeMissingBoundResident(outcome, resident_identity)) \/ (GuardEnabled_TargetProbeMissingSkipByPolicy(outcome, resident_identity)))
        THEN /\ ambiguous_transition' = TRUE
             /\ UNCHANGED vars
        ELSE /\ TargetProbeMissingMisfireByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2341,6 +2364,14 @@ Checked_ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, detail, at_utc
             /\ UNCHANGED vars
        ELSE /\ ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, detail, at_utc_ms)
             /\ ambiguous_transition' = FALSE
+
+Checked_BusyNotAdmittedFromDispatching(at_utc_ms) ==
+    /\ BusyNotAdmittedFromDispatching(at_utc_ms)
+    /\ ambiguous_transition' = FALSE
+
+Checked_BusyNotAdmittedAfterSupersession(at_utc_ms) ==
+    /\ BusyNotAdmittedAfterSupersession(at_utc_ms)
+    /\ ambiguous_transition' = FALSE
 
 Checked_UnprovenLateNotAdmittedFromClaimed(admission_evidence, detail, at_utc_ms) ==
     /\ UnprovenLateNotAdmittedFromClaimed(admission_evidence, detail, at_utc_ms)
@@ -2703,6 +2734,7 @@ ExclusivityNext ==
     \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeReadyClaimed(outcome, redelivery, detail, at_utc_ms, resident_identity)
     \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeBusyAllowedByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
     \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeBusyExistingRedelivery(outcome, redelivery, detail, at_utc_ms, resident_identity)
+    \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeBusyCheckAdmission(outcome, redelivery, detail, at_utc_ms, resident_identity)
     \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeBusySkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
     \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeMissingBoundResident(outcome, redelivery, detail, at_utc_ms, resident_identity)
     \/ (phase = "Claimed") /\ \E outcome \in OccurrenceTargetProbeOutcomeValues : \E redelivery \in ClaimRedeliveryValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : \E resident_identity \in BOOLEAN : Checked_TargetProbeMissingSkipByPolicy(outcome, redelivery, detail, at_utc_ms, resident_identity)
@@ -2710,6 +2742,8 @@ ExclusivityNext ==
     \/ (phase = "Pending") /\ \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : Checked_DueMisfirePending(detail, at_utc_ms)
     \/ (phase = "Pending") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : Checked_ReclaimExhaustedAfterAdmission(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Pending") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : Checked_ReclaimExhaustedAfterUnprovenDispatch(admission_evidence, detail, at_utc_ms)
+    \/ (phase = "Dispatching") /\ \E at_utc_ms \in 0..2 : Checked_BusyNotAdmittedFromDispatching(at_utc_ms)
+    \/ (phase = "Superseded") /\ \E at_utc_ms \in 0..2 : Checked_BusyNotAdmittedAfterSupersession(at_utc_ms)
     \/ (phase = "Claimed") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : Checked_UnprovenLateNotAdmittedFromClaimed(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Dispatching") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : Checked_UnprovenLateNotAdmittedFromDispatching(admission_evidence, detail, at_utc_ms)
     \/ (phase = "Superseded") /\ \E admission_evidence \in AdmissionEvidenceValues : \E detail \in OptionStringValues : \E at_utc_ms \in 0..2 : Checked_UnprovenLateNotAdmittedAfterSupersession(admission_evidence, detail, at_utc_ms)

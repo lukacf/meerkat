@@ -4,40 +4,44 @@ description: "Use Node service operations, native application composition and a 
 icon: "js"
 ---
 
-`@rkat/toolkit` is an ESM package. Its 0.9.16 release supports Node 22.12.0 or newer. The service libraries run without Meerkat, Meta or a model. The browser UI has a separate entrypoint.
+Use `@rkat/toolkit` to call services from Node.js. It also provides a
+separate [browser UI](/connect/sdks/ui). If you only want to [give an agent a
+tool](/connect/quickstart#give-one-agent-a-tool), skip the SDK.
 
 ## Install
 
-Choose a published tag in [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v) and set `CONNECT_VERSION` to its numeric version. Install the package listed on that release:
+Use **Node.js 22.12 or later**. For current development, build the package
+from the checkout that matches your application. The Connect and Forge
+platform downloads do not distribute a standalone npm tarball.
 
-```sh
-: "${CONNECT_VERSION:?Set CONNECT_VERSION from the published Connect tag}"
-npm install "https://github.com/lukacf/meerkat/releases/download/connect-v${CONNECT_VERSION}/rkat-toolkit-${CONNECT_VERSION}.tgz"
-```
+<Accordion title="Maintaining a standalone Connect 0.9.16 application">
+  Find version **0.9.16** in [standalone Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v).
+  Download the `rkat-toolkit` tarball and `SHA256SUMS`. Check the tarball
+  against its entry before installing. With the file in your application directory, run
+
+  ```sh
+  CONNECT_VERSION=0.9.16
+  npm install "./rkat-toolkit-${CONNECT_VERSION}.tgz"
+  ```
+</Accordion>
 
 ## Build from source
 
-In a checkout of this repository, first build the two SDKs the package links for
-development: `sdks/typescript` (`npm install --ignore-scripts`, then `npm run build`)
-and `meta/sdk/typescript` (`npm ci --ignore-scripts`, then `npm run build`). Then,
-from `connect/sdk/typescript/`, install the locked tooling:
+The Toolkit links to the Core and Meta SDKs in the same checkout. Build them
+in order. Run these commands from the repository root in a POSIX shell.
 
 ```sh
-npm ci --ignore-scripts
+(cd sdks/typescript && npm install --ignore-scripts && npm run build)
+(cd meta/sdk/typescript && npm ci --ignore-scripts && npm run build)
+(cd connect/sdk/typescript && npm ci --ignore-scripts && npm run build && npm pack --ignore-scripts)
 ```
 
-The source links `@rkat/sdk` and `@rkat/meta-sdk` from the same checkout, so the
-package builds against the SDKs of the same commit.
-Native development compositions also require a matching gateway and explicit
-SDK provenance; see [BUILDING.md](https://github.com/lukacf/meerkat/blob/main/connect/BUILDING.md#sdks).
-Then build and pack:
+The last command prints the tarball name. Install that file in your
+application using `npm install /absolute/path/to/the-file.tgz`, then
+[import a service operation](#import-an-explicit-operation).
 
-```sh
-npm run build
-npm pack --ignore-scripts
-```
-
-The build emits ESM and declarations in `dist`; packing creates a local archive. Select the actual returned archive in an isolated consumer.
+For native applications, [build the matching Connect gateway](https://github.com/lukacf/meerkat/blob/main/connect/BUILDING.md#build-a-compatible-development-checkout)
+and record the SDK sources. This path requires `toolkit_gateway` and the host’s resource bundle.
 
 ## Native application composition
 

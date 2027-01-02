@@ -4,29 +4,46 @@ description: "Call service operations and embed native setup in a Python applica
 icon: "python"
 ---
 
-The distribution is `meerkat-toolkit`. Its 0.9.16 wheel requires Python 3.11
-or newer. Import concrete `meerkat_toolkit` submodules; the root package exports
-no operation classes.
+Use `meerkat-toolkit` to call a service from your own code. If you only
+want to [give an agent a tool](/quickstart#give-one-agent-a-tool), skip the SDK.
 
 ## Install
 
-Choose a published tag in [Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v) and set `CONNECT_VERSION` to its numeric version. Install the wheel listed on that release with the optional service profile you need:
+For current development, use **Python 3.11 or later** and the source checkout
+that matches your application. The Connect and Forge platform downloads
+do not distribute a standalone Toolkit wheel.
+
+From the repository root, install the Slack extra and check the import.
+This check makes no Slack request.
 
 ```sh
-: "${CONNECT_VERSION:?Set CONNECT_VERSION from the published Connect tag}"
 python3 -m venv .venv-toolkit
-.venv-toolkit/bin/python -m pip install \
-  "meerkat-toolkit[slack] @ https://github.com/lukacf/meerkat/releases/download/connect-v${CONNECT_VERSION}/meerkat_toolkit-${CONNECT_VERSION}-py3-none-any.whl"
+.venv-toolkit/bin/python -m pip install './connect/sdk/python[slack]'
+.venv-toolkit/bin/python -c 'from meerkat_toolkit.connectors.slack import SlackOperations; print(SlackOperations.__name__)'
 ```
 
-For source development, use `.venv-toolkit/bin/python -m pip install './connect/sdk/python[slack]'` from the repository root.
+On Windows, use `.venv-toolkit\Scripts\python.exe` for the virtual environment.
+Import classes from their service modules, as in the [connector guide](/sdks/python-connectors).
+
+<Accordion title="Maintaining a standalone Connect 0.9.16 application">
+  Find version **0.9.16** in [standalone Connect releases](https://github.com/lukacf/meerkat/releases?q=connect-v).
+  Download the `meerkat_toolkit` wheel and `SHA256SUMS`. Check the wheel
+  against its entry before installing. From the download directory, run
+
+  ```sh
+  CONNECT_VERSION=0.9.16
+  python3 -m venv .venv-connect-016
+  .venv-connect-016/bin/python -m pip install \
+    "./meerkat_toolkit-${CONNECT_VERSION}-py3-none-any.whl[slack]"
+  ```
+</Accordion>
 
 | Extra | Purpose |
 | --- | --- |
 | `home-assistant`, `gmail`, `google-calendar`, `google-drive`, `slack` | Selected HTTPX/AnyIO service operations |
 | `paired-host-live` | Live image input for a paired host |
 | `telegram` | Telegram provider normalization dependency |
-| `native-host` | Application composition; the wheel pins its required `meerkat-meta` version. Use the gateway from the same Connect release. |
+| `native-host` | Native applications need the pinned `meerkat-meta` version and matching `toolkit_gateway`. Forge’s `rpc_gateway` serves a different purpose. |
 
 Service extras currently require HTTPX `>=0.28.1,<0.29` and AnyIO `>=4.13,<5`. The stdlib-only Gmail formatting and base Telegram wire transport do not require those extras.
 

@@ -3,7 +3,7 @@
 //!
 //! The owner decides nothing about native delivery. It persists its intent
 //! before every native effect, reads the native owner's evidence after it,
-//! and moves a batch only through [`BatchState::apply`] as the store applies
+//! and moves a batch only through [`Batch::decide`] as the store applies
 //! it. The dispatcher runs when something changed (an announcement was
 //! captured for a subscription, a subscription resumed, a batch is due) or
 //! when a computed deadline passes. Its timer is a hint: no batch moves
@@ -548,6 +548,24 @@ enum Interest {
 /// Consumed once, after a successful fenced write.
 struct Permit(Batch);
 
+/// Only the holder of the original dispatch permit can report its refusal.
+/// An absence read after restart has no such permit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPeerRequest {
+    id: BatchId,
+    revision: u64,
+}
+
+impl RefusedPeerRequest {
+    pub(super) fn is_sole_request(&self, batch: &Batch) -> bool {
+        batch.route == MemberRoute::Peer
+            && batch.peer_attempts_tracked
+            && self.id == batch.id
+            && self.revision == batch.revision
+            && matches!(batch.state, BatchState::Submitting { attempt: 1 })
+    }
+}
+
 fn system_clock() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -706,7 +724,7 @@ pub trait SourceRunners: Send + Sync {
 
 /// What the last check before a submission decided.
 enum LastCheck {
-    Passed,
+    Passed(Option<MemberFacts>),
     /// An item fails, and the batch may not be cancelled now.
     Failed,
     Cancelled(Box<Batch>),
@@ -724,6 +742,16 @@ enum SubmitStep {
     /// Nothing was committed and the batch is owed again: submit it again at
     /// the slowest settle pace.
     Owed,
+}
+
+impl SubmitStep {
+    fn from_committed(batch: Batch) -> Self {
+        if matches!(batch.state, BatchState::Submitting { .. }) {
+            Self::ReadStatus
+        } else {
+            Self::Moved(Box::new(batch))
+        }
+    }
 }
 
 /// Why a member was not made ready for a submission.
@@ -2762,9 +2790,7 @@ impl AnnouncementService {
             // reads it even after its own late reads ended; an answer that
             // leaves it unknown schedules them again, one per quiet window,
             // until retention prunes the batch.
-            if BatchStateTag::UNCONFIRMED.contains(&batch.state.tag())
-                && batch.state.late().is_none_or(|late| !late.is_final())
-            {
+            if batch.awaits_late_read() {
                 self.read_late_one(&batch, now).await?;
                 self.inner
                     .store
@@ -2784,7 +2810,7 @@ impl AnnouncementService {
     async fn observe(&self, batch: Batch) -> Result<DeliveryObservation, AnnouncementError> {
         let marker = self.suspend_marker(&batch.member);
         let handling = self.inner.store.handling(&batch.id).await?;
-        if batch.state.tag() == BatchStateTag::Sealed {
+        if batch.state.tag() == BatchStateTag::Sealed && !batch.needs_peer_recovery() {
             return Ok(DeliveryObservation {
                 batch,
                 native: NativeObservation::NotSubmitted,
@@ -3399,10 +3425,10 @@ impl AnnouncementService {
             match self
                 .inner
                 .store
-                .check_before_submission(&batch.id, batch.version(), facts, may_cancel, now)
+                .check_before_submission(&batch.id, batch.version(), facts.clone(), may_cancel, now)
                 .await?
             {
-                SubmissionCheck::Passed => LastCheck::Passed,
+                SubmissionCheck::Passed => LastCheck::Passed(facts),
                 SubmissionCheck::Cancelled(cancelled) => LastCheck::Cancelled(cancelled),
                 _ => LastCheck::Failed,
             },
@@ -3675,7 +3701,9 @@ impl AnnouncementService {
     /// Which subscriptions still want this batch's announcements: delivery
     /// needs one active subscription; paused ones hold the batch until they
     /// resume; when every one is cancelled the batch is no longer wanted.
-    async fn interest(&self, batch: &Batch) -> Result<Interest, AnnouncementError> {
+    /// Replaying the whole body of an outstanding peer request requires
+    /// every registration in that immutable batch to remain active.
+    async fn interest(&self, batch: &Batch, replay: bool) -> Result<Interest, AnnouncementError> {
         let subscriptions = batch
             .items
             .iter()
@@ -3684,13 +3712,20 @@ impl AnnouncementService {
         let mut interest = Interest::None;
         for id in subscriptions {
             let Some(subscription) = self.inner.store.subscription(&id).await? else {
+                if replay {
+                    return Ok(Interest::None);
+                }
                 continue;
             };
             use super::registration::{
                 Interest as RegistrationInterest, interest as registration_interest,
             };
             match registration_interest(&subscription)? {
+                RegistrationInterest::Active if replay => interest = Interest::Active,
                 RegistrationInterest::Active => return Ok(Interest::Active),
+                RegistrationInterest::Paused | RegistrationInterest::Gone(_) if replay => {
+                    return Ok(Interest::None);
+                }
                 RegistrationInterest::Paused => interest = Interest::Paused,
                 RegistrationInterest::Gone(_) => {}
             }
@@ -3702,7 +3737,7 @@ impl AnnouncementService {
         &self,
         batch: &Batch,
     ) -> Result<Option<SuccessorBatch>, AnnouncementError> {
-        if self.interest(batch).await? == Interest::None {
+        if self.interest(batch, false).await? == Interest::None {
             return Ok(None);
         }
         let id = new_batch_id()?;
@@ -3840,8 +3875,8 @@ impl AnnouncementService {
     /// status read has brought. Once it was sealed before the retention
     /// window, every item it holds is at least that old. For a member on a
     /// peer gateway its last submission must also be older than the quiet
-    /// window, so a request still in flight is refused as stale instead of
-    /// landing after the expiry; until then nothing is submitted again.
+    /// window. This bounds observation. It does not prove that a request
+    /// already inside native submission cannot still commit.
     fn expiry(&self, batch: &Batch, now: u64) -> Expiry {
         let config = &self.inner.config;
         if now.saturating_sub(batch.sealed_at_ms) < config.retention_ms {
@@ -3854,11 +3889,7 @@ impl AnnouncementService {
         Expiry::AfterQuietWindow(batch.updated_at_ms.saturating_add(quiet).saturating_add(1))
     }
 
-    /// The quiet window after a submission to a peer. A peer accepts a
-    /// request while its issue time is within the window of its own clock,
-    /// and commits it by that deadline or not at all: the wait covers this
-    /// gateway's window and the slowest settle pause past it, for a request
-    /// issued late in a round or read by a clock a little behind.
+    /// Pace observation by the request window and the slowest settle pause.
     fn quiet_ms(&self) -> u64 {
         let config = &self.inner.config;
         config
@@ -3898,29 +3929,38 @@ impl AnnouncementService {
     }
 
     async fn read_late_one(&self, batch: &Batch, now: u64) -> Result<(), AnnouncementError> {
+        let again = Some(now.saturating_add(self.quiet_ms()));
+        let peer = batch.route == MemberRoute::Peer;
         // A route that contradicts its member is never read.
         if self.route_refusal(batch).is_some() {
             self.inner
                 .store
-                .record_late_read(&batch.id, batch.version(), None, None)
+                .record_late_read(
+                    &batch.id,
+                    batch.version(),
+                    None,
+                    if peer { again } else { None },
+                )
                 .await?;
             return Ok(());
         }
-        let again = Some(now.saturating_add(self.quiet_ms()));
         let (late, next) = match self.inner.native.status(batch).await {
+            // The peer may not see the original binding yet or may now be
+            // serving another grant scope. Do not finalize an absent read.
+            Ok(NativeStatus::NotCommitted) | Err(NativeStatusError::Blocked { .. }) if peer => {
+                (None, again)
+            }
             Ok(status) => {
                 // A status about another delivery contradicts the batch: it
                 // is kept as it was read, and nothing more is read.
-                let contradicts = batch.state.late_names_other_delivery(&status);
                 let late = batch
                     .state
                     .late_news(status)
                     .map(|status| LateOutcome { status, at_ms: now });
-                let done = contradicts
-                    || late
-                        .as_ref()
-                        .or(batch.state.late())
-                        .is_some_and(LateOutcome::is_final);
+                let done = late
+                    .as_ref()
+                    .or(batch.state.late())
+                    .is_some_and(|outcome| batch.ends_late_reads(outcome));
                 (late, if done { None } else { again })
             }
             Err(NativeStatusError::Unavailable { .. }) => (None, again),
@@ -3933,7 +3973,7 @@ impl AnnouncementService {
                     now,
                 )
                 .await;
-                (None, None)
+                (None, if peer { again } else { None })
             }
             // The read rules out any later one.
             Err(NativeStatusError::Blocked { .. }) => (None, None),
@@ -4050,19 +4090,31 @@ impl AnnouncementService {
         Ok(committed.batch)
     }
 
-    async fn begin(&self, batch: &Batch, event: BatchEvent) -> Result<Permit, AnnouncementError> {
+    async fn begin(
+        &self,
+        batch: &Batch,
+        event: BatchEvent,
+    ) -> Result<Option<Permit>, AnnouncementError> {
+        let peer_send = batch.route == MemberRoute::Peer
+            && matches!(
+                event,
+                BatchEvent::BeginSubmit(_) | BatchEvent::RetryNotCommitted(_)
+            );
         let step = self
             .inner
             .store
             .advance_batch(&batch.id, batch.version(), event, self.now())
             .await?;
+        if peer_send && step.after == AfterCommit::Observe {
+            return Ok(None);
+        }
         if step.after != AfterCommit::Submit {
             return Err(AnnouncementStoreError::Invalid(
                 "batch did not authorize submission".into(),
             )
             .into());
         }
-        Ok(Permit(step.batch))
+        Ok(Some(Permit(step.batch)))
     }
 
     async fn next_dispatch(
@@ -4071,9 +4123,11 @@ impl AnnouncementService {
         now: u64,
         attempted: bool,
     ) -> Result<(Dispatch, Expiry), AnnouncementError> {
-        let interest = self.interest(batch).await?;
+        let replay = batch.route == MemberRoute::Peer
+            && matches!(batch.state, BatchState::Submitting { .. });
+        let interest = self.interest(batch, replay).await?;
         let expiry = self.expiry(batch, now);
-        let action = batch.state.dispatch(BatchInput::Check {
+        let action = batch.dispatch(BatchInput::Check {
             wanted: interest != Interest::None,
             paused: interest == Interest::Paused,
             due: expiry != Expiry::NotYet,
@@ -4086,10 +4140,14 @@ impl AnnouncementService {
     /// Advance one batch as far as native evidence allows now. Returns when
     /// it should be looked at again, or `None` once it is settled.
     async fn drive(&self, mut batch: Batch, now: u64) -> Result<Option<u64>, AnnouncementError> {
+        if batch.needs_peer_recovery() {
+            batch = self.apply(&batch, BatchEvent::ResumeEvidence, now).await?;
+        }
         // A route that contradicts its member blocks the batch before
         // anything is prepared, ended, submitted or read for it: no member
         // of this gateway's mob is touched in that member's place.
         if BatchStateTag::UNSETTLED.contains(&batch.state.tag())
+            && (batch.route != MemberRoute::Peer || batch.state.tag() == BatchStateTag::Sealed)
             && let Some(refusal) = self.route_refusal(&batch)
         {
             self.apply(
@@ -4122,10 +4180,17 @@ impl AnnouncementService {
                             batch = self.apply(&batch, BatchEvent::Expire, now).await?;
                             continue;
                         }
+                        (Dispatch::Unverified, _) => {
+                            batch = self
+                                .apply(&batch, BatchEvent::ExpireUnverified, now)
+                                .await?;
+                            continue;
+                        }
                         (Dispatch::Quiet, Expiry::AfterQuietWindow(due)) => return Ok(Some(due)),
                         (Dispatch::Quiet, _) => return Ok(retry_at),
                         (Dispatch::Pause, _) => return Ok(None),
                         (Dispatch::NextRound, _) => return Ok(owed_at),
+                        (Dispatch::PrepareReplay, _) => return Ok(retry_at),
                         (Dispatch::Prepare, _) => {}
                     }
                     if batch.route == MemberRoute::Child
@@ -4143,14 +4208,14 @@ impl AnnouncementService {
                         Err(PrepareStep::Waits) => return Ok(owed_at),
                         Err(PrepareStep::NotYet) => return Ok(retry_at),
                     }
-                    // The last point Meta controls: a member that stopped
-                    // passing since the seal gets nothing of it. A peer
+                    // Check the addressed roster. For peers the writer also
+                    // checks the current routes when issuing a permit. A peer
                     // batch submitted before is never cancelled while its
                     // last request may still commit, and past that window
                     // what the request did is read first.
                     let peer = self.peer_request_open(&batch, now);
-                    match self.last_check(&batch, peer.is_none(), now).await? {
-                        LastCheck::Passed => {}
+                    let facts = match self.last_check(&batch, peer.is_none(), now).await? {
+                        LastCheck::Passed(facts) => facts,
                         LastCheck::Cancelled(cancelled) => {
                             batch = *cancelled;
                             continue;
@@ -4166,7 +4231,7 @@ impl AnnouncementService {
                                         batch = *cancelled;
                                         continue;
                                     }
-                                    LastCheck::Passed => {}
+                                    LastCheck::Passed(facts) => facts,
                                     LastCheck::Failed | LastCheck::Deferred => {
                                         return Ok(retry_at);
                                     }
@@ -4183,10 +4248,14 @@ impl AnnouncementService {
                             }
                             Err(_) => return Ok(retry_at),
                         },
-                    }
+                    };
                     // Stamped when the request is issued, not when the
                     // round began: a peer's window runs from the issue.
-                    let permit = self.begin(&batch, BatchEvent::BeginSubmit).await?;
+                    let Some(permit) = self.begin(&batch, BatchEvent::BeginSubmit(facts)).await?
+                    else {
+                        // The writer released this unsent seal for a fresh batch.
+                        return Ok(None);
+                    };
                     super::faults::after_begin_submit();
                     submitted_this_round = true;
                     match self.submit(permit, now).await? {
@@ -4220,7 +4289,7 @@ impl AnnouncementService {
                     };
                     match status {
                         NativeStatus::NotCommitted => {
-                            match self
+                            let may_release = match self
                                 .next_dispatch(&batch, now, submitted_this_round)
                                 .await?
                             {
@@ -4236,14 +4305,21 @@ impl AnnouncementService {
                                         .await?;
                                     continue;
                                 }
+                                (Dispatch::Unverified, _) => {
+                                    batch = self
+                                        .apply(&batch, BatchEvent::ExpireUnverified, now)
+                                        .await?;
+                                    continue;
+                                }
                                 (Dispatch::Quiet, Expiry::AfterQuietWindow(due)) => {
                                     return Ok(Some(due));
                                 }
                                 (Dispatch::Quiet, _) => return Ok(retry_at),
                                 (Dispatch::Pause, _) => return Ok(None),
                                 (Dispatch::NextRound, _) => return Ok(retry_at),
-                                (Dispatch::Prepare, _) => {}
-                            }
+                                (Dispatch::Prepare, _) => true,
+                                (Dispatch::PrepareReplay, _) => false,
+                            };
                             if batch.route == MemberRoute::Child
                                 && self.addressed_member_mob_ended(&batch.member, now).await?
                             {
@@ -4259,24 +4335,23 @@ impl AnnouncementService {
                                 Err(PrepareStep::Waits) => return Ok(owed_at),
                                 Err(PrepareStep::NotYet) => return Ok(retry_at),
                             }
-                            // Every resubmission is checked again first. A
-                            // peer's earlier request may still commit inside
-                            // the quiet window: then the batch waits.
-                            let open = self.peer_request_open(&batch, now) == Some(true);
-                            match self.last_check(&batch, !open, now).await? {
-                                LastCheck::Passed => {}
+                            // The peer's absence permits only the identical
+                            // replay. Failed checks must retain the old key.
+                            let facts = match self.last_check(&batch, may_release, now).await? {
+                                LastCheck::Passed(facts) => facts,
                                 LastCheck::Cancelled(cancelled) => {
                                     batch = *cancelled;
                                     continue;
                                 }
                                 LastCheck::Deferred => return Ok(retry_at),
-                                LastCheck::Failed => {
-                                    return Ok(Some(
-                                        self.peer_window_end(&batch).saturating_add(1),
-                                    ));
-                                }
-                            }
-                            let permit = self.begin(&batch, BatchEvent::RetryNotCommitted).await?;
+                                LastCheck::Failed => return Ok(retry_at),
+                            };
+                            let Some(permit) = self
+                                .begin(&batch, BatchEvent::RetryNotCommitted(facts))
+                                .await?
+                            else {
+                                return Ok(retry_at);
+                            };
                             submitted_this_round = true;
                             match self.submit(permit, now).await? {
                                 SubmitStep::Moved(next) => batch = *next,
@@ -4312,9 +4387,9 @@ impl AnnouncementService {
                         // one, nor leaves it waiting on that delivery.
                         NativeStatus::Pending { receipt, .. } => {
                             match batch.state.other_delivery(&receipt) {
-                                Some(cause) => {
+                                Some(_) => {
                                     batch = self
-                                        .apply(&batch, BatchEvent::Block { cause }, now)
+                                        .apply(&batch, BatchEvent::PendingConflict { receipt }, now)
                                         .await?;
                                 }
                                 None => {
@@ -4425,7 +4500,19 @@ impl AnnouncementService {
     /// was, with the reason marked; only a read that rules the batch out
     /// blocks it, and only the member's departure ends anything.
     async fn read_status(&self, batch: &Batch, now: u64) -> Result<StatusStep, AnnouncementError> {
+        let peer = batch.route == MemberRoute::Peer;
+        if peer && self.route_refusal(batch).is_some() {
+            return Ok(StatusStep::Wait);
+        }
         match self.inner.native.status(batch).await {
+            // A change in visibility cannot invalidate a receipt or close
+            // an earlier peer request. Keep polling under its original key.
+            Ok(NativeStatus::NotCommitted)
+                if peer && matches!(batch.state, BatchState::Committed { .. }) =>
+            {
+                Ok(StatusStep::Wait)
+            }
+            Err(NativeStatusError::Blocked { .. }) if peer => Ok(StatusStep::Wait),
             // An answered read ends the wait it marked; what it says decides
             // the batch.
             Ok(status) => {
@@ -4558,6 +4645,10 @@ impl AnnouncementService {
     /// gone for good.
     async fn submit(&self, permit: Permit, now: u64) -> Result<SubmitStep, AnnouncementError> {
         let batch = &permit.0;
+        let refused = RefusedPeerRequest {
+            id: batch.id.clone(),
+            revision: batch.revision,
+        };
         let event = match self.inner.native.submit(batch, now).await {
             Ok(receipt) => {
                 self.unmark(&batch.member).await;
@@ -4569,10 +4660,15 @@ impl AnnouncementService {
                     member = %batch.member,
                     cause = %cause,
                     evidence = evidence.as_str(),
-                    "announcement submission committed nothing; the batch is owed again"
+                    "this announcement attempt committed nothing"
                 );
                 self.mark(&batch.member, cause, evidence, now).await;
-                self.apply(batch, BatchEvent::SubmitRefused, now).await?;
+                let refusal = if batch.route == MemberRoute::Peer {
+                    BatchEvent::PeerSubmitRefused(refused)
+                } else {
+                    BatchEvent::SubmitRefused
+                };
+                self.apply(batch, refusal, now).await?;
                 return Ok(SubmitStep::Owed);
             }
             Err(NativeSubmitError::OutcomeUnknown {
@@ -4590,29 +4686,39 @@ impl AnnouncementService {
                 self.mark(&batch.member, cause, evidence, now).await;
                 return Ok(SubmitStep::ReadStatus);
             }
-            Err(NativeSubmitError::Blocked { cause, detail }) => BatchEvent::Block {
-                cause: cause.with_detail(&detail),
-            },
-            // The member departed for good: nothing was committed, the batch
-            // settles as refused and the member's subscriptions end.
+            Err(NativeSubmitError::Blocked { cause, detail }) => {
+                let cause = cause.with_detail(&detail);
+                if batch.route == MemberRoute::Peer {
+                    BatchEvent::PeerSubmitBlocked {
+                        request: refused,
+                        cause,
+                    }
+                } else {
+                    BatchEvent::Block { cause }
+                }
+            }
+            // A departure ends subscriptions even when the batch must
+            // continue to observe a prior peer request.
             Err(NativeSubmitError::MemberGone(departure)) => {
                 let end = SubscriptionEnd::MemberDeparted { departure };
-                let refused = self
-                    .apply(
-                        batch,
-                        BatchEvent::NativeRefused {
-                            reason: end.to_string(),
-                            receipt: None,
-                        },
-                        now,
-                    )
-                    .await?;
+                let event = if batch.route == MemberRoute::Peer {
+                    BatchEvent::PeerMemberGone {
+                        request: refused,
+                        reason: end.to_string(),
+                    }
+                } else {
+                    BatchEvent::NativeRefused {
+                        reason: end.to_string(),
+                        receipt: None,
+                    }
+                };
+                let next = self.apply(batch, event, now).await?;
                 self.end_member(&batch.member, end, now).await;
-                return Ok(SubmitStep::Moved(Box::new(refused)));
+                return Ok(SubmitStep::from_committed(next));
             }
         };
         self.apply(batch, event, now)
             .await
-            .map(|next| SubmitStep::Moved(Box::new(next)))
+            .map(SubmitStep::from_committed)
     }
 }

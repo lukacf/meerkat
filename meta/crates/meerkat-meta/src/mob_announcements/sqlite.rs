@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -294,6 +295,9 @@ pub trait ConnectionGuard: Send + Sync {
 #[derive(Clone)]
 pub struct SqliteAnnouncementStore {
     backend: Backend,
+    // Skip the compatibility query after the last old timer has been
+    // serviced. This cache is discarded on every open.
+    legacy_late_reads_drained: Arc<AtomicBool>,
 }
 
 /// Where a store's tables live.
@@ -352,6 +356,7 @@ impl SqliteAnnouncementStore {
                 connection: Arc::new(Mutex::new(connection)),
                 guard,
             },
+            legacy_late_reads_drained: Arc::default(),
         }
     }
 
@@ -359,6 +364,7 @@ impl SqliteAnnouncementStore {
     pub(crate) fn over_host_store(mirror: Arc<super::host_store::AnnouncementMirror>) -> Self {
         Self {
             backend: Backend::HostStore(mirror),
+            legacy_late_reads_drained: Arc::default(),
         }
     }
 
@@ -1382,7 +1388,7 @@ fn cancel_unwanted_sealed(db: &Connection, id: &SubscriptionId, now_ms: u64) -> 
         let Some(batch) = load_batch(db, &batch_id)? else {
             continue;
         };
-        if batch.state.tag() != BatchStateTag::Sealed {
+        if batch.state.tag() != BatchStateTag::Sealed || batch.needs_peer_recovery() {
             continue;
         }
         let mut wanted = false;
@@ -1921,7 +1927,9 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
         let Some(batch) = load_batch(db, &BatchId::new(id)?)? else {
             continue;
         };
-        commit_loaded(db, batch, &BatchEvent::Release, now_ms)?;
+        if !batch.needs_peer_recovery() {
+            commit_loaded(db, batch, &BatchEvent::Release, now_ms)?;
+        }
     }
 
     // The mob leaves every live subscription that names it, and a
@@ -2486,6 +2494,7 @@ fn seal_batch_in(
     }
     let batch = Batch {
         revision: 0,
+        peer_attempts_tracked: route == MemberRoute::Peer,
         id: batch_id.clone(),
         member: member.clone(),
         items: batch_items,
@@ -2678,19 +2687,49 @@ fn commit_loaded(
     event: &BatchEvent,
     now_ms: u64,
 ) -> Result<CommittedBatch> {
-    let plan = batch.state.decide(event, || {
-        db.query_row(
-            by_registration!(
-                Retained,
-                "SELECT EXISTS(SELECT 1 FROM owed_announcements m
+    // A preliminary read may predate a source change. Check each active
+    // row against the current destination and source under the permit's
+    // writer fence, using the roster facts read from the addressed member.
+    let mut announcements = BTreeMap::new();
+    let mut verdicts = BTreeMap::<(MobId, u64), RowsVerdict>::new();
+    let peer_facts = match event {
+        BatchEvent::BeginSubmit(facts) | BatchEvent::RetryNotCommitted(facts)
+            if batch.route == MemberRoute::Peer
+                && member_route_in(db, &batch.member)?
+                    .is_some_and(|row| row.route == batch.route) =>
+        {
+            Some(facts_of(&batch.member, facts.clone()))
+        }
+        _ => None,
+    };
+    let plan = batch.decide(
+        event,
+        || {
+            db.query_row(
+                by_registration!(
+                    Retained,
+                    "SELECT EXISTS(SELECT 1 FROM owed_announcements m
              JOIN member_subscriptions s ON s.id = m.subscription_id
              WHERE m.batch_id = ?1 AND s.state {phases})"
-            ),
-            params![batch.id.as_str()],
-            |row| row.get(0),
-        )
-        .map_err(storage)
-    })?;
+                ),
+                params![batch.id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+        },
+        |id| load_subscription(db, id),
+        |subscription, item| {
+            let Some(facts) = &peer_facts else {
+                return Ok(false);
+            };
+            let key = (item.mob_id.clone(), item.sequence);
+            let refusal = check_row(db, subscription, &key, facts, &mut announcements)?;
+            Ok(verdicts
+                .entry(key)
+                .or_default()
+                .record(subscription, refusal))
+        },
+    )?;
     batch.advance_revision()?;
     match plan.gaps {
         GapDisposition::Unchanged => {}
@@ -2703,6 +2742,32 @@ fn commit_loaded(
     match plan.items {
         Obligations::Retain => {}
         Obligations::Release => {
+            // A withdrawal can race the send permit. Carry the registration
+            // owner's retirement into its rows, leaving only live captures
+            // eligible for a later seal.
+            let mut retired = 0;
+            if batch.route == MemberRoute::Peer {
+                for id in batch
+                    .items
+                    .iter()
+                    .map(|i| &i.subscription_id)
+                    .collect::<BTreeSet<_>>()
+                {
+                    let row = load_subscription(db, id)?.ok_or_else(registration::inconsistent)?;
+                    if row.id != *id || row.member != batch.member {
+                        return Err(registration::inconsistent());
+                    }
+                    if let Some(end) = registration::retirement(&row)? {
+                        retired += db
+                            .execute(
+                                "UPDATE owed_announcements SET settlement = ?3
+                             WHERE batch_id = ?1 AND subscription_id = ?2 AND settlement IS NULL",
+                                params![batch.id.as_str(), id.as_str(), end.state().as_str()],
+                            )
+                            .map_err(storage)?;
+                    }
+                }
+            }
             let count = db
                 .execute(
                     "UPDATE owed_announcements SET batch_id = NULL
@@ -2710,7 +2775,16 @@ fn commit_loaded(
                     params![batch.id.as_str()],
                 )
                 .map_err(storage)?;
-            verify_owed(count, &batch)?;
+            verify_owed(count + retired, &batch)?;
+            // Hold only released rows whose item no active row could
+            // deliver. An unresolved replay retains its entire original set.
+            for (key, verdict) in verdicts {
+                if !verdict.passes {
+                    for (id, refusal) in verdict.refused {
+                        hold_owed(db, &id, &key, &batch.member, &refusal, now_ms)?;
+                    }
+                }
+            }
         }
         Obligations::Transfer(successor) => {
             if load_batch(db, &successor.id)?.is_some() {
@@ -2721,6 +2795,7 @@ fn commit_loaded(
             }
             let successor_batch = Batch {
                 revision: 0,
+                peer_attempts_tracked: batch.route == MemberRoute::Peer,
                 id: successor.id.clone(),
                 member: batch.member.clone(),
                 items: batch.items.clone(),
@@ -2754,7 +2829,13 @@ fn commit_loaded(
         set_late_read(db, &batch.id, Some(now_ms))?;
     }
     batch.state = plan.next;
-    batch.updated_at_ms = now_ms;
+    // Observation issues no request. Keep its original time even when a
+    // refusal reopens the batch for a future attempt.
+    let observing =
+        matches!(batch.state, BatchState::Submitting { .. }) && plan.after == AfterCommit::Observe;
+    if !observing && !matches!(event, BatchEvent::PeerSubmitRefused(_)) {
+        batch.updated_at_ms = now_ms;
+    }
     update_batch(db, &batch)?;
     if plan.after == AfterCommit::AuditAdmission {
         begin_handling(db, &batch, now_ms)?;
@@ -2916,11 +2997,9 @@ fn expire_in(
         add_gaps(db, &Member::from_key(&member)?, &member_gaps)?;
     }
 
-    // Sealed batches nothing native holds, sealed before the window: every
-    // item they hold is at least that old. A batch owed again after a
-    // refused submission was submitted before, and an earlier request for
-    // it may still commit until the quiet window after its last request
-    // has passed, so it waits that out first.
+    // A legacy sealed peer batch may still have an unanswered submission.
+    // Return it to observation so the owner can read the peer before
+    // settling it unverified. No elapsed window proves non-delivery.
     let mut statement = db
         .prepare(
             "SELECT id FROM announcement_batches
@@ -2945,8 +3024,12 @@ fn expire_in(
     }
     for id in sealed {
         let batch = load_batch(db, &id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
-        commit_loaded(db, batch, &BatchEvent::Expire, now_ms)?;
-        report.batches += 1;
+        if batch.needs_peer_recovery() {
+            commit_loaded(db, batch, &BatchEvent::ResumeEvidence, now_ms)?;
+        } else {
+            commit_loaded(db, batch, &BatchEvent::Expire, now_ms)?;
+            report.batches += 1;
+        }
     }
     Ok(report)
 }
@@ -4941,26 +5024,38 @@ fn withholding<'a>(
     facts: &RosterFacts,
 ) -> Option<(AuditReason, &'a OwnedTopic)> {
     let member = &subscription.member;
-    let mut refusal = None;
-    for topic in subscription.selector.topics.intersection(topics) {
-        // A topic no source owns lets the subscription capture.
-        let owned = owners.get(topic)?;
+    let refusal_for = |topic: &Topic, owned: &OwnedTopic| {
         let config = &owned.config;
-        let reason = if config.conversation_members.contains(member) {
-            AuditReason::RouteConflict
+        if config.conversation_members.contains(member) {
+            Some(AuditReason::RouteConflict)
         } else if !config
             .audience_of(topic)
             .is_some_and(|audience| covers(audience, member, facts.get(member)))
         {
-            AuditReason::AudienceNotCovered
+            Some(AuditReason::AudienceNotCovered)
         } else if config.topics.contains(topic)
             && !config.directly_routes(topic)
             && !config.triages(member, topic)
         {
-            AuditReason::NoDirectRoute
+            Some(AuditReason::NoDirectRoute)
         } else {
-            return None;
-        };
+            None
+        }
+    };
+    // A selector edit leaves older captures owed. If none of their topics
+    // match anymore, the row cannot identify which topic granted access.
+    // Check every source-owned topic on the retained announcement. A plain
+    // announcement has no such restrictions.
+    if subscription.selector.topics.is_disjoint(topics) {
+        return owners
+            .iter()
+            .find_map(|(topic, owned)| refusal_for(topic, owned).map(|reason| (reason, owned)));
+    }
+    let mut refusal = None;
+    for topic in subscription.selector.topics.intersection(topics) {
+        // Any selected topic with a valid route lets the row capture.
+        let owned = owners.get(topic)?;
+        let reason = refusal_for(topic, owned)?;
         refusal.get_or_insert((reason, owned));
     }
     refusal
@@ -5253,23 +5348,32 @@ fn hold_owed(
     refusal: &OwedRefusal,
     now_ms: u64,
 ) -> Result<()> {
-    db.execute(
-        "INSERT OR REPLACE INTO announcement_holds
+    // Releasing a seal may have settled a cancelled row since its
+    // coverage check. Only a still-open row can acquire an audited hold.
+    let held = db
+        .execute(
+            "INSERT OR REPLACE INTO announcement_holds
            (subscription_id, mob_id, sequence, member, source_id, generation, held_at_ms,
             checked_at_ms, record, kind, batch_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, 'coverage', NULL)",
-        params![
-            subscription_id.as_str(),
-            key.0.as_str(),
-            int(key.1)?,
-            member.key(),
-            refusal.source_id.as_ref().map_or("", SourceId::as_str),
-            int(refusal.generation)?,
-            int(now_ms)?,
-            encode(refusal)?,
-        ],
-    )
-    .map_err(storage)?;
+         SELECT subscription_id, mob_id, sequence, member, ?5, ?6, ?7, ?7, ?8, 'coverage', NULL
+         FROM owed_announcements
+         WHERE subscription_id = ?1 AND mob_id = ?2 AND sequence = ?3 AND member = ?4
+           AND settlement IS NULL AND batch_id IS NULL",
+            params![
+                subscription_id.as_str(),
+                key.0.as_str(),
+                int(key.1)?,
+                member.key(),
+                refusal.source_id.as_ref().map_or("", SourceId::as_str),
+                int(refusal.generation)?,
+                int(now_ms)?,
+                encode(refusal)?,
+            ],
+        )
+        .map_err(storage)?;
+    if held == 0 {
+        return Ok(());
+    }
     count_audit(
         db,
         &AuditKey {
@@ -5495,26 +5599,14 @@ fn failing_items(db: &Connection, batch: &Batch, facts: &RosterFacts) -> Result<
         let Some(subscription) = load_subscription(db, &item.subscription_id)? else {
             continue;
         };
-        if !announcements.contains_key(&key) {
-            let announcement = announcement_at(db, &key.0, key.1)?;
-            announcements.insert(key.clone(), announcement);
-        }
-        let announcement = announcements
-            .get(&key)
-            .ok_or_else(|| storage("a checked item lost its announcement"))?;
-        let refusal = owed_refusal(db, &subscription, announcement, facts)?;
+        let refusal = check_row(db, &subscription, &key, facts, &mut announcements)?;
         let entry = verdicts.entry(key).or_default();
         let verdict = if subscription.state.is_live() {
             &mut entry.live
         } else {
             &mut entry.not_live
         };
-        match refusal {
-            Some(refusal) => verdict
-                .refused
-                .push((item.subscription_id.clone(), refusal)),
-            None => verdict.passes = true,
-        }
+        verdict.record(&subscription, refusal);
     }
     let mut failing = Vec::new();
     for (key, ItemVerdicts { live, not_live }) in verdicts {
@@ -5533,6 +5625,22 @@ fn failing_items(db: &Connection, batch: &Batch, facts: &RosterFacts) -> Result<
     Ok(failing)
 }
 
+fn check_row(
+    db: &Connection,
+    subscription: &Subscription,
+    key: &(MobId, u64),
+    facts: &RosterFacts,
+    announcements: &mut BTreeMap<(MobId, u64), Announcement>,
+) -> Result<Option<OwedRefusal>> {
+    let announcement = match announcements.entry(key.clone()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(announcement_at(db, &key.0, key.1)?)
+        }
+    };
+    owed_refusal(db, subscription, announcement, facts)
+}
+
 /// An item's rows at a check: its live subscriptions' and the others'.
 #[derive(Default)]
 struct ItemVerdicts {
@@ -5546,6 +5654,18 @@ struct ItemVerdicts {
 struct RowsVerdict {
     passes: bool,
     refused: Vec<(SubscriptionId, OwedRefusal)>,
+}
+
+impl RowsVerdict {
+    fn record(&mut self, subscription: &Subscription, refusal: Option<OwedRefusal>) -> bool {
+        if let Some(refusal) = refusal {
+            self.refused.push((subscription.id.clone(), refusal));
+            false
+        } else {
+            self.passes = true;
+            true
+        }
+    }
 }
 
 /// A row an item's check refused: the owed row's subscription and item, and
@@ -6374,7 +6494,39 @@ impl AnnouncementStore for SqliteAnnouncementStore {
     }
 
     async fn late_reads_due(&self, now_ms: u64, limit: usize) -> Result<Vec<Batch>> {
+        let drained = Arc::clone(&self.legacy_late_reads_drained);
         self.run(move |db| {
+            let limit = limit.clamp(1, MAX_PAGE);
+            let mut due = Vec::new();
+            if !drained.load(Ordering::Relaxed) {
+                // An old sender could stop on an absent read or a failure
+                // to observe the peer, leaving even an empty or pending
+                // snapshot without a timer. Count only eligible records
+                // toward the page so a conflicting receipt cannot hide
+                // later rows. The normal versioned read restores the timer.
+                let mut legacy = db
+                    .prepare_cached(
+                        "SELECT record FROM announcement_batches
+                         WHERE state IN ('expired_unverified', 'committed_unconfirmed')
+                           AND late_read_at_ms IS NULL
+                           AND json_extract(record, '$.route') = 'peer'
+                         ORDER BY state, sealed_at_ms, id",
+                    )
+                    .map_err(storage)?;
+                let mut rows = legacy.query([]).map_err(storage)?;
+                while let Some(row) = rows.next().map_err(storage)? {
+                    let batch: Batch = decode(&row.get::<_, String>(0).map_err(storage)?)?;
+                    if !batch.peer_attempts_tracked && batch.awaits_late_read() {
+                        due.push(batch);
+                        if due.len() == limit {
+                            return Ok(due);
+                        }
+                    }
+                }
+                if due.is_empty() {
+                    drained.store(true, Ordering::Relaxed);
+                }
+            }
             let mut statement = db
                 .prepare_cached(
                     "SELECT record FROM announcement_batches
@@ -6382,7 +6534,11 @@ impl AnnouncementStore for SqliteAnnouncementStore {
                      ORDER BY late_read_at_ms, id LIMIT ?2",
                 )
                 .map_err(storage)?;
-            batches_from(&mut statement, params![int(now_ms)?, page(limit)?])
+            due.extend(batches_from(
+                &mut statement,
+                params![int(now_ms)?, page(limit - due.len())?],
+            )?);
+            Ok(due)
         })
         .await
     }

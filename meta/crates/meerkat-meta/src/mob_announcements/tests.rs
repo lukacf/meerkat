@@ -601,14 +601,19 @@ async fn transitions_settle_owed_announcements(store: &dyn AnnouncementStore) {
     let id = batch_id("b1");
     assert_eq!(
         store
-            .transition_batch(&id, BatchStateTag::Committed, BatchEvent::BeginSubmit, 3)
+            .transition_batch(
+                &id,
+                BatchStateTag::Committed,
+                BatchEvent::BeginSubmit(None),
+                3
+            )
             .await,
         Err(AnnouncementStoreError::BatchMoved {
             current: BatchStateTag::Sealed,
         })
     );
     store
-        .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit, 3)
+        .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit(None), 3)
         .await
         .unwrap();
     store
@@ -666,7 +671,7 @@ async fn stranded_batches_hand_over_to_a_successor(store: &dyn AnnouncementStore
         .unwrap()
         .unwrap();
     store
-        .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit, 3)
+        .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit(None), 3)
         .await
         .unwrap();
     store
@@ -774,7 +779,7 @@ async fn cancellation_settles_what_was_never_dispatched(store: &dyn Announcement
         .unwrap()
         .unwrap();
     store
-        .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit, 7)
+        .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit(None), 7)
         .await
         .unwrap();
     let outcome = store
@@ -1557,7 +1562,7 @@ async fn unconfirmed_batches_settle_what_they_held_and_keep_a_late_outcome(
         .unwrap();
     let b1 = batch_id("b1");
     store
-        .transition_batch(&b1, BatchStateTag::Sealed, BatchEvent::BeginSubmit, 3)
+        .transition_batch(&b1, BatchStateTag::Sealed, BatchEvent::BeginSubmit(None), 3)
         .await
         .unwrap();
     let unverified = store
@@ -1609,7 +1614,12 @@ async fn unconfirmed_batches_settle_what_they_held_and_keep_a_late_outcome(
         b2.body
     );
     store
-        .transition_batch(&b2.id, BatchStateTag::Sealed, BatchEvent::BeginSubmit, 6)
+        .transition_batch(
+            &b2.id,
+            BatchStateTag::Sealed,
+            BatchEvent::BeginSubmit(None),
+            6,
+        )
         .await
         .unwrap();
     store
@@ -1759,7 +1769,7 @@ async fn gap_lines_a_successor_defers_reach_the_next_batch(store: &dyn Announcem
         .unwrap();
     let deliver = |id: &'static str| async move {
         for (expected, event) in [
-            (BatchStateTag::Sealed, BatchEvent::BeginSubmit),
+            (BatchStateTag::Sealed, BatchEvent::BeginSubmit(None)),
             (
                 BatchStateTag::Submitting,
                 BatchEvent::NativeCommitted {
@@ -1892,7 +1902,7 @@ async fn gap_lines_fit_what_the_items_leave_of_a_peer_request(store: &dyn Announ
     assert!(reported > 0 && reported < 150, "{reported}");
     // Once it is delivered, the rest ride on the member's next batch.
     for (expected, event) in [
-        (BatchStateTag::Sealed, BatchEvent::BeginSubmit),
+        (BatchStateTag::Sealed, BatchEvent::BeginSubmit(None)),
         (
             BatchStateTag::Submitting,
             BatchEvent::NativeCommitted {
@@ -1996,7 +2006,7 @@ async fn gaps_of_a_batch_that_reports_nothing_go_back(store: &dyn AnnouncementSt
         .transition_batch(
             &batch_id("b2"),
             BatchStateTag::Sealed,
-            BatchEvent::BeginSubmit,
+            BatchEvent::BeginSubmit(None),
             now + 6_000,
         )
         .await
@@ -2325,7 +2335,7 @@ async fn the_sqlite_store_survives_reopening() {
             .transition_batch(
                 &batch_id("b1"),
                 BatchStateTag::Sealed,
-                BatchEvent::BeginSubmit,
+                BatchEvent::BeginSubmit(None),
                 3,
             )
             .await
@@ -2387,6 +2397,8 @@ struct Ledger {
     /// Every submission is answered that nothing was committed, for this
     /// cause and on this evidence, until this is cleared.
     refuse: Option<(SuspendCause, EvidenceClass)>,
+    /// A block of the next submission leaves previous requests untouched.
+    block_next_submit: Option<BlockCause>,
     /// Every status read gives this error until it is cleared.
     status_error: Option<NativeStatusError>,
     strand: BTreeSet<String>,
@@ -3100,6 +3112,12 @@ impl NativeDelivery for ScriptedNative {
         ledger.submits += 1;
         if let Some(departure) = self.submit_gone.lock().unwrap().take() {
             return Err(NativeSubmitError::MemberGone(departure));
+        }
+        if let Some(cause) = ledger.block_next_submit.take() {
+            return Err(NativeSubmitError::Blocked {
+                cause,
+                detail: "peer rejected this request".into(),
+            });
         }
         if ledger.unanswered {
             return Err(NativeSubmitError::OutcomeUnknown {
@@ -4141,7 +4159,12 @@ async fn late_reads_are_bounded_per_round() {
             .expect("the member's next batch seals");
         harness
             .store
-            .transition_batch(&id, BatchStateTag::Sealed, BatchEvent::BeginSubmit, 3_000)
+            .transition_batch(
+                &id,
+                BatchStateTag::Sealed,
+                BatchEvent::BeginSubmit(None),
+                3_000,
+            )
             .await
             .unwrap();
         harness
@@ -4254,6 +4277,344 @@ fn late_news_is_what_an_unconfirmed_batch_does_not_already_state() {
     );
 }
 
+/// Reopen a pre-upgrade record whose last read disabled the timer.
+async fn legacy_late_record(
+    to: Member,
+    committed: bool,
+    status: Option<NativeStatus>,
+) -> (Harness, Batch) {
+    let (dir, store) = temp_store();
+    store
+        .put_subscription(&op("s1"), put_for("s1", to.clone(), &["ios"]), 1)
+        .await
+        .unwrap();
+    store
+        .announce(announce_request("payments", "k1", &["ios"], "one"), 2)
+        .await
+        .unwrap();
+    let id = batch_id("b1");
+    store
+        .seal_batch(&to, &id, &policy(), 2_000)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .transition_batch(
+            &id,
+            BatchStateTag::Sealed,
+            BatchEvent::BeginSubmit(None),
+            2_001,
+        )
+        .await
+        .unwrap();
+    let (phase, expiry) = if committed {
+        store
+            .transition_batch(
+                &id,
+                BatchStateTag::Submitting,
+                BatchEvent::NativeCommitted {
+                    receipt: receipt("b1"),
+                },
+                2_002,
+            )
+            .await
+            .unwrap();
+        (BatchStateTag::Committed, BatchEvent::ExpireUnconfirmed)
+    } else {
+        (BatchStateTag::Submitting, BatchEvent::ExpireUnverified)
+    };
+    let mut batch = store
+        .transition_batch(&id, phase, expiry, 2_003)
+        .await
+        .unwrap();
+    drop(store);
+    batch.peer_attempts_tracked = false;
+    if let Some(status) = status {
+        batch.state = batch
+            .state
+            .with_late(LateOutcome {
+                status,
+                at_ms: 2_004,
+            })
+            .unwrap();
+    }
+    let path = dir.path().join("mob_announcements.sqlite3");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE announcement_batches SET record = ?1, late_read_at_ms = NULL WHERE id = ?2",
+                [serde_json::to_string(&batch).unwrap(), id.to_string()],
+            )
+            .unwrap(),
+        1
+    );
+    drop(connection);
+    let mut harness = harness_over(
+        SqliteAnnouncementStore::open(path).unwrap(),
+        Arc::new(ScriptedNative::new()),
+    );
+    harness._dir = dir;
+    harness.clock.store(3_000, Ordering::SeqCst);
+    (harness, batch)
+}
+
+async fn legacy_late_absence(to: Member, committed: bool) -> (Harness, Batch) {
+    legacy_late_record(to, committed, Some(NativeStatus::NotCommitted)).await
+}
+
+#[tokio::test]
+async fn legacy_peer_late_reads_resume_after_a_failed_observation() {
+    let (_, quiet) = retention_and_quiet();
+    for committed in [false, true] {
+        for previous in [
+            None,
+            Some(NativeStatus::Pending {
+                receipt: receipt("b1"),
+                admitted: None,
+            }),
+        ] {
+            let (harness, batch) =
+                legacy_late_record(peer_member("agent:p", "mob-b"), committed, previous).await;
+            let store = &harness.store;
+            assert_eq!(
+                store.late_reads_due(3_000, 1).await.unwrap(),
+                vec![batch.clone()]
+            );
+            harness.native.ledger.lock().unwrap().status_error = Some(NativeStatusError::Blocked {
+                cause: BlockCause::PeerInvalidRequest,
+                detail: "temporarily hidden".into(),
+            });
+            harness.service.run_round().await.unwrap();
+            assert!(store.late_reads_due(3_000, 1).await.unwrap().is_empty());
+            let due = store.late_reads_due(3_000 + quiet, 1).await.unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].state, batch.state);
+            {
+                let mut ledger = harness.native.ledger.lock().unwrap();
+                ledger.status_error = None;
+                ledger
+                    .bindings
+                    .insert(batch.id.to_string(), ("late".into(), receipt("b1"), true));
+            }
+            harness.clock.fetch_add(quiet + 1, Ordering::SeqCst);
+            harness.service.run_round().await.unwrap();
+            let kept = store.batch(&batch.id).await.unwrap().unwrap();
+            assert!(matches!(
+                kept.state.late().map(|late| &late.status),
+                Some(NativeStatus::Applied { .. })
+            ));
+            assert_eq!(kept.state.tag(), batch.state.tag());
+            assert_eq!(kept.updated_at_ms, batch.updated_at_ms);
+            assert_eq!(harness.native.submits(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_peer_late_reads_skip_final_and_conflicting_records_before_paging() {
+    let (harness, batch) = legacy_late_record(peer_member("agent:p", "mob-b"), true, None).await;
+    // These rows sort before b1. None can consume the one available slot.
+    let mut different_digest = receipt("b1");
+    different_digest.submission_digest = "different".into();
+    let cases = [
+        (
+            "a1",
+            NativeStatus::Pending {
+                receipt: receipt("other"),
+                admitted: None,
+            },
+        ),
+        (
+            "a2",
+            NativeStatus::Pending {
+                receipt: different_digest,
+                admitted: None,
+            },
+        ),
+        (
+            "a3",
+            NativeStatus::Stranded {
+                receipt: receipt("b1"),
+            },
+        ),
+        (
+            "a4",
+            NativeStatus::Refused {
+                receipt: receipt("b1"),
+                reason: "refused".into(),
+            },
+        ),
+        (
+            "a5",
+            NativeStatus::Applied {
+                receipt: receipt("b1"),
+                session_id: "s".into(),
+                input_id: "i".into(),
+            },
+        ),
+    ];
+    {
+        let connection = rusqlite::Connection::open(harness.database_path()).unwrap();
+        let insert = |row: &Batch| {
+            let affected = connection
+                .execute(
+                    "INSERT INTO announcement_batches
+                 (id, member, state, sealed_at_ms, updated_at_ms, record)
+                 SELECT ?1, member, state, sealed_at_ms, updated_at_ms, ?2
+                 FROM announcement_batches WHERE id = 'b1'",
+                    [row.id.to_string(), serde_json::to_string(row).unwrap()],
+                )
+                .unwrap();
+            assert_eq!(affected, 1);
+        };
+        for (id, status) in cases {
+            let mut final_batch = batch.clone();
+            final_batch.id = batch_id(id);
+            final_batch.state = batch
+                .state
+                .with_late(LateOutcome {
+                    status,
+                    at_ms: 2_004,
+                })
+                .unwrap();
+            assert!(!final_batch.awaits_late_read());
+            insert(&final_batch);
+        }
+        // A modern writer deliberately leaving no next timer is respected.
+        let mut tracked = batch.clone();
+        tracked.id = batch_id("a6");
+        tracked.peer_attempts_tracked = true;
+        insert(&tracked);
+    }
+    let store = &harness.store;
+    assert_eq!(
+        store.late_reads_due(3_000, 1).await.unwrap(),
+        vec![batch.clone()]
+    );
+    store
+        .record_late_read(&batch.id, batch.version(), None, Some(4_000))
+        .await
+        .unwrap();
+    assert!(store.late_reads_due(3_000, 1).await.unwrap().is_empty());
+    assert_eq!(
+        store.late_reads_due(4_000, 1).await.unwrap()[0].id,
+        batch.id
+    );
+}
+
+#[tokio::test]
+async fn legacy_peer_late_pending_replaces_an_absent_read() {
+    let (harness, batch) = legacy_late_absence(peer_member("agent:p", "mob-b"), true).await;
+    harness
+        .native
+        .ledger
+        .lock()
+        .unwrap()
+        .bindings
+        .insert(batch.id.to_string(), ("late".into(), receipt("b1"), false));
+    harness.service.run_round().await.unwrap();
+    let kept = harness.store.batch(&batch.id).await.unwrap().unwrap();
+    assert_eq!(
+        kept.state.late(),
+        Some(&LateOutcome {
+            status: NativeStatus::Pending {
+                receipt: receipt("b1"),
+                admitted: None
+            },
+            at_ms: 3_000,
+        })
+    );
+    let (_, quiet) = retention_and_quiet();
+    assert_eq!(
+        harness
+            .store
+            .late_reads_due(3_000 + quiet, 1)
+            .await
+            .unwrap(),
+        vec![kept]
+    );
+    assert_eq!(harness.native.submits(), 0);
+}
+
+#[tokio::test]
+async fn legacy_peer_late_absence_resumes_without_reopening_delivery() {
+    for committed in [false, true] {
+        let (harness, batch) =
+            legacy_late_absence(peer_member("agent:p", "mob-b"), committed).await;
+        let store = &harness.store;
+        let owed = store.obligations_for_test(&batch.id).await.unwrap();
+        assert_eq!(
+            store.late_reads_due(3_000, 1).await.unwrap(),
+            vec![batch.clone()]
+        );
+        let (_, quiet) = retention_and_quiet();
+        if !committed {
+            // The first automatic read still sees no binding. Resume the
+            // ordinary cadence even if the old snapshot is unchanged.
+            harness.service.run_round().await.unwrap();
+            assert!(store.late_reads_due(3_000, 1).await.unwrap().is_empty());
+            assert_eq!(
+                store.late_reads_due(3_000 + quiet, 1).await.unwrap().len(),
+                1
+            );
+            harness.clock.fetch_add(quiet + 1, Ordering::SeqCst);
+        }
+        harness
+            .native
+            .ledger
+            .lock()
+            .unwrap()
+            .bindings
+            .insert(batch.id.to_string(), ("late".into(), receipt("b1"), true));
+        if committed {
+            // An explicit reconcile must also work before the first round.
+            harness.service.reconcile_delivery(&batch.id).await.unwrap();
+        } else {
+            harness.service.run_round().await.unwrap();
+        }
+        let kept = store.batch(&batch.id).await.unwrap().unwrap();
+        assert!(matches!(
+            kept.state.late().map(|late| &late.status),
+            Some(NativeStatus::Applied { .. })
+        ));
+        assert_eq!(kept.state.tag(), batch.state.tag());
+        assert_eq!(kept.updated_at_ms, batch.updated_at_ms);
+        assert_eq!(store.obligations_for_test(&batch.id).await.unwrap(), owed);
+        assert_eq!(harness.native.submits(), 0);
+        assert!(
+            store
+                .late_reads_due(3_000 + 10 * quiet, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_local_late_absence_remains_final() {
+    let (harness, batch) = legacy_late_absence(member("agent:a"), false).await;
+    assert!(
+        harness
+            .store
+            .late_reads_due(3_000, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        harness
+            .store
+            .record_late_read(&batch.id, batch.version(), None, Some(3_001))
+            .await
+            .is_err()
+    );
+    let result = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+    assert_eq!(result.batch, batch);
+    assert_eq!(harness.native.submits(), 0);
+}
+
 /// A late outcome keeps the native status's own wire shape, with the time it
 /// was read next to it, and reads back as written.
 #[test]
@@ -4304,7 +4665,7 @@ async fn an_attempt_that_never_reached_the_native_owner_is_resubmitted_identical
         .transition_batch(
             &id,
             BatchStateTag::Sealed,
-            BatchEvent::BeginSubmit,
+            BatchEvent::BeginSubmit(None),
             10_000_001,
         )
         .await
@@ -4444,6 +4805,82 @@ async fn a_committed_batch_is_blocked_by_evidence_about_another_delivery() {
         );
         assert_eq!(harness.native.submits(), 1, "nothing is resubmitted blind");
     }
+}
+
+async fn committed_peer_batch() -> (Harness, Batch) {
+    let mut native = ScriptedNative::new();
+    native.apply_on_commit = false;
+    let harness = harness_with(native);
+    let peer = peer_owes_an_inbox_item(&harness.service).await;
+    harness.clock.store(100_000, Ordering::SeqCst);
+    harness.service.run_round().await.unwrap();
+    let batch = batches_of(&harness, &peer).await.remove(0);
+    assert_eq!(batch.state.tag(), BatchStateTag::Committed);
+    (harness, batch)
+}
+
+#[tokio::test]
+async fn peer_submission_pending_conflict_blocks_only_for_a_different_delivery() {
+    for change_id in [true, false] {
+        let (harness, batch) = committed_peer_batch().await;
+        // Matching pending reads leave the original commit intact.
+        let observed = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+        assert_eq!(observed.batch.state, batch.state);
+        {
+            let mut ledger = harness.native.ledger.lock().unwrap();
+            let binding = ledger.bindings.get_mut(batch.id.as_str()).unwrap();
+            if change_id {
+                binding.1.delivery_id = "continuation:other".into();
+            } else {
+                binding.1.submission_digest = "digest:other".into();
+            }
+        }
+        let observed = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+        assert_eq!(observed.batch.state.tag(), BatchStateTag::Blocked);
+        assert_eq!(
+            harness.store.obligations_for_test(&batch.id).await.unwrap(),
+            [Some("blocked".into())]
+        );
+        assert_eq!(harness.native.submits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn peer_submission_committed_rejects_unsubstantiated_block_and_refusal() {
+    let (harness, batch) = committed_peer_batch().await;
+    for event in [
+        BatchEvent::Block {
+            cause: "no evidence".into(),
+        },
+        BatchEvent::NativeRefused {
+            receipt: None,
+            reason: "no evidence".into(),
+        },
+    ] {
+        assert!(matches!(
+            harness
+                .store
+                .advance_batch(&batch.id, batch.version(), event, 101_000)
+                .await,
+            Err(AnnouncementStoreError::IllegalTransition { .. })
+        ));
+    }
+    assert_eq!(
+        harness.store.obligations_for_test(&batch.id).await.unwrap(),
+        [None]
+    );
+    harness
+        .native
+        .ledger
+        .lock()
+        .unwrap()
+        .bindings
+        .get_mut(batch.id.as_str())
+        .unwrap()
+        .2 = true;
+    let observed = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+    assert_eq!(observed.batch.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(harness.native.submits(), 1);
 }
 
 #[test]
@@ -4693,6 +5130,8 @@ struct FaultyStore {
     panic_next_round: std::sync::atomic::AtomicBool,
     /// The next put of this subscription waits until the test releases it.
     held_put: Mutex<Option<(SubscriptionId, HeldCall)>>,
+    /// Stop after the owner's checks, immediately before the retry transaction.
+    held_replay: Mutex<Option<HeldCall>>,
     /// The next read of the role template children waits until the test
     /// releases it.
     held_children: Mutex<Option<HeldCall>>,
@@ -4763,6 +5202,7 @@ impl FaultyStore {
             pass_times: Mutex::new(Vec::new()),
             panic_next_round: std::sync::atomic::AtomicBool::new(false),
             held_put: Mutex::new(None),
+            held_replay: Mutex::new(None),
             held_children: Mutex::new(None),
             failing_put: Mutex::new(None),
             health_passes: std::sync::atomic::AtomicBool::new(false),
@@ -5057,6 +5497,19 @@ impl AnnouncementStore for FaultyStore {
         self.inner.newest_unsettled_batch().await
     }
 
+    async fn check_before_submission(
+        &self,
+        id: &BatchId,
+        expected: BatchVersion,
+        facts: Option<super::sources::MemberFacts>,
+        may_cancel: bool,
+        now_ms: u64,
+    ) -> Result<super::store::SubmissionCheck> {
+        self.inner
+            .check_before_submission(id, expected, facts, may_cancel, now_ms)
+            .await
+    }
+
     async fn advance_batch(
         &self,
         id: &BatchId,
@@ -5074,6 +5527,15 @@ impl AnnouncementStore for FaultyStore {
             return Err(AnnouncementStoreError::Storage(
                 "injected transition failure".into(),
             ));
+        }
+        if matches!(
+            event,
+            BatchEvent::BeginSubmit(_) | BatchEvent::RetryNotCommitted(_)
+        ) {
+            let held = self.held_replay.lock().unwrap().take();
+            if let Some(held) = held {
+                held.wait().await;
+            }
         }
         self.inner.advance_batch(id, expected, event, now_ms).await
     }
@@ -7480,7 +7942,7 @@ async fn expiry_settles_what_waited_past_the_window(store: &dyn AnnouncementStor
         batch.body
     );
     for (expected, event) in [
-        (BatchStateTag::Sealed, BatchEvent::BeginSubmit),
+        (BatchStateTag::Sealed, BatchEvent::BeginSubmit(None)),
         (
             BatchStateTag::Submitting,
             BatchEvent::NativeCommitted {
@@ -7573,7 +8035,7 @@ async fn retention_drops_bodies_a_native_held_batch_carries(store: &dyn Announce
         .transition_batch(
             &held.id,
             BatchStateTag::Sealed,
-            BatchEvent::BeginSubmit,
+            BatchEvent::BeginSubmit(None),
             3_000,
         )
         .await
@@ -9844,7 +10306,7 @@ async fn contradicting_batch_left_in(state: BatchStateTag) -> (Harness, BatchId,
         .transition_batch(
             &id,
             BatchStateTag::Sealed,
-            BatchEvent::BeginSubmit,
+            BatchEvent::BeginSubmit(None),
             10_000_001,
         )
         .await
@@ -10445,6 +10907,7 @@ async fn a_direct_status_read_of_a_contradicting_route_is_blocked() {
     );
     let batch = Batch {
         revision: 0,
+        peer_attempts_tracked: false,
         member: Member::new(mob("checkout"), MemberIdentity::new("agent:a").unwrap()),
         items: vec![BatchItem {
             subscription_id: sid("s1"),
@@ -10944,7 +11407,7 @@ async fn a_batch_owed_again_waits_out_the_quiet_window_before_it_expires() {
         .transition_batch(
             &batch.id,
             BatchStateTag::Sealed,
-            BatchEvent::BeginSubmit,
+            BatchEvent::BeginSubmit(None),
             refused_at - 5,
         )
         .await
@@ -17356,19 +17819,7 @@ async fn held_items_past_retention_beyond_one_expiry_pass_get_no_gap_line() {
     assert!(batches[0].gaps.is_empty(), "{:?}", batches[0].gaps);
 }
 
-/// On a peer route an earlier request may still commit until the quiet
-/// window after it: a batch that fails its last check inside that window is
-/// neither submitted again nor cancelled. Past the window its outcome is
-/// read first, so a late commit settles as delivered and is counted, and no
-/// second batch carries its item.
-#[tokio::test]
-async fn a_peer_batch_failing_its_last_check_inside_the_quiet_window_is_neither_resubmitted_nor_cancelled()
- {
-    let native = ScriptedNative::new();
-    native.ledger.lock().unwrap().refuse =
-        Some((SuspendCause::MemberNotLive, EvidenceClass::Local));
-    let harness = harness_with(native);
-    let service = &harness.service;
+async fn peer_owes_an_inbox_item(service: &AnnouncementService) -> Member {
     let peer = peer_member("agent:p", "mob-b");
     let peer_grant = serde_json::json!({
         "kind": "member",
@@ -17403,6 +17854,858 @@ async fn a_peer_batch_failing_its_last_check_inside_the_quiet_window_is_neither_
     )
     .await
     .unwrap();
+    peer
+}
+
+/// The status call can overtake a request still preparing at the peer.
+/// Finish that original request without counting another sender submission.
+fn finish_peer_request(harness: &Harness, batch: &Batch, committed_at_ms: u64) {
+    let exact = serde_json::to_string(&continuation_for(batch).unwrap()).unwrap();
+    let receipt = NativeReceipt {
+        delivery_id: format!("continuation:{}", batch.id),
+        address: "rt:member:test:agent:1".into(),
+        submission_digest: format!("digest:{}", batch.id),
+        committed_at_ms,
+    };
+    let mut ledger = harness.native.ledger.lock().unwrap();
+    ledger.unanswered = false;
+    assert!(
+        ledger
+            .bindings
+            .insert(batch.id.to_string(), (exact, receipt, true))
+            .is_none()
+    );
+}
+
+async fn restart_with_outstanding_peer_request(
+    harness: Harness,
+    peer: &Member,
+    delay_ms: u64,
+) -> (Harness, Batch) {
+    harness.native.ledger.lock().unwrap().unanswered = true;
+    harness.clock.store(100_000, Ordering::SeqCst);
+    harness.service.run_round().await.unwrap();
+    let batch = batches_of(&harness, peer).await.remove(0);
+    assert_eq!(batch.state, BatchState::Submitting { attempt: 1 });
+    assert_eq!(harness.native.submits(), 1);
+
+    let path = harness.database_path();
+    drop((harness.service, harness.store));
+    let mut restarted = harness_over(SqliteAnnouncementStore::open(path).unwrap(), harness.native);
+    restarted._dir = harness._dir;
+    restarted
+        .clock
+        .store(batch.updated_at_ms + delay_ms, Ordering::SeqCst);
+    (restarted, batch)
+}
+
+/// The owner has passed its preliminary check. Change a subscription or
+/// source before the writer commits the actual native call permit.
+async fn change_before_peer_permit(
+    harness: &Harness,
+    batch: &Batch,
+    change: impl std::future::Future<Output = ()>,
+) -> Batch {
+    let store = Arc::new(FaultyStore::new(harness.store.as_ref().clone(), None));
+    let observer = AnnouncementService::with_clock(
+        Arc::clone(&store) as Arc<dyn AnnouncementStore>,
+        Arc::clone(&harness.native) as Arc<dyn NativeDelivery>,
+        AnnouncementConfig {
+            policy: policy(),
+            ..AnnouncementConfig::default()
+        },
+        Arc::new(|| 200_000),
+    )
+    .unwrap();
+    let held = HeldCall::new();
+    *store.held_replay.lock().unwrap() = Some(held.clone());
+    let (observed, ()) = tokio::join!(observer.reconcile_delivery(&batch.id), async {
+        assert!(held.reached(std::time::Duration::from_secs(10)).await);
+        change.await;
+        held.release();
+    });
+    observed.unwrap().batch
+}
+
+#[tokio::test]
+async fn peer_permit_requires_an_active_and_permitted_row_for_the_same_item() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let peer = peer_member("agent:p", "mob-b");
+    let audience = serde_json::json!([
+        member_grant("agent:a"),
+        serde_json::json!({"kind":"member","member":{"mob_id":"mob-b","identity":"agent:p"}})
+    ]);
+    let inbox = |operation: &str, routes: serde_json::Value| {
+        with(
+            with(
+                source_params(
+                    operation,
+                    "inbox",
+                    "subject-1",
+                    &["mail.received", "mail.flagged"],
+                ),
+                "audience",
+                audience.clone(),
+            ),
+            "routes",
+            routes,
+        )
+    };
+    try_host_call(
+        service,
+        SOURCES_PUT,
+        inbox("put", serde_json::json!([{ "kind": "direct" }])),
+    )
+    .await
+    .unwrap();
+    for (id, topic) in [
+        ("p-received", "mail.received"),
+        ("p-flagged", "mail.flagged"),
+    ] {
+        service
+            .put_subscription(&op(id), put_for(id, peer.clone(), &[topic]))
+            .await
+            .unwrap();
+    }
+    baseline_inbox(service, 1).await;
+    try_host_call(
+        service,
+        SOURCES_ADVANCE,
+        with_items(
+            advance_params("inbox:v1", 1, 1, "c2"),
+            &[serde_json::json!({
+                "item_id": "m-1",
+                "version": "v1",
+                "change": "upsert",
+                "topics": ["mail.received", "mail.flagged"],
+                "body": "first",
+            })],
+        ),
+    )
+    .await
+    .unwrap();
+    // Sealed through both rows, and not submitted yet.
+    let batch = harness
+        .store
+        .seal_batch(&peer, &batch_id("p-both"), &policy(), 100_000)
+        .await
+        .unwrap()
+        .expect("sealed");
+    assert_eq!(batch.items.len(), 2, "{batch:?}");
+    let after = change_before_peer_permit(&harness, &batch, async {
+        // Only the paused row has a route now.
+        service
+            .change_subscription(
+                &op("pause-flagged"),
+                &sid("p-flagged"),
+                1,
+                SubscriptionChange::Pause,
+            )
+            .await
+            .unwrap();
+        try_host_call(
+            service,
+            SOURCES_PUT,
+            with(
+                inbox(
+                    "flagged-only",
+                    serde_json::json!([{ "kind": "direct", "topics": ["mail.flagged"] }]),
+                ),
+                "expected_revision",
+                serde_json::json!(1),
+            ),
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+    assert_eq!(harness.native.submits(), 0);
+    assert_eq!(after.state, BatchState::Cancelled);
+    assert_eq!(held_items(&harness), 1, "hold only the refused active row");
+    service
+        .change_subscription(
+            &op("resume-flagged"),
+            &sid("p-flagged"),
+            2,
+            SubscriptionChange::Resume,
+        )
+        .await
+        .unwrap();
+    harness.clock.store(400_000, Ordering::SeqCst);
+    service.run_round().await.unwrap();
+    assert_eq!(harness.native.submits(), 1);
+}
+
+#[tokio::test]
+async fn peer_permit_topic_change_still_checks_the_retained_source_grant() {
+    for replay in [false, true] {
+        let harness = harness_with(ScriptedNative::new());
+        let peer = peer_owes_an_inbox_item(&harness.service).await;
+        let (harness, batch) = if replay {
+            restart_with_outstanding_peer_request(harness, &peer, 10_000).await
+        } else {
+            let batch = harness
+                .store
+                .seal_batch(&peer, &batch_id("before-edit"), &policy(), 100_000)
+                .await
+                .unwrap()
+                .unwrap();
+            (harness, batch)
+        };
+        harness.native.ledger.lock().unwrap().unanswered = false;
+        let service = &harness.service;
+        let after = change_before_peer_permit(&harness, &batch, async {
+            // The old capture stays owed. Its source still controls access
+            // even though only future ios announcements match the selector.
+            let mut edit = put_for("p-direct", peer.clone(), &["ios"]);
+            edit.expected_revision = Some(1);
+            service.put_subscription(&op("edit"), edit).await.unwrap();
+            inbox_audience(
+                service,
+                "narrow",
+                1,
+                serde_json::json!([member_grant("agent:a")]),
+            )
+            .await;
+        })
+        .await;
+        assert_eq!(harness.native.submits(), u64::from(replay), "{after:?}");
+        if replay {
+            assert_eq!(after.state, batch.state);
+            assert_eq!(after.updated_at_ms, batch.updated_at_ms);
+            assert_eq!(held_items(&harness), 0);
+            finish_peer_request(&harness, &batch, 105_000);
+            let settled = service.reconcile_delivery(&batch.id).await.unwrap();
+            assert_eq!(settled.batch.state.tag(), BatchStateTag::Delivered);
+            let across = entries_for(
+                service,
+                serde_json::json!({"mob_id": "mob-b", "identity": "agent:p"}),
+                "delivered_across_revocation",
+            )
+            .await;
+            assert_eq!(across.len(), 1);
+        } else {
+            assert_eq!(after.state, BatchState::Cancelled);
+            assert_eq!(held_items(&harness), 1);
+            harness.clock.store(600_000, Ordering::SeqCst);
+            service.run_round().await.unwrap();
+            assert_eq!(harness.native.submits(), 0, "still revoked at recheck");
+            inbox_audience(
+                service,
+                "restore",
+                2,
+                serde_json::json!([member_grant("agent:a"), {
+                    "kind": "member", "member": {"mob_id": "mob-b", "identity": "agent:p"}
+                }]),
+            )
+            .await;
+            harness.clock.store(1_000_000, Ordering::SeqCst);
+            service.run_round().await.unwrap();
+            assert_eq!(held_items(&harness), 0);
+        }
+        assert_eq!(harness.native.submits(), 1, "replay={replay}");
+    }
+}
+
+#[tokio::test]
+async fn peer_permit_topic_change_preserves_ordinary_captures() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let peer = peer_member("agent:p", "mob-b");
+    service
+        .put_subscription(&op("p-direct"), put_for("p-direct", peer.clone(), &["ios"]))
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    let mut edit = put_for("p-direct", peer.clone(), &["web"]);
+    edit.expected_revision = Some(1);
+    service.put_subscription(&op("edit"), edit).await.unwrap();
+    harness.clock.store(100_000, Ordering::SeqCst);
+    service.run_round().await.unwrap();
+    let delivered = batches_of(&harness, &peer).await.remove(0);
+    assert_eq!(delivered.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(delivered.items[0].subscription_revision, 1);
+    assert_eq!(harness.native.submits(), 1);
+    assert_eq!(held_items(&harness), 0);
+}
+
+#[tokio::test]
+async fn peer_permit_rechecks_source_audience_before_replay_and_keeps_original_key() {
+    let harness = harness_with(ScriptedNative::new());
+    let peer = peer_owes_an_inbox_item(&harness.service).await;
+    let (harness, batch) = restart_with_outstanding_peer_request(harness, &peer, 10_000).await;
+    harness.native.ledger.lock().unwrap().unanswered = false;
+    let after = change_before_peer_permit(
+        &harness,
+        &batch,
+        inbox_audience(
+            &harness.service,
+            "narrow",
+            1,
+            serde_json::json!([member_grant("agent:a")]),
+        ),
+    )
+    .await;
+    assert_eq!(harness.native.submits(), 1);
+    assert_eq!(after.id, batch.id);
+    assert_eq!(after.state, batch.state);
+    assert_eq!(after.updated_at_ms, batch.updated_at_ms);
+
+    assert_eq!(held_items(&harness), 0);
+    assert_eq!(
+        harness.store.obligations_for_test(&batch.id).await.unwrap(),
+        [None]
+    );
+    finish_peer_request(&harness, &batch, 105_000);
+    let observed = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+    assert_eq!(observed.batch.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(harness.native.submits(), 1);
+}
+
+#[tokio::test]
+async fn peer_submission_rechecks_pause_and_cancel_in_the_replay_transaction() {
+    for change in [SubscriptionChange::Pause, SubscriptionChange::Cancel] {
+        let (_dir, inner) = temp_store();
+        let store = Arc::new(FaultyStore::new(inner, None));
+        let native = Arc::new(ScriptedNative::new());
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let reader = Arc::clone(&clock);
+        let service = AnnouncementService::with_clock(
+            Arc::clone(&store) as Arc<dyn AnnouncementStore>,
+            Arc::clone(&native) as Arc<dyn NativeDelivery>,
+            AnnouncementConfig {
+                policy: policy(),
+                ..AnnouncementConfig::default()
+            },
+            Arc::new(move || reader.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let peer = peer_member("agent:p", "mob-b");
+        for key in ["a-active", "b-changed"] {
+            service
+                .put_subscription(&op(key), put_for(key, peer.clone(), &[key]))
+                .await
+                .unwrap();
+            service
+                .announce(announce_request("payments", key, &[key], "notice"))
+                .await
+                .unwrap();
+        }
+        native.ledger.lock().unwrap().unanswered = true;
+        clock.store(100_000, Ordering::SeqCst);
+        service.run_round().await.unwrap();
+        let query = BatchQuery {
+            member: Some(peer),
+            limit: 10,
+            ..BatchQuery::default()
+        };
+        let batch = service.deliveries(&query).await.unwrap().remove(0);
+        assert_eq!(batch.items.len(), 2);
+        assert_eq!(batch.state, BatchState::Submitting { attempt: 1 });
+        native.ledger.lock().unwrap().unanswered = false;
+        clock.store(200_000, Ordering::SeqCst);
+        let held = HeldCall::new();
+        *store.held_replay.lock().unwrap() = Some(held.clone());
+        let (observed, ()) = tokio::join!(service.reconcile_delivery(&batch.id), async {
+            assert!(held.reached(std::time::Duration::from_secs(10)).await);
+            service
+                .change_subscription(&op("change"), &sid("b-changed"), 1, change)
+                .await
+                .unwrap();
+            held.release();
+        });
+        let after = observed.unwrap().batch;
+        assert_eq!(after.state, batch.state, "{change:?}");
+        assert_eq!(after.updated_at_ms, batch.updated_at_ms);
+        assert_eq!(
+            native.submits(),
+            1,
+            "one active registration must not authorize the other"
+        );
+        if change == SubscriptionChange::Pause {
+            service
+                .change_subscription(
+                    &op("resume"),
+                    &sid("b-changed"),
+                    2,
+                    SubscriptionChange::Resume,
+                )
+                .await
+                .unwrap();
+            let resumed = service.reconcile_delivery(&batch.id).await.unwrap();
+            assert_eq!(resumed.batch.state.tag(), BatchStateTag::Delivered);
+            assert_eq!(native.submits(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn peer_submission_audits_only_open_rows_after_revocation() {
+    use super::sources::{AuditAction, AuditQuery};
+
+    for cancel in [true, false] {
+        let harness = harness_with(ScriptedNative::new());
+        let service = &harness.service;
+        let peer = peer_owes_an_inbox_item(service).await;
+        // An active sibling keeps the seal alive when the inbox subscription ends.
+        service
+            .put_subscription(&op("p-ios"), put_for("p-ios", peer.clone(), &["ios"]))
+            .await
+            .unwrap();
+        harness.announce_burst(1).await;
+        let batch = harness
+            .store
+            .seal_batch(&peer, &batch_id("mixed"), &policy(), 100_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.items.len(), 2);
+        let (_, quiet) = retention_and_quiet();
+        harness
+            .clock
+            .store(batch.updated_at_ms + quiet + 1, Ordering::SeqCst);
+        if cancel {
+            service
+                .change_subscription(
+                    &op("cancel"),
+                    &sid("p-direct"),
+                    1,
+                    SubscriptionChange::Cancel,
+                )
+                .await
+                .unwrap();
+        }
+        inbox_audience(
+            service,
+            "narrow",
+            1,
+            serde_json::json!([member_grant("agent:a")]),
+        )
+        .await;
+        let after = service.reconcile_delivery(&batch.id).await.unwrap().batch;
+        assert_eq!(after.state, BatchState::Cancelled);
+        assert_eq!(harness.native.submits(), 0);
+        let audit = harness
+            .store
+            .audit(&AuditQuery {
+                member: Some(peer),
+                action: Some(AuditAction::ItemsHeld),
+                limit: 10,
+                ..AuditQuery::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            audit.iter().map(|row| row.count).sum::<u64>(),
+            u64::from(!cancel)
+        );
+        assert_eq!(held_items(&harness), i64::from(!cancel));
+    }
+}
+
+#[tokio::test]
+async fn peer_submission_rechecks_a_reopened_seal_before_issuing_another_permit() {
+    for change in [SubscriptionChange::Pause, SubscriptionChange::Cancel] {
+        let harness = harness_with(ScriptedNative::new());
+        let service = &harness.service;
+        let peer = peer_member("agent:p", "mob-b");
+        for key in ["a-active", "b-changed"] {
+            service
+                .put_subscription(&op(key), put_for(key, peer.clone(), &[key]))
+                .await
+                .unwrap();
+            service
+                .announce(announce_request("payments", key, &[key], key))
+                .await
+                .unwrap();
+        }
+        harness.native.ledger.lock().unwrap().refuse =
+            Some((SuspendCause::PeerComposing, EvidenceClass::Verified));
+        harness.clock.store(100_000, Ordering::SeqCst);
+        service.run_round().await.unwrap();
+        let sealed = batches_of(&harness, &peer).await.remove(0);
+        assert_eq!(sealed.state, BatchState::Sealed);
+        assert_eq!(sealed.items.len(), 2);
+        assert_eq!(harness.native.submits(), 1);
+
+        harness.native.ledger.lock().unwrap().refuse = None;
+        service
+            .change_subscription(&op("change"), &sid("b-changed"), 1, change)
+            .await
+            .unwrap();
+        harness.clock.store(200_000, Ordering::SeqCst);
+        let after = service.reconcile_delivery(&sealed.id).await.unwrap().batch;
+        assert_eq!(after.state, BatchState::Cancelled);
+        assert_eq!(harness.native.submits(), 1, "the old body cannot be sent");
+        let rows = harness
+            .store
+            .obligations_for_test(&sealed.id)
+            .await
+            .unwrap();
+        if change == SubscriptionChange::Cancel {
+            assert_eq!(rows, [Some("cancelled".into())]);
+        } else {
+            assert!(rows.is_empty());
+        }
+
+        service.run_round().await.unwrap();
+        let deliveries = batches_of(&harness, &peer).await;
+        let active = deliveries
+            .iter()
+            .find(|batch| batch.id != sealed.id)
+            .unwrap();
+        assert_eq!(active.state.tag(), BatchStateTag::Delivered);
+        assert_eq!(active.items.len(), 1);
+        assert_eq!(active.items[0].subscription_id, sid("a-active"));
+        assert_eq!(harness.native.submits(), 2);
+        if change == SubscriptionChange::Pause {
+            service
+                .change_subscription(
+                    &op("resume"),
+                    &sid("b-changed"),
+                    2,
+                    SubscriptionChange::Resume,
+                )
+                .await
+                .unwrap();
+            harness.clock.store(300_000, Ordering::SeqCst);
+            service.run_round().await.unwrap();
+            assert_eq!(harness.native.submits(), 3, "the paused item remains owed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn peer_submission_a_paused_duplicate_does_not_prevent_the_first_send() {
+    let harness = harness_with(ScriptedNative::new());
+    let service = &harness.service;
+    let peer = peer_member("agent:p", "mob-b");
+    for key in ["a-active", "b-paused"] {
+        service
+            .put_subscription(&op(key), put_for(key, peer.clone(), &["ios"]))
+            .await
+            .unwrap();
+    }
+    service
+        .change_subscription(&op("pause"), &sid("b-paused"), 1, SubscriptionChange::Pause)
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    harness.clock.store(100_000, Ordering::SeqCst);
+    service.run_round().await.unwrap();
+    let batch = batches_of(&harness, &peer).await.remove(0);
+    assert_eq!(batch.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(batch.items.len(), 2);
+    assert_eq!(harness.native.submits(), 1);
+}
+
+#[tokio::test]
+async fn peer_submission_after_outage_replays_the_original_key_and_content() {
+    let harness = harness_with(ScriptedNative::new());
+    let peer = peer_member("agent:p", "mob-b");
+    harness
+        .service
+        .put_subscription(&op("p-ios"), put_for("p-ios", peer.clone(), &["ios"]))
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    let (harness, batch) = restart_with_outstanding_peer_request(harness, &peer, 10_000).await;
+    let expected = serde_json::to_string(&continuation_for(&batch).unwrap()).unwrap();
+    harness.native.ledger.lock().unwrap().unanswered = false;
+    let settled = harness
+        .service
+        .reconcile_delivery(&batch.id)
+        .await
+        .unwrap()
+        .batch;
+    assert_eq!(settled.id, batch.id);
+    assert_eq!(settled.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(harness.native.bound(batch.id.as_str()), Some(expected));
+    assert_eq!(harness.native.submits(), 2);
+    assert_eq!(batches_of(&harness, &peer).await.len(), 1);
+}
+
+#[tokio::test]
+async fn peer_submission_replay_block_and_departure_wait_for_original_evidence() {
+    for blocked in [true, false] {
+        let harness = harness_with(ScriptedNative::new());
+        let peer = peer_owes_an_inbox_item(&harness.service).await;
+        let (harness, batch) = restart_with_outstanding_peer_request(harness, &peer, 10_000).await;
+        harness.native.ledger.lock().unwrap().unanswered = false;
+        if blocked {
+            harness.native.ledger.lock().unwrap().block_next_submit =
+                Some(BlockCause::PeerInvalidRequest);
+        } else {
+            *harness.native.submit_gone.lock().unwrap() =
+                Some(MemberDeparture::from_signed_departure(mob("mob-b")));
+        }
+
+        let observed = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+        assert_eq!(observed.batch.state, BatchState::Submitting { attempt: 2 });
+        assert_eq!(
+            observed.batch.updated_at_ms,
+            harness.clock.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            harness.store.obligations_for_test(&batch.id).await.unwrap(),
+            [None]
+        );
+        if !blocked {
+            let subscription = harness
+                .service
+                .subscription(&sid("p-direct"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(subscription.state, SubscriptionState::Ended);
+        }
+
+        finish_peer_request(&harness, &batch, 105_000);
+        let settled = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+        assert_eq!(settled.batch.state.tag(), BatchStateTag::Delivered);
+        assert_eq!(harness.native.submits(), 2);
+    }
+}
+
+#[tokio::test]
+async fn peer_submission_missing_binding_stays_unverified_and_accepts_late_evidence() {
+    let harness = harness_with(ScriptedNative::new());
+    let peer = peer_member("agent:p", "mob-b");
+    harness
+        .service
+        .put_subscription(&op("p-ios"), put_for("p-ios", peer.clone(), &["ios"]))
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    let (retention, quiet) = retention_and_quiet();
+    let (harness, batch) = restart_with_outstanding_peer_request(harness, &peer, quiet + 1).await;
+    let service = &harness.service;
+    for event in [
+        BatchEvent::SubmitRefused,
+        BatchEvent::Block {
+            cause: "missing permit".into(),
+        },
+        BatchEvent::NativeRefused {
+            receipt: None,
+            reason: "missing permit".into(),
+        },
+        BatchEvent::CancelNotCommitted,
+        BatchEvent::ReleaseNotCommitted,
+        BatchEvent::ExpireNotCommitted,
+    ] {
+        assert!(matches!(
+            harness
+                .store
+                .advance_batch(
+                    &batch.id,
+                    batch.version(),
+                    event,
+                    batch.updated_at_ms + quiet
+                )
+                .await,
+            Err(AnnouncementStoreError::IllegalTransition { .. })
+        ));
+    }
+    // The peer is temporarily serving a different grant. Neither a refusal
+    // to read the original key nor a later absence closes it.
+    harness.native.ledger.lock().unwrap().status_error = Some(NativeStatusError::Blocked {
+        cause: BlockCause::PeerInvalidRequest,
+        detail: "no longer visible".into(),
+    });
+    assert_eq!(
+        service
+            .reconcile_delivery(&batch.id)
+            .await
+            .unwrap()
+            .batch
+            .state,
+        batch.state
+    );
+    {
+        let mut ledger = harness.native.ledger.lock().unwrap();
+        ledger.status_error = None;
+        ledger.unanswered = false;
+        ledger.refuse = Some((SuspendCause::PeerComposing, EvidenceClass::Verified));
+    }
+    assert_eq!(
+        service
+            .reconcile_delivery(&batch.id)
+            .await
+            .unwrap()
+            .batch
+            .state,
+        BatchState::Submitting { attempt: 2 },
+        "a rejected replay cannot certify the original request failed"
+    );
+    let replay = harness.store.batch(&batch.id).await.unwrap().unwrap();
+    assert!(matches!(
+        harness
+            .store
+            .advance_batch(
+                &replay.id,
+                replay.version(),
+                BatchEvent::NativeRefused {
+                    receipt: None,
+                    reason: "replay only".into()
+                },
+                replay.updated_at_ms,
+            )
+            .await,
+        Err(AnnouncementStoreError::IllegalTransition { .. })
+    ));
+    assert_eq!(
+        harness.store.obligations_for_test(&batch.id).await.unwrap(),
+        [None]
+    );
+    harness
+        .clock
+        .store(batch.sealed_at_ms + retention + quiet + 1, Ordering::SeqCst);
+    let settled = service.reconcile_delivery(&batch.id).await.unwrap().batch;
+    assert_eq!(settled.state, BatchState::ExpiredUnverified { late: None });
+    finish_peer_request(&harness, &batch, batch.updated_at_ms);
+    harness.clock.fetch_add(quiet + 1, Ordering::SeqCst);
+    service.run_round().await.unwrap();
+    let late = harness.store.batch(&batch.id).await.unwrap().unwrap();
+    assert!(matches!(
+        late.state.late().map(|late| &late.status),
+        Some(NativeStatus::Applied { .. })
+    ));
+    assert_eq!(harness.native.submits(), 2);
+}
+
+#[tokio::test]
+async fn peer_submission_legacy_refused_retry_survives_cancellation_and_retention() {
+    let native = ScriptedNative::new();
+    native.ledger.lock().unwrap().refuse =
+        Some((SuspendCause::MemberNotLive, EvidenceClass::Verified));
+    let harness = harness_with(native);
+    let peer = peer_member("agent:p", "mob-b");
+    harness
+        .service
+        .put_subscription(&op("p-ios"), put_for("p-ios", peer.clone(), &["ios"]))
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    harness.clock.store(100_000, Ordering::SeqCst);
+    harness.service.run_round().await.unwrap();
+    let batch = batches_of(&harness, &peer).await.remove(0);
+    assert_eq!(
+        batch.state,
+        BatchState::Sealed,
+        "a definitive refusal of the sole request reopens it"
+    );
+    // An older sender could leave the same state after an unanswered call
+    // followed by a refused retry, with no proof that all requests failed.
+    let connection = rusqlite::Connection::open(harness.database_path()).unwrap();
+    assert_eq!(connection.execute(
+        "UPDATE announcement_batches SET record = json_remove(record, '$.peer_attempts_tracked') WHERE id = ?1",
+        [batch.id.as_str()],
+    ).unwrap(), 1);
+    drop(connection);
+    harness
+        .service
+        .change_subscription(&op("cancel"), &sid("p-ios"), 1, SubscriptionChange::Cancel)
+        .await
+        .unwrap();
+    let (retention, quiet) = retention_and_quiet();
+    let later = batch.sealed_at_ms + retention + quiet + 1;
+    harness.clock.store(later, Ordering::SeqCst);
+    let report = harness
+        .store
+        .expire(later, retention, quiet, 10)
+        .await
+        .unwrap();
+    assert_eq!(report.batches, 0);
+    let recovered = harness.store.batch(&batch.id).await.unwrap().unwrap();
+    assert_eq!(recovered.state.tag(), BatchStateTag::Submitting);
+    assert_eq!(recovered.updated_at_ms, batch.updated_at_ms);
+    finish_peer_request(&harness, &batch, batch.updated_at_ms);
+    let result = harness.service.reconcile_delivery(&batch.id).await.unwrap();
+    assert_eq!(result.batch.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(harness.native.submits(), 1);
+}
+
+#[tokio::test]
+async fn peer_submission_cancellation_waits_for_the_outstanding_admission_after_restart() {
+    let harness = harness_with(ScriptedNative::new());
+    let peer = peer_member("agent:p", "mob-b");
+    harness
+        .service
+        .put_subscription(&op("p-ios"), put_for("p-ios", peer.clone(), &["ios"]))
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    let (harness, batch) = restart_with_outstanding_peer_request(harness, &peer, 1_000).await;
+    let service = &harness.service;
+    service
+        .change_subscription(&op("cancel"), &sid("p-ios"), 1, SubscriptionChange::Cancel)
+        .await
+        .unwrap();
+    let observation = service.reconcile_delivery(&batch.id).await.unwrap();
+    assert_eq!(
+        observation.batch.state, batch.state,
+        "an absent key cannot certify cancellation"
+    );
+
+    finish_peer_request(&harness, &batch, harness.clock.load(Ordering::SeqCst));
+    let settled = service.reconcile_delivery(&batch.id).await.unwrap();
+    assert_eq!(settled.batch.state.tag(), BatchStateTag::Delivered);
+    assert_eq!(harness.native.submits(), 1);
+}
+
+#[tokio::test]
+async fn peer_submission_after_quiet_cannot_reseal_an_item_under_a_second_key() {
+    let harness = harness_with(ScriptedNative::new());
+    let peer = peer_owes_an_inbox_item(&harness.service).await;
+    harness
+        .service
+        .put_subscription(&op("p-ios"), put_for("p-ios", peer.clone(), &["ios"]))
+        .await
+        .unwrap();
+    harness.announce_burst(1).await;
+    let (_, quiet) = retention_and_quiet();
+    let (harness, batch) = restart_with_outstanding_peer_request(harness, &peer, quiet + 1).await;
+    assert_eq!(batch.items.len(), 2, "one inbox item and one ordinary item");
+    let service = &harness.service;
+    inbox_audience(
+        service,
+        "narrow",
+        1,
+        serde_json::json!([member_grant("agent:a")]),
+    )
+    .await;
+    // The peer passed its deadline check before entering native submission.
+    // A status read still sees no binding while that submission is pending.
+    service.reconcile_delivery(&batch.id).await.unwrap();
+    finish_peer_request(&harness, &batch, harness.clock.load(Ordering::SeqCst));
+    harness.clock.fetch_add(100_000, Ordering::SeqCst);
+    service.run_round().await.unwrap();
+    let after = batches_of(&harness, &peer).await;
+    assert_eq!(
+        harness.native.submits(),
+        1,
+        "the ordinary item was sent twice: {after:?}"
+    );
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0].id, batch.id);
+    assert_eq!(after[0].state.tag(), BatchStateTag::Delivered);
+}
+
+/// On a peer route an earlier request may still commit until the quiet
+/// window after it: a batch that fails its last check inside that window is
+/// neither submitted again nor cancelled. Past the window its outcome is
+/// read first, so a late commit settles as delivered and is counted, and no
+/// second batch carries its item.
+#[tokio::test]
+async fn a_peer_batch_failing_its_last_check_inside_the_quiet_window_is_neither_resubmitted_nor_cancelled()
+ {
+    let native = ScriptedNative::new();
+    native.ledger.lock().unwrap().refuse =
+        Some((SuspendCause::MemberNotLive, EvidenceClass::Local));
+    let harness = harness_with(native);
+    let service = &harness.service;
+    let peer = peer_owes_an_inbox_item(service).await;
     harness.clock.store(100_000, Ordering::SeqCst);
     service.run_round().await.unwrap();
     let query = BatchQuery {
@@ -17441,20 +18744,7 @@ async fn a_peer_batch_failing_its_last_check_inside_the_quiet_window_is_neither_
     assert_eq!(harness.native.submits(), submits, "not submitted again");
 
     // The earlier request did land, and was admitted.
-    let exact = serde_json::to_string(&continuation_for(&batch).unwrap()).unwrap();
-    let receipt = NativeReceipt {
-        delivery_id: format!("continuation:{}", batch.id),
-        address: "rt:member:test:agent:1".into(),
-        submission_digest: format!("digest:{}", batch.id),
-        committed_at_ms: batch.updated_at_ms,
-    };
-    harness
-        .native
-        .ledger
-        .lock()
-        .unwrap()
-        .bindings
-        .insert(batch.id.to_string(), (exact, receipt, true));
+    finish_peer_request(&harness, &batch, batch.updated_at_ms);
     let (_, quiet) = retention_and_quiet();
     harness
         .clock
@@ -23225,7 +24515,7 @@ async fn assert_receipt_conflicts(store: &SqliteAnnouncementStore) {
             .advance_batch(
                 &id,
                 sealed.version(),
-                BatchEvent::BeginSubmit,
+                BatchEvent::BeginSubmit(None),
                 start + 100_001,
             )
             .await
@@ -23235,7 +24525,7 @@ async fn assert_receipt_conflicts(store: &SqliteAnnouncementStore) {
             .advance_batch(
                 &id,
                 first.batch.version(),
-                BatchEvent::RetryNotCommitted,
+                BatchEvent::RetryNotCommitted(None),
                 start + 100_002,
             )
             .await
@@ -23314,7 +24604,7 @@ async fn assert_receipt_conflicts(store: &SqliteAnnouncementStore) {
                 .advance_batch(
                     &id,
                     result.batch.version(),
-                    BatchEvent::RetryNotCommitted,
+                    BatchEvent::RetryNotCommitted(None),
                     start + 100_005
                 )
                 .await

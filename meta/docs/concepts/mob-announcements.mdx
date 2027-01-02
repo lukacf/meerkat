@@ -101,9 +101,20 @@ within per-member limits.
 
 - An announcement is captured for every matching subscription in the same
   transaction that records it.
-- A lost acknowledgment is reconciled from the native status, without a second
-  submission. A batch is submitted again only after a signed answer that
-  nothing was committed.
+- A lost acknowledgment is reconciled from native status. A signed peer
+  response showing no binding permits a retry with the same batch key and
+  content if the subscriptions and audience still allow it. An earlier
+  request can still commit, even if that retry is refused. Meta keeps the
+  items under the original key until it receives evidence or reports
+  delivery as unconfirmed.
+- Before sending a sealed peer batch, Meta checks that an active subscription
+  still covers each announcement. If coverage changed and no request is
+  outstanding, Meta seals the remaining work again. Paused subscriptions
+  keep their items until they resume.
+- Keep the receiving gateway's grant label stable while deliveries are
+  outstanding. It identifies the caller for deduplication. Key rotation
+  under the same label preserves that identity. Renaming the label creates
+  a different caller, so a retry can create a second delivery.
 - The batch, the items it carries and any successor change in one transaction.
   An admission, refusal or stranding for a committed delivery must name both
   its delivery ID and its submission digest. Conflicting evidence blocks the
@@ -262,9 +273,9 @@ Coverage is checked when a member subscribes, when an item is captured,
 when its batch is sealed and immediately before every native submission.
 An item whose member no longer passes is held, never sealed or dropped,
 and is released only by a fresh check: held items are rechecked at least
-every 5 minutes; an unreadable roster decides nothing; on a peer route a
-failing last check waits out the quiet window, then reads status before
-cancelling. Items held past the retention window expire without a gap line
+every 5 minutes. An unreadable roster defers the check. If a peer request
+is outstanding, a failed check stops retries while the gateway continues
+to observe the original request. Items held past the retention window expire without a gap line
 to their member. On a gateway whose runtimes are not governed, the last
 check before submission is the last point Meta controls: a revocation after
 Meerkat committed a batch into the member's inbox is not recalled, and

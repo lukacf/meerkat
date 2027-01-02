@@ -6,7 +6,7 @@ use meerkat_machine_dsl::machine;
 
 machine! {
     machine AnnouncementBatchMachine {
-        version: 1,
+        version: 2,
         rust: "meerkat_meta" / "announcement_batch",
         state {
             batch_phase: BatchPhase,
@@ -18,6 +18,7 @@ machine! {
         phase BatchPhase {
             Sealed,
             Submitting,
+            PeerSubmitting,
             Committed,
             Delivered,
             Refused,
@@ -31,8 +32,11 @@ machine! {
         input BatchInput {
             Check { wanted:bool, paused:bool, due:bool, quiet:bool, attempted:bool },
             Begin,
+            BeginPeer { covered: bool },
             Resume,
+            ResumePeer,
             Retry,
+            ReplayPeer { all_active: bool, covered: bool },
             Cancel,
             CancelAbsent,
             Release,
@@ -40,11 +44,15 @@ machine! {
             Commit,
             Admit { same_id: bool, same_digest: bool },
             Refuse { same_id: bool, same_digest: bool },
+            UnconfirmedRefusal { peer: bool },
+            PendingConflict { same_id: bool, same_digest: bool },
             Strand { same_id: bool, same_digest: bool, successor:bool },
-            Contradiction,
+            Contradiction { peer: bool },
+            PeerRequestEnded { sole_request: bool, blocked: bool },
             Expire,
             ExpireAbsent,
             Reopen,
+            RefusedPeer { sole_request: bool },
             LostCommit,
             LostAdmission,
             Late,
@@ -53,9 +61,11 @@ machine! {
             CancelDue,
             WaitForQuiet,
             ExpiryDue,
+            UnverifiedDue,
             Sleep,
             NextRound,
             Prepare,
+            PrepareReplay,
             Submit,
             Watch,
             CancelItems,
@@ -74,9 +84,11 @@ machine! {
         disposition CancelDue => local seam SurfaceResultAlignment,
         disposition WaitForQuiet => local seam SurfaceResultAlignment,
         disposition ExpiryDue => local seam SurfaceResultAlignment,
+        disposition UnverifiedDue => local seam SurfaceResultAlignment,
         disposition Sleep => local seam SurfaceResultAlignment,
         disposition NextRound => local seam SurfaceResultAlignment,
         disposition Prepare => local seam SurfaceResultAlignment,
+        disposition PrepareReplay => local seam SurfaceResultAlignment,
         disposition Submit => local seam SurfaceResultAlignment,
         disposition Watch => local seam SurfaceResultAlignment,
         disposition CancelItems => local seam SurfaceResultAlignment,
@@ -96,7 +108,7 @@ machine! {
         }
         invariant outstanding_owns {
             self.owes == (self.batch_phase == Phase::Sealed || self.batch_phase == Phase::Submitting
-                || self.batch_phase == Phase::Committed)
+                || self.batch_phase == Phase::PeerSubmitting || self.batch_phase == Phase::Committed)
         }
         invariant transfer_requires_stranding {
             !self.successor_owes || self.batch_phase == Phase::Stranded
@@ -173,6 +185,60 @@ machine! {
             to Submitting
             emit Prepare
         }
+        // A missing binding at a peer does not close a submitted request.
+        // Only the identical request may be replayed after a fresh check.
+        transition WatchPeerSubmission {
+            on input Check { wanted, paused, due, quiet, attempted }
+            guard { self.batch_phase == Phase::PeerSubmitting
+                && ((due && !quiet) || (!due && (!wanted || paused || attempted))) }
+            to PeerSubmitting
+            emit NextRound
+        }
+        transition CheckPeerReplay {
+            on input Check { wanted, paused, due, quiet, attempted }
+            guard { self.batch_phase == Phase::PeerSubmitting && wanted && !paused && !due && !attempted }
+            to PeerSubmitting
+            emit PrepareReplay
+        }
+        transition ReplayPeerBatch {
+            on input ReplayPeer { all_active, covered }
+            guard { self.batch_phase == Phase::PeerSubmitting && all_active && covered }
+            to PeerSubmitting
+            emit Submit
+        }
+        transition WithdrawnPeerReplay {
+            on input ReplayPeer { all_active, covered }
+            guard { self.batch_phase == Phase::PeerSubmitting && (!all_active || !covered) }
+            to PeerSubmitting
+            emit Watch
+        }
+        transition UnverifiedPeerSubmission {
+            on input Check { wanted, paused, due, quiet, attempted }
+            guard { self.batch_phase == Phase::PeerSubmitting && due && quiet }
+            to PeerSubmitting
+            emit UnverifiedDue
+        }
+        transition BeginPeerBatch {
+            on input BeginPeer { covered }
+            guard { self.batch_phase == Phase::Sealed && covered }
+            to PeerSubmitting
+            emit Submit
+        }
+        // A sealed batch has no unresolved attempt. Return its remaining
+        // obligations for a fresh seal without the withdrawn items.
+        transition WithdrawnPeerSeal {
+            on input BeginPeer { covered }
+            guard { self.batch_phase == Phase::Sealed && !covered }
+            update { self.owes = false; }
+            to Cancelled
+            emit ReleaseItems
+        }
+        transition ResumePeerBatch {
+            on input ResumePeer
+            guard { self.batch_phase == Phase::Sealed || self.batch_phase == Phase::PeerSubmitting }
+            to PeerSubmitting
+            emit Watch
+        }
         transition BeginBatch {
             on input Begin
             guard { self.batch_phase == Phase::Sealed }
@@ -221,16 +287,52 @@ machine! {
         }
         transition CommitBatch {
             on input Commit
-            guard { self.batch_phase == Phase::Submitting }
+            guard { self.batch_phase == Phase::Submitting || self.batch_phase == Phase::PeerSubmitting }
             to Committed
             emit Watch
         }
         transition ContradictionBatch {
-            on input Contradiction
-            guard { (self.batch_phase == Phase::Sealed || self.batch_phase == Phase::Submitting || self.batch_phase == Phase::Committed) }
+            on input Contradiction { peer }
+            guard { self.batch_phase == Phase::Sealed || self.batch_phase == Phase::Submitting }
             update { self.owes = false; }
             to Blocked
             emit BlockItems
+        }
+        transition ContradictionCommitted {
+            on input Contradiction { peer }
+            guard { self.batch_phase == Phase::Committed && !peer }
+            update { self.owes = false; }
+            to Blocked
+            emit BlockItems
+        }
+        transition ConflictingPending {
+            on input PendingConflict { same_id, same_digest }
+            guard { self.batch_phase == Phase::Committed && (!same_id || !same_digest) }
+            update { self.owes = false; }
+            to Blocked
+            emit BlockItems
+        }
+        // A blocked request or departed member cannot settle an earlier
+        // request. Only the holder of the sole permit can close the key.
+        transition BlockedPeerRequest {
+            on input PeerRequestEnded { sole_request, blocked }
+            guard { self.batch_phase == Phase::PeerSubmitting && sole_request && blocked }
+            update { self.owes = false; }
+            to Blocked
+            emit BlockItems
+        }
+        transition DepartedPeerRequest {
+            on input PeerRequestEnded { sole_request, blocked }
+            guard { self.batch_phase == Phase::PeerSubmitting && sole_request && !blocked }
+            update { self.owes = false; }
+            to Refused
+            emit RefuseItems
+        }
+        transition WatchEarlierPeerRequest {
+            on input PeerRequestEnded { sole_request, blocked }
+            guard { self.batch_phase == Phase::PeerSubmitting && !sole_request }
+            to PeerSubmitting
+            emit Watch
         }
         transition ExpireBatch {
             on input Expire
@@ -252,9 +354,21 @@ machine! {
             to Sealed
             emit Reopened
         }
+        transition RefusedPeerBatch {
+            on input RefusedPeer { sole_request }
+            guard { self.batch_phase == Phase::PeerSubmitting && sole_request }
+            to Sealed
+            emit Reopened
+        }
+        transition RefusedPeerReplay {
+            on input RefusedPeer { sole_request }
+            guard { self.batch_phase == Phase::PeerSubmitting && !sole_request }
+            to PeerSubmitting
+            emit Watch
+        }
         transition LostCommitBatch {
             on input LostCommit
-            guard { self.batch_phase == Phase::Submitting }
+            guard { self.batch_phase == Phase::Submitting || self.batch_phase == Phase::PeerSubmitting }
             update { self.owes = false; }
             to Unverified
             emit MissingCommit
@@ -275,7 +389,7 @@ machine! {
         }
         transition DirectAdmitBatch {
             on input Admit { same_id, same_digest }
-            guard { self.batch_phase == Phase::Submitting }
+            guard { self.batch_phase == Phase::Submitting || self.batch_phase == Phase::PeerSubmitting }
             update { self.owes = false; }
             to Delivered
             emit AdmitItems
@@ -287,6 +401,22 @@ machine! {
             to Delivered
             emit AdmitItems
         }
+        // A refusal without a receipt can only describe a local request.
+        // A peer departure must identify the permit through PeerRequestEnded.
+        transition UnconfirmedLocalRefusal {
+            on input UnconfirmedRefusal { peer }
+            guard { self.batch_phase == Phase::Submitting && !peer }
+            update { self.owes = false; }
+            to Refused
+            emit RefuseItems
+        }
+        transition MissingLocalReceipt {
+            on input UnconfirmedRefusal { peer }
+            guard { self.batch_phase == Phase::Committed && !peer }
+            update { self.owes = false; }
+            to Blocked
+            emit BlockItems
+        }
         transition ConflictingRefuse {
             on input Refuse { same_id, same_digest }
             guard { self.batch_phase == Phase::Committed && (!same_id || !same_digest) }
@@ -296,7 +426,7 @@ machine! {
         }
         transition DirectRefuseBatch {
             on input Refuse { same_id, same_digest }
-            guard { self.batch_phase == Phase::Submitting }
+            guard { self.batch_phase == Phase::Submitting || self.batch_phase == Phase::PeerSubmitting }
             update { self.owes = false; }
             to Refused
             emit RefuseItems
@@ -317,7 +447,7 @@ machine! {
         }
         transition DirectStrandBatch {
             on input Strand { same_id, same_digest, successor }
-            guard { self.batch_phase == Phase::Submitting
+            guard { (self.batch_phase == Phase::Submitting || self.batch_phase == Phase::PeerSubmitting)
                 && !successor }
             update { self.owes = false; }
             to Stranded
@@ -333,7 +463,7 @@ machine! {
         }
         transition DirectPassToSuccessor {
             on input Strand { same_id, same_digest, successor }
-            guard { self.batch_phase == Phase::Submitting
+            guard { (self.batch_phase == Phase::Submitting || self.batch_phase == Phase::PeerSubmitting)
                 && successor }
             update { self.owes = false; self.successor_owes = true; }
             to Stranded

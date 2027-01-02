@@ -2,7 +2,7 @@
 //! table.
 //!
 //! Every value here is validated at construction. The store persists these
-//! records; [`BatchState::apply`] is the only place that decides whether a
+//! records. [`Batch::decide`] is the only place that decides whether a
 //! batch may move, and every store runs it inside the transaction that
 //! writes the move.
 
@@ -1077,7 +1077,7 @@ pub struct BatchItem {
 /// the native owner issued it. The same record travels between gateways.
 pub use crate::runtime::keyed_inject::NativeReceipt;
 
-/// A batch's delivery state. Only [`BatchState::apply`] moves it.
+/// A batch's delivery state. Only [`Batch::decide`] moves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1085,8 +1085,9 @@ pub enum BatchState {
     /// Sealed and persisted, and nothing native holds it: no submission has
     /// started, or every one was answered that nothing was committed.
     Sealed,
-    /// A native submission may have started. Only native evidence settles
-    /// it: a retry resubmits the identical delivery.
+    /// A native submission may have started. A peer's missing binding is a
+    /// snapshot, so an unanswered peer submission keeps its original key
+    /// and body through retries until the observation deadline.
     Submitting { attempt: u32 },
     /// The member's runtime inbox committed it.
     Committed { receipt: NativeReceipt },
@@ -1147,8 +1148,8 @@ pub struct LateOutcome {
 }
 
 impl LateOutcome {
-    /// Whether nothing later can change it: anything but a pending
-    /// delivery.
+    /// Finality for a local observation. For a stored batch, use
+    /// [`Batch::ends_late_reads`] to account for its route and receipt.
     pub fn is_final(&self) -> bool {
         !matches!(
             self.status,
@@ -1323,10 +1324,11 @@ pub fn merge_gaps(gaps: &[BatchGap], more: &[BatchGap]) -> Vec<BatchGap> {
 #[non_exhaustive]
 pub enum BatchEvent {
     /// The owner persists its intent before the first native submission.
-    BeginSubmit,
+    /// Carry the addressed roster read into the writer for source grants.
+    BeginSubmit(Option<super::sources::MemberFacts>),
     /// Native status reads "not committed" after an attempt: the identical
     /// delivery is submitted again.
-    RetryNotCommitted,
+    RetryNotCommitted(Option<super::sources::MemberFacts>),
     /// Native status reads "not committed" and no subscription wants the
     /// batch any more.
     CancelNotCommitted,
@@ -1354,6 +1356,11 @@ pub enum BatchEvent {
     },
     /// Cancel a batch no native submission has started for.
     Cancel,
+    /// A pending status names a different delivery. The writer checks
+    /// the observed receipt against the committed one before blocking.
+    PendingConflict {
+        receipt: NativeReceipt,
+    },
     /// Native evidence contradicts the batch.
     Block {
         cause: String,
@@ -1367,6 +1374,19 @@ pub enum BatchEvent {
     /// A submission was answered that nothing was committed: the batch is
     /// owed again, and a later attempt submits it.
     SubmitRefused,
+    /// The identified peer request was refused. Only the refusal of the
+    /// sole request can reopen the batch.
+    PeerSubmitRefused(super::owner::RefusedPeerRequest),
+    /// A block returned to the holder of a particular peer permit.
+    PeerSubmitBlocked {
+        request: super::owner::RefusedPeerRequest,
+        cause: String,
+    },
+    /// A departure returned to the holder of a particular peer permit.
+    PeerMemberGone {
+        request: super::owner::RefusedPeerRequest,
+        reason: String,
+    },
     /// No status read brought a status for a submitting batch past the
     /// retention window and the quiet window since its last submission:
     /// whether it was committed is never learned in time.
@@ -1427,21 +1447,25 @@ impl fmt::Display for BatchEventTag {
 impl BatchEvent {
     pub fn tag(&self) -> BatchEventTag {
         match self {
-            Self::BeginSubmit => BatchEventTag::BeginSubmit,
-            Self::RetryNotCommitted => BatchEventTag::RetryNotCommitted,
+            Self::BeginSubmit(_) => BatchEventTag::BeginSubmit,
+            Self::RetryNotCommitted(_) => BatchEventTag::RetryNotCommitted,
             Self::CancelNotCommitted => BatchEventTag::CancelNotCommitted,
             Self::Release => BatchEventTag::Release,
             Self::ReleaseNotCommitted => BatchEventTag::ReleaseNotCommitted,
             Self::ResumeEvidence => BatchEventTag::ResumeEvidence,
             Self::NativeCommitted { .. } => BatchEventTag::NativeCommitted,
             Self::NativeApplied { .. } => BatchEventTag::NativeApplied,
-            Self::NativeRefused { .. } => BatchEventTag::NativeRefused,
+            Self::NativeRefused { .. } | Self::PeerMemberGone { .. } => {
+                BatchEventTag::NativeRefused
+            }
             Self::NativeStranded { .. } => BatchEventTag::NativeStranded,
             Self::Cancel => BatchEventTag::Cancel,
-            Self::Block { .. } => BatchEventTag::Block,
+            Self::Block { .. } | Self::PendingConflict { .. } | Self::PeerSubmitBlocked { .. } => {
+                BatchEventTag::Block
+            }
             Self::Expire => BatchEventTag::Expire,
             Self::ExpireNotCommitted => BatchEventTag::ExpireNotCommitted,
-            Self::SubmitRefused => BatchEventTag::SubmitRefused,
+            Self::SubmitRefused | Self::PeerSubmitRefused(_) => BatchEventTag::SubmitRefused,
             Self::ExpireUnverified => BatchEventTag::ExpireUnverified,
             Self::ExpireUnconfirmed => BatchEventTag::ExpireUnconfirmed,
         }
@@ -1515,8 +1539,9 @@ impl BatchState {
     /// What a status read found that this unconfirmed batch does not already
     /// state, or `None`. For a batch whose outcome was never learned, any
     /// status is news. For a committed batch, its own pending delivery is
-    /// what it states; anything else is news, a status naming another
-    /// delivery included ([`Self::late_names_other_delivery`]).
+    /// what it states, except when it corrects an earlier absent read.
+    /// A status naming another delivery is always kept
+    /// ([`Self::late_names_other_delivery`]).
     pub fn late_news(
         &self,
         status: crate::runtime::keyed_inject::NativeStatus,
@@ -1524,11 +1549,18 @@ impl BatchState {
         use crate::runtime::keyed_inject::NativeStatus;
         match self {
             Self::ExpiredUnverified { .. } => {}
-            Self::CommittedUnconfirmed { receipt, .. } => {
+            Self::CommittedUnconfirmed { receipt, late } => {
                 if let NativeStatus::Pending {
                     receipt: pending, ..
                 } = &status
                     && same_delivery(receipt, pending)
+                    && !matches!(
+                        late,
+                        Some(LateOutcome {
+                            status: NativeStatus::NotCommitted,
+                            ..
+                        })
+                    )
                 {
                     return None;
                 }
@@ -1634,6 +1666,11 @@ pub struct Batch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor: Option<BatchId>,
     pub state: BatchState,
+    /// This sender preserves the attempt count through refused retries.
+    /// Older senders could return to Sealed after the last retry was
+    /// refused with an earlier request still outstanding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peer_attempts_tracked: bool,
     /// Monotone compare token for this id. Existing batch documents
     /// migrate to revision zero on first read.
     #[serde(default)]
@@ -1651,6 +1688,12 @@ pub struct BatchVersion {
 }
 
 impl Batch {
+    pub(super) fn needs_peer_recovery(&self) -> bool {
+        self.route == MemberRoute::Peer
+            && !self.peer_attempts_tracked
+            && self.state == BatchState::Sealed
+    }
+
     pub fn version(&self) -> BatchVersion {
         BatchVersion {
             phase: self.state.tag(),
@@ -1668,6 +1711,30 @@ impl Batch {
         Ok(())
     }
 
+    /// Reconciliation and recovery may observe the same settled records.
+    /// A conflicting receipt ends observation even if it is still pending.
+    pub fn awaits_late_read(&self) -> bool {
+        BatchStateTag::UNCONFIRMED.contains(&self.state.tag())
+            && self
+                .state
+                .late()
+                .is_none_or(|late| !self.ends_late_reads(late))
+    }
+
+    /// An older peer record may retain an absent read as its last outcome.
+    /// That snapshot cannot rule out a later commit under the original key.
+    pub fn ends_late_reads(&self, late: &LateOutcome) -> bool {
+        if self.route == MemberRoute::Peer
+            && matches!(
+                late.status,
+                crate::runtime::keyed_inject::NativeStatus::NotCommitted
+            )
+        {
+            return false;
+        }
+        late.is_final() || self.state.late_names_other_delivery(&late.status)
+    }
+
     /// Prepare a late observation and its timer change as one new version.
     /// Leave the settlement timestamp and item ownership untouched.
     pub fn note_late_read(
@@ -1677,18 +1744,18 @@ impl Batch {
         next_read_at_ms: Option<u64>,
     ) -> Result<()> {
         self.check_version(expected)?;
-        if self.state.late().is_some_and(|previous| {
-            previous.is_final() || self.state.late_names_other_delivery(&previous.status)
-        }) {
+        if self
+            .state
+            .late()
+            .is_some_and(|previous| self.ends_late_reads(previous))
+        {
             return Err(AnnouncementStoreError::Invalid(
                 "this batch already has a final observation".into(),
             ));
         }
         let next = match late {
             Some(late) => {
-                if next_read_at_ms.is_some()
-                    && (late.is_final() || self.state.late_names_other_delivery(&late.status))
-                {
+                if next_read_at_ms.is_some() && self.ends_late_reads(&late) {
                     return Err(AnnouncementStoreError::Invalid(
                         "a final observation ends late reads".into(),
                     ));
@@ -2150,10 +2217,12 @@ mod tests {
     #[test]
     fn the_transition_table_settles_only_from_evidence() {
         let sealed = BatchState::Sealed;
-        let submitting = sealed.apply(&BatchEvent::BeginSubmit).unwrap();
+        let submitting = sealed.apply(&BatchEvent::BeginSubmit(None)).unwrap();
         assert_eq!(submitting, BatchState::Submitting { attempt: 1 });
         assert_eq!(
-            submitting.apply(&BatchEvent::RetryNotCommitted).unwrap(),
+            submitting
+                .apply(&BatchEvent::RetryNotCommitted(None))
+                .unwrap(),
             BatchState::Submitting { attempt: 2 }
         );
         assert_eq!(
@@ -2191,7 +2260,7 @@ mod tests {
             "contradicted evidence blocks a committed batch"
         );
         assert!(delivered.tag().is_settled());
-        assert!(delivered.apply(&BatchEvent::BeginSubmit).is_err());
+        assert!(delivered.apply(&BatchEvent::BeginSubmit(None)).is_err());
         assert_eq!(
             sealed.apply(&BatchEvent::NativeApplied {
                 receipt: receipt(),

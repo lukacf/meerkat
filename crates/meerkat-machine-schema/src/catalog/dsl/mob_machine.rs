@@ -20185,8 +20185,8 @@ macro_rules! mob_catalog_machine_dsl {
 
         // The removal twin of the reciprocal add above. The owner asks it
         // while the external edge is still wired and the member's peer is
-        // still registered, before the input that ends the edge (the
-        // member's retirement, its mob's destroy, an explicit unwire): the
+        // still registered for retirement or destroy. An explicit unwire
+        // issues its own removal at the epoch that ends the edge. The
         // edge and the member's current peer id both come from MobMachine
         // state. It changes no state, as the add changes none, and a
         // retirement runs in a stopped mob too.
@@ -20273,11 +20273,17 @@ macro_rules! mob_catalog_machine_dsl {
                 peer_id: mob_machine_external_peer_edge_peer_id(edge),
                 epoch: self.topology_epoch
             }
+            emit ExternalPeerReciprocalTrustRemovalRequested {
+                key: key,
+                edge: edge,
+                peer_id: self.member_peer_ids.get_cloned(mob_machine_external_peer_edge_local(edge)).get("value"),
+                epoch: self.topology_epoch
+            }
             emit EmitExternalPeerWiringLifecycleNotice { kind: WiringLifecycleKind::Unwired, edge: edge }
         }
 
         // A Dormant local member holds no comms runtime, so its edge is
-        // removed with no trust obligation: its next wake realizes the
+        // removed with no local trust obligation. Its next wake realizes the
         // topology without it. A Waking or Live member takes the arm above.
         transition UnwireExternalPeerDormantRunning {
             on input UnwireExternalPeer { key, edge }
@@ -20295,6 +20301,12 @@ macro_rules! mob_catalog_machine_dsl {
             }
             to Running
             emit WiringGraphChanged { epoch: self.topology_epoch }
+            emit ExternalPeerReciprocalTrustRemovalRequested {
+                key: key,
+                edge: edge,
+                peer_id: self.member_peer_ids.get_cloned(mob_machine_external_peer_edge_local(edge)).get("value"),
+                epoch: self.topology_epoch
+            }
             emit EmitExternalPeerWiringLifecycleNotice { kind: WiringLifecycleKind::Unwired, edge: edge }
         }
 

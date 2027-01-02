@@ -9398,7 +9398,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `external_peer_edge_currently_wired`
   - `local_member_peer_registered`
   - `local_member_not_dormant`
-- Emits: `WiringGraphChanged`, `ExternalPeerTrustUnwiringRequested`, `EmitExternalPeerWiringLifecycleNotice`
+- Emits: `WiringGraphChanged`, `ExternalPeerTrustUnwiringRequested`, `ExternalPeerReciprocalTrustRemovalRequested`, `EmitExternalPeerWiringLifecycleNotice`
 - To: `Running`
 
 ### `UnwireExternalPeerDormantRunning`
@@ -9410,7 +9410,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `external_peer_edge_currently_wired`
   - `local_member_peer_registered`
   - `local_member_dormant`
-- Emits: `WiringGraphChanged`, `EmitExternalPeerWiringLifecycleNotice`
+- Emits: `WiringGraphChanged`, `ExternalPeerReciprocalTrustRemovalRequested`, `EmitExternalPeerWiringLifecycleNotice`
 - To: `Running`
 
 ### `UnwireExternalPeerAlreadyAbsent`

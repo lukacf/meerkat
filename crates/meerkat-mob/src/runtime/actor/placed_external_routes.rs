@@ -473,18 +473,21 @@ impl MobActor {
             .rollback_superseded_external_installs(&edge)
             .and_then(|()| {
                 self.apply_unwire_external_peer_idempotent(&key, &edge)?
-                    .map(|_| ())
+                    .map(|handoff| handoff.reciprocal)
                     .ok_or_else(|| {
                         MobError::WiringError(format!(
                             "external unwire for '{local}' -> '{peer_name}' was not authorized by MobMachine"
                         ))
                     })
             });
-        if let Err(error) = committed {
-            // The host row is gone but the edge is still wired: reinstall it.
-            self.fold_external_route_install_after_wire(&edge).await;
-            return Err(error);
-        }
+        let reciprocal = match committed {
+            Ok(reciprocal) => reciprocal,
+            Err(error) => {
+                // The host row is gone but the edge is still wired: reinstall it.
+                self.fold_external_route_install_after_wire(&edge).await;
+                return Err(error);
+            }
+        };
         let event = NewMobEvent {
             mob_id: self.definition.id.clone(),
             timestamp: None,
@@ -500,17 +503,23 @@ impl MobActor {
                 // edge and reinstall the host row so the unwire is a no-op.
                 match self.apply_wire_external_peer_idempotent(&key, &edge) {
                     Ok(_) => self.fold_external_route_install_after_wire(&edge).await,
-                    Err(rollback_error) => tracing::warn!(
-                        mob_id = %self.definition.id,
-                        local = %local,
-                        error = %rollback_error,
-                        "failed to restore the placed external edge after event append failure"
-                    ),
+                    Err(rollback_error) => {
+                        tracing::warn!(
+                            mob_id = %self.definition.id,
+                            local = %local,
+                            error = %rollback_error,
+                            "failed to restore the placed external edge after event append failure"
+                        );
+                        self.realize_external_peer_reciprocal_removal(reciprocal)
+                            .await;
+                    }
                 }
                 return Err(MobError::from(append_error));
             }
         };
         self.roster.write().await.apply_event(&stored);
+        self.realize_external_peer_reciprocal_removal(reciprocal)
+            .await;
         Ok(())
     }
 }

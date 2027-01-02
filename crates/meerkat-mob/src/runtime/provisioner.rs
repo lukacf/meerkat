@@ -2,6 +2,7 @@
 use super::bridge::MobBoundMemberRuntimeBridge;
 #[cfg(feature = "runtime-adapter")]
 use super::local_bridge::LocalMobRuntimeBridge;
+use super::turn_executor::{FlowStepAdmission, FlowStepHandoff};
 use super::*;
 use crate::RuntimeBinding;
 use crate::definition::ExternalBackendConfig;
@@ -2274,6 +2275,22 @@ pub trait MobProvisioner: Send + Sync {
         let _ = (run_id, step_id);
         self.start_turn(member_ref, req).await
     }
+    /// A provider with asynchronous preparation rechecks the flow at its
+    /// own admission boundary. The default hands off to start_flow_step.
+    async fn start_flow_step_with_admission(
+        &self,
+        member_ref: &MemberRef,
+        admission: &FlowStepAdmission,
+        req: StartTurnRequest,
+    ) -> Result<FlowStepHandoff<()>, MobError> {
+        if let Err(error) = admission.check() {
+            return Ok(FlowStepHandoff::Refused(error));
+        }
+        self.start_flow_step(member_ref, &admission.run_id, &admission.step_id, req)
+            .await
+            .map(FlowStepHandoff::Admitted)
+    }
+
     async fn interaction_event_injector(
         &self,
         bridge_session_id: &SessionId,
@@ -7668,12 +7685,44 @@ impl SessionBackend {
             .archive_with_authority_then_unregister(session_id)
     }
 
+    async fn start_session_flow_step(
+        &self,
+        member_ref: &MemberRef,
+        run_id: &RunId,
+        step_id: &crate::StepId,
+        req: StartTurnRequest,
+        admission: Option<&FlowStepAdmission>,
+    ) -> Result<FlowStepHandoff<()>, MobError> {
+        let session_id = Self::require_session(member_ref, "start flow step")?;
+        if self.runtime_adapter.is_some() {
+            // A step has the same progress guard and terminal boundary as
+            // any other turn dispatched through this session.
+            self.ops_adapter
+                .report_member_progress(member_ref, "turn dispatched")
+                .await?;
+            let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
+            return self
+                .execute_runtime_input(&session_id, input, req.event_tx, admission)
+                .await;
+        }
+
+        if let Some(admission) = admission
+            && let Err(error) = admission.check()
+        {
+            return Ok(FlowStepHandoff::Refused(error));
+        }
+        self.start_turn(member_ref, req)
+            .await
+            .map(FlowStepHandoff::Admitted)
+    }
+
     async fn execute_runtime_input(
         &self,
         session_id: &SessionId,
         input: Input,
         event_tx: Option<TurnEventTx>,
-    ) -> Result<(), MobError> {
+        admission: Option<&FlowStepAdmission>,
+    ) -> Result<FlowStepHandoff<()>, MobError> {
         let adapter = self.runtime_adapter.as_ref().ok_or_else(|| {
             MobError::Internal(format!(
                 "runtime-backed turn requested without runtime adapter: {session_id}"
@@ -7688,9 +7737,17 @@ impl SessionBackend {
                 ))
             })?;
         let requested_input_id = input.id().clone();
+        let operation_guard = state.exact_operation_guard(adapter, session_id).await?;
+        // The attachment guard may have waited. Check before registering a
+        // sender or handing the input to the runtime. An accepted input
+        // keeps its original terminal path, even after the deadline.
+        if let Some(admission) = admission
+            && let Err(error) = admission.check()
+        {
+            return Ok(FlowStepHandoff::Refused(error));
+        }
         let (queued_event_tx, deferred_delivery) =
             defer_turn_events_until_machine_completion(session_id, event_tx);
-        let operation_guard = state.exact_operation_guard(adapter, session_id).await?;
         // The registration is request-scoped: cancellation at any later await
         // synchronously removes the exact attachment-local context.
         let mut queued_context =
@@ -7744,7 +7801,7 @@ impl SessionBackend {
             if let Some(delivery) = deferred_delivery {
                 delivery.release(DeferredTurnEventOutcome::Succeeded);
             }
-            return Ok(());
+            return Ok(FlowStepHandoff::Admitted(()));
         };
 
         // The turn's outcome is its input's terminal, not a failed attempt
@@ -7776,7 +7833,7 @@ impl SessionBackend {
         if let Some(delivery) = deferred_delivery {
             delivery.release(delivery_outcome);
         }
-        result
+        result.map(FlowStepHandoff::Admitted)
     }
 
     /// The runtime input of work the mob gives a member that is not host
@@ -17883,8 +17940,9 @@ impl MobProvisioner for SessionBackend {
                 .await?;
             let input = Self::host_work_runtime_input(&req, None)?;
             return self
-                .execute_runtime_input(&session_id, input, req.event_tx)
-                .await;
+                .execute_runtime_input(&session_id, input, req.event_tx, None)
+                .await?
+                .into_result();
         }
 
         if req.runtime.input_identity.is_some() {
@@ -18242,20 +18300,25 @@ impl MobProvisioner for SessionBackend {
         step_id: &crate::StepId,
         req: StartTurnRequest,
     ) -> Result<(), MobError> {
-        let session_id = Self::require_session(member_ref, "start flow step")?;
-        if self.runtime_adapter.is_some() {
-            // A step has the same progress guard and terminal boundary as
-            // any other turn dispatched through this session.
-            self.ops_adapter
-                .report_member_progress(member_ref, "turn dispatched")
-                .await?;
-            let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
-            return self
-                .execute_runtime_input(&session_id, input, req.event_tx)
-                .await;
-        }
+        self.start_session_flow_step(member_ref, run_id, step_id, req, None)
+            .await?
+            .into_result()
+    }
 
-        self.start_turn(member_ref, req).await
+    async fn start_flow_step_with_admission(
+        &self,
+        member_ref: &MemberRef,
+        admission: &FlowStepAdmission,
+        req: StartTurnRequest,
+    ) -> Result<FlowStepHandoff<()>, MobError> {
+        self.start_session_flow_step(
+            member_ref,
+            &admission.run_id,
+            &admission.step_id,
+            req,
+            Some(admission),
+        )
+        .await
     }
 
     async fn interaction_event_injector(
@@ -22909,6 +22972,31 @@ impl MobProvisioner for MultiBackendProvisioner {
             _ => {
                 self.session
                     .start_flow_step(member_ref, run_id, step_id, req)
+                    .await
+            }
+        }
+    }
+
+    async fn start_flow_step_with_admission(
+        &self,
+        member_ref: &MemberRef,
+        admission: &FlowStepAdmission,
+        req: StartTurnRequest,
+    ) -> Result<FlowStepHandoff<()>, MobError> {
+        match member_ref {
+            MemberRef::BackendPeer {
+                session_id: None, ..
+            } => {
+                if let Err(error) = admission.check() {
+                    return Ok(FlowStepHandoff::Refused(error));
+                }
+                self.start_turn(member_ref, req)
+                    .await
+                    .map(FlowStepHandoff::Admitted)
+            }
+            _ => {
+                self.session
+                    .start_flow_step_with_admission(member_ref, admission, req)
                     .await
             }
         }

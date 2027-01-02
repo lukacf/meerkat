@@ -1858,6 +1858,42 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ComputeRespawnGenerationDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionAdmitRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionAdmitStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionAdmitCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionAdmitDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionDeadlineElapsedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionDeadlineElapsedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionDeadlineElapsedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionDeadlineElapsedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionCanceledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionCanceledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionCanceledCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CheckFlowStepAdmissionCanceledDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClassifyStepOutputFaultRetryRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -1880,6 +1916,30 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ClassifyStepOutputFaultTerminalDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultDeadlineElapsedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultDeadlineElapsedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultDeadlineElapsedCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultDeadlineElapsedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultCanceledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultCanceledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultCanceledCompleted`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyStepOutputFaultCanceledDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `EscalateToSupervisorTargetFoundRunning`
@@ -7072,6 +7132,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `MemberInstructionFeedbackAuthorized`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `FlowStepAdmissionClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

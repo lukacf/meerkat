@@ -296,7 +296,25 @@ pub struct StepCompletionOpts<'a> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait FrameStepExecutor: Send + Sync {
+    /// Available only when this executor has closed admission for all
+    /// targets. Polling a sibling can then finish a handoff but cannot
+    /// start another one.
+    fn closed_cleanup_grace(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     async fn check_runtime_guards(&self, _run_id: &RunId) -> Result<(), MobError> {
+        Ok(())
+    }
+
+    /// Publish the aggregate only after the frame has committed the node
+    /// and its output. A worker drained during cleanup settles its target
+    /// receipts without committing a node or releasing its dependents.
+    async fn publish_step_completed(
+        &self,
+        _run_id: &RunId,
+        _step_id: &StepId,
+    ) -> Result<(), MobError> {
         Ok(())
     }
 
@@ -1014,6 +1032,37 @@ impl FlowFrameEngine {
             .await?;
 
         let mut workers: FrameNodeWorkers = FuturesUnordered::new();
+        let result = self
+            .drive_frame_workers(run_id, root_frame_id, root_spec, context, &mut workers)
+            .await;
+        if result.is_err()
+            && !workers.is_empty()
+            && let Some(grace) = self.executor.closed_cleanup_grace()
+        {
+            // Keep the original run error. Each step settles its own target
+            // events and receipts. Do not pump the scheduler or revisit a
+            // frame here: run terminalization owns unfinished nodes.
+            if grace.is_zero()
+                || tokio_time::timeout(grace, async { while workers.next().await.is_some() {} })
+                    .await
+                    .is_err()
+            {
+                self.projector.idle_marks.note_aborted_flow_task(run_id);
+                tracing::warn!(%run_id, pending = workers.len(),
+                    "frame workers did not settle within cancellation grace");
+            }
+        }
+        result
+    }
+
+    async fn drive_frame_workers(
+        &self,
+        run_id: &RunId,
+        root_frame_id: &FrameId,
+        root_spec: &FrameSpec,
+        context: &FlowContext,
+        workers: &mut FrameNodeWorkers,
+    ) -> Result<FrameExecutionOutcome, MobError> {
         let mut step_failures = IndexMap::new();
 
         loop {
@@ -1021,10 +1070,11 @@ impl FlowFrameEngine {
 
             let mut progressed = false;
             while self
-                .try_admit_one(run_id, root_frame_id, root_spec, context, &mut workers)
+                .try_admit_one(run_id, root_frame_id, root_spec, context, workers)
                 .await?
             {
                 progressed = true;
+                self.executor.check_runtime_guards(run_id).await?;
             }
 
             if !progressed {
@@ -1336,6 +1386,9 @@ impl FlowFrameEngine {
                                     max_retries: 5,
                                 },
                             )
+                            .await?;
+                        self.executor
+                            .publish_step_completed(run_id, &step_id)
                             .await?;
                     }
                     Ok(FrameStepResult::Skipped) => {

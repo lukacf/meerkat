@@ -24133,9 +24133,14 @@ impl MobHandle {
     pub(crate) async fn reserve_remote_turn_obligation(
         &self,
         intent: crate::run::MobRunRemoteTurnIntent,
-    ) -> Result<super::remote_flow_ticket::ReservedRemoteTurnIntent, MobError> {
+        admission: super::turn_executor::FlowStepAdmission,
+    ) -> Result<
+        super::turn_executor::FlowStepHandoff<super::remote_flow_ticket::ReservedRemoteTurnIntent>,
+        MobError,
+    > {
         self.send_actor_command(|reply_tx| MobCommand::ReserveRemoteTurnObligation {
             intent: Box::new(intent),
+            admission,
             reply_tx,
         })
         .await?

@@ -8149,6 +8149,7 @@ impl MobSessionService for MockSessionService {
 struct TerminalAppendGate {
     appended: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    resumed: tokio::sync::Notify,
 }
 
 /// Hold exactly the selected member body read without blocking new appends.
@@ -8176,6 +8177,9 @@ struct FaultInjectedMobEventStore {
     instruction_read_gate: std::sync::Mutex<Option<Arc<InstructionReadGate>>>,
     replay_calls: AtomicU64,
     terminal_append_gate: RwLock<Option<Arc<TerminalAppendGate>>>,
+    next_step_dispatch_gate: RwLock<Option<Arc<TerminalAppendGate>>>,
+    next_step_failure_gate: RwLock<Option<Arc<TerminalAppendGate>>>,
+    next_target_completion_gate: RwLock<Option<Arc<TerminalAppendGate>>>,
     terminal_repair_attempts: RwLock<Vec<MobEventKind>>,
     terminal_repair_attempted: tokio::sync::Notify,
     stall_replay: AtomicBool,
@@ -8331,6 +8335,9 @@ impl FaultInjectedMobEventStore {
             instruction_read_gate: std::sync::Mutex::new(None),
             replay_calls: AtomicU64::new(0),
             terminal_append_gate: RwLock::new(None),
+            next_step_dispatch_gate: RwLock::new(None),
+            next_step_failure_gate: RwLock::new(None),
+            next_target_completion_gate: RwLock::new(None),
             terminal_repair_attempts: RwLock::new(Vec::new()),
             terminal_repair_attempted: tokio::sync::Notify::new(),
             stall_replay: AtomicBool::new(false),
@@ -8716,6 +8723,23 @@ impl MobEventStore for FaultInjectedMobEventStore {
         // cursor order, like the production stores.
         let _ = self.event_tx.send(stored.clone());
         drop(events);
+        let step_gate = match &stored.kind {
+            MobEventKind::StepDispatched { .. } => {
+                self.next_step_dispatch_gate.write().await.take()
+            }
+            MobEventKind::StepTargetFailed { .. } => {
+                self.next_step_failure_gate.write().await.take()
+            }
+            MobEventKind::StepTargetCompleted { .. } => {
+                self.next_target_completion_gate.write().await.take()
+            }
+            _ => None,
+        };
+        if let Some(gate) = step_gate {
+            gate.appended.notify_one();
+            gate.release.notified().await;
+            gate.resumed.notify_one();
+        }
         if terminal_event_identity(&stored.kind).is_some() {
             let gate = self.terminal_append_gate.read().await.clone();
             if let Some(gate) = gate {
@@ -68091,6 +68115,10 @@ async fn test_fanout_emits_per_target_and_aggregate_completion_events() {
         aggregate_completed, 1,
         "fanout should emit a single aggregate StepCompleted event"
     );
+    assert_eq!(
+        terminal.root_step_outputs[&step_id("start")],
+        serde_json::json!({"w-1": "Turn completed", "w-2": "Turn completed"})
+    );
 }
 
 /// An open approval branch runs only its decision's approved work: it is an
@@ -68350,6 +68378,524 @@ async fn test_fan_in_aggregate_output_is_deterministic_array_shape() {
         ]),
         "fan_in aggregate shape and ordering should be deterministic"
     );
+}
+
+#[derive(Clone, Copy)]
+enum SiblingLayout {
+    FanOut,
+    ParallelSteps,
+}
+
+/// Both workers fail once. One retry is journaled but awaiting its append
+/// reply when the other worker's second turn finishes past the deadline.
+async fn assert_sibling_retry_at_deadline(layout: SiblingLayout, release_append: bool) {
+    const BUDGET_MS: u64 = 1_000;
+    let mut definition = sample_definition_with_single_step_flow(60_000, 8);
+    let second_role = match layout {
+        SiblingLayout::FanOut => "worker",
+        SiblingLayout::ParallelSteps => {
+            let profile = definition
+                .profiles
+                .get(&ProfileName::from("worker"))
+                .unwrap()
+                .clone();
+            definition
+                .profiles
+                .insert(ProfileName::from("other"), profile);
+            let steps = IndexMap::from([
+                (step_id("first"), flow_step("worker", "Execute step")),
+                (step_id("second"), flow_step("other", "Execute step")),
+            ]);
+            definition
+                .flows
+                .insert(flow_id("demo"), FlowSpec::new(None, steps, None));
+            "other"
+        }
+    };
+    let limits = definition.limits.as_mut().expect("flow limits");
+    limits.max_flow_duration_ms = Some(BUDGET_MS);
+    limits.max_step_retries = Some(2);
+    if !release_append {
+        limits.cancel_grace_timeout_ms = Some(50);
+    }
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let (handle, service) = create_test_mob_with_events(definition, events.clone()).await;
+    let mut sessions = BTreeSet::new();
+    for (worker, role) in [("w-1", "worker"), ("w-2", second_role)] {
+        let member = handle
+            .spawn_with_options(
+                ProfileName::from(role),
+                AgentIdentity::from(worker),
+                None,
+                Some(crate::MobRuntimeMode::TurnDriven),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        sessions.insert(member.bridge_session_id().expect("worker session").clone());
+    }
+
+    let before_dispatch = service.recorded_start_turn_prompts().await.len();
+    service.set_flow_turn_fail(true);
+    service.hold_start_turns();
+    let mut entered = service.held_start_turn_entries();
+    let before = *entered.borrow_and_update();
+    let mut journal = events.subscribe().expect("watch sibling turns");
+    let run_id = handle
+        .run_flow(FlowId::from("demo"), serde_json::json!({}))
+        .await
+        .expect("run flow");
+    let gate = Arc::new(TerminalAppendGate::default());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        entered
+            .wait_for(|n| *n == before + 2)
+            .await
+            .expect("both workers");
+        *events.next_step_dispatch_gate.write().await = Some(gate.clone());
+        service.release_current_held_start_turns();
+        gate.appended.notified().await;
+        entered
+            .wait_for(|n| *n == before + 3)
+            .await
+            .expect("one retry sent");
+    })
+    .await
+    .expect("one retry waiting for append and one waiting for the worker");
+    // Also exhaust the configured 50ms grace in the stuck-append cases.
+    tokio::time::sleep(Duration::from_millis(BUDGET_MS + 60)).await;
+    service.release_held_start_turns();
+
+    // The third failure settles the sent retry. At this point the other
+    // target's intent is still open and no further input may be sent.
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut failures = 0;
+        loop {
+            if let MobEventKind::StepTargetFailed {
+                run_id: id, target, ..
+            } = journal.recv().await.expect("worker event").kind
+                && id == run_id
+            {
+                failures += 1;
+                if failures == 3 {
+                    break target.identity;
+                }
+            }
+        }
+    })
+    .await
+    .expect("sent retry settles");
+    if release_append {
+        gate.release.notify_one();
+    }
+    let run = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(3)).await;
+    assert_eq!(run.status, MobRunStatus::Failed);
+    let prompts = service.recorded_start_turn_prompts().await;
+    // Count actual worker calls since startup. The rendered prompt includes
+    // flow context and is not the step's raw instruction.
+    let dispatches = &prompts[before_dispatch..];
+    assert_eq!(dispatches.len(), 3);
+    for session in &sessions {
+        assert!(dispatches.iter().any(|(id, _)| id == session));
+    }
+    assert!(dispatches.iter().all(|(id, _)| sessions.contains(id)));
+    let marks = handle.idle_marks.snapshot();
+    assert!(!marks.aborted_task_concerns_every_member);
+    if !release_append {
+        assert_eq!(marks.aborted_task_sessions, sessions);
+        return;
+    }
+    assert!(marks.aborted_task_sessions.is_empty());
+    let events = events.replay_all().await.expect("replay sibling turns");
+    let sibling: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            MobEventKind::StepDispatched {
+                run_id: id, target, ..
+            } if id == &run_id && target.identity != settled => Some("intent"),
+            MobEventKind::StepTargetFailed {
+                run_id: id,
+                target,
+                remote_turn_obligation: None,
+                reason,
+                ..
+            } if id == &run_id && target.identity != settled => {
+                Some(if reason.contains("no input sent") {
+                    "not sent"
+                } else {
+                    "fault"
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sibling, ["intent", "fault", "intent", "not sent"]);
+}
+
+#[tokio::test]
+async fn flow_budget_drains_sibling_retry_intent_after_fan_out_failure() {
+    assert_sibling_retry_at_deadline(SiblingLayout::FanOut, true).await;
+}
+
+#[tokio::test]
+async fn flow_budget_bounds_fan_out_drain_when_append_never_returns() {
+    assert_sibling_retry_at_deadline(SiblingLayout::FanOut, false).await;
+}
+
+#[tokio::test]
+async fn flow_budget_drains_sibling_retry_intent_across_parallel_frame_steps() {
+    assert_sibling_retry_at_deadline(SiblingLayout::ParallelSteps, true).await;
+}
+
+#[tokio::test]
+async fn flow_budget_marks_frame_workers_when_cleanup_grace_already_elapsed() {
+    assert_sibling_retry_at_deadline(SiblingLayout::ParallelSteps, false).await;
+}
+
+/// Both targets have receipts. Cancellation prevents the failing target's
+/// retry and takes the scheduler into cleanup before the successful sibling
+/// gets its append reply. Only its target receipt belongs in the journal.
+#[tokio::test]
+async fn flow_budget_drained_success_keeps_target_receipt_without_completing_the_step() {
+    use crate::run::flow_frame::NodeRunStatus;
+
+    let mut definition = sample_definition_with_single_step_flow(60_000, 8);
+    let limits = definition.limits.as_mut().unwrap();
+    limits.max_step_retries = Some(1);
+    limits.cancel_grace_timeout_ms = Some(15_000);
+    let mut dependent = flow_step("worker", "Must stay pending");
+    dependent.depends_on.push(step_id("sibling"));
+    let steps = IndexMap::from([
+        (step_id("fault"), flow_step("lead", "Fail")),
+        (step_id("sibling"), flow_step("worker", "Succeed")),
+        (step_id("dependent"), dependent),
+    ]);
+    definition
+        .flows
+        .insert(flow_id("demo"), FlowSpec::new(None, steps, None));
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let (handle, service) = create_test_mob_with_events(definition, events.clone()).await;
+    let lead = handle
+        .spawn(ProfileName::from("lead"), AgentIdentity::from("l-1"), None)
+        .await
+        .expect("spawn lead");
+    handle
+        .spawn(
+            ProfileName::from("worker"),
+            AgentIdentity::from("w-1"),
+            None,
+        )
+        .await
+        .expect("spawn worker");
+    service
+        .set_flow_turn_fail_for_session(lead.bridge_session_id().unwrap(), true)
+        .await;
+    let failure = Arc::new(TerminalAppendGate::default());
+    let success = Arc::new(TerminalAppendGate::default());
+    *events.next_step_failure_gate.write().await = Some(failure.clone());
+    *events.next_target_completion_gate.write().await = Some(success.clone());
+    let run_id = handle
+        .run_flow(flow_id("demo"), serde_json::json!({}))
+        .await
+        .expect("run parallel steps");
+    let root = crate::ids::FrameId::from(format!("{run_id}-root").as_str());
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        failure.appended.notified().await;
+        success.appended.notified().await;
+        handle.cancel_flow(run_id.clone()).await.unwrap();
+        failure.release.notify_one();
+        loop {
+            let run = handle.flow_status(run_id.clone()).await.unwrap().unwrap();
+            if run.frames[&root].kernel_state.node_status.get("fault")
+                == Some(&NodeRunStatus::Canceled)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        success.release.notify_one();
+        success.resumed.notified().await;
+        wait_for_run_terminal(&handle, &run_id, Duration::from_secs(5)).await
+    })
+    .await
+    .expect("canceled node and drained sibling settle within grace");
+    assert_eq!(run.status, MobRunStatus::Canceled);
+    assert_eq!(
+        run.flow_state.step_status.get(&step_id("sibling")),
+        Some(&Some(crate::run::flow_run::StepRunStatus::Canceled))
+    );
+    assert!(!run.root_step_outputs.contains_key(&step_id("sibling")));
+    let journal = events.replay_all().await.unwrap();
+    let mut receipts = Vec::new();
+    for event in journal {
+        match event.kind {
+            MobEventKind::StepTargetCompleted {
+                run_id: id,
+                step_id,
+                output,
+                ..
+            } if id == run_id => receipts.push((step_id, output)),
+            MobEventKind::StepCompleted { run_id: id, .. } if id == run_id => {
+                panic!("a drained target published aggregate completion");
+            }
+            MobEventKind::StepDispatched {
+                run_id: id,
+                step_id,
+                ..
+            } if id == run_id && step_id.as_str() == "dependent" => {
+                panic!("cleanup started the dependent");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        receipts,
+        [(
+            step_id("sibling"),
+            Some(serde_json::json!("Turn completed"))
+        )]
+    );
+}
+
+async fn flow_budget_fixture(
+    budget_ms: Option<u64>,
+) -> (
+    MobHandle,
+    Arc<MockSessionService>,
+    Arc<FaultInjectedMobEventStore>,
+) {
+    let mut definition = sample_definition_with_single_step_flow(60_000, 8);
+    let limits = definition.limits.as_mut().expect("flow limits");
+    limits.max_flow_duration_ms = budget_ms;
+    limits.max_step_retries = Some(1);
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let (handle, service) = create_test_mob_with_events(definition, events.clone()).await;
+    // Use the subscription injector for both the terminal and the send count.
+    handle
+        .spawn_with_options(
+            ProfileName::from("worker"),
+            AgentIdentity::from("w-1"),
+            None,
+            Some(crate::MobRuntimeMode::AutonomousHost),
+            None,
+        )
+        .await
+        .expect("spawn worker");
+    (handle, service, events)
+}
+
+/// The first terminal's durable acknowledgement outlasts the flow budget.
+/// Its failure belongs to that attempt, but no new input may be sent.
+async fn assert_late_flow_terminal_does_not_retry(malformed: bool) {
+    const BUDGET_MS: u64 = 500;
+    let (handle, service, events) = flow_budget_fixture(Some(BUDGET_MS)).await;
+    let expected_fault = if malformed {
+        service.set_flow_turn_completed_result("not-json").await;
+        "malformed JSON output"
+    } else {
+        service.set_flow_turn_fail(true);
+        "mock flow turn failure"
+    };
+    let failure = Arc::new(TerminalAppendGate::default());
+    *events.next_step_failure_gate.write().await = Some(failure.clone());
+    let before = service.inject_call_count();
+    let run_id = handle
+        .run_flow(FlowId::from("demo"), serde_json::json!({}))
+        .await
+        .expect("run flow");
+    tokio::time::timeout(Duration::from_secs(5), failure.appended.notified())
+        .await
+        .expect("first fault reaches the journal");
+    tokio::time::sleep(Duration::from_millis(BUDGET_MS + 10)).await;
+    failure.release.notify_one();
+    let run = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(5)).await;
+    assert_eq!(run.status, MobRunStatus::Failed);
+    assert_eq!(
+        service.inject_call_count(),
+        before + 1,
+        "the late outcome must not dispatch a fresh input",
+    );
+    let events = handle.events().replay_all().await.expect("replay");
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            MobEventKind::StepTargetFailed { run_id: id, reason, .. }
+                if id == &run_id && reason.contains(expected_fault)
+        )),
+        "retain the terminal of the first attempt"
+    );
+    assert!(
+        run.failure_ledger
+            .iter()
+            .any(|entry| entry.reason.contains("max flow duration exceeded"))
+            || events.iter().any(|event| matches!(
+                &event.kind,
+                MobEventKind::FlowFailed { run_id: id, reason, .. }
+                    if id == &run_id && reason.contains("max flow duration exceeded")
+            )),
+        "the flow stops at its deadline"
+    );
+}
+
+#[tokio::test]
+async fn flow_budget_stops_retry_after_late_output_fault() {
+    assert_late_flow_terminal_does_not_retry(true).await;
+}
+
+#[tokio::test]
+async fn flow_budget_stops_retry_after_late_failed_turn() {
+    assert_late_flow_terminal_does_not_retry(false).await;
+}
+
+/// A retry can have a durable dispatch intent without a new member input
+/// when the write acknowledgement arrives past the deadline.
+#[tokio::test]
+async fn flow_budget_closes_retry_intent_if_append_crosses_deadline() {
+    const BUDGET_MS: u64 = 1_000;
+    let (handle, service, events) = flow_budget_fixture(Some(BUDGET_MS)).await;
+    service.set_flow_turn_completed_result("not-json").await;
+    let failure = Arc::new(TerminalAppendGate::default());
+    *events.next_step_failure_gate.write().await = Some(failure.clone());
+    let before = service.inject_call_count();
+    let run_id = handle
+        .run_flow(FlowId::from("demo"), serde_json::json!({}))
+        .await
+        .expect("run flow");
+    tokio::time::timeout(Duration::from_secs(5), failure.appended.notified())
+        .await
+        .expect("first fault reaches the journal");
+
+    let gate = Arc::new(TerminalAppendGate::default());
+    *events.next_step_dispatch_gate.write().await = Some(gate.clone());
+    failure.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), gate.appended.notified())
+        .await
+        .expect("retry intent reaches the journal");
+    tokio::time::sleep(Duration::from_millis(BUDGET_MS + 10)).await;
+    gate.release.notify_one();
+    let run = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(5)).await;
+    assert_eq!(run.status, MobRunStatus::Failed);
+    assert_eq!(
+        service.inject_call_count(),
+        before + 1,
+        "only the first input was sent"
+    );
+    let journal = events.replay_all().await.expect("replay");
+    let attempts: Vec<_> = journal
+        .iter()
+        .filter_map(|event| match &event.kind {
+            MobEventKind::StepDispatched { run_id: id, .. } if id == &run_id => Some("intent"),
+            MobEventKind::StepTargetFailed {
+                run_id: id,
+                reason,
+                remote_turn_obligation: None,
+                ..
+            } if id == &run_id && reason.contains("malformed JSON") => Some("fault"),
+            MobEventKind::StepTargetFailed {
+                run_id: id,
+                reason,
+                remote_turn_obligation: None,
+                ..
+            } if id == &run_id && reason.contains("no input sent") => Some("not sent"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, ["intent", "fault", "intent", "not sent"]);
+}
+
+#[derive(Clone, Copy)]
+enum FirstHandoffPause {
+    CancelDuringAppend,
+    ExpireDuringAppend,
+    ExpireDuringInjectorLookup,
+}
+
+async fn assert_first_handoff_refused(pause: FirstHandoffPause) {
+    const BUDGET_MS: u64 = 500;
+    let cancel = matches!(pause, FirstHandoffPause::CancelDuringAppend);
+    let (handle, service, events) = flow_budget_fixture((!cancel).then_some(BUDGET_MS)).await;
+    let gate = Arc::new(TerminalAppendGate::default());
+    let injector = matches!(pause, FirstHandoffPause::ExpireDuringInjectorLookup);
+    if injector {
+        service.pause_next_interaction_event_injector();
+    } else {
+        *events.next_step_dispatch_gate.write().await = Some(gate.clone());
+    }
+    let before = service.inject_call_count();
+    let run_id = handle
+        .run_flow(flow_id("demo"), serde_json::json!({}))
+        .await
+        .expect("run flow");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        if injector {
+            while !service.interaction_event_injector_started() {
+                tokio::task::yield_now().await;
+            }
+        } else {
+            gate.appended.notified().await;
+        }
+    })
+    .await
+    .expect("first attempt reached the requested barrier");
+
+    if cancel {
+        handle
+            .cancel_flow(run_id.clone())
+            .await
+            .expect("cancel flow");
+    } else {
+        tokio::time::sleep(Duration::from_millis(BUDGET_MS + 10)).await;
+    }
+    if injector {
+        service.release_interaction_event_injector();
+    } else {
+        gate.release.notify_one();
+    }
+    let run = wait_for_run_terminal(&handle, &run_id, Duration::from_secs(5)).await;
+    assert_eq!(service.inject_call_count(), before, "no member input");
+    assert_eq!(
+        run.status,
+        if cancel {
+            MobRunStatus::Canceled
+        } else {
+            MobRunStatus::Failed
+        }
+    );
+    let journal = events.replay_all().await.expect("replay");
+    let attempts: Vec<_> = journal
+        .iter()
+        .filter_map(|event| match &event.kind {
+            MobEventKind::StepDispatched { run_id: id, .. } if id == &run_id => Some("intent"),
+            MobEventKind::StepTargetFailed {
+                run_id: id,
+                reason,
+                remote_turn_obligation: None,
+                ..
+            } if id == &run_id && reason.contains("no input sent") => Some("not sent"),
+            MobEventKind::StepTargetFailed { run_id: id, .. }
+            | MobEventKind::StepTargetCompleted { run_id: id, .. }
+                if id == &run_id =>
+            {
+                Some("unexpected terminal")
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, ["intent", "not sent"]);
+}
+
+#[tokio::test]
+async fn flow_budget_closes_first_intent_on_cancellation() {
+    assert_first_handoff_refused(FirstHandoffPause::CancelDuringAppend).await;
+}
+
+#[tokio::test]
+async fn flow_budget_closes_first_intent_on_expiry() {
+    assert_first_handoff_refused(FirstHandoffPause::ExpireDuringAppend).await;
+}
+
+#[tokio::test]
+async fn flow_budget_rechecks_after_injector_lookup() {
+    assert_first_handoff_refused(FirstHandoffPause::ExpireDuringInjectorLookup).await;
 }
 
 #[tokio::test]
@@ -72526,15 +73072,31 @@ async fn test_branch_winner_and_join_any_behavior() {
     assert_eq!(terminal.status, MobRunStatus::Completed);
 
     let events = handle.events().replay_all().await.expect("replay");
-    assert!(
-        events.iter().any(|event| {
-            matches!(
-                &event.kind,
-                MobEventKind::StepCompleted { run_id: id, step_id }
-                    if id == &run_id && step_id.as_str() == "fix_critical"
-            )
-        }),
-        "expected winning branch step to complete"
+    let sequence: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            MobEventKind::StepTargetCompleted {
+                run_id: id,
+                step_id,
+                ..
+            } if id == &run_id => Some((step_id.as_str(), "target")),
+            MobEventKind::StepCompleted {
+                run_id: id,
+                step_id,
+            } if id == &run_id => Some((step_id.as_str(), "aggregate")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sequence,
+        [
+            ("start", "target"),
+            ("start", "aggregate"),
+            ("fix_critical", "target"),
+            ("fix_critical", "aggregate"),
+            ("summarize", "target"),
+            ("summarize", "aggregate"),
+        ]
     );
     assert!(
         events.iter().any(|event| {
@@ -72545,16 +73107,6 @@ async fn test_branch_winner_and_join_any_behavior() {
             )
         }),
         "expected losing branch step to be skipped"
-    );
-    assert!(
-        events.iter().any(|event| {
-            matches!(
-                &event.kind,
-                MobEventKind::StepCompleted { run_id: id, step_id }
-                    if id == &run_id && step_id.as_str() == "summarize"
-            )
-        }),
-        "expected join step to run with depends_on_mode=any"
     );
 }
 

@@ -2131,7 +2131,8 @@ macro_rules! mob_catalog_machine_dsl {
             // Row #181: compute the next monotone respawn generation. The
             // actor reads the emitted generation instead of `generation.next()`.
             ComputeRespawnGeneration { agent_identity: AgentIdentity },
-            // Row #260: classify a typed step-output fault into retry/terminal.
+            // The previous attempt's terminal has been recorded. The clock
+            // and cancellation observations are sampled at retry admission.
             ClassifyStepOutputFault {
                 run_id: RunId,
                 step_id: StepId,
@@ -2139,6 +2140,8 @@ macro_rules! mob_catalog_machine_dsl {
                 fault: Enum<StepOutputFaultKind>,
                 attempt: u32,
                 max_retries: u32,
+                deadline_elapsed: bool,
+                cancel_requested: bool,
             },
             // Row #261: supervisor escalation. Presence of an eligible target is
             // structural (two inputs, no `Option<AgentIdentity>`): a target was
@@ -2704,6 +2707,9 @@ macro_rules! mob_catalog_machine_dsl {
             // the replay contract and the observation of its exact run. None
             // means no trustworthy read, Absent is a successful negative read.
             ClassifyScheduledFlowRecovery { run_id: RunId, status: Option<Enum<FlowRunStatus>>, replay_safe: bool },
+            // A fresh observation before handing a flow input to a member
+            // or reserving its durable remote custody.
+            ClassifyFlowStepAdmission { run_id: RunId, step_id: StepId, target: AgentIdentity, deadline_elapsed: bool, cancel_requested: bool },
         }
 
         surface_only [
@@ -3033,9 +3039,8 @@ macro_rules! mob_catalog_machine_dsl {
             // Row #181: machine-owned next monotone respawn generation. The
             // actor consumes `next_generation` instead of `generation.next()`.
             RespawnGenerationComputed { agent_identity: AgentIdentity, next_generation: Generation },
-            // Row #260: machine-owned step-output fault disposition. The flow
-            // shell mirrors Retry (attempt+=1, continue) / Terminal (fail). The
-            // typed `terminal_cause` flows into terminalization (row #126).
+            // Only Retry authorizes another attempt. The disposition of
+            // the run never changes the previous attempt's terminal cause.
             StepOutputFaultClassified {
                 run_id: RunId,
                 step_id: StepId,
@@ -3543,6 +3548,7 @@ macro_rules! mob_catalog_machine_dsl {
             RedriveScheduledFlow { run_id: RunId },
             DeferScheduledFlow { run_id: RunId },
             MemberInstructionFeedbackAuthorized { agent_identity: AgentIdentity, session_id: SessionId, generation: u64 },
+            FlowStepAdmissionClassified { run_id: RunId, step_id: StepId, target: AgentIdentity, admission: Enum<FlowStepAdmissionKind> },
         }
 
         // A read of the published state, shared by work orders and the
@@ -5370,6 +5376,7 @@ macro_rules! mob_catalog_machine_dsl {
         disposition MemberAdmissionProbed => local seam SurfaceResultAlignment,
         disposition RespawnGenerationComputed => local seam SurfaceResultAlignment,
         disposition StepOutputFaultClassified => local seam SurfaceResultAlignment,
+        disposition FlowStepAdmissionClassified => local seam SurfaceResultAlignment,
         disposition SupervisorEscalationRequested => external seam OwnerRealizationOnly,
         disposition SupervisorEscalationFailed => local seam SurfaceResultAlignment,
         disposition TopologyEdgeVerdictResolved => local seam SurfaceResultAlignment,
@@ -14400,13 +14407,62 @@ macro_rules! mob_catalog_machine_dsl {
             }
         }
 
-        // Row #260: classify a typed step-output fault into retry vs terminal.
-        // The retry-vs-fail decision is machine-owned; the typed terminal cause
-        // flows into terminalization. Fault detail strings stay shell-side.
+        // A retry verdict authorizes a new intent, not a handoff after
+        // cancellation or expiry during preparation. The same observations
+        // guard the first attempt. No clock reading revokes acquired custody.
+        transition CheckFlowStepAdmissionAdmit {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input ClassifyFlowStepAdmission { run_id, step_id, target, deadline_elapsed, cancel_requested }
+            guard "not_canceled" { cancel_requested == false }
+            guard "within_flow_budget" { deadline_elapsed == false }
+            update {}
+            to Running
+            emit FlowStepAdmissionClassified {
+                run_id: run_id,
+                step_id: step_id,
+                target: target,
+                admission: FlowStepAdmissionKind::Admit
+            }
+        }
+
+        transition CheckFlowStepAdmissionDeadlineElapsed {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input ClassifyFlowStepAdmission { run_id, step_id, target, deadline_elapsed, cancel_requested }
+            guard "not_canceled" { cancel_requested == false }
+            guard "flow_deadline_elapsed" { deadline_elapsed == true }
+            update {}
+            to Running
+            emit FlowStepAdmissionClassified {
+                run_id: run_id,
+                step_id: step_id,
+                target: target,
+                admission: FlowStepAdmissionKind::DeadlineElapsed
+            }
+        }
+
+        transition CheckFlowStepAdmissionCanceled {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input ClassifyFlowStepAdmission { run_id, step_id, target, deadline_elapsed, cancel_requested }
+            guard "cancel_requested" { cancel_requested == true }
+            update {}
+            to Running
+            emit FlowStepAdmissionClassified {
+                run_id: run_id,
+                step_id: step_id,
+                target: target,
+                admission: FlowStepAdmissionKind::Canceled
+            }
+        }
+
+        // A settled failure with no retry left remains terminal. Otherwise
+        // cancellation takes precedence over an expired flow deadline. Only
+        // a live run with both time and attempts remaining may retry.
         transition ClassifyStepOutputFaultRetry {
             per_phase [Running, Stopped, Completed, Destroyed]
-            on input ClassifyStepOutputFault { run_id, step_id, target_retry_key, fault, attempt, max_retries }
+            on input ClassifyStepOutputFault { run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested }
             guard "attempts_remaining" { attempt < max_retries }
+            guard "not_canceled" { cancel_requested == false }
+            guard "within_flow_budget" { deadline_elapsed == false }
             update {}
             to Running
             emit StepOutputFaultClassified {
@@ -14420,7 +14476,7 @@ macro_rules! mob_catalog_machine_dsl {
 
         transition ClassifyStepOutputFaultTerminal {
             per_phase [Running, Stopped, Completed, Destroyed]
-            on input ClassifyStepOutputFault { run_id, step_id, target_retry_key, fault, attempt, max_retries }
+            on input ClassifyStepOutputFault { run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested }
             guard "attempts_exhausted" { attempt >= max_retries }
             update {}
             to Running
@@ -14429,6 +14485,39 @@ macro_rules! mob_catalog_machine_dsl {
                 step_id: step_id,
                 target_retry_key: target_retry_key,
                 disposition: StepFaultDispositionKind::Terminal,
+                terminal_cause: fault
+            }
+        }
+
+        transition ClassifyStepOutputFaultDeadlineElapsed {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input ClassifyStepOutputFault { run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested }
+            guard "attempts_remaining" { attempt < max_retries }
+            guard "not_canceled" { cancel_requested == false }
+            guard "flow_deadline_elapsed" { deadline_elapsed == true }
+            update {}
+            to Running
+            emit StepOutputFaultClassified {
+                run_id: run_id,
+                step_id: step_id,
+                target_retry_key: target_retry_key,
+                disposition: StepFaultDispositionKind::DeadlineElapsed,
+                terminal_cause: fault
+            }
+        }
+
+        transition ClassifyStepOutputFaultCanceled {
+            per_phase [Running, Stopped, Completed, Destroyed]
+            on input ClassifyStepOutputFault { run_id, step_id, target_retry_key, fault, attempt, max_retries, deadline_elapsed, cancel_requested }
+            guard "attempts_remaining" { attempt < max_retries }
+            guard "cancel_requested" { cancel_requested == true }
+            update {}
+            to Running
+            emit StepOutputFaultClassified {
+                run_id: run_id,
+                step_id: step_id,
+                target_retry_key: target_retry_key,
+                disposition: StepFaultDispositionKind::Canceled,
                 terminal_cause: fault
             }
         }
@@ -45815,7 +45904,16 @@ pub enum ArchivedSessionForgetReason {
     FreshLifeRequested,
 }
 
-/// Row #260: typed step-output fault carried by
+/// MobMachine's permission to hand off an input for this flow step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum FlowStepAdmissionKind {
+    Admit,
+    DeadlineElapsed,
+    #[default]
+    Canceled,
+}
+
+/// Typed failure of an attempt carried by
 /// [`MobMachineInput::ClassifyStepOutputFault`] /
 /// [`MobMachineEffect::StepOutputFaultClassified`]. Fault detail strings stay
 /// shell-side; this enum is the guard-visible, terminalizable cause.
@@ -45823,15 +45921,18 @@ pub enum ArchivedSessionForgetReason {
 pub enum StepOutputFaultKind {
     #[default]
     MalformedJson,
+    ObservedTurnFailure,
+    CertifiedNoEffect,
 }
 
-/// Row #260: machine-owned step-fault disposition. The flow shell mirrors
-/// `Retry` (attempt += 1, continue) / `Terminal` (fail).
+/// Machine-owned disposition of a failed flow step attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum StepFaultDispositionKind {
     #[default]
     Retry,
     Terminal,
+    DeadlineElapsed,
+    Canceled,
 }
 
 /// Row #261: typed supervisor-escalation failure cause for

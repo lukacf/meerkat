@@ -539,6 +539,7 @@ macro_rules! non_flow_reducer_authority_mob_machine_inputs {
             | mob_dsl::MobMachineInput::CancelFlow { .. }
             | mob_dsl::MobMachineInput::FlowStatus
             | mob_dsl::MobMachineInput::ClassifyFlowRunTerminality { .. }
+            | mob_dsl::MobMachineInput::ClassifyFlowStepAdmission { .. }
             | mob_dsl::MobMachineInput::ClassifyScheduledFlowRecovery { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowRunPublicResult { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowStepTerminality { .. }
@@ -1870,6 +1871,7 @@ impl FlowAuthorityInputRecord {
             | mob_dsl::MobMachineInput::CancelFlow { .. }
             | mob_dsl::MobMachineInput::FlowStatus
             | mob_dsl::MobMachineInput::ClassifyFlowRunTerminality { .. }
+            | mob_dsl::MobMachineInput::ClassifyFlowStepAdmission { .. }
             | mob_dsl::MobMachineInput::ClassifyScheduledFlowRecovery { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowRunPublicResult { .. }
             | mob_dsl::MobMachineInput::ClassifyFlowStepTerminality { .. }
@@ -4590,6 +4592,99 @@ fn classify_mob_machine_stateless(
             ))
         })
         .map(|transition| transition.into_effects())
+}
+
+/// A synchronous observation immediately before a flow input changes
+/// hands. Reject any verdict that is not for exactly this run and target.
+pub(crate) fn mob_machine_flow_step_admission(
+    run_id: &RunId,
+    step_id: &StepId,
+    target: &AgentIdentity,
+    deadline_elapsed: bool,
+    cancel_requested: bool,
+) -> Result<mob_dsl::FlowStepAdmissionKind, MobError> {
+    let run = mob_dsl::RunId::from(run_id.to_string());
+    let step = mob_dsl::StepId::from(step_id.as_str());
+    let identity = mob_dsl::AgentIdentity(target.to_string());
+    let effects = classify_mob_machine_stateless(
+        mob_dsl::MobMachineInput::ClassifyFlowStepAdmission {
+            run_id: run.clone(),
+            step_id: step.clone(),
+            target: identity.clone(),
+            deadline_elapsed,
+            cancel_requested,
+        },
+        "ClassifyFlowStepAdmission",
+    )?;
+    match effects.as_slice() {
+        [
+            mob_dsl::MobMachineEffect::FlowStepAdmissionClassified {
+                run_id,
+                step_id,
+                target,
+                admission,
+            },
+        ] if run_id == &run && step_id == &step && target == &identity => Ok(*admission),
+        _ => Err(MobError::Internal(format!(
+            "MobMachine emitted no exact flow admission for {run_id}/{step_id}/{target}: {effects:?}"
+        ))),
+    }
+}
+
+/// Observations at a proposed retry of a settled target attempt.
+#[derive(Clone, Copy)]
+pub(crate) struct StepFaultObservation {
+    pub fault: mob_dsl::StepOutputFaultKind,
+    pub attempt: u32,
+    pub max_retries: u32,
+    pub deadline_elapsed: bool,
+    pub cancel_requested: bool,
+}
+
+/// The classifier is a pure self-loop in every phase. Run it synchronously
+/// at the point of dispatch so a queue wait cannot stale the observations.
+pub(crate) fn mob_machine_step_fault_disposition(
+    run_id: &RunId,
+    step_id: &StepId,
+    target: &AgentIdentity,
+    observed: StepFaultObservation,
+) -> Result<mob_dsl::StepFaultDispositionKind, MobError> {
+    let run = mob_dsl::RunId::from(run_id.to_string());
+    let step = mob_dsl::StepId::from(step_id.as_str());
+    let key = format!("{step_id}:{target}");
+    let effects = classify_mob_machine_stateless(
+        mob_dsl::MobMachineInput::ClassifyStepOutputFault {
+            run_id: run.clone(),
+            step_id: step.clone(),
+            target_retry_key: key.clone(),
+            fault: observed.fault,
+            attempt: observed.attempt,
+            max_retries: observed.max_retries,
+            deadline_elapsed: observed.deadline_elapsed,
+            cancel_requested: observed.cancel_requested,
+        },
+        "ClassifyStepOutputFault",
+    )?;
+    match effects.as_slice() {
+        [
+            mob_dsl::MobMachineEffect::StepOutputFaultClassified {
+                run_id,
+                step_id,
+                target_retry_key,
+                disposition,
+                terminal_cause,
+            },
+        ] if run_id == &run
+            && step_id == &step
+            && target_retry_key == &key
+            && terminal_cause == &observed.fault =>
+        {
+            Ok(*disposition)
+        }
+        _ => Err(MobError::Internal(format!(
+            "MobMachine emitted no exact step fault disposition for {run_id}/{key}: {effects:?}"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7414,6 +7509,70 @@ mod tests {
         assert!(mob_machine_run_status_is_terminal(&run_id, &MobRunStatus::Canceled).unwrap());
         assert!(!mob_machine_run_status_is_terminal(&run_id, &MobRunStatus::Pending).unwrap());
         assert!(!mob_machine_run_status_is_terminal(&run_id, &MobRunStatus::Running).unwrap());
+    }
+
+    #[test]
+    fn flow_budget_classifies_each_fresh_handoff() {
+        use mob_dsl::FlowStepAdmissionKind as Admission;
+        let run = RunId::new();
+        for (elapsed, cancel, expected) in [
+            (false, false, Admission::Admit),
+            (true, false, Admission::DeadlineElapsed),
+            (false, true, Admission::Canceled),
+            (true, true, Admission::Canceled),
+        ] {
+            assert_eq!(
+                mob_machine_flow_step_admission(
+                    &run,
+                    &StepId::from("start"),
+                    &AgentIdentity::from("worker"),
+                    elapsed,
+                    cancel,
+                )
+                .expect("exact handoff verdict"),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn flow_budget_classifies_every_retry_observation() {
+        use mob_dsl::{StepFaultDispositionKind as Verdict, StepOutputFaultKind as Fault};
+        let run = RunId::new();
+        for fault in [
+            Fault::MalformedJson,
+            Fault::ObservedTurnFailure,
+            Fault::CertifiedNoEffect,
+        ] {
+            for (attempt, deadline_elapsed, cancel_requested, expected) in [
+                (0, false, false, Verdict::Retry),
+                (0, true, false, Verdict::DeadlineElapsed),
+                (0, false, true, Verdict::Canceled),
+                (0, true, true, Verdict::Canceled),
+                (1, false, false, Verdict::Terminal),
+                (1, true, false, Verdict::Terminal),
+                (1, false, true, Verdict::Terminal),
+                (1, true, true, Verdict::Terminal),
+            ] {
+                let observed = StepFaultObservation {
+                    fault,
+                    attempt,
+                    max_retries: 1,
+                    deadline_elapsed,
+                    cancel_requested,
+                };
+                assert_eq!(
+                    mob_machine_step_fault_disposition(
+                        &run,
+                        &StepId::from("work"),
+                        &AgentIdentity::from("worker"),
+                        observed,
+                    )
+                    .expect("one exact disposition"),
+                    expected,
+                );
+            }
+        }
     }
 
     #[test]

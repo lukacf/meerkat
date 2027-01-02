@@ -5,8 +5,9 @@ use super::remote_flow_ticket::{
     RemoteTurnObligationPump, TurnDirectiveDelivery,
 };
 use super::turn_executor::{
-    ActorTurnTicket, FlowTurnExecutor, FlowTurnFailureDisposition, FlowTurnOutcome, FlowTurnTicket,
-    RemoteTurnTicket, TimeoutDisposition,
+    ActorTurnTicket, FlowStepAdmission, FlowStepHandoff, FlowTurnExecutor,
+    FlowTurnFailureDisposition, FlowTurnOutcome, FlowTurnTicket, RemoteTurnTicket,
+    TimeoutDisposition,
 };
 use crate::error::{FlowStepDispatchRejectKind, MobError};
 use crate::event::MemberRef;
@@ -216,6 +217,19 @@ impl FlowTurnExecutor for ActorFlowTurnExecutor {
         message: ContentInput,
         turn_tool_overlay: Option<TurnToolOverlay>,
     ) -> Result<FlowTurnTicket, MobError> {
+        let admission = FlowStepAdmission::new(run_id, step_id, target, None, None);
+        self.dispatch_with_admission(&admission, message, turn_tool_overlay)
+            .await?
+            .into_result()
+    }
+
+    async fn dispatch_with_admission(
+        &self,
+        admission: &FlowStepAdmission,
+        message: ContentInput,
+        turn_tool_overlay: Option<TurnToolOverlay>,
+    ) -> Result<FlowStepHandoff<FlowTurnTicket>, MobError> {
+        let (run_id, step_id, target) = (&admission.run_id, &admission.step_id, &admission.target);
         let entry = self
             .handle
             .get_member(target)
@@ -273,21 +287,17 @@ impl FlowTurnExecutor for ActorFlowTurnExecutor {
                 )
             })?;
 
+        if let Err(error) = admission.check() {
+            return Ok(FlowStepHandoff::Refused(error));
+        }
         match dispatch {
             mob_dsl::FlowStepDispatchKind::Local => {
-                self.dispatch_local(entry, run_id, step_id, target, message, turn_tool_overlay)
+                self.dispatch_local(entry, admission, message, turn_tool_overlay)
                     .await
             }
             mob_dsl::FlowStepDispatchKind::RemoteTurnDirective => {
-                self.dispatch_remote_turn_directive(
-                    entry,
-                    run_id,
-                    step_id,
-                    target,
-                    message,
-                    turn_tool_overlay,
-                )
-                .await
+                self.dispatch_remote_turn_directive(entry, admission, message, turn_tool_overlay)
+                    .await
             }
             // Typed step failure AT DISPATCH — no delivery is ever sent; one
             // machine arm, one error variant, identical local and remote
@@ -316,7 +326,7 @@ impl FlowTurnExecutor for ActorFlowTurnExecutor {
     ) -> Result<FlowTurnOutcome, MobError> {
         match ticket {
             FlowTurnTicket::Actor(ticket) => self.await_actor_terminal(ticket, timeout).await,
-            FlowTurnTicket::Remote(ticket) => self.await_remote_terminal(ticket, timeout).await,
+            FlowTurnTicket::Remote(ticket) => ticket.await_terminal(timeout).await,
         }
     }
 
@@ -334,12 +344,11 @@ impl ActorFlowTurnExecutor {
     async fn dispatch_local(
         &self,
         entry: crate::roster::RosterEntry,
-        run_id: &RunId,
-        step_id: &StepId,
-        target: &AgentIdentity,
+        admission: &FlowStepAdmission,
         message: ContentInput,
         turn_tool_overlay: Option<TurnToolOverlay>,
-    ) -> Result<FlowTurnTicket, MobError> {
+    ) -> Result<FlowStepHandoff<FlowTurnTicket>, MobError> {
+        let (run_id, target) = (&admission.run_id, &admission.target);
         // A flow step is a host delivery. A member that is not
         // materialized in this process is woken first (`WakeMember`, cause
         // HostDelivery); a refused wake fails the step typed. A member
@@ -386,6 +395,9 @@ impl ActorFlowTurnExecutor {
                     capability: crate::error::MobMemberCapability::InteractionEventInjector,
                     context: "autonomous flow turn delivery",
                 })?;
+                if let Err(error) = admission.check() {
+                    return Ok(FlowStepHandoff::Refused(error));
+                }
                 let subscription = injector
                     .inject_with_subscription(
                         message,
@@ -421,6 +433,9 @@ impl ActorFlowTurnExecutor {
                         )));
                     }
                 };
+                if let Err(error) = admission.check() {
+                    return Ok(FlowStepHandoff::Refused(error));
+                }
                 let (event_tx, event_rx) = mpsc::channel::<EventEnvelope<AgentEvent>>(8);
                 let bridge_handle = Self::spawn_subscription_bridge_enveloped(
                     event_rx,
@@ -429,12 +444,11 @@ impl ActorFlowTurnExecutor {
                     Some(scope_frame),
                 );
 
-                if let Err(error) = self
+                match self
                     .provisioner
-                    .start_flow_step(
+                    .start_flow_step_with_admission(
                         &member_ref,
-                        run_id,
-                        step_id,
+                        admission,
                         StartTurnRequest {
                             injected_context: Vec::new(),
                             prompt: message,
@@ -449,18 +463,27 @@ impl ActorFlowTurnExecutor {
                     )
                     .await
                 {
-                    bridge_handle.abort();
-                    return Err(error);
+                    Ok(FlowStepHandoff::Admitted(())) => {}
+                    Ok(FlowStepHandoff::Refused(error)) => {
+                        bridge_handle.abort();
+                        return Ok(FlowStepHandoff::Refused(error));
+                    }
+                    Err(error) => {
+                        bridge_handle.abort();
+                        return Err(error);
+                    }
                 }
                 bridge_handle
             }
         };
 
-        Ok(FlowTurnTicket::Actor(Arc::new(ActorTurnTicket {
-            run_id: run_id.clone(),
-            completion_rx: Mutex::new(Some(completion_rx)),
-            bridge_handle: Mutex::new(Some(bridge_handle)),
-        })))
+        Ok(FlowStepHandoff::Admitted(FlowTurnTicket::Actor(Arc::new(
+            ActorTurnTicket {
+                run_id: run_id.clone(),
+                completion_rx: Mutex::new(Some(completion_rx)),
+                bridge_handle: Mutex::new(Some(bridge_handle)),
+            },
+        ))))
     }
 
     /// Remote (placed-member) dispatch: the ONE delivery command upgraded
@@ -469,12 +492,12 @@ impl ActorFlowTurnExecutor {
     async fn dispatch_remote_turn_directive(
         &self,
         entry: crate::roster::RosterEntry,
-        run_id: &RunId,
-        step_id: &StepId,
-        target: &AgentIdentity,
+        admission: &FlowStepAdmission,
         message: ContentInput,
         turn_tool_overlay: Option<TurnToolOverlay>,
-    ) -> Result<FlowTurnTicket, MobError> {
+    ) -> Result<FlowStepHandoff<FlowTurnTicket>, MobError> {
+        let (run_id, target) = (&admission.run_id, &admission.target);
+        let step_id = &admission.step_id;
         // Fail closed BEFORE recording anything: a remote step without the
         // A17 pump keep-alive could never observe its terminal.
         let pump = self.obligation_pump.get().cloned().ok_or_else(|| {
@@ -541,7 +564,14 @@ impl ActorFlowTurnExecutor {
             expected_member: Default::default(),
             directive: directive.clone(),
         };
-        let reserved = self.handle.reserve_remote_turn_obligation(intent).await?;
+        let reserved = match self
+            .handle
+            .reserve_remote_turn_obligation(intent, admission.clone())
+            .await?
+        {
+            FlowStepHandoff::Admitted(reserved) => reserved,
+            FlowStepHandoff::Refused(error) => return Ok(FlowStepHandoff::Refused(error)),
+        };
         let obligation = &reserved.intent.obligation;
         // The actor command above durably recorded the obligation before
         // committing Pending custody. It continues to completion even if this
@@ -559,7 +589,7 @@ impl ActorFlowTurnExecutor {
         // The directive send (the bridge send runs HERE, on the flow
         //    task — never awaited on the actor loop; the machine round-trips
         //    above already completed through the mailbox).
-        match self
+        if let Err(error) = self
             .provisioner
             .deliver_turn_directive(
                 &reserved.member_ref,
@@ -573,7 +603,46 @@ impl ActorFlowTurnExecutor {
             )
             .await
         {
-            Ok(_receipt) => Ok(FlowTurnTicket::Remote(Arc::new(RemoteTurnTicket {
+            // A timed-out send may still have admitted the turn. Keep
+            // pending custody and return a terminal ticket so FlowEngine
+            // first appends StepTargetFailed and only then commits it.
+            // Controlling-caused fault attribution (T-F6): the placed
+            // respawn marks the lane STRICTLY BEFORE its remote release
+            // tears the member transport, so a dispatch unwinding on
+            // that teardown is the respawn's own doing — surface the
+            // SAME typed generation failure the pump's generation watch
+            // produces. An unmarked lane keeps the raw error (no
+            // blanket rewriting of comms faults).
+            if let MobError::BridgeDeliveryRejected { cause, .. } = &error {
+                self.registry.fail_armed_certified_no_effect(
+                    target,
+                    &input_id,
+                    error.to_string(),
+                    cause.as_ref().clone(),
+                );
+            } else if self.registry.is_member_rematerializing(target) {
+                tracing::warn!(
+                    target = %target,
+                    input_id = %input_id,
+                    error = %error,
+                    "remote dispatch unwound under a rematerializing mark; attributing typed"
+                );
+                self.registry.fail_armed(
+                    target,
+                    &input_id,
+                    REMATERIALIZED_STEP_FAILURE_REASON.to_string(),
+                );
+            } else {
+                tracing::warn!(
+                    target = %target,
+                    input_id = %input_id,
+                    error = %error,
+                    "remote delivery outcome is ambiguous; retaining the exact armed intent for same-id reconciliation"
+                );
+            }
+        }
+        Ok(FlowStepHandoff::Admitted(FlowTurnTicket::Remote(Arc::new(
+            RemoteTurnTicket {
                 run_id: run_id.clone(),
                 step_id: step_id.clone(),
                 target: target.clone(),
@@ -585,60 +654,8 @@ impl ActorFlowTurnExecutor {
                 dispatch_sequence: obligation.dispatch_sequence,
                 input_id,
                 completion_rx: Mutex::new(Some(completion_rx)),
-            }))),
-            Err(error) => {
-                // A timed-out send may still have admitted the turn. Keep
-                // pending custody and return a terminal ticket so FlowEngine
-                // first appends StepTargetFailed and only then commits it.
-                // Controlling-caused fault attribution (T-F6): the placed
-                // respawn marks the lane STRICTLY BEFORE its remote release
-                // tears the member transport, so a dispatch unwinding on
-                // that teardown is the respawn's own doing — surface the
-                // SAME typed generation failure the pump's generation watch
-                // produces. An unmarked lane keeps the raw error (no
-                // blanket rewriting of comms faults).
-                if let MobError::BridgeDeliveryRejected { cause, .. } = &error {
-                    self.registry.fail_armed_certified_no_effect(
-                        target,
-                        &input_id,
-                        error.to_string(),
-                        cause.as_ref().clone(),
-                    );
-                } else if self.registry.is_member_rematerializing(target) {
-                    tracing::warn!(
-                        target = %target,
-                        input_id = %input_id,
-                        error = %error,
-                        "remote dispatch unwound under a rematerializing mark; attributing typed"
-                    );
-                    self.registry.fail_armed(
-                        target,
-                        &input_id,
-                        REMATERIALIZED_STEP_FAILURE_REASON.to_string(),
-                    );
-                } else {
-                    tracing::warn!(
-                        target = %target,
-                        input_id = %input_id,
-                        error = %error,
-                        "remote delivery outcome is ambiguous; retaining the exact armed intent for same-id reconciliation"
-                    );
-                }
-                Ok(FlowTurnTicket::Remote(Arc::new(RemoteTurnTicket {
-                    run_id: run_id.clone(),
-                    step_id: step_id.clone(),
-                    target: target.clone(),
-                    host_id: obligation.host_id.clone(),
-                    host_binding_generation: obligation.host_binding_generation,
-                    member_session_id: obligation.member_session_id.clone(),
-                    generation: obligation.generation,
-                    fence_token: obligation.fence_token,
-                    dispatch_sequence: obligation.dispatch_sequence,
-                    input_id,
-                    completion_rx: Mutex::new(Some(completion_rx)),
-                })))
-            }
-        }
+            },
+        ))))
     }
 
     async fn await_actor_terminal(
@@ -669,30 +686,6 @@ impl ActorFlowTurnExecutor {
                     disposition: FlowTurnFailureDisposition::ObservedTerminal,
                 })
             }
-            Err(_) => Err(MobError::FlowTurnTimedOut),
-        }
-    }
-
-    /// Remote await mirrors the Actor arm: oneshot under timeout; there is
-    /// no local bridge to join — the watcher IS the registry (DEC-P6F-5).
-    async fn await_remote_terminal(
-        &self,
-        ticket: Arc<RemoteTurnTicket>,
-        timeout: Duration,
-    ) -> Result<FlowTurnOutcome, MobError> {
-        let completion_rx = {
-            let mut lock = ticket.completion_rx.lock().await;
-            lock.take().ok_or_else(|| {
-                MobError::Internal("flow turn ticket cannot be awaited twice".to_string())
-            })?
-        };
-
-        match tokio::time::timeout(timeout, completion_rx).await {
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(_)) => Ok(FlowTurnOutcome::Failed {
-                reason: "turn completion channel closed".to_string(),
-                disposition: FlowTurnFailureDisposition::ObservedTerminal,
-            }),
             Err(_) => Err(MobError::FlowTurnTimedOut),
         }
     }

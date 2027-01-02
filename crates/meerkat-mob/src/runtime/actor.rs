@@ -34146,9 +34146,17 @@ impl MobActor {
                 }
                 MobCommand::ReserveRemoteTurnObligation {
                     mut intent,
+                    admission,
                     reply_tx,
                 } => {
+                    use super::turn_executor::FlowStepHandoff;
                     let result = async {
+                        if admission.run_id != intent.obligation.run_id
+                            || admission.step_id != intent.obligation.step_id
+                            || admission.target != intent.obligation.agent_identity
+                        {
+                            return Err(MobError::Internal("flow admission does not match the remote obligation".to_owned()));
+                        }
                         let dispatch_sequence = next_remote_turn_dispatch_sequence(
                             &self.run_store,
                             &self.definition.id,
@@ -34299,13 +34307,21 @@ impl MobActor {
                         let member_ref = entry.member_ref.clone();
                         let run_id = intent.obligation.run_id.clone();
                         let tracked_key = PlacedTrackedInputKey::remote_turn(&carrier);
-                        self.placed_completion_durable_index
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .reserve_fresh_tracked_input(
+                        // Sequence and roster reads may have waited. Refuse
+                        // here, before the first custody mutation. Once it
+                        // succeeds the exact intent must finish recording.
+                        {
+                            let mut index = self.placed_completion_durable_index
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if let Err(error) = admission.check() {
+                                return Ok(FlowStepHandoff::Refused(error));
+                            }
+                            index.reserve_fresh_tracked_input(
                                 tracked_key,
                                 PlacedTrackedInputOwner::RemoteTurn(carrier.clone()),
                             )?;
+                        }
                         self.run_store
                             .put_remote_turn_intent(&run_id, &intent)
                             .await?;
@@ -34342,10 +34358,10 @@ impl MobActor {
                                 "remote-turn public Record append was ambiguous; durable intent remains authoritative for reprojection"
                             );
                         }
-                        Ok(super::remote_flow_ticket::ReservedRemoteTurnIntent {
+                        Ok(FlowStepHandoff::Admitted(super::remote_flow_ticket::ReservedRemoteTurnIntent {
                             intent: reserved_intent,
                             member_ref,
-                        })
+                        }))
                     }
                     .await;
                     let _ = reply_tx.send(result);
@@ -70492,15 +70508,8 @@ impl MobActor {
 
         let flow_engine = self.flow_engine.clone();
         let cleanup_tx = self.command_tx.clone();
-        let cancel_grace_timeout = self
-            .definition
-            .limits
-            .as_ref()
-            .and_then(|limits| limits.cancel_grace_timeout_ms)
-            .map_or_else(
-                || std::time::Duration::from_secs(5),
-                std::time::Duration::from_millis,
-            );
+        let cancel_grace_timeout =
+            super::flow::flow_cancel_grace_timeout(self.definition.limits.as_ref());
         let cleanup_run_tracker = run_id.clone();
         let cleanup_run_id_for_error = run_id.clone();
         let cleanup_idle_marks = Arc::clone(&self.idle_marks);

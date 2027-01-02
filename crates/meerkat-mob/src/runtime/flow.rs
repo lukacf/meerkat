@@ -8,7 +8,8 @@ use super::terminalization::{
 };
 use super::topology::{MobTopologyService, PolicyDecision};
 use super::turn_executor::{
-    FlowTurnExecutor, FlowTurnFailureDisposition, FlowTurnOutcome, TimeoutDisposition,
+    FlowStepAdmission, FlowStepHandoff, FlowTurnExecutor, FlowTurnFailureDisposition,
+    FlowTurnOutcome, TimeoutDisposition,
 };
 use crate::definition::{
     CollectionPolicy, DispatchMode, FlowSchemaRef, FlowStepSpec, PolicyMode, StepOutputFormat,
@@ -82,6 +83,32 @@ impl FrameStepProjectionRequest {
     pub fn failed(frame_id: FrameId, node_id: FlowNodeId) -> Self {
         Self { frame_id, node_id }
     }
+}
+
+/// The actor's cancellation fallback and a fan-out's final drain share
+/// one grace policy. Draining never extends admission to the run.
+pub(super) fn flow_cancel_grace_timeout(
+    limits: Option<&crate::definition::LimitsSpec>,
+) -> Duration {
+    limits
+        .and_then(|limits| limits.cancel_grace_timeout_ms)
+        .map_or_else(|| Duration::from_secs(5), Duration::from_millis)
+}
+
+/// A frame and any nested fan-outs share one deadline for cleanup.
+/// Explicit cancellation is also bounded by the actor's original timer.
+fn closed_flow_cleanup_grace(
+    limits: Option<&crate::definition::LimitsSpec>,
+    cancel: Option<&CancellationToken>,
+    flow_deadline: Option<Instant>,
+) -> Option<Duration> {
+    let now = Instant::now();
+    let elapsed = match flow_deadline {
+        Some(deadline) if now >= deadline => now.saturating_duration_since(deadline),
+        _ if cancel.is_some_and(CancellationToken::is_cancelled) => Duration::ZERO,
+        _ => return None,
+    };
+    Some(flow_cancel_grace_timeout(limits).saturating_sub(elapsed))
 }
 
 impl FlowEngine {
@@ -362,51 +389,6 @@ impl FlowEngine {
                 }
             }
         }
-    }
-
-    /// Classify a typed step-output parse fault into the machine-owned
-    /// retry-vs-terminal disposition. The retry-vs-fail decision (attempt vs
-    /// max-retries) is MobMachine-owned; the shell only supplies the typed
-    /// fault and current attempt counters and mirrors the emitted disposition.
-    /// The failure-ledger reason text stays shell-side (rendered from the
-    /// fault `Display`).
-    async fn classify_step_output_fault(
-        &self,
-        run_id: &RunId,
-        step_id: &StepId,
-        target: &AgentIdentity,
-        fault: &StepOutputFault,
-        attempt: usize,
-        max_retries: usize,
-    ) -> Result<mob_dsl::StepFaultDispositionKind, MobError> {
-        let fault_kind = match fault {
-            StepOutputFault::MalformedJson { .. } => mob_dsl::StepOutputFaultKind::MalformedJson,
-        };
-        let effects = self
-            .handle
-            .apply_machine_input_effects(mob_dsl::MobMachineInput::ClassifyStepOutputFault {
-                run_id: mob_dsl::RunId::from(run_id.to_string()),
-                step_id: mob_dsl::StepId::from(step_id.as_str()),
-                target_retry_key: format!("{step_id}:{target}"),
-                fault: fault_kind,
-                attempt: attempt as u32,
-                max_retries: max_retries as u32,
-            })
-            .await?;
-        effects
-            .into_iter()
-            .find_map(|effect| match effect {
-                mob_dsl::MobMachineEffect::StepOutputFaultClassified { disposition, .. } => {
-                    Some(disposition)
-                }
-                _ => None,
-            })
-            .ok_or_else(|| {
-                MobError::Internal(
-                    "MobMachine accepted step-output fault observation but emitted no disposition"
-                        .into(),
-                )
-            })
     }
 
     /// Resolve the flow-topology delegation-edge admission verdict for a
@@ -753,16 +735,14 @@ impl FlowEngine {
             ))
         })?;
 
-        let requested_step_timeout = Duration::from_millis(step.timeout_ms.unwrap_or(30_000));
-        let (step_timeout, step_timeout_outcome) =
-            effective_step_timeout(requested_step_timeout, flow_deadline, run_id)?;
+        let step_timeout = Duration::from_millis(step.timeout_ms.unwrap_or(30_000));
         let turn_tool_overlay = step_tool_overlay(step);
 
         let max_retries = config
             .limits
             .as_ref()
             .and_then(|l| l.max_step_retries)
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
 
         match self
             .execute_single_target_with_retries(
@@ -775,7 +755,7 @@ impl FlowEngine {
                 step_timeout,
                 max_retries,
                 cancel,
-                step_timeout_outcome,
+                flow_deadline,
             )
             .await?
         {
@@ -798,9 +778,6 @@ impl FlowEngine {
                     return Ok(StepGuardOutcome::Failed { reason });
                 }
 
-                self.emitter
-                    .step_completed(run_id.clone(), step_id.clone())
-                    .await?;
                 Ok(StepGuardOutcome::Completed(aggregate))
             }
             Err(failure) => Ok(StepGuardOutcome::Failed {
@@ -827,8 +804,6 @@ impl FlowEngine {
     ) -> Result<StepGuardOutcome, MobError> {
         let step_timeout = Duration::from_millis(step.timeout_ms.unwrap_or(30_000));
         let turn_tool_overlay = step_tool_overlay(step);
-        let (step_timeout, step_timeout_outcome) =
-            effective_step_timeout(step_timeout, flow_deadline, run_id)?;
         let prompt = match render_content_input_template(&step.message, context) {
             Ok(prompt) => prompt,
             Err(error) => {
@@ -841,7 +816,7 @@ impl FlowEngine {
             .limits
             .as_ref()
             .and_then(|l| l.max_step_retries)
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
 
         let mut in_flight = FuturesUnordered::new();
         for target in targets {
@@ -852,7 +827,6 @@ impl FlowEngine {
             let prompt = prompt.clone();
             let overlay = turn_tool_overlay.clone();
             let output_format = step.effective_output_format();
-            let step_timeout_outcome = step_timeout_outcome.clone();
             in_flight.push(async move {
                 let result = engine
                     .execute_single_target_with_retries(
@@ -865,7 +839,7 @@ impl FlowEngine {
                         step_timeout,
                         max_retries,
                         cancel,
-                        step_timeout_outcome,
+                        flow_deadline,
                     )
                     .await;
                 (target, result)
@@ -877,7 +851,37 @@ impl FlowEngine {
 
         while let Some((target, result)) = in_flight.next().await {
             match result {
-                Err(e) => return Err(e),
+                Err(error) => {
+                    // One target can observe the deadline while a sibling
+                    // is still journaling an intent or settling a ticket.
+                    // Keep the first error. The same closed admission guard
+                    // covers both unpolled targets and retries during drain.
+                    if !in_flight.is_empty()
+                        && let Some(grace) =
+                            closed_flow_cleanup_grace(config.limits.as_ref(), cancel, flow_deadline)
+                    {
+                        if grace.is_zero()
+                            || tokio::time::timeout(grace, async {
+                                while let Some((target, result)) = in_flight.next().await {
+                                    if let Err(sibling_error) = result {
+                                        tracing::debug!(%run_id, %step_id, %target, %sibling_error,
+                                        "flow target stopped during fan-out cleanup");
+                                    }
+                                }
+                            })
+                            .await
+                            .is_err()
+                        {
+                            // As for an actor-aborted run, local work may
+                            // outlive its observer. The remote reconciler
+                            // adopts exact pending inputs once the run ends.
+                            self.handle.idle_marks.note_aborted_flow_task(run_id);
+                            tracing::warn!(%run_id, %step_id, pending = in_flight.len(),
+                                "flow targets did not settle within cancellation grace");
+                        }
+                    }
+                    return Err(error);
+                }
                 Ok(Ok(value)) => {
                     successes.push((target, value));
                 }
@@ -923,9 +927,6 @@ impl FlowEngine {
             return Ok(StepGuardOutcome::Failed { reason });
         }
 
-        self.emitter
-            .step_completed(run_id.clone(), step_id.clone())
-            .await?;
         Ok(StepGuardOutcome::Completed(aggregate))
     }
 
@@ -1031,65 +1032,91 @@ impl FlowEngine {
         prompt: &ContentInput,
         turn_tool_overlay: Option<TurnToolOverlay>,
         output_format: StepOutputFormat,
-        step_timeout: Duration,
-        max_retries: usize,
+        requested_step_timeout: Duration,
+        max_retries: u32,
         cancel: Option<&CancellationToken>,
-        step_timeout_outcome: StepTimeoutOutcome,
+        flow_deadline: Option<Instant>,
     ) -> Result<Result<Value, StepTargetFailure>, MobError> {
-        let mut attempt = 0usize;
+        use mob_dsl::{StepFaultDispositionKind as Verdict, StepOutputFaultKind as Fault};
+
+        let admission = FlowStepAdmission::new(run_id, step_id, target, flow_deadline, cancel);
+        let mut attempt = 0;
         loop {
+            admission.check()?;
+            // StepDispatched is an intent. Its append and subsequent
+            // preparation can block, so sample again at each handoff.
             self.emitter
                 .step_dispatched(run_id.clone(), step_id.clone(), target.clone())
                 .await?;
-
-            let ticket = match self
-                .executor
-                .dispatch(
-                    run_id,
-                    step_id,
-                    target,
-                    prompt.clone(),
-                    turn_tool_overlay.clone(),
-                )
-                .await
-            {
-                Ok(ticket) => ticket,
+            let dispatch = match admission.check() {
+                Err(error) => Ok(FlowStepHandoff::Refused(error)),
+                Ok(()) => {
+                    self.executor
+                        .dispatch_with_admission(
+                            &admission,
+                            prompt.clone(),
+                            turn_tool_overlay.clone(),
+                        )
+                        .await
+                }
+            };
+            let ticket = match dispatch {
+                Ok(FlowStepHandoff::Admitted(ticket)) => ticket,
+                Ok(FlowStepHandoff::Refused(error)) => {
+                    self.emitter
+                        .step_target_failed(
+                            run_id.clone(),
+                            step_id.clone(),
+                            target.clone(),
+                            format!(
+                                "flow dispatch refused before handoff, no input sent ({error})"
+                            ),
+                        )
+                        .await?;
+                    return Err(error);
+                }
                 Err(error) => {
                     return Ok(Err(StepTargetFailure::unrecorded(error.to_string())));
                 }
             };
 
+            // A dispatch can itself wait for the durable terminal. Never
+            // abandon its ticket, or restart the flow budget for its wait.
+            // A zero wait still polls an already available outcome.
+            let (step_timeout, limiting_deadline) =
+                effective_step_timeout(requested_step_timeout, flow_deadline);
             let terminal = match cancel {
                 Some(cancel_token) => {
-                    tokio::select! {
-                        result = self.executor.await_terminal(ticket.clone(), step_timeout) => result,
-                        () = cancel_token.cancelled() => {
-                            match self.executor.on_timeout(ticket.clone()).await {
-                                Ok(TimeoutDisposition::Detached | TimeoutDisposition::Canceled) => {
-                                    self.persist_target_failed_for_ticket(
-                                        run_id,
-                                        step_id,
-                                        target,
-                                        "run canceled while remote turn was in flight".to_string(),
-                                        &ticket,
-                                    ).await?;
-                                    return Err(MobError::RunCanceled(run_id.clone()));
-                                }
-                                Err(e) => {
-                                    self.persist_target_failed_for_ticket(
-                                        run_id,
-                                        step_id,
-                                        target,
-                                        format!("timeout disposition failed during cancellation: {e}"),
-                                        &ticket,
-                                    ).await?;
-                                    return Err(MobError::FlowFailed {
-                                        run_id: run_id.clone(),
-                                        reason: e.to_string(),
-                                    });
-                                }
+                    let wait = self.executor.await_terminal(ticket.clone(), step_timeout);
+                    match ticket.wait_for_terminal_or_cancel(wait, cancel_token).await {
+                        Some(result) => result,
+                        None => match self.executor.on_timeout(ticket.clone()).await {
+                            Ok(TimeoutDisposition::Detached | TimeoutDisposition::Canceled) => {
+                                self.persist_target_failed_for_ticket(
+                                    run_id,
+                                    step_id,
+                                    target,
+                                    "run canceled while remote turn was in flight".to_string(),
+                                    &ticket,
+                                )
+                                .await?;
+                                return Err(MobError::RunCanceled(run_id.clone()));
                             }
-                        }
+                            Err(e) => {
+                                self.persist_target_failed_for_ticket(
+                                    run_id,
+                                    step_id,
+                                    target,
+                                    format!("timeout disposition failed during cancellation: {e}"),
+                                    &ticket,
+                                )
+                                .await?;
+                                return Err(MobError::FlowFailed {
+                                    run_id: run_id.clone(),
+                                    reason: e.to_string(),
+                                });
+                            }
+                        },
                     }
                 }
                 None => {
@@ -1099,19 +1126,18 @@ impl FlowEngine {
                 }
             };
 
-            match terminal {
+            let (fault, reason, failure) = match terminal {
                 Ok(FlowTurnOutcome::Completed {
                     output,
                     structured_output,
                 }) => {
-                    let output_value = completed_output_value(
+                    match completed_output_value(
                         &output,
                         structured_output,
                         step_id,
                         target,
                         &output_format,
-                    );
-                    match output_value {
+                    ) {
                         Ok(value) => {
                             self.persist_target_completed_for_ticket(
                                 run_id, step_id, target, &value, &ticket,
@@ -1119,73 +1145,24 @@ impl FlowEngine {
                             .await?;
                             return Ok(Ok(value));
                         }
-                        Err(fault) => {
-                            // The parse boundary produced a typed `StepOutputFault`.
-                            // The emitter notice and (still string-shaped)
-                            // `StepTargetFailure` reason render it via `Display`;
-                            // MobMachine owns the retry-vs-terminal disposition.
-                            let reason = fault.to_string();
-                            let disposition = self
-                                .classify_step_output_fault(
-                                    run_id,
-                                    step_id,
-                                    target,
-                                    &fault,
-                                    attempt,
-                                    max_retries,
-                                )
-                                .await?;
-                            match disposition {
-                                mob_dsl::StepFaultDispositionKind::Retry => {
-                                    attempt += 1;
-                                    self.persist_target_failed_for_ticket(
-                                        run_id, step_id, target, reason, &ticket,
-                                    )
-                                    .await?;
-                                    continue;
-                                }
-                                mob_dsl::StepFaultDispositionKind::Terminal => {
-                                    self.persist_target_failed_for_ticket(
-                                        run_id,
-                                        step_id,
-                                        target,
-                                        reason.clone(),
-                                        &ticket,
-                                    )
-                                    .await?;
-                                    return Ok(Err(StepTargetFailure::unrecorded(reason)));
-                                }
-                            }
-                        }
+                        Err(fault @ StepOutputFault::MalformedJson { .. }) => (
+                            Fault::MalformedJson,
+                            fault.to_string(),
+                            FlowTurnFailureDisposition::ObservedTerminal,
+                        ),
                     }
                 }
                 Ok(FlowTurnOutcome::Failed {
                     reason,
                     disposition,
                 }) => {
-                    if attempt < max_retries {
-                        attempt += 1;
-                        self.persist_target_failed_for_ticket_with_disposition(
-                            run_id,
-                            step_id,
-                            target,
-                            reason.clone(),
-                            &ticket,
-                            disposition,
-                        )
-                        .await?;
-                        continue;
-                    }
-                    self.persist_target_failed_for_ticket_with_disposition(
-                        run_id,
-                        step_id,
-                        target,
-                        reason.clone(),
-                        &ticket,
-                        disposition,
-                    )
-                    .await?;
-                    return Ok(Err(StepTargetFailure::unrecorded(reason)));
+                    let fault = match &disposition {
+                        FlowTurnFailureDisposition::ObservedTerminal => Fault::ObservedTurnFailure,
+                        FlowTurnFailureDisposition::CertifiedNoEffect { .. } => {
+                            Fault::CertifiedNoEffect
+                        }
+                    };
+                    (fault, reason, disposition)
                 }
                 Ok(FlowTurnOutcome::Canceled) => {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -1233,7 +1210,7 @@ impl FlowEngine {
                             });
                         }
                     };
-                    if let StepTimeoutOutcome::FailFlow { reason } = &step_timeout_outcome {
+                    if let Some(deadline) = limiting_deadline {
                         self.persist_target_failed_for_ticket(
                             run_id,
                             step_id,
@@ -1244,7 +1221,7 @@ impl FlowEngine {
                         .await?;
                         return Err(MobError::FlowFailed {
                             run_id: run_id.clone(),
-                            reason: reason.clone(),
+                            reason: flow_deadline_reason(deadline, run_id),
                         });
                     }
                     // Timeout dispositions are terminal for this logical
@@ -1262,6 +1239,50 @@ impl FlowEngine {
                     return Ok(Err(StepTargetFailure::unrecorded(timeout_reason)));
                 }
                 Err(other) => return Err(other),
+            };
+
+            // Settle the previous attempt before asking whether there may
+            // be another. In particular a remote receipt belongs to the
+            // original input even when its commit outlasts the flow.
+            self.persist_target_failed_for_ticket_with_disposition(
+                run_id,
+                step_id,
+                target,
+                reason.clone(),
+                &ticket,
+                failure,
+            )
+            .await?;
+
+            let verdict = crate::run::mob_machine_step_fault_disposition(
+                run_id,
+                step_id,
+                target,
+                crate::run::StepFaultObservation {
+                    fault,
+                    attempt,
+                    max_retries,
+                    deadline_elapsed: flow_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline),
+                    cancel_requested: cancel.is_some_and(CancellationToken::is_cancelled),
+                },
+            )?;
+            match verdict {
+                Verdict::Retry => attempt += 1,
+                Verdict::Terminal => return Ok(Err(StepTargetFailure::unrecorded(reason))),
+                Verdict::Canceled => return Err(MobError::RunCanceled(run_id.clone())),
+                Verdict::DeadlineElapsed => {
+                    let deadline = flow_deadline.ok_or_else(|| {
+                        MobError::Internal(
+                            "MobMachine reported an elapsed deadline for an unbounded flow"
+                                .to_owned(),
+                        )
+                    })?;
+                    return Err(MobError::FlowFailed {
+                        run_id: run_id.clone(),
+                        reason: flow_deadline_reason(deadline, run_id),
+                    });
+                }
             }
         }
     }
@@ -2977,6 +2998,26 @@ impl FlowTurnExecutorAdapter {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl super::flow_frame_engine::FrameStepExecutor for FlowTurnExecutorAdapter {
+    async fn publish_step_completed(
+        &self,
+        run_id: &RunId,
+        step_id: &StepId,
+    ) -> Result<(), MobError> {
+        self.engine
+            .emitter
+            .step_completed(run_id.clone(), step_id.clone())
+            .await?;
+        Ok(())
+    }
+
+    fn closed_cleanup_grace(&self) -> Option<Duration> {
+        closed_flow_cleanup_grace(
+            self.config.limits.as_ref(),
+            Some(&self.cancel),
+            self.flow_deadline,
+        )
+    }
+
     async fn check_runtime_guards(&self, run_id: &RunId) -> Result<(), MobError> {
         if self.cancel.is_cancelled() {
             return Err(MobError::RunCanceled(run_id.clone()));
@@ -3146,7 +3187,7 @@ fn root_frame_terminal_phase_from_machine(
     }
 }
 
-fn flow_deadline_reason(deadline: Instant, run_id: &RunId) -> String {
+pub(super) fn flow_deadline_reason(deadline: Instant, run_id: &RunId) -> String {
     let elapsed = Instant::now().saturating_duration_since(deadline);
     let overrun_ms = elapsed.as_millis();
     if overrun_ms == 0 {
@@ -3156,45 +3197,19 @@ fn flow_deadline_reason(deadline: Instant, run_id: &RunId) -> String {
     }
 }
 
-/// Lifecycle disposition for a step timeout, separated from any display text.
-///
-/// `Retryable` means an ordinary step timeout that may be retried up to the
-/// step's retry budget. `FailFlow` means the step deadline was clamped by the
-/// overall flow deadline, so on timeout the entire flow must fail terminally
-/// with the carried reason (no retry).
-#[derive(Debug, Clone)]
-enum StepTimeoutOutcome {
-    Retryable,
-    FailFlow { reason: String },
-}
-
+/// Bound this ticket's wait by the remaining flow time. Keep the
+/// limiting deadline so the existing timeout path can report its cause.
 fn effective_step_timeout(
-    requested_step_timeout: Duration,
+    requested: Duration,
     flow_deadline: Option<Instant>,
-    run_id: &RunId,
-) -> Result<(Duration, StepTimeoutOutcome), MobError> {
-    let Some(deadline) = flow_deadline else {
-        return Ok((requested_step_timeout, StepTimeoutOutcome::Retryable));
-    };
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(MobError::FlowFailed {
-            run_id: run_id.clone(),
-            reason: flow_deadline_reason(deadline, run_id),
-        });
+) -> (Duration, Option<Instant>) {
+    if let Some(deadline) = flow_deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining <= requested {
+            return (remaining, Some(deadline));
+        }
     }
-
-    let remaining = deadline.saturating_duration_since(now);
-    if remaining <= requested_step_timeout {
-        Ok((
-            remaining,
-            StepTimeoutOutcome::FailFlow {
-                reason: flow_deadline_reason(deadline, run_id),
-            },
-        ))
-    } else {
-        Ok((requested_step_timeout, StepTimeoutOutcome::Retryable))
-    }
+    (requested, None)
 }
 
 #[cfg(test)]

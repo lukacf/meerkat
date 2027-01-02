@@ -503,8 +503,8 @@ pub use runtime::{
 };
 pub use runtime::{FlowFrameKernel, FlowFrameMutator};
 pub use runtime::{
-    FlowTurnExecutor, FlowTurnFailureDisposition, FlowTurnOutcome, FlowTurnTicket,
-    TimeoutDisposition,
+    FlowStepAdmission, FlowStepHandoff, FlowTurnExecutor, FlowTurnFailureDisposition,
+    FlowTurnOutcome, FlowTurnTicket, TimeoutDisposition,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

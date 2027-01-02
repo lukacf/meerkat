@@ -4,7 +4,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 \* Generated composition model for adaptive_mob_bundle.
 
 \* RustU64Max is the TLA boundary for Expr::U64Max; production generated Rust renders u64::MAX.
-CONSTANTS AdaptiveDecisionKindValues, AdaptiveLayerAdmissionKindValues, AdaptiveLayerDispositionKindValues, AdaptiveLayerIdValues, AdaptiveLayerPhaseValues, AdaptiveLayerSetupFaultKindValues, AdaptiveRunIdValues, AdaptiveRunPhaseValues, AdaptiveStopReasonValues, AgentIdentityValues, AgentLaneMemberAdmissionKindValues, AgentRuntimeIdValues, ArchivedSessionForgetReasonValues, AutonomousShutdownMemberActionKindValues, BooleanValues, BootMaterializationKindValues, BranchIdValues, CancelAllWorkRejectReasonKindValues, CollectionPolicyKindValues, CompositionAuthorityKindValues, ConstructionEndKindValues, ConstructionEndVerdictValues, ControlScopeValues, CoordinationResourceRefValues, CreatedIdentityRecordVerdictValues, DeclaredApplyOpenVerdictValues, DeclaredRosterSealVerdictValues, DependencyModeValues, EntryPlacementKindValues, EventSubscriptionRejectReasonKindValues, ExternalMemberRebindCapabilityValues, ExternalPeerEdgeValues, ExternalPeerKeyValues, ExternalRouteObligationValues, FenceTokenValues, FirstBootRequestKindValues, FlowFrameReducerCommandKindValues, FlowNodeFailurePolicyValues, FlowNodeIdValues, FlowNodeKindValues, FlowRunPublicResultClassKindValues, FlowRunReducerCommandKindValues, FlowRunStatusValues, FlowStepDispatchKindValues, FrameIdValues, FrameScopeValues, FrameStatusValues, GenerationValues, HostAdoptionEntryVerdictValues, HostBindPhaseValues, HostBindingGenerationTombstoneValues, HostIdValues, HostPreparationCauseValues, IdentityAdoptionSourceValues, IdentityAdoptionVerdictValues, IdentityAuthorityConditionValues, IdentityChangeAdmissionKindValues, IdentityChangeConsentKindValues, IdentityChangeReceiptKindValues, IdentityEntryChangeVerdictValues, IdentityEntryOriginValues, IdentityEntryVerdictValues, IdentityExternalCeremonyConditionValues, IdentityExternalTrustConditionValues, IdentityImportVerdictValues, IdentityInitialDeliveryConditionValues, IdentityLeaseConditionValues, IdentityNotAdoptableReasonValues, IdentityReceiptConditionValues, IdentityReconcileDecisionValues, IdentityReplacementConditionValues, IdentityResourceConditionValues, IdentityRowsPurgeVerdictValues, IdentitySessionConditionValues, ImportedRecordKindValues, ImportedRowStateValues, InputIdValues, InstructionEffectValues, InstructionTargetKindValues, KickoffIntentValues, KickoffPhaseValues, LegacyIdentityEntryAdoptionKindValues, LiveWsEndpointUrlValues, LoopIdValues, LoopInstanceIdValues, LoopIterationReducerCommandKindValues, LoopIterationStageValues, LoopStatusValues, MemberAdmissionVerdictKindValues, MemberBootObligationCauseValues, MemberCustodyCauseKindValues, MemberCustodyRestoreKindValues, MemberDispatchAdmissionHostAnswerValues, MemberDispatchAdmissionLineageValues, MemberDispatchAdmissionVerdictValues, MemberHealthClassValues, MemberInstructionBlockValues, MemberInstructionDeferReasonValues, MemberLifecycleKindValues, MemberLiveMaterializationObservationKindValues, MemberMaterializationLossCauseValues, MemberMaterializationPhaseValues, MemberMaterializationReleaseOutcomeValues, MemberOperatorRejectKindValues, MemberPeerEndpointValues, MemberProgressEventKindValues, MemberRecoveryObligationKindValues, MemberReleaseVerdictValues, MemberRestorePolicyKindValues, MemberRevivalVerdictKindValues, MemberSessionDisposalValues, MemberUnwireAdmissionValues, MemberWaitClassificationKindValues, MemberWakeAbandonCauseValues, MemberWakeAbandonKindValues, MemberWakeCauseValues, MemberWakeFeedbackVerdictValues, MemberWakeRefusalKindValues, MemberWakeRetryableKindValues, MemberWakeVerdictKindValues, MobBridgeRejectionCauseValues, MobBridgeRejectionRecoveryValues, MobCoordinationEventKindValues, MobCoordinationResourceClaimKindValues, MobCoordinationResourceClaimStatusValues, MobCoordinationWorkIntentStatusValues, MobCreateMobAdmissionKindValues, MobCurrentMobAdmissionKindValues, MobFlowDelegationEdgeAdmissionKindValues, MobFlowDelegationEdgeModeKindValues, MobFlowDelegationEdgeRuleVerdictKindValues, MobFrameSeedDispositionValues, MobIdValues, MobLifecycleJournalKindValues, MobMemberOperationEligibilityKindValues, MobMemberStateValues, MobPendingSupervisorAcceptanceKindValues, MobProfileMutationAdmissionKindValues, MobRemoteMemberRuntimeObservedStateValues, MobRemoteMemberRuntimeTerminalityValues, MobSpawnManyFailureCauseKindValues, MobSpawnManyFailureObservationKindValues, MobSpawnMemberAdmissionKindValues, MobSpawnToolAdmissionKindValues, MobToolCallerProvenanceValues, NatValues, NodeRunStatusValues, OpaquePrincipalTokenValues, OperatorInstructionRefusalValues, OwnedEdgeDeclareVerdictValues, OwnedEdgeEndCauseValues, OwnedEdgeEndVerdictValues, OwnedEdgeRealizationValues, OwnedEdgeRestoreVerdictValues, PeerAddressValues, PeerIdValues, PeerInputClassValues, PeerNoticeDispositionValues, PeerSigningKeyValues, PlacedCarrierCleanupObligationValues, PlacedCompletionLifecycleIntentKindValues, PlacedCompletionObligationValues, PlacedKickoffClosureKindValues, PlacedKickoffObligationValues, PlacedKickoffOutcomeKindValues, PlacedRetirementQuiesceValues, PlacedSpawnIdValues, PolicyDecisionValues, PreparationConstructionVerdictValues, PreparationSettleVerdictValues, PrincipalIdValues, RecoveredPresenceValues, RemoteTurnObligationValues, ResourceClaimIdValues, RespawnRefusalReasonValues, RespawnTopologyPeerIdValues, RespawnTopologyRestoreResultKindValues, ResumeAttemptIdValues, ResumeMemberBindingValues, ResumeMemberOutcomeDispositionValues, RetireAtScopeVerdictKindValues, RotationTargetValues, RouteInstallObligationValues, RunIdValues, RuntimeEpochIdValues, SessionIdValues, SetOfAgentIdentityValues, SetOfAgentRuntimeIdValues, SetOfControlScopeValues, SetOfCoordinationResourceRefValues, SetOfExternalPeerEdgeValues, SetOfExternalRouteObligationValues, SetOfFlowNodeIdValues, SetOfFrameIdValues, SetOfHostBindingGenerationTombstoneValues, SetOfHostIdValues, SetOfLoopInstanceIdValues, SetOfMemberPeerEndpointValues, SetOfPeerIdValues, SetOfPlacedCarrierCleanupObligationValues, SetOfPlacedCompletionObligationValues, SetOfPlacedKickoffObligationValues, SetOfRemoteTurnObligationValues, SetOfRouteInstallObligationValues, SetOfSessionIdValues, SetOfStepIdValues, SetOfStringValues, SetOfWiringEdgeValues, SpawnExecPhaseValues, SpawnPolicyRuntimeModeValues, StepFaultDispositionKindValues, StepIdValues, StepOutputFaultKindValues, StepRunStatusValues, StringValues, SubmitWorkRejectReasonKindValues, SupervisorEscalationFailureCauseValues, SupervisorProtocolVersionValues, TurnTimeoutDispositionValues, U32Values, UnlistEntryVerdictValues, UnseatedEntryCauseValues, WiringEdgeValues, WiringLifecycleKindValues, WorkContentAttributionValues, WorkIdValues, WorkIntentIdValues, WorkOriginValues, RustU64Max
+CONSTANTS AdaptiveDecisionKindValues, AdaptiveLayerAdmissionKindValues, AdaptiveLayerDispositionKindValues, AdaptiveLayerIdValues, AdaptiveLayerPhaseValues, AdaptiveLayerSetupFaultKindValues, AdaptiveRunIdValues, AdaptiveRunPhaseValues, AdaptiveStopReasonValues, AgentIdentityValues, AgentLaneMemberAdmissionKindValues, AgentRuntimeIdValues, ArchivedSessionForgetReasonValues, AutonomousShutdownMemberActionKindValues, BooleanValues, BootMaterializationKindValues, BranchIdValues, CancelAllWorkRejectReasonKindValues, CollectionPolicyKindValues, CompositionAuthorityKindValues, ConstructionEndKindValues, ConstructionEndVerdictValues, ControlScopeValues, CoordinationResourceRefValues, CreatedIdentityRecordVerdictValues, DeclaredApplyOpenVerdictValues, DeclaredRosterSealVerdictValues, DependencyModeValues, EntryPlacementKindValues, EventSubscriptionRejectReasonKindValues, ExternalMemberRebindCapabilityValues, ExternalPeerEdgeValues, ExternalPeerKeyValues, ExternalRouteObligationValues, FenceTokenValues, FirstBootRequestKindValues, FlowFrameReducerCommandKindValues, FlowNodeFailurePolicyValues, FlowNodeIdValues, FlowNodeKindValues, FlowRunPublicResultClassKindValues, FlowRunReducerCommandKindValues, FlowRunStatusValues, FlowStepAdmissionKindValues, FlowStepDispatchKindValues, FrameIdValues, FrameScopeValues, FrameStatusValues, GenerationValues, HostAdoptionEntryVerdictValues, HostBindPhaseValues, HostBindingGenerationTombstoneValues, HostIdValues, HostPreparationCauseValues, IdentityAdoptionSourceValues, IdentityAdoptionVerdictValues, IdentityAuthorityConditionValues, IdentityChangeAdmissionKindValues, IdentityChangeConsentKindValues, IdentityChangeReceiptKindValues, IdentityEntryChangeVerdictValues, IdentityEntryOriginValues, IdentityEntryVerdictValues, IdentityExternalCeremonyConditionValues, IdentityExternalTrustConditionValues, IdentityImportVerdictValues, IdentityInitialDeliveryConditionValues, IdentityLeaseConditionValues, IdentityNotAdoptableReasonValues, IdentityReceiptConditionValues, IdentityReconcileDecisionValues, IdentityReplacementConditionValues, IdentityResourceConditionValues, IdentityRowsPurgeVerdictValues, IdentitySessionConditionValues, ImportedRecordKindValues, ImportedRowStateValues, InputIdValues, InstructionEffectValues, InstructionTargetKindValues, KickoffIntentValues, KickoffPhaseValues, LegacyIdentityEntryAdoptionKindValues, LiveWsEndpointUrlValues, LoopIdValues, LoopInstanceIdValues, LoopIterationReducerCommandKindValues, LoopIterationStageValues, LoopStatusValues, MemberAdmissionVerdictKindValues, MemberBootObligationCauseValues, MemberCustodyCauseKindValues, MemberCustodyRestoreKindValues, MemberDispatchAdmissionHostAnswerValues, MemberDispatchAdmissionLineageValues, MemberDispatchAdmissionVerdictValues, MemberHealthClassValues, MemberInstructionBlockValues, MemberInstructionDeferReasonValues, MemberLifecycleKindValues, MemberLiveMaterializationObservationKindValues, MemberMaterializationLossCauseValues, MemberMaterializationPhaseValues, MemberMaterializationReleaseOutcomeValues, MemberOperatorRejectKindValues, MemberPeerEndpointValues, MemberProgressEventKindValues, MemberRecoveryObligationKindValues, MemberReleaseVerdictValues, MemberRestorePolicyKindValues, MemberRevivalVerdictKindValues, MemberSessionDisposalValues, MemberUnwireAdmissionValues, MemberWaitClassificationKindValues, MemberWakeAbandonCauseValues, MemberWakeAbandonKindValues, MemberWakeCauseValues, MemberWakeFeedbackVerdictValues, MemberWakeRefusalKindValues, MemberWakeRetryableKindValues, MemberWakeVerdictKindValues, MobBridgeRejectionCauseValues, MobBridgeRejectionRecoveryValues, MobCoordinationEventKindValues, MobCoordinationResourceClaimKindValues, MobCoordinationResourceClaimStatusValues, MobCoordinationWorkIntentStatusValues, MobCreateMobAdmissionKindValues, MobCurrentMobAdmissionKindValues, MobFlowDelegationEdgeAdmissionKindValues, MobFlowDelegationEdgeModeKindValues, MobFlowDelegationEdgeRuleVerdictKindValues, MobFrameSeedDispositionValues, MobIdValues, MobLifecycleJournalKindValues, MobMemberOperationEligibilityKindValues, MobMemberStateValues, MobPendingSupervisorAcceptanceKindValues, MobProfileMutationAdmissionKindValues, MobRemoteMemberRuntimeObservedStateValues, MobRemoteMemberRuntimeTerminalityValues, MobSpawnManyFailureCauseKindValues, MobSpawnManyFailureObservationKindValues, MobSpawnMemberAdmissionKindValues, MobSpawnToolAdmissionKindValues, MobToolCallerProvenanceValues, NatValues, NodeRunStatusValues, OpaquePrincipalTokenValues, OperatorInstructionRefusalValues, OwnedEdgeDeclareVerdictValues, OwnedEdgeEndCauseValues, OwnedEdgeEndVerdictValues, OwnedEdgeRealizationValues, OwnedEdgeRestoreVerdictValues, PeerAddressValues, PeerIdValues, PeerInputClassValues, PeerNoticeDispositionValues, PeerSigningKeyValues, PlacedCarrierCleanupObligationValues, PlacedCompletionLifecycleIntentKindValues, PlacedCompletionObligationValues, PlacedKickoffClosureKindValues, PlacedKickoffObligationValues, PlacedKickoffOutcomeKindValues, PlacedRetirementQuiesceValues, PlacedSpawnIdValues, PolicyDecisionValues, PreparationConstructionVerdictValues, PreparationSettleVerdictValues, PrincipalIdValues, RecoveredPresenceValues, RemoteTurnObligationValues, ResourceClaimIdValues, RespawnRefusalReasonValues, RespawnTopologyPeerIdValues, RespawnTopologyRestoreResultKindValues, ResumeAttemptIdValues, ResumeMemberBindingValues, ResumeMemberOutcomeDispositionValues, RetireAtScopeVerdictKindValues, RotationTargetValues, RouteInstallObligationValues, RunIdValues, RuntimeEpochIdValues, SessionIdValues, SetOfAgentIdentityValues, SetOfAgentRuntimeIdValues, SetOfControlScopeValues, SetOfCoordinationResourceRefValues, SetOfExternalPeerEdgeValues, SetOfExternalRouteObligationValues, SetOfFlowNodeIdValues, SetOfFrameIdValues, SetOfHostBindingGenerationTombstoneValues, SetOfHostIdValues, SetOfLoopInstanceIdValues, SetOfMemberPeerEndpointValues, SetOfPeerIdValues, SetOfPlacedCarrierCleanupObligationValues, SetOfPlacedCompletionObligationValues, SetOfPlacedKickoffObligationValues, SetOfRemoteTurnObligationValues, SetOfRouteInstallObligationValues, SetOfSessionIdValues, SetOfStepIdValues, SetOfStringValues, SetOfWiringEdgeValues, SpawnExecPhaseValues, SpawnPolicyRuntimeModeValues, StepFaultDispositionKindValues, StepIdValues, StepOutputFaultKindValues, StepRunStatusValues, StringValues, SubmitWorkRejectReasonKindValues, SupervisorEscalationFailureCauseValues, SupervisorProtocolVersionValues, TurnTimeoutDispositionValues, U32Values, UnlistEntryVerdictValues, UnseatedEntryCauseValues, WiringEdgeValues, WiringLifecycleKindValues, WorkContentAttributionValues, WorkIdValues, WorkIntentIdValues, WorkOriginValues, RustU64Max
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -18412,7 +18412,303 @@ control_mob_ComputeRespawnGenerationDestroyed(arg_agent_identity) ==
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_CheckFlowStepAdmissionAdmitRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionAdmitRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionAdmitStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Stopped"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ control_mob_phase' = "Stopped"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionAdmitStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionAdmitCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Completed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ control_mob_phase' = "Completed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionAdmitCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionAdmitDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Destroyed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ control_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionAdmitDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Stopped"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Stopped"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Completed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Completed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Destroyed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionCanceledRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionCanceledRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionCanceledStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Stopped"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Stopped"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionCanceledStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionCanceledCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Completed"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Completed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionCanceledCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_CheckFlowStepAdmissionCanceledDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Destroyed"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "CheckFlowStepAdmissionCanceledDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18422,9 +18718,13 @@ control_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_tar
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Running"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ control_mob_phase' = "Running"
        /\ UnchangedFrame_b9ca541b89946d1a
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -18437,7 +18737,7 @@ control_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_tar
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18447,9 +18747,13 @@ control_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_tar
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Stopped"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ control_mob_phase' = "Stopped"
        /\ UnchangedFrame_b9ca541b89946d1a
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -18462,7 +18766,7 @@ control_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_tar
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18472,9 +18776,13 @@ control_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_t
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Completed"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ control_mob_phase' = "Completed"
        /\ UnchangedFrame_b9ca541b89946d1a
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -18487,7 +18795,7 @@ control_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_t
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18497,9 +18805,13 @@ control_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_t
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Destroyed"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ control_mob_phase' = "Destroyed"
        /\ UnchangedFrame_b9ca541b89946d1a
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -18512,7 +18824,7 @@ control_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_t
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18522,6 +18834,8 @@ control_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Running"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -18537,7 +18851,7 @@ control_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18547,6 +18861,8 @@ control_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Stopped"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -18562,7 +18878,7 @@ control_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18572,6 +18888,8 @@ control_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, ar
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Completed"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -18587,7 +18905,7 @@ control_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, ar
        /\ model_step_count' = model_step_count + 1
 
 
-control_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+control_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -18597,6 +18915,8 @@ control_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, ar
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("control_mob_authority")
        /\ control_mob_phase = "Destroyed"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -18608,6 +18928,234 @@ control_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, ar
        /\ delivered_routes' = delivered_routes
        /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Terminal", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultTerminalDestroyed"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultTerminalDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Stopped"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Stopped"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Completed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Completed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Destroyed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ control_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultCanceledRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultCanceledRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultCanceledStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Stopped"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Stopped"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultCanceledStopped", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultCanceledCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Completed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Completed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultCanceledCompleted", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+control_mob_ClassifyStepOutputFaultCanceledDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Destroyed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ control_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_b9ca541b89946d1a
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ClassifyStepOutputFaultCanceledDestroyed", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Destroyed"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
@@ -78704,7 +79252,303 @@ layer_mob_ComputeRespawnGenerationDestroyed(arg_agent_identity) ==
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_CheckFlowStepAdmissionAdmitRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionAdmitRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionAdmitStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Stopped"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ layer_mob_phase' = "Stopped"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionAdmitStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionAdmitCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Completed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ layer_mob_phase' = "Completed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionAdmitCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionAdmitDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Destroyed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
+       /\ layer_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Admit", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionAdmitDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionAdmitDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Stopped"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Stopped"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Completed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Completed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Destroyed"
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionDeadlineElapsedDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionDeadlineElapsedDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionCanceledRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionCanceledRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionCanceledStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Stopped"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Stopped"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionCanceledStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionCanceledCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Completed"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Completed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionCanceledCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_CheckFlowStepAdmissionCanceledDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyFlowStepAdmission"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target = arg_target
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Destroyed"
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "FlowStepAdmissionClassified", payload |-> [admission |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target |-> packet.payload.target], effect_id |-> (model_step_count + 1), source_transition |-> "CheckFlowStepAdmissionCanceledDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "CheckFlowStepAdmissionCanceledDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78714,9 +79558,13 @@ layer_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_targe
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Running"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ layer_mob_phase' = "Running"
        /\ UnchangedFrame_a335d997910e2d6c
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -78729,7 +79577,7 @@ layer_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_targe
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78739,9 +79587,13 @@ layer_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_targe
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Stopped"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ layer_mob_phase' = "Stopped"
        /\ UnchangedFrame_a335d997910e2d6c
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -78754,7 +79606,7 @@ layer_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_targe
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78764,9 +79616,13 @@ layer_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_tar
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Completed"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ layer_mob_phase' = "Completed"
        /\ UnchangedFrame_a335d997910e2d6c
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -78779,7 +79635,7 @@ layer_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_tar
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78789,9 +79645,13 @@ layer_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_tar
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Destroyed"
        /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = FALSE)
        /\ layer_mob_phase' = "Destroyed"
        /\ UnchangedFrame_a335d997910e2d6c
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -78804,7 +79664,7 @@ layer_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_tar
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78814,6 +79674,8 @@ layer_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_ta
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Running"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -78829,7 +79691,7 @@ layer_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_ta
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78839,6 +79701,8 @@ layer_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_ta
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Stopped"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -78854,7 +79718,7 @@ layer_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_ta
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78864,6 +79728,8 @@ layer_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Completed"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -78879,7 +79745,7 @@ layer_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_
        /\ model_step_count' = model_step_count + 1
 
 
-layer_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries) ==
+layer_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
        /\ packet.variant = "ClassifyStepOutputFault"
@@ -78889,6 +79755,8 @@ layer_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_
        /\ packet.payload.fault = arg_fault
        /\ packet.payload.attempt = arg_attempt
        /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
        /\ ~HigherPriorityReady("layer_mob_authority")
        /\ layer_mob_phase = "Destroyed"
        /\ (packet.payload.attempt >= packet.payload.max_retries)
@@ -78900,6 +79768,234 @@ layer_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_
        /\ delivered_routes' = delivered_routes
        /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Terminal", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultTerminalDestroyed"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultTerminalDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Stopped"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Stopped"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Completed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Completed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Destroyed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = FALSE)
+       /\ (packet.payload.deadline_elapsed = TRUE)
+       /\ layer_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "DeadlineElapsed", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultDeadlineElapsedDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultDeadlineElapsedDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultCanceledRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultCanceledRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultCanceledStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Stopped"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Stopped"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledStopped"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultCanceledStopped", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Stopped"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultCanceledCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Completed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Completed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledCompleted"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultCanceledCompleted", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Completed"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
+layer_mob_ClassifyStepOutputFaultCanceledDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ClassifyStepOutputFault"
+       /\ packet.payload.run_id = arg_run_id
+       /\ packet.payload.step_id = arg_step_id
+       /\ packet.payload.target_retry_key = arg_target_retry_key
+       /\ packet.payload.fault = arg_fault
+       /\ packet.payload.attempt = arg_attempt
+       /\ packet.payload.max_retries = arg_max_retries
+       /\ packet.payload.deadline_elapsed = arg_deadline_elapsed
+       /\ packet.payload.cancel_requested = arg_cancel_requested
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Destroyed"
+       /\ (packet.payload.attempt < packet.payload.max_retries)
+       /\ (packet.payload.cancel_requested = TRUE)
+       /\ layer_mob_phase' = "Destroyed"
+       /\ UnchangedFrame_a335d997910e2d6c
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "StepOutputFaultClassified", payload |-> [disposition |-> "Canceled", run_id |-> packet.payload.run_id, step_id |-> packet.payload.step_id, target_retry_key |-> packet.payload.target_retry_key, terminal_cause |-> packet.payload.fault], effect_id |-> (model_step_count + 1), source_transition |-> "ClassifyStepOutputFaultCanceledDestroyed"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ClassifyStepOutputFaultCanceledDestroyed", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Destroyed"]}
        /\ UnchangedFrame_392beb16b2281db2
        /\ model_step_count' = model_step_count + 1
 
@@ -123254,14 +124350,34 @@ EntryPacketAdmissible_control_mob(packet) ==
     \/ /\ (packet.variant = "ComputeRespawnGeneration") /\ (control_mob_phase = "Stopped") /\ ((control_mob__entry_packet__mob_machine_next_minted_generation(control_mob_identity_runtime_generations, control_mob_identity_generation_highwater, packet.payload.agent_identity) # None))
     \/ /\ (packet.variant = "ComputeRespawnGeneration") /\ (control_mob_phase = "Completed") /\ ((control_mob__entry_packet__mob_machine_next_minted_generation(control_mob_identity_runtime_generations, control_mob_identity_generation_highwater, packet.payload.agent_identity) # None))
     \/ /\ (packet.variant = "ComputeRespawnGeneration") /\ (control_mob_phase = "Destroyed") /\ ((control_mob__entry_packet__mob_machine_next_minted_generation(control_mob_identity_runtime_generations, control_mob_identity_generation_highwater, packet.payload.agent_identity) # None))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Running") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Completed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Running") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Completed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Running") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Completed") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Running") /\ ((packet.payload.attempt >= packet.payload.max_retries))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.attempt >= packet.payload.max_retries))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Completed") /\ ((packet.payload.attempt >= packet.payload.max_retries))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.attempt >= packet.payload.max_retries))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (control_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
     \/ /\ (packet.variant = "EscalateToSupervisor") /\ (control_mob_phase = "Running") /\ ((control_mob_placed_completion_lifecycle_quiescing = FALSE))
     \/ /\ (packet.variant = "EscalateToSupervisor") /\ (control_mob_phase = "Stopped") /\ ((control_mob_placed_completion_lifecycle_quiescing = FALSE))
     \/ /\ (packet.variant = "EscalateToSupervisor") /\ (control_mob_phase = "Completed") /\ ((control_mob_placed_completion_lifecycle_quiescing = FALSE))
@@ -125767,14 +126883,34 @@ EntryPacketAdmissible_layer_mob(packet) ==
     \/ /\ (packet.variant = "ComputeRespawnGeneration") /\ (layer_mob_phase = "Stopped") /\ ((layer_mob__entry_packet__mob_machine_next_minted_generation(layer_mob_identity_runtime_generations, layer_mob_identity_generation_highwater, packet.payload.agent_identity) # None))
     \/ /\ (packet.variant = "ComputeRespawnGeneration") /\ (layer_mob_phase = "Completed") /\ ((layer_mob__entry_packet__mob_machine_next_minted_generation(layer_mob_identity_runtime_generations, layer_mob_identity_generation_highwater, packet.payload.agent_identity) # None))
     \/ /\ (packet.variant = "ComputeRespawnGeneration") /\ (layer_mob_phase = "Destroyed") /\ ((layer_mob__entry_packet__mob_machine_next_minted_generation(layer_mob_identity_runtime_generations, layer_mob_identity_generation_highwater, packet.payload.agent_identity) # None))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries))
-    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Running") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Running") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Running") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyFlowStepAdmission") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = FALSE))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Running") /\ ((packet.payload.attempt >= packet.payload.max_retries))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.attempt >= packet.payload.max_retries))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.attempt >= packet.payload.max_retries))
     \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.attempt >= packet.payload.max_retries))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = FALSE)) /\ ((packet.payload.deadline_elapsed = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Running") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Stopped") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Completed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
+    \/ /\ (packet.variant = "ClassifyStepOutputFault") /\ (layer_mob_phase = "Destroyed") /\ ((packet.payload.attempt < packet.payload.max_retries)) /\ ((packet.payload.cancel_requested = TRUE))
     \/ /\ (packet.variant = "EscalateToSupervisor") /\ (layer_mob_phase = "Running") /\ ((layer_mob_placed_completion_lifecycle_quiescing = FALSE))
     \/ /\ (packet.variant = "EscalateToSupervisor") /\ (layer_mob_phase = "Stopped") /\ ((layer_mob_placed_completion_lifecycle_quiescing = FALSE))
     \/ /\ (packet.variant = "EscalateToSupervisor") /\ (layer_mob_phase = "Completed") /\ ((layer_mob_placed_completion_lifecycle_quiescing = FALSE))
@@ -127957,14 +129093,34 @@ CoreNext ==
     \/ \E arg_agent_identity \in AgentIdentityValues : control_mob_ComputeRespawnGenerationStopped(arg_agent_identity)
     \/ \E arg_agent_identity \in AgentIdentityValues : control_mob_ComputeRespawnGenerationCompleted(arg_agent_identity)
     \/ \E arg_agent_identity \in AgentIdentityValues : control_mob_ComputeRespawnGenerationDestroyed(arg_agent_identity)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionAdmitRunning(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionAdmitStopped(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionAdmitCompleted(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionAdmitDestroyed(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : control_mob_CheckFlowStepAdmissionDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : control_mob_CheckFlowStepAdmissionCanceledRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : control_mob_CheckFlowStepAdmissionCanceledStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : control_mob_CheckFlowStepAdmissionCanceledCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : control_mob_CheckFlowStepAdmissionCanceledDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : control_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : control_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : control_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : control_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : control_mob_ClassifyStepOutputFaultDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : control_mob_ClassifyStepOutputFaultCanceledRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : control_mob_ClassifyStepOutputFaultCanceledStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : control_mob_ClassifyStepOutputFaultCanceledCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : control_mob_ClassifyStepOutputFaultCanceledDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_supervisor_identity \in AgentIdentityValues : \E arg_turn_timeout_ms \in 0..2 : control_mob_EscalateToSupervisorTargetFoundRunning(arg_run_id, arg_step_id, arg_supervisor_identity, arg_turn_timeout_ms)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_supervisor_identity \in AgentIdentityValues : \E arg_turn_timeout_ms \in 0..2 : control_mob_EscalateToSupervisorTargetFoundStopped(arg_run_id, arg_step_id, arg_supervisor_identity, arg_turn_timeout_ms)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_supervisor_identity \in AgentIdentityValues : \E arg_turn_timeout_ms \in 0..2 : control_mob_EscalateToSupervisorTargetFoundCompleted(arg_run_id, arg_step_id, arg_supervisor_identity, arg_turn_timeout_ms)
@@ -130077,14 +131233,34 @@ CoreNext ==
     \/ \E arg_agent_identity \in AgentIdentityValues : layer_mob_ComputeRespawnGenerationStopped(arg_agent_identity)
     \/ \E arg_agent_identity \in AgentIdentityValues : layer_mob_ComputeRespawnGenerationCompleted(arg_agent_identity)
     \/ \E arg_agent_identity \in AgentIdentityValues : layer_mob_ComputeRespawnGenerationDestroyed(arg_agent_identity)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
-    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionAdmitRunning(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionAdmitStopped(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionAdmitCompleted(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionAdmitDestroyed(arg_run_id, arg_step_id, arg_target, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : layer_mob_CheckFlowStepAdmissionDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_CheckFlowStepAdmissionCanceledRunning(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_CheckFlowStepAdmissionCanceledStopped(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_CheckFlowStepAdmissionCanceledCompleted(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target \in AgentIdentityValues : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_CheckFlowStepAdmissionCanceledDestroyed(arg_run_id, arg_step_id, arg_target, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultRetryDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, FALSE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : layer_mob_ClassifyStepOutputFaultTerminalRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : layer_mob_ClassifyStepOutputFaultTerminalStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : layer_mob_ClassifyStepOutputFaultTerminalCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : \E arg_cancel_requested \in BOOLEAN : layer_mob_ClassifyStepOutputFaultTerminalDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, arg_cancel_requested)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultDeadlineElapsedRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultDeadlineElapsedStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultDeadlineElapsedCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : layer_mob_ClassifyStepOutputFaultDeadlineElapsedDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, TRUE, FALSE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_ClassifyStepOutputFaultCanceledRunning(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_ClassifyStepOutputFaultCanceledStopped(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_ClassifyStepOutputFaultCanceledCompleted(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
+    \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_target_retry_key \in StringValues : \E arg_fault \in StepOutputFaultKindValues : \E arg_attempt \in 0..2 : \E arg_max_retries \in 0..2 : \E arg_deadline_elapsed \in BOOLEAN : layer_mob_ClassifyStepOutputFaultCanceledDestroyed(arg_run_id, arg_step_id, arg_target_retry_key, arg_fault, arg_attempt, arg_max_retries, arg_deadline_elapsed, TRUE)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_supervisor_identity \in AgentIdentityValues : \E arg_turn_timeout_ms \in 0..2 : layer_mob_EscalateToSupervisorTargetFoundRunning(arg_run_id, arg_step_id, arg_supervisor_identity, arg_turn_timeout_ms)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_supervisor_identity \in AgentIdentityValues : \E arg_turn_timeout_ms \in 0..2 : layer_mob_EscalateToSupervisorTargetFoundStopped(arg_run_id, arg_step_id, arg_supervisor_identity, arg_turn_timeout_ms)
     \/ \E arg_run_id \in RunIdValues : \E arg_step_id \in StepIdValues : \E arg_supervisor_identity \in AgentIdentityValues : \E arg_turn_timeout_ms \in 0..2 : layer_mob_EscalateToSupervisorTargetFoundCompleted(arg_run_id, arg_step_id, arg_supervisor_identity, arg_turn_timeout_ms)

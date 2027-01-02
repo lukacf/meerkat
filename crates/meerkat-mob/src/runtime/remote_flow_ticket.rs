@@ -1577,6 +1577,7 @@ fn kinds_agree(kind: TurnTerminalKind, wire: &WireFlowTurnOutcome) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::turn_executor::{FlowTurnTicket, RemoteTurnTicket};
     use meerkat_core::types::SessionId;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1684,6 +1685,96 @@ mod tests {
             bounded_result: None,
             outcome: WireFlowTurnOutcome::RunCompleted,
         }
+    }
+
+    fn arm_flow_ticket(registry: &RemoteFlowTicketRegistry, input: &str) -> FlowTurnTicket {
+        use crate::ids::{FenceToken, Generation};
+
+        let run_id = RunId::new();
+        let step_id = StepId::from("work");
+        let target = target();
+        let member = RemoteFlowTicketRegistry::test_member(&target, 1, 7);
+        let receiver = registry.arm_exact(&target, input, &run_id, &step_id, &member);
+        FlowTurnTicket::Remote(Arc::new(RemoteTurnTicket {
+            run_id,
+            step_id,
+            target,
+            host_id: member.host_id,
+            host_binding_generation: member.binding_generation,
+            member_session_id: member.member_session_id,
+            generation: Generation::new(member.generation),
+            fence_token: FenceToken::new(member.fence_token),
+            dispatch_sequence: 1,
+            input_id: input.into(),
+            completion_rx: tokio::sync::Mutex::new(Some(receiver)),
+        }))
+    }
+
+    #[tokio::test]
+    async fn flow_budget_remote_waiter_loss_never_becomes_a_retryable_turn_failure() {
+        for closed_at_handoff in [true, false] {
+            let (registry, resolver) = registry();
+            let input = "pending-input";
+            let ticket = arm_flow_ticket(&registry, input);
+            let FlowTurnTicket::Remote(remote) = &ticket else {
+                unreachable!();
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut wait = std::pin::pin!(ticket.wait_for_terminal_or_cancel(
+                remote.await_terminal(std::time::Duration::from_secs(5)),
+                &cancel,
+            ));
+            if !closed_at_handoff {
+                // First poll sees Empty and hands the receiver to the normal waiter.
+                assert!(futures::poll!(wait.as_mut()).is_pending());
+                assert!(remote.completion_rx.lock().await.is_none());
+            }
+            registry.disarm(&target(), input);
+            assert!(matches!(
+                wait.await,
+                Some(Err(MobError::Internal(reason))) if reason.contains(input)
+            ));
+            assert!(remote.completion_rx.lock().await.is_none());
+            assert_eq!(resolver.count.load(Ordering::SeqCst), 0);
+            assert_eq!(resolver.acknowledged.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_budget_keeps_certified_remote_rejection_when_cancellation_is_ready() {
+        use meerkat_contracts::wire::supervisor_bridge::BridgeDeliveryRejectionCause;
+
+        let (registry, _) = registry();
+        let input = "rejected-input";
+        let ticket = arm_flow_ticket(&registry, input);
+        // Cancellation arrives while delivery is outstanding. Before the
+        // executor returns the ticket, the bridge certifies no effect.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let cause = BridgeDeliveryRejectionCause::OutcomeJournalFull {
+            retained: 2,
+            limit: 2,
+        };
+        registry.fail_armed_certified_no_effect(&target(), input, cause.to_string(), cause.clone());
+        // Force the schedule where the normal waiter never gets polled
+        // to completion before cancellation. No host journal row can follow.
+        let outcome = ticket
+            .wait_for_terminal_or_cancel(std::future::pending(), &cancel)
+            .await;
+        assert!(matches!(
+            outcome,
+            Some(Ok(FlowTurnOutcome::Failed {
+                disposition: FlowTurnFailureDisposition::CertifiedNoEffect { cause: proof },
+                ..
+            })) if proof == cause
+        ));
+        assert!(
+            ticket
+                .wait_for_terminal_or_cancel(std::future::pending(), &cancel)
+                .await
+                .is_none(),
+            "the receipt is consumed exactly once"
+        );
     }
 
     #[test]

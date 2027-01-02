@@ -707,8 +707,8 @@ pub use state::MobOrchestratorSnapshot;
 pub use state::MobState;
 pub(crate) use supervisor_bridge::MobSupervisorBridge;
 pub use turn_executor::{
-    FlowTurnExecutor, FlowTurnFailureDisposition, FlowTurnOutcome, FlowTurnTicket,
-    TimeoutDisposition,
+    FlowStepAdmission, FlowStepHandoff, FlowTurnExecutor, FlowTurnFailureDisposition,
+    FlowTurnOutcome, FlowTurnTicket, TimeoutDisposition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

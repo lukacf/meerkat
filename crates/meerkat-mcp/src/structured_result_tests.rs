@@ -272,6 +272,30 @@ async fn structured_result_replaces_a_text_block_that_serializes_the_same_value(
 }
 
 #[tokio::test]
+async fn structured_result_preserves_ambiguous_text_even_when_the_last_value_matches() {
+    let data = json!({"records": [{"value": 2}]});
+    let ambiguous = r#"{"records":[{"value":1,"\u0076alue":2}]}"#;
+    for surface in SURFACES {
+        let content = json!([
+            {"type": "text", "text": ambiguous},
+            {"type": "text", "text": data.to_string()}
+        ]);
+        let blocks = invoke(surface, reply(content, Some(data.clone()), false), false)
+            .await
+            .expect("successful tool result")
+            .blocks();
+        assert_eq!(blocks.len(), 2, "{surface:?}: {blocks:?}");
+        assert_eq!(
+            blocks[0],
+            ContentBlock::Text {
+                text: ambiguous.into()
+            }
+        );
+        assert_eq!(structured_value(&blocks[1]), data);
+    }
+}
+
+#[tokio::test]
 async fn structured_result_keeps_text_that_differs_or_is_not_json() {
     for surface in SURFACES {
         let different = json!({"records": [], "empty": {}, "list": []}).to_string();

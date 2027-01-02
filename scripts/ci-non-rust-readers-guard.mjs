@@ -1504,6 +1504,36 @@ export function checkInventory(refs, inventory, model) {
   return problems;
 }
 
+function scanWorkspace() {
+  const model = workspaceModel();
+  const refs = scanReferences(model, trackedIndex());
+  return { model, refs };
+}
+
+function inventoryResult(inventoryPath, model, refs) {
+  const inventory = loadNonRustReaders(inventoryPath);
+  const problems = checkInventory(refs, inventory, model);
+  const summary = `${refs.length} references in ${model.files.size} Rust files; ${inventory.entries.length} inventory rows, ${inventory.notReaders.length} not_readers rows`;
+  if (!problems.length) return { status: 0, output: `ci-non-rust-readers: OK (${summary})\n` };
+  const messages = [...problems, `FAIL, ${problems.length} problem(s) (${summary})`];
+  return { status: 1, output: messages.map((message) => `ci-non-rust-readers: ${message}\n`).join("") };
+}
+
+// One synchronous call describes one checkout at one point in time. Only
+// the source walk is shared. Each inventory gets its own exclusions, groups,
+// feature and test checks, diagnostics and status. Never retain a scan
+// between calls, even when the paths or HEAD have not changed.
+export function checkInventories(paths) {
+  const { model, refs } = scanWorkspace();
+  return paths.map((path) => {
+    try {
+      return inventoryResult(path, model, refs);
+    } catch (error) {
+      return { status: 1, output: `ci-non-rust-readers: ${error?.stack ?? error}\n` };
+    }
+  });
+}
+
 function main() {
   const args = process.argv.slice(2);
   let inventoryPath = resolve(root, INVENTORY_PATH);
@@ -1514,13 +1544,15 @@ function main() {
     else if (args[i] === "--json") mode = "json";
     else throw new Error(`unknown argument: ${args[i]}`);
   }
-  const model = workspaceModel();
-  const index = trackedIndex();
-  const refs = scanReferences(model, index);
-  if (mode !== "check") {
-    for (const site of model.unresolved.values()) {
-      process.stderr.write(`ci-non-rust-readers: unresolved include: ${site.source}:${site.line} ${site.form}: ${site.why}\n`);
-    }
+  if (mode === "check") {
+    const [result] = checkInventories([inventoryPath]);
+    (result.status ? process.stderr : process.stdout).write(result.output);
+    process.exitCode = result.status;
+    return;
+  }
+  const { model, refs } = scanWorkspace();
+  for (const site of model.unresolved.values()) {
+    process.stderr.write(`ci-non-rust-readers: unresolved include: ${site.source}:${site.line} ${site.form}: ${site.why}\n`);
   }
   if (mode === "json") {
     process.stdout.write(`${JSON.stringify(refs, null, 2)}\n`);
@@ -1533,20 +1565,13 @@ function main() {
     process.stderr.write(`ci-non-rust-readers: ${refs.length} references in ${model.files.size} Rust files\n`);
     return;
   }
-  const inventory = loadNonRustReaders(inventoryPath);
-  const problems = checkInventory(refs, inventory, model);
-  const summary = `${refs.length} references in ${model.files.size} Rust files; ${inventory.entries.length} inventory rows, ${inventory.notReaders.length} not_readers rows`;
-  if (problems.length) {
-    for (const problem of problems) process.stderr.write(`ci-non-rust-readers: ${problem}\n`);
-    process.stderr.write(`ci-non-rust-readers: FAIL, ${problems.length} problem(s) (${summary})\n`);
-    process.exit(1);
-  }
-  process.stdout.write(`ci-non-rust-readers: OK (${summary})\n`);
 }
 
-try {
-  main();
-} catch (error) {
-  process.stderr.write(`ci-non-rust-readers: ${error?.stack ?? error}\n`);
-  process.exit(1);
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(`ci-non-rust-readers: ${error?.stack ?? error}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -57,7 +57,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{BridgeEligibility, CurrentCatalogUnavailability, SqliteStoreError};
 
@@ -663,8 +663,9 @@ pub fn try_preflight_current_schema(
             version: supported,
             detail,
         })?;
-        let actual = compact_catalog_fingerprint(conn, domain, domain.owned_objects);
-        if actual.as_ref().is_ok_and(|actual| actual == &expected) {
+        let actual = expected.observe(conn, domain);
+        let expected = &expected.fingerprint;
+        if actual.as_ref().is_ok_and(|actual| actual == expected) {
             return Ok(());
         }
         let detail = actual.map_or_else(
@@ -1643,7 +1644,26 @@ fn domain_catalog_fingerprint(
     Ok(DomainCatalogFingerprint { names, objects })
 }
 
-type CurrentCatalogCache = Mutex<BTreeMap<String, Result<String, String>>>;
+// Only SQL produced by the private initializer is retained. Never put
+// statements from an observed database in this process-wide cache.
+#[derive(Debug, PartialEq, Eq)]
+struct ExpectedCatalog {
+    fingerprint: String,
+    normalized: BTreeMap<String, String>,
+}
+
+impl ExpectedCatalog {
+    fn observe(&self, conn: &Connection, domain: &SchemaDomain) -> Result<String, String> {
+        compact_catalog_fingerprint(conn, domain, |sql| {
+            self.normalized
+                .get(sql)
+                .cloned()
+                .unwrap_or_else(|| normalize_schema_sql(sql))
+        })
+    }
+}
+
+type CurrentCatalogCache = Mutex<BTreeMap<String, Result<Arc<ExpectedCatalog>, String>>>;
 
 static EXPECTED_CURRENT_CATALOGS: OnceLock<CurrentCatalogCache> = OnceLock::new();
 
@@ -1660,7 +1680,7 @@ static EXPECTED_CURRENT_CATALOGS: OnceLock<CurrentCatalogCache> = OnceLock::new(
 fn try_cached_current_catalog(
     cache: Option<&CurrentCatalogCache>,
     key: &str,
-) -> Result<Result<String, String>, CurrentCatalogUnavailability> {
+) -> Result<Result<Arc<ExpectedCatalog>, String>, CurrentCatalogUnavailability> {
     let cache = cache.ok_or(CurrentCatalogUnavailability::NotPrepared)?;
     let entries = cache
         .lock()
@@ -1697,8 +1717,9 @@ fn verify_current_schema_fingerprint(
             built?
         }
     };
-    let actual = compact_catalog_fingerprint(actual, domain, domain.owned_objects)?;
-    if actual != expected {
+    let actual = expected.observe(actual, domain)?;
+    let expected = &expected.fingerprint;
+    if &actual != expected {
         return Err(format!(
             "current owned catalog differs: expected {expected}, found {actual}"
         ));
@@ -1828,7 +1849,9 @@ fn domain_catalog_entries(
     Ok(entries)
 }
 
-fn build_current_catalog_fingerprint(domain: &SchemaDomain) -> Result<String, String> {
+fn build_current_catalog_fingerprint(
+    domain: &SchemaDomain,
+) -> Result<Arc<ExpectedCatalog>, String> {
     let mut expected =
         Connection::open_in_memory().map_err(|error| format!("open current oracle: {error}"))?;
     let tx = expected
@@ -1837,14 +1860,24 @@ fn build_current_catalog_fingerprint(domain: &SchemaDomain) -> Result<String, St
     (domain.initialize_current)(&tx).map_err(|error| format!("build current oracle: {error}"))?;
     tx.commit()
         .map_err(|error| format!("commit current oracle: {error}"))?;
-    compact_catalog_fingerprint(&expected, domain, domain.owned_objects)
+    let mut normalized = BTreeMap::new();
+    let fingerprint = compact_catalog_fingerprint(&expected, domain, |sql| {
+        let text = normalize_schema_sql(sql);
+        normalized.insert(sql.to_owned(), text.clone());
+        text
+    })?;
+    Ok(Arc::new(ExpectedCatalog {
+        fingerprint,
+        normalized,
+    }))
 }
 
 fn compact_catalog_fingerprint(
     conn: &Connection,
     domain: &SchemaDomain,
-    expected_objects: &[SchemaObject],
+    mut normalize: impl FnMut(&str) -> String,
 ) -> Result<String, String> {
+    let expected_objects = domain.owned_objects;
     let all_objects = all_domain_objects(domain);
     let owned_by_name = all_objects
         .iter()
@@ -1882,8 +1915,7 @@ fn compact_catalog_fingerprint(
         if current_by_name.contains_key(name.as_str()) {
             entries.push(format!(
                 "{kind}\u{1f}{name}\u{1f}{table_name}\u{1f}{}",
-                sql.map(|sql| normalize_schema_sql(&sql))
-                    .unwrap_or_default()
+                sql.as_deref().map(&mut normalize).unwrap_or_default()
             ));
         }
     }
@@ -2572,13 +2604,17 @@ mod tests {
             try_cached_current_catalog(Some(&cache), "domain"),
             Err(CurrentCatalogUnavailability::NotPrepared)
         );
+        let catalog = Arc::new(ExpectedCatalog {
+            fingerprint: "catalog".to_string(),
+            normalized: BTreeMap::new(),
+        });
         cache
             .lock()
             .unwrap()
-            .insert("domain".to_string(), Ok("catalog".to_string()));
+            .insert("domain".to_string(), Ok(Arc::clone(&catalog)));
         assert_eq!(
             try_cached_current_catalog(Some(&cache), "domain"),
-            Ok(Ok("catalog".to_string()))
+            Ok(Ok(catalog))
         );
         let poisoned = std::sync::Arc::new(CurrentCatalogCache::default());
         let holder = std::sync::Arc::clone(&poisoned);
@@ -3922,6 +3958,36 @@ mod tests {
             }
             other => panic!("wrong error: {other}"),
         }
+    }
+
+    #[test]
+    fn expected_sql_is_reused_only_for_exact_text_and_never_learns_from_the_file() {
+        let expected = build_current_catalog_fingerprint(&DOMAIN_V1).expect("oracle");
+        let conn = Connection::open_in_memory().expect("memory");
+        conn.execute_batch("CREATE TABLE t1 (x INTEGER)")
+            .expect("exact");
+        let original = expected.normalized.clone();
+        assert!(original.contains_key("CREATE TABLE t1 (x INTEGER)"));
+        assert_eq!(
+            expected.observe(&conn, &DOMAIN_V1).unwrap(),
+            expected.fingerprint
+        );
+        conn.execute_batch("DROP TABLE t1; CREATE TABLE t1 (x    INTEGER)")
+            .expect("spaces");
+        assert_eq!(
+            expected.observe(&conn, &DOMAIN_V1).unwrap(),
+            expected.fingerprint
+        );
+        conn.execute_batch("DROP TABLE t1; CREATE TABLE t1 (x    TEXT)")
+            .expect("changed");
+        assert_ne!(
+            expected.observe(&conn, &DOMAIN_V1).unwrap(),
+            expected.fingerprint
+        );
+        conn.execute_batch("DROP TABLE t1; CREATE VIEW t1 AS SELECT 1")
+            .expect("kind");
+        assert!(expected.observe(&conn, &DOMAIN_V1).is_err());
+        assert_eq!(expected.normalized, original);
     }
 
     #[test]

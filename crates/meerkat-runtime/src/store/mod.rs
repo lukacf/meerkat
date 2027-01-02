@@ -633,6 +633,43 @@ impl RuntimeSessionCatalogEntry {
         self.runtime_state
     }
 
+    /// Whether this session participates in service listings and summaries.
+    #[must_use]
+    pub fn is_listed(&self) -> bool {
+        self.lifecycle_terminal != Some(meerkat_core::SessionLifecycleTerminal::Archived)
+            && !matches!(
+                self.runtime_state,
+                Some(RuntimeState::Retired | RuntimeState::Destroyed)
+            )
+    }
+
+    fn matches_page(&self, query: &meerkat_core::service::SessionQuery) -> bool {
+        query.limit != Some(0)
+            && self.is_listed()
+            && query
+                .labels
+                .as_ref()
+                .is_none_or(|labels| labels.iter().all(|(k, v)| self.labels.get(k) == Some(v)))
+    }
+
+    // Consume offset and limit only for visible matches, without adding them
+    // together (both can be usize::MAX).
+    fn take_for_page(&self, query: &mut meerkat_core::service::SessionQuery) -> bool {
+        if !self.matches_page(query) {
+            return false;
+        }
+        if let Some(offset) = &mut query.offset
+            && *offset != 0
+        {
+            *offset -= 1;
+            return false;
+        }
+        if let Some(limit) = &mut query.limit {
+            *limit -= 1;
+        }
+        true
+    }
+
     pub(crate) fn set_runtime_state(&mut self, runtime_state: Option<RuntimeState>) {
         self.runtime_state = runtime_state;
     }
@@ -10293,6 +10330,21 @@ pub trait RuntimeStore: Send + Sync {
         self.session_authority_ops()
             .list_runtime_session_catalog_entries(filter)
             .await
+    }
+
+    /// Page the service-visible catalog in its original order. Implementations
+    /// must report errors from the entire snapshot, even after filling a page.
+    async fn list_visible_session_catalog_entries(
+        &self,
+        mut query: meerkat_core::service::SessionQuery,
+    ) -> Result<Vec<RuntimeSessionCatalogEntry>, RuntimeStoreError> {
+        let catalog = self
+            .list_runtime_session_catalog_entries(meerkat_core::SessionFilter::default())
+            .await?;
+        Ok(catalog
+            .into_iter()
+            .filter(|entry| entry.take_for_page(&mut query))
+            .collect())
     }
 
     /// Write one typed provisional WholeBlob candidate exactly once.

@@ -1160,34 +1160,53 @@ pub struct RealmManifestEntry {
 pub async fn list_realm_manifests_in(
     realms_root: &Path,
 ) -> Result<Vec<RealmManifestEntry>, StoreError> {
-    if !tokio::fs::try_exists(realms_root)
-        .await
-        .map_err(StoreError::Io)?
-    {
-        return Ok(Vec::new());
-    }
-
+    // Scan on a blocking worker instead of scheduling a stat and a read
+    // separately for every small file. Stop at a racing manifest so the
+    // normal async retry does not tie up the worker or reorder errors.
+    let root = realms_root.to_owned();
+    let mut entries = None;
     let mut manifests = Vec::new();
-    let mut entries = tokio::fs::read_dir(realms_root)
-        .await
-        .map_err(StoreError::Io)?;
-    while let Some(entry) = entries.next_entry().await.map_err(StoreError::Io)? {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let manifest_path = path.join("realm_manifest.json");
-        if !tokio::fs::try_exists(&manifest_path)
-            .await
-            .map_err(StoreError::Io)?
-        {
-            continue;
-        }
-        let manifest = read_existing_manifest(&manifest_path).await?;
-        manifests.push(RealmManifestEntry {
-            manifest,
-            root: path,
-        });
+    loop {
+        let root = root.clone();
+        let retry;
+        (entries, manifests, retry) = tokio::task::spawn_blocking(move || {
+            let mut dir = match entries {
+                Some(dir) => dir,
+                None if !root.try_exists()? => return Ok((None, manifests, None)),
+                None => std::fs::read_dir(root)?,
+            };
+            for entry in dir.by_ref() {
+                let path = entry?.path();
+                let manifest_path = path.join("realm_manifest.json");
+                if !path.is_dir() || !manifest_path.try_exists()? {
+                    continue;
+                }
+                let result = std::fs::read(&manifest_path)
+                    .map_err(StoreError::Io)
+                    .and_then(|bytes| parse_manifest_bytes(&bytes));
+                let manifest = match result {
+                    Ok(manifest) => manifest,
+                    Err(StoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok((Some(dir), manifests, Some(path)));
+                    }
+                    Err(err) if manifest_parse_error_may_be_transient(&err) => {
+                        return Ok((Some(dir), manifests, Some(path)));
+                    }
+                    Err(err) => return Err(err),
+                };
+                manifests.push(RealmManifestEntry {
+                    manifest,
+                    root: path,
+                });
+            }
+            Ok((None, manifests, None))
+        })
+        .await??;
+        let Some(root) = retry else {
+            break;
+        };
+        let manifest = read_existing_manifest(&root.join("realm_manifest.json")).await?;
+        manifests.push(RealmManifestEntry { manifest, root });
     }
     manifests.sort_by(|a, b| a.manifest.realm.cmp(&b.manifest.realm));
     Ok(manifests)
@@ -2330,6 +2349,59 @@ mod tests {
         {
             RealmBackend::Jsonl
         }
+    }
+
+    #[tokio::test]
+    async fn list_realm_manifests_resumes_after_a_partial_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut repairs = Vec::new();
+        for id in ["one", "two", "three"] {
+            let manifest = ensure_realm_manifest_in(root, id, Some(supported_backend()), None)
+                .await
+                .unwrap();
+            let path = realm_paths_in(root, id).manifest_path;
+            std::fs::write(&path, b"{").unwrap();
+            repairs.push((path, serde_json::to_vec(&manifest).unwrap()));
+        }
+        let (listed, ()) = tokio::join!(list_realm_manifests_in(root), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            for (path, bytes) in repairs {
+                std::fs::write(path, bytes).unwrap();
+            }
+        });
+        let entries = listed.unwrap();
+        let ids: Vec<_> = entries.iter().map(|e| e.manifest.realm.as_str()).collect();
+        assert_eq!(ids, ["one", "three", "two"]);
+    }
+
+    #[tokio::test]
+    async fn list_realm_manifests_sorts_and_refuses_future_formats() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        assert!(list_realm_manifests_in(&root).await.unwrap().is_empty());
+        for id in ["zulu", "alpha"] {
+            ensure_realm_manifest_in(&root, id, Some(supported_backend()), None)
+                .await
+                .unwrap();
+        }
+        std::fs::create_dir(root.join("unrelated")).unwrap();
+        std::fs::write(root.join("file"), b"").unwrap();
+        let entries = list_realm_manifests_in(&root).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].manifest.realm.as_str(), "alpha");
+        assert_eq!(entries[1].manifest.realm.as_str(), "zulu");
+        let mut future = entries[0].manifest.clone();
+        future.manifest_format = SUPPORTED_MANIFEST_FORMAT + 1;
+        std::fs::write(
+            entries[0].root.join("realm_manifest.json"),
+            serde_json::to_vec(&future).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            list_realm_manifests_in(&root).await,
+            Err(StoreError::ManifestFromTheFuture { .. })
+        ));
     }
 
     #[tokio::test]

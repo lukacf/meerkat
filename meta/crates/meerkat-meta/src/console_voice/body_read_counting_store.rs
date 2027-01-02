@@ -231,6 +231,13 @@ impl RuntimeStore for BodyReadCountingRuntimeStore {
             .await
     }
 
+    async fn list_visible_session_catalog_entries(
+        &self,
+        query: meerkat_core::service::SessionQuery,
+    ) -> Result<Vec<RuntimeSessionCatalogEntry>, RuntimeStoreError> {
+        self.inner.list_visible_session_catalog_entries(query).await
+    }
+
     async fn write_prepared_whole_blob_provisional_tail(
         &self,
         runtime_id: &LogicalRuntimeId,

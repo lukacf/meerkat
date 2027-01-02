@@ -259,6 +259,44 @@ fn visit_runtimes_of(
     Ok(false)
 }
 
+// Keep the existing update-descending, session-id-ascending order. SessionId
+// compares UUID bytes, the same order as their fixed-width canonical text.
+fn select_catalog_page<'a>(
+    entries: impl Iterator<Item = &'a super::RuntimeSessionCatalogEntry>,
+    filter: meerkat_core::SessionFilter,
+) -> Vec<super::RuntimeSessionCatalogEntry> {
+    let matches = entries.filter(|entry| {
+        filter
+            .created_after
+            .is_none_or(|after| entry.created_at() >= after)
+            && filter
+                .updated_after
+                .is_none_or(|after| entry.updated_at() >= after)
+    });
+    let offset = filter.offset.unwrap_or(0);
+    let limit = filter.limit.unwrap_or(usize::MAX);
+    let order = |left: &&super::RuntimeSessionCatalogEntry,
+                 right: &&super::RuntimeSessionCatalogEntry| {
+        right
+            .updated_at()
+            .cmp(&left.updated_at())
+            .then_with(|| left.session_id().cmp(right.session_id()))
+    };
+    // The provider startup probe requests exactly one entry. Scan once under
+    // the same store lock and clone just the winner, including all its labels.
+    if offset == 0 && limit == 1 {
+        return matches.min_by(order).cloned().into_iter().collect();
+    }
+    let mut matching = matches.collect::<Vec<_>>();
+    matching.sort_by(order);
+    matching
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
 fn sync_runtime_session_catalog_lifecycle(
     inner: &mut Inner,
     runtime_id: &str,
@@ -3032,29 +3070,7 @@ impl super::RuntimeSessionAuthorityOps for InMemoryRuntimeStore {
         filter: meerkat_core::SessionFilter,
     ) -> Result<Vec<super::RuntimeSessionCatalogEntry>, RuntimeStoreError> {
         let inner = self.inner.lock().await;
-        let mut entries = inner
-            .session_catalog
-            .values()
-            .filter(|entry| {
-                filter
-                    .created_after
-                    .is_none_or(|after| entry.created_at() >= after)
-                    && filter
-                        .updated_after
-                        .is_none_or(|after| entry.updated_at() >= after)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| {
-            right.updated_at().cmp(&left.updated_at()).then_with(|| {
-                left.session_id()
-                    .to_string()
-                    .cmp(&right.session_id().to_string())
-            })
-        });
-        let offset = filter.offset.unwrap_or(0).min(entries.len());
-        let limit = filter.limit.unwrap_or(usize::MAX);
-        Ok(entries.into_iter().skip(offset).take(limit).collect())
+        Ok(select_catalog_page(inner.session_catalog.values(), filter))
     }
 
     async fn load_committed_whole_blob_bytes(
@@ -5457,6 +5473,50 @@ pub(crate) mod tests {
     use crate::RuntimeState;
     use crate::store::MachineLifecycleBindingFacts;
     use meerkat_core::lifecycle::run_primitive::RunApplyBoundary;
+
+    #[test]
+    fn catalog_startup_probe_matches_the_first_filtered_entry() {
+        use crate::store::RuntimeSessionCatalogEntry;
+        use meerkat_core::SessionFilter;
+
+        let entry = |id: &str, created: u64, updated: u64, state: &str| {
+            serde_json::from_value::<RuntimeSessionCatalogEntry>(serde_json::json!({
+                "session_id": id,
+                "persistence_profile": "whole_blob_v1",
+                "created_at": {"secs_since_epoch": created, "nanos_since_epoch": 0},
+                "updated_at": {"secs_since_epoch": updated, "nanos_since_epoch": 0},
+                "message_count": 3, "total_tokens": 5,
+                "labels": {"id": id}, "lifecycle_terminal": null, "runtime_state": state
+            }))
+            .unwrap()
+        };
+        let tied = entry("f0000000-0000-4000-8000-000000000000", 3, 4, "idle");
+        let first = entry("90000000-0000-4000-8000-000000000000", 2, 4, "retired");
+        let older = entry("10000000-0000-4000-8000-000000000000", 1, 3, "idle");
+        let rows = [&tied, &older, &first];
+        let page = |created_after, updated_after, offset| {
+            select_catalog_page(
+                rows.into_iter(),
+                SessionFilter {
+                    created_after,
+                    updated_after,
+                    offset,
+                    limit: Some(1),
+                },
+            )
+        };
+        assert_eq!(
+            page(None, Some(first.updated_at()), None),
+            std::slice::from_ref(&first)
+        );
+        assert_eq!(
+            page(Some(tied.created_at()), None, Some(0)),
+            std::slice::from_ref(&tied)
+        );
+        assert_eq!(page(None, None, Some(1)), std::slice::from_ref(&tied));
+        assert!(page(Some(first.updated_at()), None, None).is_empty());
+        assert!(page(None, None, Some(usize::MAX)).is_empty());
+    }
 
     #[tokio::test]
     async fn pending_page_keeps_its_boundary_across_an_append_and_rejects_orphans() {

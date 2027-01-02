@@ -4506,6 +4506,18 @@ fn strand_row_bytes_in_txn(
     strand: &TranscriptStrandId,
     range: std::ops::Range<u64>,
 ) -> Result<Vec<Vec<u8>>, SessionStoreError> {
+    query_strand_rows_in_txn(tx, id, strand, range, |row| {
+        Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes())
+    })
+}
+
+fn query_strand_rows_in_txn<T>(
+    tx: &Transaction<'_>,
+    id: &SessionId,
+    strand: &TranscriptStrandId,
+    range: std::ops::Range<u64>,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, SessionStoreError> {
     if range.start >= range.end {
         return Ok(Vec::new());
     }
@@ -4520,10 +4532,7 @@ fn strand_row_bytes_in_txn(
         .map_err(StoreError::from)
         .map_err(into_session_store_error)?;
     let rows = stmt
-        .query_map(
-            params![id.to_string(), strand.as_str(), start, end],
-            |row| Ok(row.get::<_, JsonColumnBytes>(0)?.into_bytes()),
-        )
+        .query_map(params![id.to_string(), strand.as_str(), start, end], read)
         .map_err(StoreError::from)
         .map_err(into_session_store_error)?
         .collect::<Result<Vec<_>, _>>()
@@ -4541,23 +4550,13 @@ fn strand_row_bytes_in_txn(
 /// A strand's logical messages, following exact overlay edges. Every read path
 /// goes through here: a linked strand owns only its splice span and direct
 /// append tail.
-fn strand_messages_in_txn(
-    tx: &Transaction<'_>,
-    id: &SessionId,
-    strand: &TranscriptStrandId,
-    range: std::ops::Range<u64>,
-) -> Result<Vec<Message>, SessionStoreError> {
-    Ok(strand_messages_with_bounded_topology_in_txn(tx, id, strand, range)?.0)
-}
-
 fn strand_messages_with_bounded_topology_in_txn(
     tx: &Transaction<'_>,
     id: &SessionId,
     strand: &TranscriptStrandId,
     range: std::ops::Range<u64>,
+    (head, stored_token): (SessionHead, String),
 ) -> Result<(Vec<Message>, usize), SessionStoreError> {
-    let (head, stored_token) =
-        head_row_in_txn(tx, id)?.ok_or_else(|| SessionStoreError::NotFound(id.clone()))?;
     if session_head_cas_token(&head)? != stored_token {
         return Err(SessionStoreError::Corrupted(id.clone()));
     }
@@ -4576,6 +4575,34 @@ fn strand_messages_with_links_in_txn(
     range: std::ops::Range<u64>,
     links: &StrandLinks,
 ) -> Result<Vec<Message>, SessionStoreError> {
+    if !links.contains_key(strand.as_str()) {
+        // A direct range already arrives in logical order. Decode from the
+        // SQLite row without staging a second copy of the entire tail.
+        // Keep stepping after a JSON failure so a later SQLite conversion
+        // error still takes precedence, as it does for a linked range.
+        let mut corrupted = false;
+        let rows = query_strand_rows_in_txn(tx, id, strand, range, |row| {
+            let value = row.get_ref(0)?;
+            let fallback;
+            let bytes = match value.as_bytes() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    fallback = row.get::<_, JsonColumnBytes>(0)?.into_bytes();
+                    &fallback
+                }
+            };
+            if corrupted {
+                return Ok(None);
+            }
+            let message = serde_json::from_slice::<Message>(bytes).ok();
+            corrupted = message.is_none();
+            Ok(message)
+        })?;
+        return rows
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| SessionStoreError::Corrupted(id.clone()));
+    }
     resolve_strand_bytes_in_txn(tx, id, strand, range, links)?
         .into_iter()
         .map(|bytes| {
@@ -5975,14 +6002,32 @@ pub fn stored_head_token_for_runtime_in_txn(
     tx: &Transaction<'_>,
     id: &SessionId,
 ) -> Result<Option<String>, SessionStoreError> {
-    tx.query_row(
-        "SELECT cas_token FROM session_heads WHERE session_id = ?1",
-        params![id.to_string()],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map_err(StoreError::from)
-    .map_err(into_session_store_error)
+    stored_head_token_reader_for_runtime_in_txn(tx)(id)
+}
+
+/// Read the physical tokens during the runtime's authority scan. Prepare only
+/// on the first lookup, so an empty scan issues no new SQL. The statement is
+/// local to this transaction and never retains a token for a later repair.
+#[doc(hidden)]
+pub fn stored_head_token_reader_for_runtime_in_txn<'tx>(
+    tx: &'tx Transaction<'_>,
+) -> impl FnMut(&SessionId) -> Result<Option<String>, SessionStoreError> + 'tx {
+    let mut statement = None;
+    move |id| {
+        let query = match &mut statement {
+            Some(query) => query,
+            None => statement.insert(
+                tx.prepare("SELECT cas_token FROM session_heads WHERE session_id = ?1")
+                    .map_err(StoreError::from)
+                    .map_err(into_session_store_error)?,
+            ),
+        };
+        query
+            .query_row(params![id.to_string()], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(StoreError::from)
+            .map_err(into_session_store_error)
+    }
 }
 
 /// Attach the authenticated metadata projection to one exact current physical
@@ -10046,33 +10091,31 @@ impl SessionStore for SqliteSessionStore {
             // Page the compact head/legacy projections first. In particular,
             // do not resolve every digest-addressed metadata payload only to
             // discard most of them during in-memory pagination.
+            // Order the UNION ALL directly so SQLite can merge the two
+            // updated indexes and stop once it has filled the page.
             let mut statement = tx
                 .prepare(
                     r"
                     SELECT session_id, created_at_ms, updated_at_ms, message_count,
-                           total_tokens, projection_json, cas_token, is_head
-                    FROM (
-                        SELECT session_id, created_at_ms, updated_at_ms, message_count,
-                               total_tokens, head_json AS projection_json,
-                               cas_token, 1 AS is_head
-                        FROM session_heads
-                        WHERE (?1 IS NULL OR created_at_ms >= ?1)
-                          AND (?2 IS NULL OR updated_at_ms >= ?2)
+                           total_tokens, head_json AS projection_json,
+                           cas_token, 1 AS is_head
+                    FROM session_heads
+                    WHERE (?1 IS NULL OR created_at_ms >= ?1)
+                      AND (?2 IS NULL OR updated_at_ms >= ?2)
 
-                        UNION ALL
+                    UNION ALL
 
-                        SELECT session_id, created_at_ms, updated_at_ms, message_count,
-                               total_tokens, metadata_json AS projection_json,
-                               NULL AS cas_token, 0 AS is_head
-                        FROM sessions AS legacy
-                        WHERE (?1 IS NULL OR created_at_ms >= ?1)
-                          AND (?2 IS NULL OR updated_at_ms >= ?2)
-                          AND NOT EXISTS (
-                              SELECT 1
-                              FROM session_heads AS canonical
-                              WHERE canonical.session_id = legacy.session_id
-                          )
-                    )
+                    SELECT session_id, created_at_ms, updated_at_ms, message_count,
+                           total_tokens, metadata_json AS projection_json,
+                           NULL AS cas_token, 0 AS is_head
+                    FROM sessions AS legacy
+                    WHERE (?1 IS NULL OR created_at_ms >= ?1)
+                      AND (?2 IS NULL OR updated_at_ms >= ?2)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM session_heads AS canonical
+                          WHERE canonical.session_id = legacy.session_id
+                      )
                     ORDER BY updated_at_ms DESC, session_id ASC
                     LIMIT ?3 OFFSET ?4
                     ",
@@ -10577,8 +10620,11 @@ impl IncrementalSessionStore for SqliteSessionStore {
         let id = id.clone();
         let strand = strand.clone();
         self.in_read_txn(move |tx| {
-            if head_row_in_txn(tx, &id)?.is_some() {
-                return strand_messages_in_txn(tx, &id, &strand, range);
+            if let Some(current) = head_row_in_txn(tx, &id)? {
+                return Ok(strand_messages_with_bounded_topology_in_txn(
+                    tx, &id, &strand, range, current,
+                )?
+                .0);
             }
             let Some(session) =
                 load_session_snapshot_in_txn(tx, &id).map_err(into_session_store_error)?
@@ -10769,6 +10815,42 @@ mod tests {
         let path = dir.path().join("sessions.sqlite3");
         let store = SqliteSessionStore::open(&path).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn runtime_token_lookup_rechecks_the_row_in_each_transaction() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_heads(session_id TEXT PRIMARY KEY, cas_token TEXT)",
+        )
+        .unwrap();
+        let id = SessionId::new();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO session_heads VALUES (?1, 'before')",
+            params![id.to_string()],
+        )
+        .unwrap();
+        {
+            let mut read = stored_head_token_reader_for_runtime_in_txn(&tx);
+            assert_eq!(read(&id).unwrap().as_deref(), Some("before"));
+            assert_eq!(read(&SessionId::new()).unwrap(), None);
+            assert_eq!(read(&id).unwrap().as_deref(), Some("before"));
+        }
+        tx.commit().unwrap();
+
+        conn.execute("UPDATE session_heads SET cas_token = 'after'", [])
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut read = stored_head_token_reader_for_runtime_in_txn(&tx);
+        assert_eq!(read(&id).unwrap().as_deref(), Some("after"));
+        tx.execute("UPDATE session_heads SET cas_token = NULL", [])
+            .unwrap();
+        assert!(read(&id).is_err());
+        tx.execute("DELETE FROM session_heads", []).unwrap();
+        assert_eq!(read(&id).unwrap(), None);
+        tx.execute("DROP TABLE session_heads", []).unwrap();
+        assert!(read(&id).is_err());
     }
 
     /// The standalone conversion's seeding seam lays out a session this store
@@ -15424,6 +15506,7 @@ mod tests {
                     &named_id,
                     &named_strand,
                     0..named_count,
+                    head_row_in_txn(tx, &named_id)?.unwrap(),
                 )
             })
             .await
@@ -15826,6 +15909,50 @@ mod tests {
                 .collect::<Vec<_>>(),
             "the commit view must equal load_rewrites' commits"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_tail_accepts_text_and_preserves_sql_errors_after_invalid_json() {
+        let (_dir, store) = temp_store();
+        let inc = incremental(&store);
+        let mut session = Session::new();
+        for text in ["old", "middle", "last"] {
+            session.push(user(text));
+        }
+        let head = seed_incremental(&inc, &session).await;
+        let id = session.id();
+        let conn = Connection::open(store.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE session_strand_messages SET message_json=x'7b' WHERE seq=0;
+             UPDATE session_strand_messages SET message_json=CAST(message_json AS TEXT) WHERE seq=1;"
+        ).unwrap();
+        assert_eq!(
+            inc.load_messages(id, &head.strand, 1..3).await.unwrap(),
+            session.messages()[1..]
+        );
+        assert!(matches!(
+            inc.load_messages(id, &head.strand, 0..3).await,
+            Err(SessionStoreError::Corrupted(_))
+        ));
+        assert!(matches!(
+            inc.load_messages(id, &head.strand, 1..4).await,
+            Err(SessionStoreError::Corrupted(_))
+        ));
+        conn.execute(
+            "UPDATE session_strand_messages SET message_json=7 WHERE seq=2",
+            [],
+        )
+        .unwrap();
+        let before = inc.load_messages(id, &head.strand, 2..3).await.unwrap_err();
+        let after = inc.load_messages(id, &head.strand, 0..3).await.unwrap_err();
+        assert!(!matches!(before, SessionStoreError::Corrupted(_)));
+        assert_eq!(format!("{before:?}"), format!("{after:?}"));
+        conn.execute("UPDATE session_heads SET cas_token='wrong'", [])
+            .unwrap();
+        assert!(matches!(
+            inc.load_messages(id, &head.strand, 1..2).await,
+            Err(SessionStoreError::Corrupted(_))
+        ));
     }
 
     #[tokio::test]

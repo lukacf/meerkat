@@ -3083,7 +3083,8 @@ split_tmp="$(mktemp -d)"
 # It is a kept run (see "Kept runs" above): split_runner_file names its
 # file, split_runner_command is the run.
 split_runner_file() {
-  printf '%s\n' "$split_tmp/$(basename "$1" .sh)/$(printf '%s' "${2:-whole}" | tr -c 'A-Za-z0-9,_-' '_')"
+  local name="${1##*/}" arguments="${2:-whole}" LC_ALL=C
+  printf '%s\n' "$split_tmp/${name%.sh}/${arguments//[!A-Za-z0-9,_-]/_}"
 }
 split_runner_command() {
   # shellcheck disable=SC2086
@@ -3096,9 +3097,30 @@ split_runner_output() {
   local runner="$1" arguments="$2"
   local file
   file="$(split_runner_file "$runner" "$arguments")"
-  mkdir -p "$(dirname "$file")"
+  [ -d "${file%/*}" ] || mkdir -p "${file%/*}"
   lane_kept now "$file" split_runner_command "$runner" "$arguments"
   printf '%s\n' "$file"
+}
+# The runner output is immutable once lane_kept has returned. Keep its
+# extracted lines beside it, separately for each reader (including the
+# spaces-only negative control). Recheck the status and append once per
+# occurrence, so a repeated argument list still repeats its runs.
+split_collect_runs() {
+  local runner="$1" run_lines="$2" output="$3" arguments file rc lines
+  : > "$output"
+  while IFS= read -r arguments; do
+    file="$(split_runner_output "$runner" "$arguments")"
+    rc="$(< "$file.rc")"
+    [ "$rc" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$rc)"
+    lines="$file.$run_lines.lines"
+    if [ ! -f "$lines" ]; then
+      if ! "$run_lines" < "$file" > "$lines.tmp" || ! mv "$lines.tmp" "$lines"; then
+        echo "$runner: $run_lines failed for ${arguments:-(no arguments)}"
+        continue
+      fi
+    fi
+    cat "$lines" >> "$output" || echo "$runner: cannot collect $run_lines for ${arguments:-(no arguments)}"
+  done
 }
 # split_runner_findings <runner> <run lines function> <reference function>
 # <kinds> <shard runs>: one line per finding on stdout (none when each run
@@ -3107,7 +3129,7 @@ split_runner_output() {
 # reference must print at least once each.
 split_runner_findings() {
   local runner="$1" run_lines="$2" reference="$3" kinds="$4" shard_runs="$5"
-  local name work arguments file kind
+  local name work kind
   name="$(basename "$runner" .sh)"
   work="$split_tmp/$name-judged"
   mkdir -p "$work"
@@ -3129,22 +3151,12 @@ split_runner_findings() {
     done
     return 0
   fi
-  : > "$work/reference-runs.unsorted"
-  while IFS= read -r arguments; do
-    file="$(split_runner_output "$runner" "$arguments")"
-    [ "$(cat "$file.rc")" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$(cat "$file.rc"))"
-    "$run_lines" < "$file" >> "$work/reference-runs.unsorted"
-  done < "$work/reference"
+  split_collect_runs "$runner" "$run_lines" "$work/reference-runs.unsorted" < "$work/reference"
   LC_ALL=C sort "$work/reference-runs.unsorted" > "$work/reference-runs"
   for kind in $kinds; do
     grep -q "^$kind " "$work/reference-runs" || echo "$runner: its reference prints no $kind line"
   done
-  : > "$work/shard-runs.unsorted"
-  while IFS= read -r arguments; do
-    file="$(split_runner_output "$runner" "$arguments")"
-    [ "$(cat "$file.rc")" = 0 ] || echo "$runner ${arguments:-(no arguments)} failed over the stand-in tlc (rc=$(cat "$file.rc"))"
-    "$run_lines" < "$file" >> "$work/shard-runs.unsorted"
-  done < "$work/lists"
+  split_collect_runs "$runner" "$run_lines" "$work/shard-runs.unsorted" < "$work/lists"
   LC_ALL=C sort "$work/shard-runs.unsorted" > "$work/shard-runs"
   LC_ALL=C comm -23 "$work/reference-runs" "$work/shard-runs" > "$work/dropped"
   LC_ALL=C comm -13 "$work/reference-runs" "$work/shard-runs" > "$work/repeated"
@@ -3195,7 +3207,7 @@ lane_stream() {
       part) lane_kept ahead "$shard_outputs/$first" lane_part_command "$first" ;;
       split)
         file="$(split_runner_file "$first" "$rest")"
-        mkdir -p "$(dirname "$file")"
+        [ -d "${file%/*}" ] || mkdir -p "${file%/*}"
         lane_kept ahead "$file" split_runner_command "$first" "$rest"
         ;;
     esac

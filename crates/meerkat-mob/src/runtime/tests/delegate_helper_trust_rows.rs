@@ -229,6 +229,171 @@ async fn a_delegate_helper_retired_after_a_stop_and_resume_is_no_peer_of_the_del
     );
 }
 
+/// A stopped mob still lets retirement remove the caller's row, but it
+/// refuses an ordinary unwire. The refused command must leave the row and
+/// its removal handle intact for the retirement.
+#[tokio::test]
+async fn a_refused_external_unwire_in_a_stopped_mob_keeps_the_callers_row() {
+    let (handle, _service) = delegation_mob("helper-trust-stopped-unwire").await;
+    let caller_name = "caller/lead/stopped-unwire";
+    let caller = caller_runtime(caller_name);
+    let caller_dyn: Arc<dyn CoreCommsRuntime> = caller.clone();
+    let helper = AgentIdentity::from("helper-stopped-unwire");
+    let delegation = DelegationExecutionService::new(handle.clone());
+    let terminal = delegation
+        .start(delegation_from(&helper, caller_name, &caller_dyn))
+        .await
+        .expect("start delegation")
+        .await_terminal()
+        .await;
+    assert!(terminal.wired());
+    let peer = helper_peer_id(&handle, &helper).await;
+    handle.stop().await.expect("stop the mob");
+    assert_eq!(router_row_peer_ids(&caller), vec![peer]);
+
+    let target =
+        PeerTarget::ExternalName(PeerName::new(caller_name.to_owned()).expect("caller name"));
+    handle
+        .unwire(helper, target)
+        .await
+        .expect_err("a stopped mob refuses an ordinary unwire");
+    assert_eq!(router_row_peer_ids(&caller), vec![peer]);
+    assert_eq!(listed_peer_ids(caller_dyn.as_ref()).await, vec![peer]);
+
+    delegation
+        .retire_terminalized(&terminal)
+        .await
+        .expect("retire the helper while stopped");
+    assert!(router_row_peer_ids(&caller).is_empty());
+    assert!(listed_peer_ids(caller_dyn.as_ref()).await.is_empty());
+}
+
+/// Even an admitted unwire may roll back. A retry must find both halves
+/// of the connection and remove them together.
+#[tokio::test]
+async fn a_refused_external_unwire_after_local_removal_failure_keeps_the_callers_row() {
+    let (handle, service) = delegation_mob("helper-trust-unwire-retry").await;
+    let caller_name = "caller/lead/unwire-retry";
+    let caller = caller_runtime(caller_name);
+    let caller_dyn: Arc<dyn CoreCommsRuntime> = caller.clone();
+    let helper = AgentIdentity::from("helper-unwire-retry");
+    let delegation = DelegationExecutionService::new(handle.clone());
+    let terminal = delegation
+        .start(delegation_from(&helper, caller_name, &caller_dyn))
+        .await
+        .expect("start delegation")
+        .await_terminal()
+        .await;
+    assert!(terminal.wired());
+    let peer = helper_peer_id(&handle, &helper).await;
+    assert_eq!(router_row_peer_ids(&caller), vec![peer]);
+
+    service
+        .set_comms_behavior(
+            &helper_comms_name(&handle, &helper),
+            MockCommsBehavior {
+                fail_remove_trust_once: true,
+                ..MockCommsBehavior::default()
+            },
+        )
+        .await;
+    let target =
+        PeerTarget::ExternalName(PeerName::new(caller_name.to_owned()).expect("caller name"));
+    handle
+        .unwire(helper.clone(), target.clone())
+        .await
+        .expect_err("the local removal fails once");
+    assert_eq!(router_row_peer_ids(&caller), vec![peer]);
+    assert_eq!(listed_peer_ids(caller_dyn.as_ref()).await, vec![peer]);
+
+    handle.unwire(helper, target).await.expect("retry unwire");
+    assert!(router_row_peer_ids(&caller).is_empty());
+    assert!(listed_peer_ids(caller_dyn.as_ref()).await.is_empty());
+    delegation
+        .retire_terminalized(&terminal)
+        .await
+        .expect("retire the unwired helper");
+}
+
+/// The local row has already been removed when the event store refuses
+/// the unwire. The machine and both runtimes must still agree on a wired
+/// edge, and a subsequent successful unwire must reach both runtimes.
+#[tokio::test]
+async fn a_refused_external_unwire_append_restores_the_local_row_and_keeps_the_callers_row() {
+    let events = Arc::new(FaultInjectedMobEventStore::new());
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    service.set_return_exact_run_result(true);
+    let handle = MobBuilder::new(
+        MobDefinition::implicit("helper-trust-unwire-append", MODEL),
+        MobStorage::with_events(events.clone()),
+    )
+    .with_session_service(service.clone())
+    .with_owner_bridge_session_create_authority(SessionId::new(), true, true)
+    .create()
+    .await
+    .expect("create delegation mob");
+    let caller_name = "caller/lead/unwire-append";
+    let caller = caller_runtime(caller_name);
+    let caller_dyn: Arc<dyn CoreCommsRuntime> = caller.clone();
+    let helper = AgentIdentity::from("helper-unwire-append");
+    let delegation = DelegationExecutionService::new(handle.clone());
+    let terminal = delegation
+        .start(delegation_from(&helper, caller_name, &caller_dyn))
+        .await
+        .expect("start delegation")
+        .await_terminal()
+        .await;
+    assert!(terminal.wired());
+    let peer = helper_peer_id(&handle, &helper).await;
+    let session = helper_session(&handle, &helper).await;
+    let edges = handle
+        .debug_dsl_t2_snapshot()
+        .await
+        .expect("read machine")
+        .external_peer_edges;
+    assert!(!edges.is_empty());
+    let local_rows = service.trusted_peer_names(&session).await;
+    assert!(local_rows.iter().any(|name| name == caller_name));
+    assert_eq!(router_row_peer_ids(&caller), vec![peer]);
+
+    events.fail_appends_for("ExternalPeerUnwired").await;
+    let target =
+        PeerTarget::ExternalName(PeerName::new(caller_name.to_owned()).expect("caller name"));
+    let error = handle
+        .unwire(helper.clone(), target.clone())
+        .await
+        .expect_err("the event store refuses the unwire");
+    assert!(matches!(error, MobError::StorageError(_)), "{error:?}");
+    assert_eq!(
+        handle
+            .debug_dsl_t2_snapshot()
+            .await
+            .expect("read rollback")
+            .external_peer_edges,
+        edges
+    );
+    assert_eq!(service.trusted_peer_names(&session).await, local_rows);
+    assert_eq!(router_row_peer_ids(&caller), vec![peer]);
+    assert_eq!(listed_peer_ids(caller_dyn.as_ref()).await, vec![peer]);
+
+    events.allow_appends_for("ExternalPeerUnwired").await;
+    handle.unwire(helper, target).await.expect("retry unwire");
+    assert!(
+        !service
+            .trusted_peer_names(&session)
+            .await
+            .iter()
+            .any(|name| name == caller_name)
+    );
+    assert!(router_row_peer_ids(&caller).is_empty());
+    assert!(listed_peer_ids(caller_dyn.as_ref()).await.is_empty());
+    delegation
+        .retire_terminalized(&terminal)
+        .await
+        .expect("retire the unwired helper");
+}
+
 /// Control: a helper that still lives keeps its row and its place in the
 /// caller's peers listing through another helper's retirement.
 #[tokio::test]

@@ -20,14 +20,12 @@
 //! neither send nor receive them, they are suppressed, and the trust its wake
 //! installs carries their content.
 //!
-//! An edge to an external peer is the member's own trust row and nothing
-//! else. MobMachine's verdict on the wire or unwire says whether that row is
-//! owed now: for a Dormant member it is not (no trust obligation is
-//! emitted), so the machine edge and its durable event are committed alone,
-//! and the member's wake installs the rows of the external edges the machine
-//! holds then. A row that is owed while the member's wake has not yet built
-//! its comms runtime waits for that wake (see
-//! [`MobActor::external_wiring_awaits_wake`]).
+//! For an external edge, MobMachine decides whether the member's own
+//! runtime owes a trust change now. A Dormant member's wake installs the
+//! rows of the edges the machine holds then. A row owed while the member's
+//! wake has yet to build its runtime waits for that wake (see
+//! [`MobActor::external_wiring_awaits_wake`]). Either way an unwire can also
+//! remove the reciprocal row on the external runtime once the edge ends.
 
 use super::*;
 

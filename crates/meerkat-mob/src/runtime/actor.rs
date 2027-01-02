@@ -10,6 +10,9 @@ use super::scope_gate::{RoutedMobCommand, ScopeAdmission};
 use super::terminalization::{FlowFailureCause, TerminalizationOutcome, TerminalizationTarget};
 use super::transaction::LifecycleRollback;
 use super::*;
+use crate::generated::protocol_mob_external_peer_reciprocal_trust_removal::{
+    self as reciprocal_removal, MobExternalPeerReciprocalTrustRemovalObligation,
+};
 
 mod adoption;
 pub(super) mod boot_lift;
@@ -7934,6 +7937,14 @@ impl RetireTrustCleanupPlan {
     fn has_peers(&self) -> bool {
         !self.machine_wired_peer_identities.is_empty()
     }
+}
+
+/// The local removal is reversible until the event is durable. Keep the
+/// reciprocal obligation at the same machine epoch until the edge's end
+/// stands. Rolling back the edge invalidates that obligation.
+struct ExternalPeerUnwireHandoff {
+    local: CommsTrustMutationAuthority,
+    reciprocal: MobExternalPeerReciprocalTrustRemovalObligation,
 }
 
 #[derive(Debug, Clone)]
@@ -55255,27 +55266,95 @@ impl MobActor {
         }
     }
 
-    /// Ask MobMachine for the removal of the reciprocal trust row that
-    /// [`Self::apply_external_peer_reciprocal_trust`] added for `key`'s
-    /// member on the external peer's runtime, and realize it there. Called
-    /// before a machine input ends the external edge (the member's
-    /// retirement, its mob's destroy, an explicit unwire), while MobMachine
-    /// still holds the edge and the member's peer. The runtime handle is the
-    /// one the add was realized on, and it is taken: the removal is asked
-    /// once. Best effort: a runtime that is gone holds no row, and a removal
-    /// that is refused is logged and never fails the edge's end.
+    /// Retirement and destroy may run in a stopped mob. They ask for the
+    /// reciprocal removal while the retiring member's peer is registered.
+    /// An ordinary unwire instead takes its obligation from the transition
+    /// that ends the edge, so a refused unwire cannot remove a live row.
     async fn remove_external_peer_reciprocal_trust_before_edge_end(
         &mut self,
         key: &mob_dsl::ExternalPeerKey,
     ) {
-        let Some(target) = self.external_peer_reciprocal_trust_targets.remove(key) else {
+        if !self
+            .external_peer_reciprocal_trust_targets
+            .contains_key(key)
+        {
+            return;
+        }
+        let removal = self
+            .apply_dsl_input_collect_transition(
+                mob_dsl::MobMachineInput::AuthorizeExternalPeerReciprocalTrustRemoval {
+                    key: key.clone(),
+                    agent_identity: key.local.clone(),
+                },
+                "remove_external_peer_reciprocal_trust",
+            )
+            .and_then(|transition| self.reciprocal_removal_obligation(&transition, key));
+        match removal {
+            Ok(obligation) => {
+                self.realize_external_peer_reciprocal_removal(obligation)
+                    .await
+            }
+            Err(error) => tracing::warn!(
+                mob_id = %self.definition.id,
+                agent_identity = %key.local.0,
+                %error,
+                "retiring member's reciprocal trust removal was not authorized"
+            ),
+        }
+    }
+
+    fn reciprocal_removal_obligation(
+        &self,
+        transition: &mob_dsl::MobMachineTransition,
+        key: &mob_dsl::ExternalPeerKey,
+    ) -> Result<MobExternalPeerReciprocalTrustRemovalObligation, MobError> {
+        reciprocal_removal::extract_obligations_with_freshness(
+            transition,
+            reciprocal_removal::MobTopologyFreshnessAuthority::from_live_topology_epoch(
+                self.dsl_topology_epoch.clone(),
+                Arc::clone(&self.dsl_authority_owner_token),
+            ),
+        )
+        .into_iter()
+        .find(|obligation| obligation.key() == key)
+        .ok_or_else(|| {
+            MobError::WiringError(
+                "MobMachine produced no external reciprocal trust removal obligation".to_string(),
+            )
+        })
+    }
+
+    /// The runtime handle belongs to the row installed for this edge. Take
+    /// it once on edge end. A runtime that is gone holds no row, and a
+    /// refusal by the external runtime cannot undo the edge's end.
+    async fn realize_external_peer_reciprocal_removal(
+        &mut self,
+        obligation: MobExternalPeerReciprocalTrustRemovalObligation,
+    ) {
+        let key = obligation.key();
+        let Some(target) = self.external_peer_reciprocal_trust_targets.get(key) else {
             return;
         };
-        let Some(target_comms) = target.upgrade() else {
+        // Check the machine epoch before taking the handle. A rollback that
+        // put back the edge also superseded its removal obligation.
+        let peer_id = obligation.peer_id().0.clone();
+        let authority = match reciprocal_removal::reciprocal_removal_authority_for_peer(
+            &obligation,
+            &peer_id,
+        ) {
+            Ok(authority) => authority,
+            Err(error) => {
+                tracing::warn!(mob_id = %self.definition.id, %error, "reciprocal removal authority refused");
+                return;
+            }
+        };
+        let target = target.upgrade();
+        self.external_peer_reciprocal_trust_targets.remove(key);
+        let Some(target_comms) = target else {
             return;
         };
         if let Err(error) = self
-            .remove_external_peer_reciprocal_trust(key, target_comms)
+            .remove_external_peer_reciprocal_trust(&obligation, target_comms, authority)
             .await
         {
             tracing::warn!(
@@ -55288,30 +55367,11 @@ impl MobActor {
     }
 
     async fn remove_external_peer_reciprocal_trust(
-        &mut self,
-        key: &mob_dsl::ExternalPeerKey,
+        &self,
+        obligation: &MobExternalPeerReciprocalTrustRemovalObligation,
         target_comms: Arc<dyn CoreCommsRuntime>,
+        authority: CommsTrustMutationAuthority,
     ) -> Result<bool, MobError> {
-        let local_identity = AgentIdentity::from(key.local.0.as_str());
-        let transition = self.apply_dsl_input_collect_transition(
-            mob_dsl::MobMachineInput::AuthorizeExternalPeerReciprocalTrustRemoval {
-                key: key.clone(),
-                agent_identity: mob_dsl::AgentIdentity::from_domain(&local_identity),
-            },
-            "remove_external_peer_reciprocal_trust",
-        )?;
-        let Some(obligation) =
-            crate::generated::protocol_mob_external_peer_reciprocal_trust_removal::extract_obligations_with_freshness(
-                &transition,
-                crate::generated::protocol_mob_external_peer_reciprocal_trust_removal::MobTopologyFreshnessAuthority::from_live_topology_epoch(self.dsl_topology_epoch.clone(), Arc::clone(&self.dsl_authority_owner_token)),
-            )
-            .into_iter()
-            .find(|obligation| obligation.key() == key)
-        else {
-            return Err(MobError::WiringError(
-                "MobMachine produced no external reciprocal trust removal obligation".to_string(),
-            ));
-        };
         let target_peer_id = target_comms.peer_id().ok_or_else(|| {
             MobError::WiringError(
                 "external reciprocal trust removal target runtime did not expose peer_id"
@@ -55325,11 +55385,6 @@ impl MobActor {
             )));
         }
         let peer_id = obligation.peer_id().0.clone();
-        let authority = crate::generated::protocol_mob_external_peer_reciprocal_trust_removal::reciprocal_removal_authority_for_peer(
-            &obligation,
-            &peer_id,
-        )
-        .map_err(MobError::WiringError)?;
         self.apply_trusted_peer_remove(target_comms.as_ref(), peer_id, authority)
             .await
             .map_err(MobError::CommsError)
@@ -55402,7 +55457,7 @@ impl MobActor {
         &mut self,
         key: &mob_dsl::ExternalPeerKey,
         edge: &mob_dsl::ExternalPeerEdge,
-    ) -> Result<Option<CommsTrustMutationAuthority>, MobError> {
+    ) -> Result<Option<ExternalPeerUnwireHandoff>, MobError> {
         let transition = self.apply_dsl_input_collect_transition(
             mob_dsl::MobMachineInput::UnwireExternalPeer {
                 key: key.clone(),
@@ -55427,13 +55482,14 @@ impl MobActor {
                         .to_string(),
                 )
             })?;
-        Ok(Some(
-            crate::generated::protocol_mob_external_peer_trust_unwiring::unwiring_authority_for_peer(
+        Ok(Some(ExternalPeerUnwireHandoff {
+            reciprocal: self.reciprocal_removal_obligation(&transition, key)?,
+            local: crate::generated::protocol_mob_external_peer_trust_unwiring::unwiring_authority_for_peer(
                 &obligation,
                 edge.endpoint.peer_id.0.as_str(),
             )
             .map_err(MobError::WiringError)?,
-        ))
+        }))
     }
 
     fn apply_cleanup_retiring_external_peer(
@@ -55916,18 +55972,30 @@ impl MobActor {
         }
         // The edge this wire added ends here, and a wake contact a host
         // gave for it meanwhile ends with it, once the edge is gone.
-        if let Err(error) = self.apply_dsl_input(
+        let rollback = self.apply_dsl_input_collect_transition(
             mob_dsl::MobMachineInput::UnwireExternalPeer {
                 key: key.clone(),
                 edge: edge.clone(),
             },
             "external_wire_rollback",
-        ) {
-            tracing::warn!(
+        );
+        match rollback {
+            Ok(transition) if Self::effects_include_wiring_graph_change(transition.effects()) => {
+                match self.reciprocal_removal_obligation(&transition, key) {
+                    Ok(removal) => self.realize_external_peer_reciprocal_removal(removal).await,
+                    Err(error) => tracing::warn!(
+                        mob_id = %self.definition.id,
+                        %error,
+                        "external wire rollback produced no reciprocal removal"
+                    ),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
                 mob_id = %self.definition.id,
                 %error,
                 "external wire rollback: failed to revert DSL wire"
-            );
+            ),
         }
         let local = AgentIdentity::from(key.local.0.as_str());
         self.end_wake_contacts_of_ended_edges(&local).await;
@@ -56057,7 +56125,7 @@ impl MobActor {
                                 "external stale cleanup for '{local}' -> '{peer_name}' has no generated unwiring handoff"
                             ))
                         })?
-                        .clone(),
+                        .local.clone(),
                 )
                 .await
                 {
@@ -56087,9 +56155,6 @@ impl MobActor {
         let edge = authority_edge
             .unwrap_or_else(|| Self::external_peer_edge(&local_identity, &prior_spec));
         let key = Self::external_peer_key_for_edge(&edge);
-        // The unwire ends this edge: the external peer's reciprocal row for
-        // the member goes first, while the machine holds both.
-        Box::pin(self.remove_external_peer_reciprocal_trust_before_edge_end(&key)).await;
         // MobMachine's verdict says whether the local member holds a row to
         // remove: one that is not materialized holds none, and its wake
         // installs only the edges the machine still holds.
@@ -56101,12 +56166,15 @@ impl MobActor {
             "unwire_external_peer",
         )?;
         if !Self::external_peer_trust_removal_owed(prepared.transition.effects(), &edge) {
-            return Box::pin(self.commit_external_unwire_without_trust_row(
+            let reciprocal = self.reciprocal_removal_obligation(&prepared.transition, &key)?;
+            Box::pin(self.commit_external_unwire_without_trust_row(
                 prepared,
                 local_identity,
                 peer_name,
             ))
-            .await;
+            .await?;
+            Box::pin(self.realize_external_peer_reciprocal_removal(reciprocal)).await;
+            return Ok(());
         }
         drop(prepared);
         let comms = self.provisioner_comms(&member_ref).await.ok_or_else(|| {
@@ -56120,17 +56188,13 @@ impl MobActor {
                 "external unwire for '{local}' -> '{peer_name}' was not authorized by MobMachine"
             )));
         };
-        let dsl_removed = true;
-
         // Remove trust on the local session runtime.
         let prior_removal_key = Self::trusted_peer_removal_key(&prior_spec);
         if let Err(error) = self
-            .apply_trusted_peer_remove(comms.as_ref(), prior_removal_key.clone(), unwire_handoff)
+            .apply_trusted_peer_remove(comms.as_ref(), prior_removal_key, unwire_handoff.local)
             .await
         {
-            if dsl_removed
-                && let Err(rollback_err) =
-                    self.put_back_external_edge_after_failed_unwire(&key, &edge)
+            if let Err(rollback_err) = self.put_back_external_edge_after_failed_unwire(&key, &edge)
             {
                 tracing::warn!(
                     mob_id = %self.definition.id,
@@ -56138,6 +56202,8 @@ impl MobActor {
                     error = %rollback_err,
                     "failed to rollback external DSL unwire after trust removal failure"
                 );
+                Box::pin(self.realize_external_peer_reciprocal_removal(unwire_handoff.reciprocal))
+                    .await;
             }
             return Err(MobError::from(error));
         }
@@ -56155,35 +56221,38 @@ impl MobActor {
             Err(append_err) => {
                 // Restore trust on append failure so the unwire is a full
                 // no-op from the caller's perspective.
-                if dsl_removed {
-                    match self.apply_wire_external_peer_idempotent(&key, &edge) {
-                        Ok(rollback_authority) => {
-                            let rollback_authority =
-                                rollback_authority.external_authority()?.clone();
-                            if let Err(rollback_err) = self
-                                .apply_trusted_peer_add(
-                                    comms.as_ref(),
-                                    prior_spec.clone(),
-                                    rollback_authority,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    mob_id = %self.definition.id,
-                                    local = %local,
-                                    error = %rollback_err,
-                                    "failed to rollback external trust removal after event append failure"
-                                );
-                            }
-                        }
-                        Err(rollback_err) => {
+                match self.apply_wire_external_peer_idempotent(&key, &edge) {
+                    Ok(rollback_authority) => {
+                        let rollback_authority = rollback_authority.external_authority()?.clone();
+                        if let Err(rollback_err) = self
+                            .apply_trusted_peer_add(
+                                comms.as_ref(),
+                                prior_spec.clone(),
+                                rollback_authority,
+                            )
+                            .await
+                        {
                             tracing::warn!(
                                 mob_id = %self.definition.id,
                                 local = %local,
                                 error = %rollback_err,
-                                "failed to obtain generated external wiring authority after event append failure"
+                                "failed to rollback external trust removal after event append failure"
                             );
                         }
+                    }
+                    Err(rollback_err) => {
+                        tracing::warn!(
+                            mob_id = %self.definition.id,
+                            local = %local,
+                            error = %rollback_err,
+                            "failed to obtain generated external wiring authority after event append failure"
+                        );
+                        Box::pin(
+                            self.realize_external_peer_reciprocal_removal(
+                                unwire_handoff.reciprocal,
+                            ),
+                        )
+                        .await;
                     }
                 }
                 return Err(MobError::from(append_err));
@@ -56191,6 +56260,7 @@ impl MobActor {
         };
 
         self.roster.write().await.apply_event(&stored);
+        Box::pin(self.realize_external_peer_reciprocal_removal(unwire_handoff.reciprocal)).await;
         Ok(())
     }
 

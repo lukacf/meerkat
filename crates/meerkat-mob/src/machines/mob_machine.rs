@@ -11776,8 +11776,8 @@ mod tests {
     }
 
     /// A Dormant member holds no comms runtime, so its external edge
-    /// commits, re-commits and is removed with no trust obligation (its wake
-    /// realizes the trust). A Live member keeps the obligation.
+    /// commits, re-commits and is removed without changing a local trust
+    /// row. The external runtime can still hold a row for the member.
     #[test]
     fn a_dormant_member_external_wiring_owes_no_trust_work() {
         let trust_effects = |transition: &MobMachineTransition| {
@@ -11819,13 +11819,27 @@ mod tests {
         let unwired = MobMachineMutator::apply(
             &mut authority,
             MobMachineInput::UnwireExternalPeer {
-                key,
+                key: key.clone(),
                 edge: edge.clone(),
             },
         )
         .expect("a Dormant member's external edge is removed");
         assert_eq!(trust_effects(&unwired), 0);
         assert!(!authority.state().external_peer_edges.contains(&edge));
+        assert!(unwired.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::ExternalPeerReciprocalTrustRemovalRequested {
+                key: removed_key, edge: removed_edge, peer_id, epoch,
+            } if removed_key == &key && removed_edge == &edge
+                && authority.state().member_peer_ids.get(&edge.local) == Some(peer_id)
+                && *epoch == authority.state().topology_epoch
+        )));
+        let absent = MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::UnwireExternalPeer { key, edge },
+        )
+        .expect("an already-absent edge needs no cleanup");
+        assert!(absent.effects().is_empty());
 
         let mut live_authority = MobMachineAuthority::new();
         seat_live_member_with_endpoint(&mut live_authority, "live-wired", 35);

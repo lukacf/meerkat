@@ -1574,12 +1574,12 @@ impl MobActor {
     ) {
         if installed_trust {
             match self.apply_unwire_external_peer_idempotent(key, edge) {
-                Ok(Some(authority)) => {
+                Ok(Some(handoff)) => {
                     if let Err(error) = self
                         .apply_trusted_peer_remove(
                             comms.as_ref(),
                             removal_key.to_string(),
-                            authority,
+                            handoff.local,
                         )
                         .await
                     {
@@ -1589,6 +1589,8 @@ impl MobActor {
                             "external wire rollback failed to remove the installed trust row"
                         );
                     }
+                    self.realize_external_peer_reciprocal_removal(handoff.reciprocal)
+                        .await;
                     // The unwire authority already reverted the machine edge,
                     // and a wake contact a host gave for it meanwhile ends
                     // with it.

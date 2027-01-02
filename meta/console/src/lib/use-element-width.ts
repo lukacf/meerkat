@@ -6,10 +6,11 @@ import React from "react";
  * Returns a callback ref to put on the element, so an element that mounts
  * after the component (behind a loading state) is measured too, and the
  * width, read before paint so a layout that depends on it does not flash.
+ * The last value distinguishes a measured zero from an unmeasured panel.
  */
-export function useMeasuredWidth<T extends HTMLElement>(): [(element: T | null) => void, number] {
+export function useMeasuredWidth<T extends HTMLElement>(): [(element: T | null) => void, number, boolean] {
   const [element, setElement] = React.useState<T | null>(null);
-  const [width, setWidth] = React.useState(0);
+  const [width, setWidth] = React.useState<number>();
   React.useLayoutEffect(() => {
     if (!element) return undefined;
     const read = () => {
@@ -22,5 +23,5 @@ export function useMeasuredWidth<T extends HTMLElement>(): [(element: T | null) 
     observer.observe(element);
     return () => observer.disconnect();
   }, [element]);
-  return [setElement, width];
+  return [setElement, width ?? 0, width !== undefined];
 }

@@ -1,7 +1,6 @@
 import React from "react";
-import { AppBridge, getToolUiResourceUri, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/app-bridge";
-import { JSONRPCMessageSchema, ReadResourceResultSchema, CallToolResultSchema } from "@modelcontextprotocol/core";
-import { type Transport, type JSONRPCMessage, type Tool, type CallToolResult, type ReadResourceResult, type Resource } from "@modelcontextprotocol/client";
+import type { AppBridge, McpAppTransport } from "./mcp-app-sdk";
+import type { Tool, CallToolResult, ReadResourceResult, Resource } from "@modelcontextprotocol/client";
 
 /** Host-owned locator. A tool result cannot grant access by supplying this data. */
 export interface McpAppLocator {
@@ -36,38 +35,6 @@ export const ConsoleMcpAppsProviderContext = React.createContext<{
 } | null>(null);
 
 export const ConsoleMcpAppsProvider = ConsoleMcpAppsProviderContext.Provider;
-
-/** Source and origin are both checked, including after an unexpected navigation. */
-export class McpAppTransport implements Transport {
-  onmessage?: Transport["onmessage"];
-  onerror?: Transport["onerror"];
-  onclose?: Transport["onclose"];
-  private phase: "open" | "closing" | "closed" = "open";
-  private readonly receive = (event: MessageEvent) => {
-    if (this.phase === "closed" || event.source !== this.target || event.origin !== this.origin) return;
-    if (event.data?.type === "console-mcp-app-retired") {
-      this.beginTeardown();
-      this.retired?.();
-      return;
-    }
-    const parsed = JSONRPCMessageSchema.safeParse(event.data);
-    if (parsed.success && (this.phase === "open" || !("method" in parsed.data))) this.onmessage?.(parsed.data);
-  };
-  constructor(private readonly target: Window, private readonly origin: string, private readonly retired?: () => void) {}
-  async start() { window.addEventListener("message", this.receive); }
-  async send(message: JSONRPCMessage) {
-    if (this.phase === "closed" || (this.phase === "closing" && !("method" in message && message.method === "ui/resource-teardown"))) return;
-    this.target.postMessage(message, this.origin);
-  }
-  /** Retain only teardown responses. Retired views cannot initiate more host work. */
-  beginTeardown() { if (this.phase === "open") this.phase = "closing"; }
-  async close() {
-    if (this.phase === "closed") return;
-    this.phase = "closed";
-    window.removeEventListener("message", this.receive);
-    this.onclose?.();
-  }
-}
 
 export function mcpSandboxUrl(url: string, hostOrigin = window.location.origin): URL {
   const parsed = new URL(url);
@@ -148,6 +115,9 @@ export function ConsoleMcpAppView({ locator, fallback }: { locator: McpAppLocato
       if (controller.signal.aborted) { resolved?.dispose?.(); return; }
       session = resolved;
       if (!session) throw new Error("No authorized MCP App for this invocation");
+      const { AppBridge, McpAppTransport, getToolUiResourceUri, RESOURCE_MIME_TYPE, ReadResourceResultSchema, CallToolResultSchema } =
+        await import("./mcp-app-sdk");
+      controller.signal.throwIfAborted();
       const resourceUri = getToolUiResourceUri(session.tool);
       if (!resourceUri?.startsWith("ui://")) throw new Error("Tool has no MCP App resource");
       const response = ReadResourceResultSchema.parse(await session.readResource(resourceUri, controller.signal));

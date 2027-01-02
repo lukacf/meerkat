@@ -1,15 +1,14 @@
 import React from "react";
 
 import {
-  topologyAffordanceFor,
   topologyCapabilityAllowsRequest,
   topologyEdgeKey,
   topologyMutationIntent,
-  topologyOperationFor,
   topologyOperationIsPending,
   type TopologyActionCapability,
   type TopologyCanonicalEdge,
   type TopologyConnectionState,
+  type TopologyEdgeAffordance,
   type TopologyEdgeRef,
   type TopologyEndpoint,
   type TopologyManagementState,
@@ -97,13 +96,40 @@ function endpointTone(endpoint: TopologyEndpoint): React.CSSProperties {
     : {};
 }
 
-function pairState(
+interface VisiblePair {
+  affordance: TopologyEdgeAffordance | null;
+  receipt: TopologyOperationReceipt | null;
+}
+
+// Only one endpoint is selected. Match either orientation by the other
+// endpoint's opaque id and keep the index bounded by the visible rows.
+function visiblePairs(
+  sourceId: string,
+  targets: readonly TopologyEndpoint[],
   management: TopologyManagementState,
-  edge: TopologyEdgeRef,
-  connectedEdgeKeys: ReadonlySet<string>,
-): TopologyConnectionState {
-  return topologyAffordanceFor(management, edge)?.state
-    || (connectedEdgeKeys.has(topologyEdgeKey(edge)) ? "connected" : "disconnected");
+): Map<string, VisiblePair> {
+  const pairs = new Map<string, VisiblePair>();
+  for (const target of targets) {
+    pairs.set(target.ref.id, { affordance: null, receipt: null });
+  }
+  if (!pairs.size) return pairs;
+
+  function lookup({ from, to }: TopologyEdgeRef) {
+    if (from === sourceId) return pairs.get(to);
+    if (to === sourceId) return pairs.get(from);
+    return undefined;
+  }
+
+  // Match topologyAffordanceFor (first) and topologyOperationFor (last).
+  for (const affordance of management.affordances) {
+    const pair = lookup(affordance.edge);
+    if (pair && !pair.affordance) pair.affordance = affordance;
+  }
+  for (const receipt of management.operations || []) {
+    const pair = receipt.edge && lookup(receipt.edge);
+    if (pair) pair.receipt = receipt;
+  }
+  return pairs;
 }
 
 function preferredAction(
@@ -122,7 +148,7 @@ function preferredAction(
 function capabilityReason(
   management: TopologyManagementState,
   action: TopologyMutationKind,
-  edge: TopologyEdgeRef,
+  affordance: TopologyEdgeAffordance | null,
 ): string | null {
   if (management.policy.mode === "disabled") {
     return management.policy.reason || "Connection management is disabled.";
@@ -134,7 +160,7 @@ function capabilityReason(
   if (!topologyCapabilityAllowsRequest(globalCapability)) {
     return globalCapability.reason || `${action} is not permitted.`;
   }
-  const pairCapability = topologyAffordanceFor(management, edge)?.actions[action];
+  const pairCapability = affordance?.actions[action];
   if (!pairCapability) return `${action} is not available for this endpoint pair.`;
   if (!topologyCapabilityAllowsRequest(pairCapability)) {
     return pairCapability.reason || `${action} is not permitted for this endpoint pair.`;
@@ -199,14 +225,13 @@ function buildActionState(
   management: TopologyManagementState,
   source: TopologyEndpoint,
   target: TopologyEndpoint,
-  edge: TopologyEdgeRef,
+  affordance: TopologyEdgeAffordance | null,
   state: TopologyConnectionState,
   receipt: TopologyOperationReceipt | null,
   hasMutationHandler: boolean,
   hasRetryHandler: boolean,
   binaryLabels: boolean,
 ): ActionState {
-  const affordance = topologyAffordanceFor(management, edge);
   const action = preferredAction(state, receipt, affordance?.preferredAction);
   const pairCapability = affordance?.actions[action];
   const globalCapability = management.policy.capabilities[action];
@@ -217,7 +242,7 @@ function buildActionState(
     ? receipt
     : null;
   const pending = topologyOperationIsPending(receipt);
-  let reason = capabilityReason(management, action, edge);
+  let reason = capabilityReason(management, action, affordance);
   if (!reason && retryReceipt && !hasRetryHandler) reason = "The host did not provide a retry handler.";
   if (!reason && !retryReceipt && !hasMutationHandler) reason = "The host did not provide a mutation handler.";
   if (pending) reason = receipt?.message || operationStatus(receipt) || "Operation pending.";
@@ -322,6 +347,7 @@ export function ConnectionPicker({
     && (!normalizedQuery || endpointSearchText(endpoint).includes(normalizedQuery))
   )), [endpoints, normalizedQuery, source?.ref.id]);
   const cappedCandidates = candidates.slice(0, Math.max(1, visibleLimit));
+  const pairs = source ? visiblePairs(source.ref.id, cappedCandidates, management) : null;
   const hiddenCount = Math.max(0, candidates.length - cappedCandidates.length);
   const sections = new Map<string, TopologyEndpoint[]>();
   for (const endpoint of cappedCandidates) {
@@ -420,14 +446,17 @@ export function ConnectionPicker({
               {sectionEndpoints.map((endpoint) => {
                 const isSource = endpoint.ref.id === source?.ref.id;
                 const edge = source ? { from: source.ref.id, to: endpoint.ref.id } : null;
-                const state = edge ? pairState(management, edge, connectedEdgeKeys) : "disconnected";
-                const receipt = edge ? topologyOperationFor(management, edge) : null;
+                const pair = pairs?.get(endpoint.ref.id);
+                const affordance = pair?.affordance ?? null;
+                const receipt = pair?.receipt ?? null;
+                const state = affordance?.state
+                  || (edge && connectedEdgeKeys.has(topologyEdgeKey(edge)) ? "connected" : "disconnected");
                 const actionState = source && edge
                   ? buildActionState(
                       management,
                       source,
                       endpoint,
-                      edge,
+                      affordance,
                       state,
                       receipt,
                       Boolean(onRequestMutation),
@@ -435,7 +464,6 @@ export function ConnectionPicker({
                       interactionMode === "direct",
                     )
                   : null;
-                const affordance = edge ? topologyAffordanceFor(management, edge) : null;
                 const inspectionAvailable = Boolean(
                   interactionMode === "explicit"
                   && source

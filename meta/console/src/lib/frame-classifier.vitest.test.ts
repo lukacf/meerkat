@@ -395,6 +395,28 @@ describe("words for seeded frames", () => {
     expect(flat("a snake_case_name and 2 * 3")).toBe("a snake_case_name and 2 * 3");
   });
 
+  it("keeps long excerpts identical to full Markdown and scaffold cleanup", () => {
+    const scaffold = "Peer request from peer_id abc\n" + "private ".repeat(120);
+    const tail = "Do not use send_message for this reply.";
+    const words = "A **long** answer\r\n\r\n> - With details and `code`. ".repeat(30);
+    for (const result of [
+      words, "plain text ".repeat(200), "語句".repeat(500),
+      scaffold, scaffold + tail + words, words + scaffold, words + scaffold + tail,
+      "You have been spawned as " + words,
+      "~~~".repeat(200) + "\n\n" + words, "|---".repeat(200) + "|\n" + words,
+      "|---".repeat(200) + "| This is a row.\n" + words,
+      "- ".repeat(400) + "\n" + words, "123. " + " ".repeat(600) + words,
+      "x".repeat(136) + " " + "😀".repeat(400),
+      ...[137, 138, 139, 140, 141].map(n => "x".repeat(n) + "\n" + "---\n".repeat(200)),
+      ...[279, 280, 281].map(n => "x".repeat(139) + " ".repeat(n - 139) + "**Y** " + words),
+    ]) {
+      const full = plainSnippetText(stripPeerTransportScaffold(result.trim())).replace(/\s+/g, " ").trim();
+      const expected = !full || /^You have been spawned as\b/i.test(full) ? undefined
+        : full.length > 140 ? full.slice(0, 137).trimEnd() + "..." : full;
+      expect(classifyFrame(frame("interaction_complete", { result })).snippet).toBe(expected);
+    }
+  });
+
   it("gives a name ending in s the bare apostrophe", () => {
     const directory = createAgentDirectory([{ id: "accounts", label: "Accounts" }, { id: "billing", label: "Billing" }]);
     const name = (key: string) => directory.lookup(key)?.label ?? key;

@@ -70,6 +70,7 @@
       "http_console::console_identity_row_keys_tests",
       "http_console::console_reply_tests",
       "http_console::console_request_mob_tests",
+      "http_console::frontend_assets::tests",
       "http_console::mcp_apps::tests",
       "http_console::member_keyed_gating_audit_tests",
       "http_console::person_caller_scope_tests",

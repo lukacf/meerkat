@@ -43,6 +43,58 @@ describe("conservative presentation", () => {
     view.rerender(<ConversationPresentationProvider viewportKey={{ ...key, identity: "two" }}><ConversationRichContent blocks={[tool("a"), tool("b")]} /></ConversationPresentationProvider>);
     expect(screen.getByText("2 completed tool calls").closest("details")).not.toHaveAttribute("open");
   });
+  test("scrolling leaves mounted tool results alone but new groups follow the current scroll mode", () => {
+    const read = vi.fn(() => '{"line":1}');
+    const first = <ConversationRichContent blocks={[
+      { ...tool("first"), get result() { return read(); } }, tool("second"),
+    ]} />;
+    const next = <ConversationRichContent blocks={[tool("third"), tool("fourth")]} />;
+    const panel = (following: boolean, more = false) =>
+      <ConversationPresentationProvider autoFold={following}>{first}{more && next}</ConversationPresentationProvider>;
+    const view = render(panel(true));
+    const old = view.container.querySelector("details")!;
+    expect(old.open).toBe(false);
+    expect(read).toHaveBeenCalled();
+    read.mockClear();
+    view.rerender(panel(false));
+    expect(read).not.toHaveBeenCalled();
+    view.rerender(panel(false, true));
+    const added = view.container.querySelectorAll("details")[1];
+    expect(added.open).toBe(true);
+    view.rerender(panel(true, true));
+    expect(old.open).toBe(false);
+    expect(added.open).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+  });
+  test("an updated tool label still reaches a mounted result while reading history", () => {
+    const row = <ConversationRichContent blocks={[tool("mounted")]} />;
+    const panel = (label: string) => <ConversationPresentationProvider autoFold={false}
+      labels={{ tools: new Map([["read_file", label]]) }}>{row}</ConversationPresentationProvider>;
+    const view = render(panel("Read"));
+    expect(screen.getByText("Read")).toBeInTheDocument();
+    view.rerender(panel("Inspect file"));
+    expect(screen.getByText("Inspect file")).toBeInTheDocument();
+    expect(screen.queryByText("Read")).toBeNull();
+  });
+  test("a selected reply survives folded tools appearing and disappearing beside it", () => {
+    const reply = { type: "markdown" as const, id: "answer", source: "Selected reply", streaming: false };
+    const view = render(<ConversationRichContent blocks={[reply]} />);
+    const paragraph = screen.getByText("Selected reply");
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(paragraph);
+    try {
+      view.rerender(<ConversationRichContent blocks={[tool("a"), tool("b"), reply]} />);
+      expect(screen.getByText("2 completed tool calls")).toBeInTheDocument();
+      expect(screen.getByText("Selected reply")).toBe(paragraph);
+      expect(selection.toString()).toBe(reply.source);
+      view.rerender(<ConversationRichContent blocks={[reply]} />);
+      expect(screen.queryByText("2 completed tool calls")).toBeNull();
+      expect(screen.getByText("Selected reply")).toBe(paragraph);
+      expect(selection.toString()).toBe(reply.source);
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
   test("completing tool siblings preserves a Markdown document DOM node", () => {
     const pending = tool("b", { status: "pending", completionEvidence: { outcome: "running", source: "runtime-start", toolCallId: "b" } });
     const document = { type: "markdown" as const, id: "stable-text", source: "Selected reply", streaming: true };
@@ -69,6 +121,24 @@ describe("conservative presentation", () => {
     render(<ConversationRichContent blocks={[peer]} />);
     expect(screen.getByText(peerIncoming ? "Received from Delivery" : "Delivery")).toHaveAttribute("title", "peer:full:id");
     expect(screen.queryByText("Untrusted argument")).not.toBeInTheDocument();
+  });
+  test("closed peer cards defer detail reads until opening and show the latest result", () => {
+    const readArgs = vi.fn(() => JSON.stringify({ params: { ticket: 37 } }));
+    const readResult = vi.fn(() => "Receipt issued");
+    const peer = {
+      ...tool("deferred", { name: "send_request", peerTarget: "Reviewer", peerBody: "Check the draft" }),
+      get arguments() { return readArgs(); },
+      get result() { return readResult(); },
+    };
+    const view = render(<ConversationRichContent blocks={[peer]} />);
+    expect(screen.getByText("Check the draft")).toBeInTheDocument();
+    readResult.mockReturnValue("Review accepted");
+    view.rerender(<ConversationRichContent blocks={[peer]} />);
+    expect(readArgs).not.toHaveBeenCalled();
+    expect(readResult).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(/"ticket": 37/)).toBeInTheDocument();
+    expect(screen.getByText("Review accepted")).toBeInTheDocument();
   });
   test("an exact host peer label overrides canonical display metadata", () => {
     const peer = tool("override", { name: "send_message", peerIncoming: true, peerIdentity: "peer:full:id", peerDisplayLabel: "Delivery", peerTarget: "Untrusted argument" });

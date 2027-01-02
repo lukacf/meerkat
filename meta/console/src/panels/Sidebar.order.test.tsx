@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Profiler, useState } from "react";
+import * as core from "@console-core";
+import * as adapters from "../lib/adapters";
 import { Sidebar } from "./Sidebar";
 import type { ConsoleAgent } from "../types";
 
@@ -90,6 +92,62 @@ describe("Roster manual order", () => {
     expect(announced(view.container)).toBe("Clear the search and the activity filter to reorder agents.");
     expect(view.queryByTestId("sidebar-agent-grip:a") === null).toBe(true);
     expect(localStorage.getItem(ORDER_KEY)).toBeNull();
+  });
+
+  it("waits until a move to collect manual keys from refreshed collapsed categories", () => {
+    localStorage.setItem("meta-console-sidebar-sections:configuration-a", JSON.stringify(["Zoo"]));
+    const hidden = agent("d", "Delta", { group: "Zoo" });
+    const view = render(<Sidebar {...props} agents={[...team, hidden]} />);
+    const refreshed = { ...hidden, identity: "agent:new" };
+    const key = vi.spyOn(adapters, "sidebarAgentPinId");
+    try {
+      view.rerender(<Sidebar {...props} agents={[...team, refreshed]} />);
+      expect(rows(view.container)).toEqual(["a", "b", "c"]);
+      expect(key).not.toHaveBeenCalledWith(refreshed);
+      fireEvent.keyDown(view.getByTestId("sidebar-agent:a"), { key: "ArrowDown", altKey: true });
+      expect(JSON.parse(localStorage.getItem(ORDER_KEY) || "[]")).toEqual([
+        "agent:b", "agent:a", "agent:c", "agent:new",
+      ]);
+    } finally {
+      key.mockRestore();
+    }
+  });
+
+  it("normalizes duplicate keys once when the mount effects reread unchanged preferences", () => {
+    localStorage.setItem(ORDER_KEY, JSON.stringify(["agent:c", "agent:a", "agent:b"]));
+    localStorage.setItem("meta-console-sidebar-sections:configuration-a", JSON.stringify(["Other"]));
+    const normalize = vi.spyOn(core, "normalizeConsoleNavigationModel");
+    try {
+      const view = render(<Sidebar {...props} agents={[...team, agent("a", "Duplicate")]} />);
+      expect(rows(view.container)).toEqual(["c", "a", "b"]);
+      expect(normalize).toHaveBeenCalledTimes(1);
+      fireEvent(window, new StorageEvent("storage", { key: ORDER_KEY }));
+      expect(normalize).toHaveBeenCalledTimes(1);
+      localStorage.setItem(ORDER_KEY, JSON.stringify(["agent:b", "agent:a", "agent:c"]));
+      fireEvent(window, new StorageEvent("storage", { key: ORDER_KEY }));
+      expect(rows(view.container)).toEqual(["b", "a", "c"]);
+    } finally {
+      normalize.mockRestore();
+    }
+  });
+
+  it("still applies an order changed between the first render and the mount effects", () => {
+    const getItem = Storage.prototype.getItem;
+    let firstRead = true;
+    const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+      if (key === ORDER_KEY && firstRead) {
+        firstRead = false;
+        return JSON.stringify(["agent:a"]);
+      }
+      return getItem.call(this, key);
+    });
+    try {
+      localStorage.setItem(ORDER_KEY, JSON.stringify(["agent:c"]));
+      const view = render(<Sidebar {...props} />);
+      expect(rows(view.container)).toEqual(["c", "a", "b"]);
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("applies a stored order and keeps a new agent at the end of its category", () => {

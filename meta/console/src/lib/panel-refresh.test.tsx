@@ -451,6 +451,62 @@ describe("empty shared-console panels", () => {
     }
   });
 
+  it.each(["success", "failure", "denial", "switch"])(
+    "shows open WorkGraph rows while the count is pending (%s)", async outcome => {
+      const harness = transport();
+      harness.loadExperience = async () => ({
+        ...experience(),
+        panel_runtimes: ["alpha", "beta"].map(key => ({ key, label: key, namespace: key, workgraph: true })),
+        workgraph: { available: true, can_view: true, can_manage: false },
+      }) as never;
+      const run = harness.executeCommand;
+      let release!: () => void;
+      let alphaCounts = 0;
+      harness.executeCommand = async input => {
+        if (input.command !== "workgraphSnapshot") return run(input);
+        const namespace = input.params?.runtime_key;
+        const count = input.params?.limit === 0;
+        if (namespace === "alpha" && count && ++alphaCounts === 1) {
+          await new Promise<void>(resolve => { release = resolve; });
+          if (outcome === "failure") throw new Error("Count failed");
+          if (outcome === "denial") throw Object.assign(new Error("Denied"), { rpcError: { code: -32030 } });
+        }
+        return { command: input.command, accepted: true, result: {
+          namespace, captured_at: "2026-11-18T09:00:00Z", event_high_water_mark: 7,
+          items: count ? [] : [{ id: "task", title: `Task for ${namespace}`, status: "open", revision: 1 }],
+          total_items: !count ? 1 : input.params?.statuses ? 0 : namespace === "alpha" ? 3 : 6,
+        } } as never;
+      };
+      const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+      fireEvent.click(await view.findByRole("button", { name: "WorkGraph" }));
+      await waitFor(() => expect(alphaCounts).toBe(1));
+      fireEvent.click(await view.findByTestId("workgraph-view-toggle:tree"));
+      const row = await view.findByTestId("workgraph-panel-item:task");
+      expect(row).toHaveTextContent("Task for alpha");
+      const scope = () => view.getByTestId("workgraph-scope");
+      expect(scope()).toHaveTextContent("1 open item");
+      expect(scope()).not.toHaveTextContent(/\d+ finished/);
+      if (outcome === "switch") {
+        fireEvent.change(view.getByRole("combobox", { name: "Work Graph team" }), { target: { value: "beta" } });
+        await waitFor(() => expect(scope()).toHaveTextContent("5 finished items hidden"));
+      }
+      await act(async () => { release(); });
+      if (outcome === "denial") {
+        expect(view.getByTestId("workgraph-panel-denied")).toBeTruthy();
+        expect(view.queryByText("Task for alpha")).toBeNull();
+      } else if (outcome === "switch") {
+        expect(scope()).toHaveTextContent("5 finished items hidden");
+        expect(view.queryByText("Task for alpha")).toBeNull();
+        expect(alphaCounts).toBe(1);
+      } else {
+        expect(view.getByTestId("workgraph-panel-item:task")).toBe(row);
+        if (outcome === "success") expect(scope()).toHaveTextContent("2 finished items hidden");
+        else expect(scope()).not.toHaveTextContent(/\d+ finished/);
+      }
+      view.unmount();
+    },
+  );
+
   it.each([
     ["Memory", "Memory team", "listMemoryRecords", "memory-refresh"],
     ["WorkGraph", "Work Graph team", "workgraphSnapshot", "workgraph-panel-refresh"],
@@ -691,7 +747,10 @@ describe("manual memory detail refresh", () => {
 
       detailError = true;
       fireEvent.click(view.getByTestId("memory-refresh"));
-      await waitFor(() => expect(view.getByTestId("memory-error")).toHaveTextContent("record refresh unavailable"));
+      const failure = await view.findByTestId("memory-detail-error");
+      expect(failure).toHaveTextContent("record refresh unavailable");
+      expect(view.getByTestId("memory-detail")).toContainElement(failure);
+      expect(view.queryByTestId("memory-error")).toBeNull();
       expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 1.*recalled 1/);
       expect(view.getByRole("combobox", { name: "Memory team" })).toHaveValue("alpha");
 
@@ -699,6 +758,7 @@ describe("manual memory detail refresh", () => {
       count = 2;
       fireEvent.click(view.getByTestId("memory-refresh"));
       await waitFor(() => expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 2.*recalled 2/));
+      expect(view.queryByTestId("memory-detail-error")).toBeNull();
       expect(view.queryByTestId("memory-error")).toBeNull();
 
       count = 3;
@@ -726,6 +786,7 @@ describe("manual memory detail refresh", () => {
       fireEvent.click(view.getByTestId("memory-detail-back"));
       await act(async () => releaseDetail?.());
       expect(view.queryByTestId("memory-detail")).toBeNull();
+      expect(view.queryByTestId("memory-detail-error")).toBeNull();
       const beforeListRefresh = listQueries;
       fireEvent.click(view.getByTestId("memory-refresh"));
       await waitFor(() => expect(listQueries).toBeGreaterThan(beforeListRefresh));

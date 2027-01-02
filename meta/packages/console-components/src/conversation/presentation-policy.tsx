@@ -62,7 +62,10 @@ function rememberRowState(store: Map<string, unknown>, key: string, value: unkno
   store.set(key, value);
   if (store.size > ROW_STATE_LIMIT) store.delete(store.keys().next().value!);
 }
-const PresentationContext = createContext<{ labels?: ConversationDisplayLabels; disclosures: Map<string, unknown>; autoFold: boolean } | null>(null);
+const PresentationContext = createContext<{ labels?: ConversationDisplayLabels; disclosures: Map<string, unknown> } | null>(null);
+// Leaving the live edge changes how new tool groups start. Existing
+// rows keep their state and need not reformat results on every crossing.
+const AutoFoldContext = createContext(true);
 const RowScopeContext = createContext<string | null>(null);
 
 /** Names the row whose parts call `useRowState`: its stable row id. */
@@ -114,8 +117,10 @@ export function ConversationPresentationProvider({ labels, viewportKey, autoFold
     }
   }, [viewportKey?.authority]);
   // A fresh value object would re-render every consumer row on every render.
-  const value = useMemo(() => ({ labels, disclosures, autoFold }), [labels, disclosures, autoFold]);
-  return <PresentationContext.Provider value={value}>{children}</PresentationContext.Provider>;
+  const value = useMemo(() => ({ labels, disclosures }), [labels, disclosures]);
+  return <PresentationContext.Provider value={value}>
+    <AutoFoldContext.Provider value={autoFold}>{children}</AutoFoldContext.Provider>
+  </PresentationContext.Provider>;
 }
 export function useConversationDisplayLabels() { return useContext(PresentationContext)?.labels; }
 
@@ -137,7 +142,8 @@ export function CompletedToolDisclosure({ blocks, children }: { blocks: Conversa
   const local = useRef(new Map<string, unknown>());
   const disclosures = context?.disclosures ?? local.current;
   const key = JSON.stringify(blocks.map((block) => block.toolCallId));
-  const initiallyOpen = (disclosures.get(key) as boolean | undefined) ?? context?.autoFold === false;
+  const autoFold = useContext(AutoFoldContext);
+  const initiallyOpen = (disclosures.get(key) as boolean | undefined) ?? !autoFold;
   // Whether it starts folded depends on the scroll mode when it first
   // renders; record that, so mounting it again later shows the same.
   if (context && !disclosures.has(key)) rememberRowState(disclosures, key, initiallyOpen);

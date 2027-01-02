@@ -56,7 +56,7 @@ const redirectAdapters = {
         "@console-core": path.resolve(__dirname, "../packages/console-core/src/index.ts"),
         "@console-components": path.resolve(__dirname, "../packages/console-components/src/index.ts"),
       },
-      external: ["react", "react-dom", "react-dom/server", "react-markdown", "remark-gfm", "clsx"],
+      external: ["react", "react-dom", "react-dom/server", "react-markdown", "remark-gfm", "remark-parse", "unified", "clsx"],
       nodePaths: [path.resolve(__dirname, "node_modules")],
       plugins: [redirectAdapters],
       logLevel: "error",

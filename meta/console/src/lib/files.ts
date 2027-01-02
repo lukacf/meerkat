@@ -8,64 +8,71 @@ import { consoleCallerUnknownFailure, fetchWithConsoleTimeout } from "./network"
 
 // Keep only data the browser can render. The gateway projects all rights,
 // visibility (including related versions) and operations for this caller.
-const count = z.int().nonnegative();
-const text = z.string().min(1);
-const revision = z.object({ realm: text, artifact_id: text, revision: z.int().positive() });
-const principal = z.object({
-  kind: z.enum(["human", "personal_agent", "shared_agent", "runtime_host", "service_account"]),
-  id: text,
-  qualification: z.object({ kind: z.literal("qualified"), trust_domain_id: text }),
-});
-const rights = z.array(z.enum(FILE_RIGHTS));
-const version = z.object({
-  file: revision,
-  filename: text,
-  media_type: text,
-  detected_media_type: text.nullish(),
-  size_bytes: count,
-  sha256: z.string().regex(/^[0-9a-f]{64}$/),
-  owner: principal,
-  created_at_ms: count,
-  expires_at_ms: count.nullish(),
-  access_expires_at_ms: count.nullish(),
-  origin: text,
-  sources: z.array(revision),
-  derived: z.array(revision).optional(),
-  work_item_id: text.nullish(),
-  work_order_id: text.nullish(),
-  rights,
-  can_delete: z.boolean(),
-  can_manage_grants: z.boolean(),
-  can_create_version: z.boolean(),
-});
-const page = z.object({ files: z.array(version), next_cursor: revision.nullish() });
-const grant = z.object({
-  grant_id: text, grantee: principal, rights, expires_at_ms: count, scoped_order_id: text.nullish(),
-});
-const usage = z.object({
-  logical_bytes: count.nullable(),
-  physical_bytes: count.nullable(),
-  pending_bytes: count.nullable(),
-  reclaimable_bytes: count.nullable(),
-});
-const limits = z.object({ max_chunk_bytes: z.int().positive().max(MAX_CHUNK_BYTES), max_file_bytes: count });
-const upload = z.object({ upload_id: z.string().regex(/^[A-Za-z0-9_-]+$/), attempt: count, offset: count });
-const status = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("uploading" satisfies FileStatus), upload }),
-  z.object({ status: z.literal("committed" satisfies FileStatus), version }),
-  z.object({ status: z.enum(["cancelled", "expired", "verifying"] as const satisfies readonly FileStatus[]) }),
-]);
+function createFileSchemas() {
+  const count = z.int().nonnegative();
+  const text = z.string().min(1);
+  const revision = z.object({ realm: text, artifact_id: text, revision: z.int().positive() });
+  const principal = z.object({
+    kind: z.enum(["human", "personal_agent", "shared_agent", "runtime_host", "service_account"]),
+    id: text,
+    qualification: z.object({ kind: z.literal("qualified"), trust_domain_id: text }),
+  });
+  const rights = z.array(z.enum(FILE_RIGHTS));
+  const version = z.object({
+    file: revision,
+    filename: text,
+    media_type: text,
+    detected_media_type: text.nullish(),
+    size_bytes: count,
+    sha256: z.string().regex(/^[0-9a-f]{64}$/),
+    owner: principal,
+    created_at_ms: count,
+    expires_at_ms: count.nullish(),
+    access_expires_at_ms: count.nullish(),
+    origin: text,
+    sources: z.array(revision),
+    derived: z.array(revision).optional(),
+    work_item_id: text.nullish(),
+    work_order_id: text.nullish(),
+    rights,
+    can_delete: z.boolean(),
+    can_manage_grants: z.boolean(),
+    can_create_version: z.boolean(),
+  });
+  const page = z.object({ files: z.array(version), next_cursor: revision.nullish() });
+  const grant = z.object({
+    grant_id: text, grantee: principal, rights, expires_at_ms: count, scoped_order_id: text.nullish(),
+  });
+  const usage = z.object({
+    logical_bytes: count.nullable(),
+    physical_bytes: count.nullable(),
+    pending_bytes: count.nullable(),
+    reclaimable_bytes: count.nullable(),
+  });
+  const limits = z.object({ max_chunk_bytes: z.int().positive().max(MAX_CHUNK_BYTES), max_file_bytes: count });
+  const upload = z.object({ upload_id: z.string().regex(/^[A-Za-z0-9_-]+$/), attempt: count, offset: count });
+  const status = z.discriminatedUnion("status", [
+    z.object({ status: z.literal("uploading" satisfies FileStatus), upload }),
+    z.object({ status: z.literal("committed" satisfies FileStatus), version }),
+    z.object({ status: z.enum(["cancelled", "expired", "verifying"] as const satisfies readonly FileStatus[]) }),
+  ]);
 
-const handoff = z.object({
-  interaction_id: text, identity: text, input_frame_id: text,
-  status: z.enum(["accepted", "dispatching", "submitted", "delivered", "delivery_failed", "completed", "redacted"]),
-});
+  const handoff = z.object({
+    interaction_id: text, identity: text, input_frame_id: text,
+    status: z.enum(["accepted", "dispatching", "submitted", "delivered", "delivery_failed", "completed", "redacted"]),
+  });
+  return { revision, principal, version, page, grant, usage, limits, upload, status, handoff };
+}
 
-export type FileRevision = z.infer<typeof revision>;
-export type FileVersion = z.infer<typeof version>;
-export type FilePage = z.infer<typeof page>;
-export type FileUsage = z.infer<typeof usage> | "unreadable";
-export type FileGrant = z.infer<typeof grant>;
+// Construct the validators once, when the panel first opens. Only schemas are shared across callers.
+type FileSchemas = ReturnType<typeof createFileSchemas>;
+let schemas: FileSchemas | undefined;
+
+export type FileRevision = z.infer<FileSchemas["revision"]>;
+export type FileVersion = z.infer<FileSchemas["version"]>;
+export type FilePage = z.infer<FileSchemas["page"]>;
+export type FileUsage = z.infer<FileSchemas["usage"]> | "unreadable";
+export type FileGrant = z.infer<FileSchemas["grant"]>;
 export type Share = Pick<FileGrant, "grantee" | "rights" | "expires_at_ms">;
 export type FileScope = {
   baseUrl: string;
@@ -136,6 +143,7 @@ type Progress = (done: number, total: number, verifying?: boolean) => void;
 type Writable = Pick<FileSystemWritableFileStream, "write" | "close" | "abort">;
 
 export function filesClient(scope: FileScope) {
+  const { principal, version, page, grant, usage, limits, upload, status, handoff } = schemas ??= createFileSchemas();
   async function request<T>(path: Control | "range", body: object, signal: AbortSignal, consume: (response: Response) => Promise<T>) {
     const caller = await scope.callerForRequest();
     signal.throwIfAborted();

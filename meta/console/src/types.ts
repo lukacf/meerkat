@@ -978,6 +978,8 @@ export interface WorkGraphWireEvent {
 
 /// `meta/workgraph/snapshot` result (WorkGraphSnapshot verbatim).
 export interface WorkGraphSnapshotResult {
+  /// Reader-visible history before the page cut on an operational working set.
+  finished_counts?: { total: number; failed: number };
   operational?: boolean;
   supports_disposition?: boolean;
   supports_wait_note?: boolean;

@@ -99,6 +99,197 @@ describe("Memory in the console", () => {
   beforeEach(() => window.localStorage.clear());
   afterEach(() => window.localStorage.clear());
 
+  it("shows the first page while the review queue is pending, without claiming it is empty", async () => {
+    let refuseQueue!: () => void;
+    const { transport, memoryCommands } = scripted(
+      { available: true, can_read: true, can_review_quarantine: true },
+      (command) => {
+        if (command === "listMemoryRecords") return { records: [record("early", "First page")], realms: ["ops"] };
+        if (command === "listMemoryQuarantine") return new Promise((_, reject) => { refuseQueue = () => reject(refused()); });
+        if (command === "getMemoryOverview") return {
+          scopes: [{ realm: "ops", scope_kind: "identity", scope_key: AGENT, quarantined: 23 }],
+        };
+        return {};
+      },
+    );
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      fireEvent.click(await view.findByTestId("memory-tab:records"));
+      await view.findByTestId("memory-record:early");
+      expect(memoryCommands()).toContain("listMemoryDreams");
+      expect(view.getByTestId("memory-glance:records")).not.toHaveAttribute("aria-busy");
+      expect(view.getByTestId("memory-glance:review")).toHaveAttribute("aria-busy", "true");
+      expect(view.getByTestId("memory-glance:review").textContent).not.toContain("Nothing waits for you");
+      fireEvent.click(view.getByTestId("memory-tab:pipeline"));
+      expect(view.queryByText("Nothing is quarantined.")).toBeNull();
+      await act(async () => refuseQueue());
+      await view.findByTestId("memory-pipeline-no-grant");
+      expect(view.getByTestId("nav:memory").textContent).not.toContain("23");
+      expect(view.getByTestId("memory-glance:review").textContent).toContain("No access");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("waits for the sampled reviews before reporting a record's review history", async () => {
+    const entry = record("early", "First page");
+    let failRecordRefresh = false;
+    let release!: () => void;
+    const { transport } = scripted({ available: true, can_read: true }, command => {
+      if (command === "listMemoryRecords") return { records: [entry], realms: ["ops"] };
+      if (command === "getMemoryRecord" && failRecordRefresh) throw new Error("record unavailable");
+      if (command === "getMemoryRecord") return { realm: "ops", record: entry };
+      if (command === "listMemoryDreams") return new Promise(resolve => {
+        release = () => resolve({ runs: [{ realm: "ops", run_id: "dream", memory_ids: [entry.id] }] });
+      });
+      return {};
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      fireEvent.click(await view.findByTestId("memory-tab:records"));
+      fireEvent.click(await view.findByTestId("memory-record:early"));
+      const reviews = await view.findByTestId("memory-detail-dreams");
+      expect(reviews.textContent).not.toContain("No sampled dream");
+      expect(reviews.textContent).toContain("Loading reviews");
+      failRecordRefresh = true;
+      fireEvent.click(view.getByTestId("memory-refresh"));
+      await view.findByTestId("memory-detail-error");
+      expect(view.queryByTestId("memory-error")).toBeNull();
+      await act(async () => release());
+      expect(reviews.textContent).toContain("Reviewed by a dream");
+      expect(reviews.textContent).not.toContain("Loading reviews");
+      expect(view.getByTestId("memory-detail-error").textContent).toContain("record unavailable");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("keeps a failed panel read and its retry separate from record reads", async () => {
+    const entry = record("early", "First page");
+    let failReviews = true;
+    let failRecord = true;
+    const { transport, memoryCommands } = scripted({ available: true, can_read: true }, command => {
+      if (command === "listMemoryRecords") return { records: [entry], realms: ["ops"] };
+      if (command === "getMemoryRecord") {
+        if (failRecord) throw new Error("record offline");
+        return { realm: "ops", record: entry };
+      }
+      if (command === "listMemoryDreams" && failReviews) {
+        throw Object.assign(new Error("history offline"), { rpcError: { code: -32603, message: "history offline" } });
+      }
+      return {};
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      await view.findByTestId("memory-error");
+      fireEvent.click(view.getByTestId("memory-tab:records"));
+      fireEvent.click(view.getByTestId("memory-record:early"));
+      expect((await view.findByTestId("memory-detail-error")).textContent).toContain("record offline");
+      expect(view.getByTestId("memory-error").textContent).toContain("history offline");
+      failRecord = false;
+      fireEvent.click(view.getByText("Retry record"));
+      const reviews = await view.findByTestId("memory-detail-dreams");
+      expect(reviews.textContent).toContain("Reviews could not be loaded");
+      expect(reviews.textContent).not.toContain("No sampled dream");
+      expect(view.queryByTestId("memory-detail-error")).toBeNull();
+      expect(view.getByTestId("memory-error").textContent).toContain("history offline");
+      expect(view.getByTestId("memory-glance:review")).not.toHaveAttribute("aria-busy");
+      // Retry with the drawer open must read the whole panel.
+      await act(async () => fireEvent.click(view.getByText("Retry")));
+      expect(memoryCommands().filter(c => c === "listMemoryDreams")).toHaveLength(2);
+      expect(memoryCommands().filter(c => c === "getMemoryRecord")).toHaveLength(2);
+      fireEvent.click(view.getByTestId("memory-detail-back"));
+      for (const tab of ["knowledge", "pipeline", "dreams"]) {
+        fireEvent.click(view.getByTestId(`memory-tab:${tab}`));
+        expect(view.queryByText("Loading memory")).toBeNull();
+        expect(view.getByTestId("memory-load-failed").textContent).toContain("could not be loaded");
+        expect(view.getByTestId("memory-error").textContent).toContain("history offline");
+      }
+      failReviews = false;
+      fireEvent.click(view.getByText("Retry"));
+      await view.findByTestId("memory-dream-runs");
+      expect(view.queryByTestId("memory-error")).toBeNull();
+      expect(view.queryByTestId("memory-load-failed")).toBeNull();
+      fireEvent.click(view.getByTestId("memory-tab:records"));
+      fireEvent.click(view.getByTestId("memory-record:early"));
+      expect((await view.findByTestId("memory-detail-dreams")).textContent).toContain("No sampled dream");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("keeps the last complete page when a later refresh fails after listing new records", async () => {
+    let failRefresh!: () => void;
+    let refreshing = false;
+    const { transport } = scripted({ available: true, can_read: true }, command => {
+      if (command === "listMemoryRecords") {
+        const id = refreshing ? "new" : "saved";
+        return { records: [record(id, id)], realms: ["ops"] };
+      }
+      if (refreshing && command === "listMemoryDreams") {
+        return new Promise((_, reject) => { failRefresh = () => reject(new Error("history offline")); });
+      }
+      return {};
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      await view.findByTestId("memory-verdict:dreams");
+      refreshing = true;
+      fireEvent.click(view.getByTestId("memory-refresh"));
+      await waitFor(() => expect(failRefresh).toBeDefined());
+      fireEvent.click(view.getByTestId("memory-tab:records"));
+      expect(view.queryByTestId("memory-record:saved")).not.toBeNull();
+      expect(view.queryByTestId("memory-record:new")).toBeNull();
+      await act(async () => failRefresh());
+      expect(view.getByTestId("memory-error").textContent).toContain("history offline");
+      expect(view.queryByTestId("memory-record:saved")).not.toBeNull();
+      expect(view.queryByTestId("memory-record:new")).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("discards a team's pending sections when switching to a team with denied records", async () => {
+    let release!: () => void;
+    const memory = { available: true, can_read: true };
+    const overviews: unknown[] = [];
+    const { transport, memoryCommands } = scripted(memory, (command, params) => {
+      if (command === "listMemoryRecords") {
+        if (params?.runtime_key === "beta") throw refused();
+        return { records: [record("alpha", "First team")], realms: ["ops"] };
+      }
+      if (command === "listMemoryDreams" && params?.runtime_key === "alpha") {
+        return new Promise(resolve => { release = () => resolve({ runs: [] }); });
+      }
+      if (command === "getMemoryOverview") overviews.push(params?.runtime_key);
+      return {};
+    });
+    transport.loadExperience = async () => ({
+      ...experience(memory),
+      panel_runtimes: ["alpha", "beta"].map(key => ({ key, label: key, namespace: key, memory: true })),
+    }) as never;
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      fireEvent.click(await view.findByTestId("memory-tab:records"));
+      await view.findByTestId("memory-record:alpha");
+      fireEvent.change(view.getByRole("combobox", { name: "Memory team" }), { target: { value: "beta" } });
+      await view.findByTestId("memory-holdings-denied");
+      await act(async () => release());
+      expect(overviews).toEqual(["beta"]);
+      expect(memoryCommands()).not.toContain("listMemoryQuarantine");
+      fireEvent.click(view.getByTestId("memory-tab:records"));
+      expect(view.queryByTestId("memory-record:alpha")).toBeNull();
+      expect(view.getByTestId("memory-records-empty").textContent).toContain("no access");
+    } finally {
+      view.unmount();
+    }
+  });
+
   it("says memory is not set up when the runtime reports no store, and reads nothing", async () => {
     const { transport, memoryCommands } = scripted({ available: false, can_read: false }, () => ({}));
     const view = render(<ConsoleApp baseUrl="" transport={transport} />);
@@ -130,7 +321,7 @@ describe("Memory in the console", () => {
   });
 
   it("keeps a refused records read as no access, never as not set up", async () => {
-    const { transport } = scripted({ available: true, can_read: true }, (command) => {
+    const { transport, memoryCommands } = scripted({ available: true, can_read: true }, (command) => {
       if (command === "listMemoryRecords") throw refused();
       return {};
     });
@@ -140,6 +331,8 @@ describe("Memory in the console", () => {
       await waitFor(() => expect((view.getByTestId("memory-panel").textContent ?? "").includes("Records: no access.")).toBe(true));
       expect(view.queryByTestId("memory-not-set-up")).toBeNull();
       expect(view.queryByTestId("memory-unavailable")).toBeNull();
+      expect(memoryCommands().filter(command => command === "listMemoryRecords")).toHaveLength(1);
+      expect(memoryCommands()).not.toContain("listMemoryQuarantine");
     } finally {
       view.unmount();
     }
@@ -283,6 +476,7 @@ describe("Memory in the console", () => {
   it("shows dream history withheld by access calmly, never as no dream yet", async () => {
     const { transport } = scripted({ available: true, can_read: true }, (command) => {
       if (command === "listMemoryRecords") return { records: [record("mem-1", "Refund approval threshold")], realms: ["ops"], next_cursor: null };
+      if (command === "getMemoryRecord") return { realm: "ops", record: record("mem-1", "Refund approval threshold") };
       if (command === "listMemoryDreams") return { runs: [], realms: ["ops"], withheld_by_access: true };
       if (command === "listMemoryDreamRuns") return { runs: [], realms: ["ops"], withheld_by_access: true };
       return {};
@@ -299,6 +493,11 @@ describe("Memory in the console", () => {
       expect(view.queryByTestId("memory-dreams-withheld") === null).toBe(false);
       const text = view.getByTestId("memory-panel").textContent ?? "";
       expect(/no dream (run is recorded|runs recorded|ran this week|has run)/i.test(text)).toBe(false);
+      fireEvent.click(view.getByTestId("memory-tab:records"));
+      fireEvent.click(view.getByTestId("memory-record:mem-1"));
+      const reviews = await view.findByTestId("memory-detail-dreams");
+      expect(reviews.textContent).toContain("Access to review history is limited");
+      expect(reviews.textContent).not.toContain("No sampled dream");
     } finally {
       view.unmount();
     }

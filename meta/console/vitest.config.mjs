@@ -18,6 +18,8 @@ const consoleDependencies = [
   "mdast-util-gfm-table",
   "micromark-extension-gfm-table",
   "remark-gfm",
+  "remark-parse",
+  "unified",
   "react",
   "react/jsx-runtime",
   "react/jsx-dev-runtime",

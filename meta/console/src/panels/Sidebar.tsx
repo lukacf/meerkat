@@ -60,6 +60,7 @@ import {
 import type {
   ConsoleAgent,
   ConsoleAgentListConfig,
+  ConsoleAgentSectionConfig,
   ConsoleFrame,
   ConsoleMob,
   ConsoleSidebarButtonConfig,
@@ -71,7 +72,6 @@ import {
   AGENT_BUCKET_ORDER as SECTION_ORDER,
   agentSectionRuleFor,
   agentSelectorValue,
-  spawnChain,
 } from "../lib/agent-buckets";
 import {
   AGENT_TYPE_NAMES, agentHealth, agentMembership, isAgentRetired, isAgentWorking,
@@ -313,7 +313,7 @@ type SidebarVirtualRow =
     /** Set when the section is a mob of the roster grouped by mob. */
     mob?: SidebarMobHeader;
   }
-  | { kind: "empty"; key: string; bucket: string; sectionConfig: ReturnType<typeof sectionConfigFor> }
+  | { kind: "empty"; key: string; bucket: string; sectionConfig: ConsoleAgentSectionConfig | null }
   | { kind: "subgroup"; key: string; bucket: string; label: string; count: number; collapsed: boolean; storageKey: string; reorderable: boolean }
   /** `container` names the row's siblings: rows that share it can trade places. */
   | { kind: "agent"; key: string; bucket: string; row: AgentRow; container: string };
@@ -509,6 +509,7 @@ export const __sidebarTest = {
   buildSidebarVirtualRows,
   buildStockSidebarNavigationModel,
   sidebarNavigationRows,
+  visibleNavigationRows,
   sidebarNavigationModelFromRows,
   sidebarDragPreviewRows,
   sidebarVirtualOffsets,
@@ -663,6 +664,7 @@ function firstConfiguredValue(agent: ConsoleAgent, selectors: string[]): string 
   return null;
 }
 
+// Independent one-member lookup for checking the bulk roster projection.
 function configuredAgentSubgroup(
   agent: ConsoleAgent,
   config: ConsoleAgentListConfig | undefined,
@@ -710,16 +712,23 @@ function configuredAgentBadges(agent: ConsoleAgent, config: ConsoleAgentListConf
     .filter((badge): badge is { id: string; label: string; value: string; tone?: string } => Boolean(badge));
 }
 
-function depthForAgent(a: ConsoleAgent, parentById: Map<string, string>): number {
-  const seen = new Set<string>();
-  let depth = 0;
-  let current = a.member_id;
-  while (parentById.has(current) && !seen.has(current)) {
-    seen.add(current);
-    depth += 1;
-    current = parentById.get(current)!;
+/** Filtering and grouping only remove links from the acyclic map built
+ * by sidebarParents. Count each retained link once, even leaf first. */
+function agentDepths(parentById: ReadonlyMap<string, string>): Map<string, number> {
+  const depths = new Map<string, number>();
+  const path: string[] = [];
+  for (const id of parentById.keys()) {
+    let current = id;
+    while (!depths.has(current)) {
+      const parent = parentById.get(current);
+      if (parent === undefined) break;
+      path.push(current);
+      current = parent;
+    }
+    let depth = depths.get(current) ?? 0;
+    while (path.length) depths.set(path.pop()!, ++depth);
   }
-  return depth;
+  return depths;
 }
 
 function compareRows(
@@ -797,6 +806,7 @@ function compareBySidebarSort(order: SidebarSortContext, a: ConsoleAgent, b: Con
     }
     return compareAgentNames(a, b);
   }
+  if (!order.rank.size) return 0;
   const aRank = manualRank(order, a);
   const bRank = manualRank(order, b);
   if (aRank === bRank) return 0;
@@ -1003,6 +1013,21 @@ function logsErrorCount(frames: readonly ConsoleFrame[], sinceMs: number): numbe
   return count;
 }
 
+/** Consume the local sorted roots as a stack, visiting each family in sibling order. */
+function rowsInPreorder(roots: AgentRow[], byParent: Map<string, AgentRow[]>): AgentRow[] {
+  const ordered: AgentRow[] = [];
+  const pending = roots.reverse();
+  while (pending.length) {
+    const row = pending.pop()!;
+    ordered.push(row);
+    const children = byParent.get(row.agent.member_id);
+    if (children) {
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]!);
+    }
+  }
+  return ordered;
+}
+
 function orderRowsPreorder(
   rows: AgentRow[],
   parentById: Map<string, string>,
@@ -1011,6 +1036,10 @@ function orderRowsPreorder(
   order?: SidebarSortContext,
   defaultRank?: ReadonlyMap<string, number>,
 ): AgentRow[] {
+  const sortRows = compareRows(host, orderSubgroups, order, defaultRank);
+  // Without parent links the sorted roots are already in preorder.
+  // Keep the classification intact for later sorts and filters.
+  if (!parentById.size) return rows.slice().sort(sortRows);
   const byParent = new Map<string, AgentRow[]>();
   const rowById = new Map(rows.map((row) => [row.agent.member_id, row]));
   const roots: AgentRow[] = [];
@@ -1023,17 +1052,10 @@ function orderRowsPreorder(
       roots.push(row);
     }
   }
-  const sortRows = compareRows(host, orderSubgroups, order, defaultRank);
   roots.sort(sortRows);
   for (const children of byParent.values()) children.sort(sortRows);
 
-  const ordered: AgentRow[] = [];
-  const visit = (row: AgentRow): void => {
-    ordered.push(row);
-    for (const child of byParent.get(row.agent.member_id) || []) visit(child);
-  };
-  for (const root of roots) visit(root);
-  return ordered;
+  return rowsInPreorder(roots, byParent);
 }
 
 function orderRowsPreorderByIndex(
@@ -1062,13 +1084,7 @@ function orderRowsPreorderByIndex(
   roots.sort(sortByExistingOrder);
   for (const children of byParent.values()) children.sort(sortByExistingOrder);
 
-  const ordered: AgentRow[] = [];
-  const visit = (row: AgentRow): void => {
-    ordered.push(row);
-    for (const child of byParent.get(row.agent.member_id) || []) visit(child);
-  };
-  for (const root of roots) visit(root);
-  return ordered;
+  return rowsInPreorder(roots, byParent);
 }
 
 interface SidebarGroupingOptions {
@@ -1094,30 +1110,71 @@ function classifySidebarAgents(
 ): SidebarClassification {
   const rowsByBucket = new Map<string, AgentRow[]>();
   const { host, parentById } = sidebarParents(agents);
-  const byId = new Map(agents.map((a) => [a.member_id, a]));
+  const byId = parentById.size ? new Map(agents.map((a) => [a.member_id, a])) : null;
   const sections = agentSectionRuleFor(config);
+  const parentOf = (memberId: string) => {
+    const parentId = parentById.get(memberId);
+    return parentId ? byId?.get(parentId) : undefined;
+  };
+  const subgroupSelectors = configuredSelectors(config, "subgroup_by");
+  const fallbackSubgroup = subgroupSelectors.length ? config?.fallback_subgroup?.trim() || null : null;
+  // sidebarParents has removed cycles. Inherit the first group and subgroup
+  // matches independently, leaving each fallback open to a descendant match.
+  const placements = parentById.size
+    ? new Map<ConsoleAgent, { key: string; depth: number; matched: boolean; subgroup: string | null }>()
+    : null;
+  const placementOf = (agent: ConsoleAgent) => {
+    if (!placements) {
+      return { key: sections.sectionOf([agent]), depth: 0, subgroup: firstConfiguredValue(agent, subgroupSelectors) };
+    }
+    const path: ConsoleAgent[] = [];
+    let current = agent;
+    while (!placements.has(current)) {
+      const parent = parentOf(current.member_id);
+      if (!parent) {
+        const selected = sections.selectedGroup(current);
+        placements.set(current, {
+          key: selected ?? sections.sectionOf([current]),
+          depth: 0,
+          matched: selected !== null,
+          subgroup: firstConfiguredValue(current, subgroupSelectors),
+        });
+        break;
+      }
+      path.push(current);
+      current = parent;
+    }
+    let placement = placements.get(current)!;
+    while (path.length) {
+      const child = path.pop()!;
+      const selected = placement.matched ? placement.key : sections.selectedGroup(child);
+      placement = {
+        key: selected ?? placement.key,
+        depth: placement.depth + 1,
+        matched: selected !== null,
+        subgroup: placement.subgroup ?? firstConfiguredValue(child, subgroupSelectors),
+      };
+      placements.set(child, placement);
+    }
+    return placement;
+  };
   for (const a of agents) {
     const childOfHost = parentById.has(a.member_id);
-    const chain = spawnChain(a, (memberId) => {
-      const parentId = parentById.get(memberId);
-      return parentId ? byId.get(parentId) : undefined;
-    });
-    const key = sections.sectionOf(chain);
-    const subgroup = configuredAgentSubgroup(a, config, parentById, byId);
+    const { key, depth, subgroup } = placementOf(a);
     if (!rowsByBucket.has(key)) rowsByBucket.set(key, []);
     rowsByBucket.get(key)!.push({
       agent: a,
       childOfHost,
-      depth: chain.length - 1,
+      depth,
       parentMemberId: parentById.get(a.member_id) || null,
-      subgroup,
+      subgroup: subgroup ?? fallbackSubgroup,
     });
   }
   return {
     rowsByBucket,
     parentById,
     host,
-    orderSubgroups: configuredSelectors(config, "subgroup_by").length > 0,
+    orderSubgroups: subgroupSelectors.length > 0,
   };
 }
 
@@ -1129,12 +1186,13 @@ function visibleSidebarAgents(classified: SidebarClassification, agents: Console
   for (const [id, parent] of classified.parentById) {
     if (visible.has(id) && visible.has(parent)) parentById.set(id, parent);
   }
+  const depths = agentDepths(parentById);
   const rowsByBucket = new Map<string, AgentRow[]>();
   for (const [section, rows] of classified.rowsByBucket) {
     const matches: AgentRow[] = [];
     for (const row of rows) {
       if (!visible.has(row.agent.member_id)) continue;
-      const depth = depthForAgent(row.agent, parentById);
+      const depth = depths.get(row.agent.member_id) ?? 0;
       matches.push(depth === row.depth ? row : {
         ...row,
         depth,
@@ -1234,9 +1292,26 @@ function orderedSectionNames(grouped: Map<string, AgentRow[]>, config?: ConsoleA
   });
 }
 
-function sectionConfigFor(name: string, config?: ConsoleAgentListConfig) {
-  const needle = name.toLowerCase();
-  return (config?.sections || []).find((section) => section.name?.toLowerCase() === needle) || null;
+function indexSidebarSections(config?: ConsoleAgentListConfig) {
+  const byName = new Map<string, ConsoleAgentSectionConfig>();
+  for (const section of config?.sections || []) {
+    const name = section.name?.toLowerCase();
+    // The first case-insensitive match supplies the placeholder.
+    if (name !== undefined && !byName.has(name)) byName.set(name, section);
+  }
+  return byName;
+}
+
+// Recheck storage after mounting and on scope changes, but keep the
+// memoized sort and navigation when the same keys come back in order.
+function reuseSidebarKeys<T extends string[] | Set<string>>(next: T) {
+  return (current: T): T => {
+    const previous = current.values();
+    for (const key of next) {
+      if (previous.next().value !== key) return next;
+    }
+    return previous.next().done ? current : next;
+  };
 }
 
 function defaultCollapsedSections(config?: ConsoleAgentListConfig): Set<string> {
@@ -1359,48 +1434,56 @@ function collectPinnedRows(rows: AgentRow[], pinnedAgentIds: Set<string> | undef
     childrenById.get(row.parentMemberId)!.push(row);
   }
 
-  const includeAncestors = (row: AgentRow): void => {
+  // Track the ancestor walk by row, so even repeated member ids
+  // with different parents follow each chain once.
+  const visited = new Set<AgentRow>();
+  for (const row of rows) {
+    if (!isAgentPinned(row.agent, pinnedAgentIds)) continue;
     let current: AgentRow | undefined = row;
-    const seen = new Set<string>();
-    while (current && !seen.has(current.agent.member_id)) {
-      seen.add(current.agent.member_id);
+    while (current && !visited.has(current)) {
+      visited.add(current);
       pinned.add(current.agent.member_id);
       current = current.parentMemberId ? rowById.get(current.parentMemberId) : undefined;
     }
-  };
-  const includeDescendants = (row: AgentRow): void => {
-    for (const child of childrenById.get(row.agent.member_id) || []) {
-      if (pinned.has(child.agent.member_id)) continue;
-      pinned.add(child.agent.member_id);
-      includeDescendants(child);
+    const pending = [row];
+    while (pending.length) {
+      for (const child of childrenById.get(pending.pop()!.agent.member_id) || []) {
+        if (pinned.has(child.agent.member_id)) continue;
+        pinned.add(child.agent.member_id);
+        pending.push(child);
+      }
     }
-  };
-
-  for (const row of rows) {
-    if (!isAgentPinned(row.agent, pinnedAgentIds)) continue;
-    includeAncestors(row);
-    includeDescendants(row);
   }
   return pinned;
 }
 
 function orderRowsBySubgroupOrder(rows: AgentRow[], bucket: string, subgroupOrder: string[] | undefined): AgentRow[] {
   if (rows.length <= 1) return rows;
-  const orderIndex = new Map(rows.map((row, index) => [row.agent.member_id, index] as const));
-  const defaultSubgroups = rows
-    .map((row) => row.subgroup)
-    .filter((value): value is string => Boolean(value));
-  const subgroupIds = applySidebarOrder(
-    Array.from(new Set(defaultSubgroups)).map((subgroup) => sidebarSubgroupStorageId(bucket, subgroup)),
-    subgroupOrder,
-  );
-  const subgroupRank = new Map(subgroupIds.map((id, index) => [id, index] as const));
+  const orderIndex = new Map<string, number>();
+  const subgroups = new Set<string>();
+  let hasParent = false;
+  for (const [index, row] of rows.entries()) {
+    orderIndex.set(row.agent.member_id, index);
+    if (row.subgroup) subgroups.add(row.subgroup);
+    if (row.parentMemberId) hasParent = true;
+  }
+  // Without families or subgroups, only duplicate member ids can change order.
+  if (!hasParent && !subgroups.size && orderIndex.size === rows.length) return rows;
+
+  // Saved keys include the section. Translate once per subgroup so the
+  // sort can compare its ranks without serializing keys for every pair.
+  const subgroupRank = new Map<string, number>();
+  if (subgroupOrder?.length) {
+    const byId = new Map(Array.from(subgroups, name => [sidebarSubgroupStorageId(bucket, name), name] as const));
+    for (const id of applySidebarOrder([...byId.keys()], subgroupOrder)) subgroupRank.set(byId.get(id)!, subgroupRank.size);
+  } else {
+    for (const name of subgroups) subgroupRank.set(name, subgroupRank.size);
+  }
   const byParent = new Map<string, AgentRow[]>();
-  const rowById = new Map(rows.map((row) => [row.agent.member_id, row]));
   const roots: AgentRow[] = [];
   for (const row of rows) {
     const parentId = row.parentMemberId || undefined;
-    if (parentId && rowById.has(parentId)) {
+    if (parentId && orderIndex.has(parentId)) {
       if (!byParent.has(parentId)) byParent.set(parentId, []);
       byParent.get(parentId)!.push(row);
     } else {
@@ -1408,8 +1491,8 @@ function orderRowsBySubgroupOrder(rows: AgentRow[], bucket: string, subgroupOrde
     }
   }
   const sortBySubgroup = (a: AgentRow, b: AgentRow) => {
-    const ar = a.subgroup ? subgroupRank.get(sidebarSubgroupStorageId(bucket, a.subgroup)) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
-    const br = b.subgroup ? subgroupRank.get(sidebarSubgroupStorageId(bucket, b.subgroup)) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
+    const ar = a.subgroup ? subgroupRank.get(a.subgroup)! : Number.MAX_SAFE_INTEGER;
+    const br = b.subgroup ? subgroupRank.get(b.subgroup)! : Number.MAX_SAFE_INTEGER;
     if (ar !== br) return ar - br;
     return (orderIndex.get(a.agent.member_id) ?? 0) - (orderIndex.get(b.agent.member_id) ?? 0);
   };
@@ -1418,18 +1501,33 @@ function orderRowsBySubgroupOrder(rows: AgentRow[], bucket: string, subgroupOrde
     (orderIndex.get(a.agent.member_id) ?? 0) - (orderIndex.get(b.agent.member_id) ?? 0),
   );
 
-  const ordered: AgentRow[] = [];
-  const visit = (row: AgentRow): void => {
-    ordered.push(row);
-    for (const child of byParent.get(row.agent.member_id) || []) visit(child);
-  };
-  for (const root of roots) visit(root);
-  return ordered;
+  return rowsInPreorder(roots, byParent);
 }
 
 /** The siblings an agent row can trade places with: same section, subgroup and parent. */
 function sidebarAgentContainer(bucket: string, subgroup: string | null, parentMemberId: string | null): string {
   return JSON.stringify([bucket, subgroup, parentMemberId]);
+}
+
+// Adjacent siblings share their drag container. Reuse just the previous
+// key within this section, and index parents only when a child needs it.
+// Membership includes pinned parents even when their rows moved to Pinned.
+function sectionContainer(bucket: string, members: AgentRow[]) {
+  let ids: Set<string> | undefined;
+  let lastParent: string | null = null;
+  let lastSubgroup: string | null = null;
+  let key: string | undefined;
+  return (row: AgentRow, subgroup: string | null) => {
+    const id = row.parentMemberId;
+    if (id && !ids) ids = new Set(members.map(member => member.agent.member_id));
+    const parent = id && ids?.has(id) ? id : null;
+    if (key === undefined || parent !== lastParent || subgroup !== lastSubgroup) {
+      key = sidebarAgentContainer(bucket, subgroup, parent);
+      lastParent = parent;
+      lastSubgroup = subgroup;
+    }
+    return key;
+  };
 }
 
 function buildSidebarVirtualRows(args: {
@@ -1449,13 +1547,14 @@ function buildSidebarVirtualRows(args: {
   const rows: SidebarVirtualRow[] = [];
   const flat = args.flat === true;
   const orderedSections = flat ? args.sectionNames : applySidebarOrder(args.sectionNames, args.sectionOrder);
-  const baseRows = orderedSections.flatMap((bucket) => args.grouped.get(bucket) || []);
-  const baseOrderIndex = new Map(baseRows.map((row, index) => [row.agent.member_id, index] as const));
+  const baseRows = args.pinnedAgentIds?.size
+    ? orderedSections.flatMap((bucket) => args.grouped.get(bucket) || [])
+    : [];
   const pinnedRowIds = collectPinnedRows(baseRows, args.pinnedAgentIds);
   if (pinnedRowIds.size > 0) {
     const pinnedRows = orderRowsPreorderByIndex(
       baseRows.filter((row) => pinnedRowIds.has(row.agent.member_id)),
-      baseOrderIndex,
+      new Map(baseRows.map((row, index) => [row.agent.member_id, index] as const)),
       args.order,
     );
     const collapsedPinned = args.searchActive ? false : args.collapsedSections.has(PINNED_SECTION_NAME);
@@ -1483,10 +1582,19 @@ function buildSidebarVirtualRows(args: {
   }
 
   const orderSubgroups = !flat && configuredSelectors(args.grouping, "subgroup_by").length > 0;
+  // Only empty categories need the configured placeholder, including
+  // categories whose members have all moved to Pinned.
+  let sections: Map<string, ConsoleAgentSectionConfig> | undefined;
   for (const bucket of orderedSections) {
-    const list = (args.grouped.get(bucket) || []).filter((row) => !pinnedRowIds.has(row.agent.member_id));
-    const sectionConfig = flat ? null : sectionConfigFor(bucket, args.grouping);
-    if (list.length === 0 && !sectionConfig) continue;
+    const all = args.grouped.get(bucket) || [];
+    const list = pinnedRowIds.size ? all.filter((row) => !pinnedRowIds.has(row.agent.member_id)) : all;
+    let sectionConfig: ConsoleAgentSectionConfig | null = null;
+    if (!list.length) {
+      if (flat) continue;
+      sections ??= indexSidebarSections(args.grouping);
+      sectionConfig = sections.get(bucket.toLowerCase()) ?? null;
+      if (!sectionConfig) continue;
+    }
     if (flat) {
       // A flat roster has no category headers; its one header only
       // separates it from the Pinned section above.
@@ -1529,18 +1637,14 @@ function buildSidebarVirtualRows(args: {
     }
 
     const orderedList = orderRowsBySubgroupOrder(list, bucket, args.subgroupOrder);
-    // A row's parent is any row of the section, pinned or not: a child left
-    // here when a sibling was pinned (taking the parent to Pinned) is still
-    // sorted as the parent's child, so it keeps the parent's container.
-    const listIds = new Set((args.grouped.get(bucket) || []).map((row) => row.agent.member_id));
-    const subgroups = new Set(orderedList.map((row) => row.subgroup).filter((value): value is string => Boolean(value)));
-    const showSubgroups = orderSubgroups
-      && subgroups.size > (args.grouping?.collapse_single_subgroup === false ? 0 : 1);
+    const container = sectionContainer(bucket, all);
     const subgroupCounts = new Map<string, number>();
-    for (const row of orderedList) {
-      if (!row.subgroup) continue;
-      subgroupCounts.set(row.subgroup, (subgroupCounts.get(row.subgroup) || 0) + 1);
+    if (orderSubgroups) {
+      for (const row of orderedList) {
+        if (row.subgroup) subgroupCounts.set(row.subgroup, (subgroupCounts.get(row.subgroup) || 0) + 1);
+      }
     }
+    const showSubgroups = subgroupCounts.size > (args.grouping?.collapse_single_subgroup === false ? 0 : 1);
 
     let lastSubgroup: string | null = null;
     let currentSubgroupCollapsed = false;
@@ -1565,13 +1669,12 @@ function buildSidebarVirtualRows(args: {
         });
       }
       if (currentSubgroupCollapsed) continue;
-      const parent = row.parentMemberId && listIds.has(row.parentMemberId) ? row.parentMemberId : null;
       rows.push({
         kind: "agent",
         key: `agent:${row.agent.member_id}`,
         bucket,
         row,
-        container: sidebarAgentContainer(bucket, orderSubgroups ? row.subgroup ?? null : null, parent),
+        container: container(row, orderSubgroups ? row.subgroup ?? null : null),
       });
     }
   }
@@ -1608,6 +1711,7 @@ function groupSidebarAgentsByMob(
   for (const [child, parent] of classified.parentById) {
     if (mobOf.get(child) === mobOf.get(parent)) parentById.set(child, parent);
   }
+  const depths = agentDepths(parentById);
   const byMob = new Map<string, AgentRow[]>();
   for (const row of rows) {
     const bucket = sidebarMobBucket(mobOf.get(row.agent.member_id) ?? fallback);
@@ -1616,7 +1720,7 @@ function groupSidebarAgentsByMob(
       ...row,
       subgroup: null,
       childOfHost: parentById.has(row.agent.member_id),
-      depth: depthForAgent(row.agent, parentById),
+      depth: depths.get(row.agent.member_id) ?? 0,
       parentMemberId: parentById.get(row.agent.member_id) || null,
     });
     byMob.set(bucket, list);
@@ -1645,13 +1749,14 @@ function buildMobSidebarVirtualRows(args: {
   order?: SidebarSortContext;
 }): SidebarVirtualRow[] {
   const rows: SidebarVirtualRow[] = [];
-  const baseRows = args.tree.flatMap((mob) => args.grouped.get(sidebarMobBucket(mob.mobId)) || []);
-  const baseOrderIndex = new Map(baseRows.map((row, index) => [row.agent.member_id, index] as const));
+  const baseRows = args.pinnedAgentIds?.size
+    ? args.tree.flatMap((mob) => args.grouped.get(sidebarMobBucket(mob.mobId)) || [])
+    : [];
   const pinnedRowIds = collectPinnedRows(baseRows, args.pinnedAgentIds);
   if (pinnedRowIds.size > 0) {
     const pinnedRows = orderRowsPreorderByIndex(
       baseRows.filter((row) => pinnedRowIds.has(row.agent.member_id)),
-      baseOrderIndex,
+      new Map(baseRows.map((row, index) => [row.agent.member_id, index] as const)),
       args.order,
     );
     const collapsedPinned = args.searchActive ? false : args.collapsedSections.has(PINNED_SECTION_NAME);
@@ -1678,17 +1783,18 @@ function buildMobSidebarVirtualRows(args: {
     }
   }
 
-  const parentOf = new Map(args.tree.map((mob) => [mob.mobId, mob.parentMobId] as const));
-  const shown = new Set<string>();
-  for (const mob of args.tree) {
-    const hasRows = (args.grouped.get(sidebarMobBucket(mob.mobId)) || []).length > 0;
-    if (args.searchActive && !hasRows) continue;
-    const seen = new Set<string>();
-    let current: string | null | undefined = mob.mobId;
-    while (current && !seen.has(current) && parentOf.has(current)) {
-      seen.add(current);
-      shown.add(current);
-      current = parentOf.get(current);
+  // Without a filter every listed mob is eligible, including empty ones.
+  // For matches sharing an ancestor, its path is already marked.
+  const shown = args.searchActive ? new Set<string>() : null;
+  if (shown) {
+    const parentOf = new Map(args.tree.map((mob) => [mob.mobId, mob.parentMobId] as const));
+    for (const mob of args.tree) {
+      if (!args.grouped.get(sidebarMobBucket(mob.mobId))?.length) continue;
+      let current: string | null | undefined = mob.mobId;
+      while (current && !shown.has(current) && parentOf.has(current)) {
+        shown.add(current);
+        current = parentOf.get(current);
+      }
     }
   }
   const baseDepth = args.tree.reduce((least, mob) => Math.min(least, mob.depth), Number.POSITIVE_INFINITY);
@@ -1698,10 +1804,10 @@ function buildMobSidebarVirtualRows(args: {
       if (mob.depth > hiddenBelow) continue;
       hiddenBelow = null;
     }
-    if (!shown.has(mob.mobId)) continue;
+    if (!mob.mobId || (shown && !shown.has(mob.mobId))) continue;
     const bucket = sidebarMobBucket(mob.mobId);
     const all = args.grouped.get(bucket) || [];
-    const list = all.filter((row) => !pinnedRowIds.has(row.agent.member_id));
+    const list = pinnedRowIds.size ? all.filter((row) => !pinnedRowIds.has(row.agent.member_id)) : all;
     const collapsed = args.searchActive ? false : args.collapsedSections.has(bucket);
     rows.push({
       kind: "section",
@@ -1720,15 +1826,14 @@ function buildMobSidebarVirtualRows(args: {
       hiddenBelow = mob.depth;
       continue;
     }
-    const listIds = new Set(all.map((row) => row.agent.member_id));
+    const container = sectionContainer(bucket, all);
     for (const row of list) {
-      const parent = row.parentMemberId && listIds.has(row.parentMemberId) ? row.parentMemberId : null;
       rows.push({
         kind: "agent",
         key: `agent:${row.agent.member_id}`,
         bucket,
         row,
-        container: sidebarAgentContainer(bucket, null, parent),
+        container: container(row, null),
       });
     }
   }
@@ -1826,6 +1931,24 @@ function sidebarNavigationRows(model: SidebarNavigationModel): SidebarVirtualRow
     for (const child of node.children) visit(child);
   };
   for (const node of model.nodes) visit(node);
+  return rows;
+}
+
+/**
+ * Both row builders already emit navigation preorder, omitting the children
+ * of collapsed groups. With unique keys and nonempty labels the model returns
+ * exactly these rows. Agent titles always have a fallback, so leave them
+ * to the visible window unless a sort or search needs them earlier.
+ */
+function visibleNavigationRows(rows: SidebarVirtualRow[]): SidebarVirtualRow[] {
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!row.key || seen.has(row.key) || (row.kind !== "agent" && !sidebarNavigationLabel(row))) {
+      // Normalization can drop a whole group, including its children.
+      return sidebarNavigationRows(sidebarNavigationModelFromRows(rows));
+    }
+    seen.add(row.key);
+  }
   return rows;
 }
 
@@ -2548,14 +2671,14 @@ export const Sidebar = React.memo(function Sidebar({
     () => readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || [],
   );
   React.useEffect(() => {
-    setAgentOrder(readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []);
+    setAgentOrder(reuseSidebarKeys(readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []));
   }, [agentOrderStorageKey]);
   // Another tab of this console reordered agents or changed the view.
   React.useEffect(() => {
     if (typeof window === "undefined") return undefined;
     const onStorage = (event: StorageEvent) => {
       if (event.key === agentOrderStorageKey) {
-        setAgentOrder(readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []);
+        setAgentOrder(reuseSidebarKeys(readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []));
       } else if (event.key === viewStorageKey) {
         setStoredView(readConsoleSidebarView(localSidebarStorage(), viewStorageKey));
       }
@@ -2708,13 +2831,13 @@ export const Sidebar = React.memo(function Sidebar({
     return readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || [];
   });
   React.useEffect(() => {
-    setSectionOrder(readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || []);
+    setSectionOrder(reuseSidebarKeys(readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || []));
   }, [sectionOrderStorageKey]);
   const [subgroupOrder, setSubgroupOrder] = React.useState<string[]>(() => {
     return readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || [];
   });
   React.useEffect(() => {
-    setSubgroupOrder(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []);
+    setSubgroupOrder(reuseSidebarKeys(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []));
   }, [subgroupOrderStorageKey]);
   const classified = React.useMemo(
     () => filtered.length === agents.length ? allRows : visibleSidebarAgents(allRows, filtered),
@@ -2727,18 +2850,23 @@ export const Sidebar = React.memo(function Sidebar({
     () => ((flat || byMob) && view.sortBy !== "manual" ? null : orderSidebarGroups(classified, sortContext)),
     [byMob, classified, flat, sortContext, view.sortBy],
   );
-  const categorySequence = React.useMemo(
+  // Category view needs the complete order only when committing a move.
+  const readCategorySequence = React.useCallback(
     () => (categoryGrouped && view.sortBy === "manual"
       ? sidebarCategorySequence(categoryGrouped, grouping, sectionOrder, subgroupOrder)
       : []),
     [categoryGrouped, grouping, sectionOrder, subgroupOrder, view.sortBy],
   );
+  const categorySequence = React.useMemo(
+    () => byMob || flat ? readCategorySequence() : null,
+    [byMob, flat, readCategorySequence],
+  );
   const grouped = React.useMemo(() => {
     if (byMob) {
-      const defaultRank = new Map(categorySequence.map((row, index) => [row.agent.member_id, index] as const));
+      const defaultRank = new Map(categorySequence?.map((row, index) => [row.agent.member_id, index] as const));
       return groupSidebarAgentsByMob(classified, chosenMobTree, primaryMobId, sortContext, defaultRank);
     }
-    return !flat && categoryGrouped ? categoryGrouped : orderFlatSidebarGroup(classified, categorySequence, sortContext);
+    return !flat && categoryGrouped ? categoryGrouped : orderFlatSidebarGroup(classified, categorySequence ?? [], sortContext);
   }, [byMob, categoryGrouped, categorySequence, chosenMobTree, classified, flat, primaryMobId, sortContext]);
   const sectionNames = React.useMemo(
     () => byMob
@@ -2764,13 +2892,13 @@ export const Sidebar = React.memo(function Sidebar({
     return collapsedSectionsForStorage(grouping, sectionCollapseStorageKey);
   });
   React.useEffect(() => {
-    setCollapsedSections(collapsedSectionsForStorage(grouping, sectionCollapseStorageKey));
+    setCollapsedSections(reuseSidebarKeys(collapsedSectionsForStorage(grouping, sectionCollapseStorageKey)));
   }, [defaultCollapsedKey, grouping, sectionCollapseStorageKey]);
   const [collapsedSubgroups, setCollapsedSubgroups] = React.useState<Set<string>>(() => {
     return collapsedSubgroupsForStorage(subgroupCollapseStorageKey);
   });
   React.useEffect(() => {
-    setCollapsedSubgroups(collapsedSubgroupsForStorage(subgroupCollapseStorageKey));
+    setCollapsedSubgroups(reuseSidebarKeys(collapsedSubgroupsForStorage(subgroupCollapseStorageKey)));
   }, [subgroupCollapseStorageKey]);
   const customSidebarButtons = React.useMemo(
     () => (customButtons || []).filter((button) => button.id && button.label && (button.control || button.href || button.panel)),
@@ -2831,13 +2959,6 @@ export const Sidebar = React.memo(function Sidebar({
     });
     setOrderAnnouncement(`Moved subgroup ${sidebarSubgroupStorageLabel(draggedId)} ${where} ${sidebarSubgroupStorageLabel(target)}.`);
   }, [subgroupIdsForBucket, subgroupOrderStorageKey]);
-  // Every agent's key in the category order, whichever view is shown: a
-  // move lists them all first, so either view's first move stores the same
-  // list and the other view keeps its order apart from the moved agent.
-  const presentAgentKeys = React.useMemo(
-    () => categorySequence.map((row) => sidebarAgentOrderKey(row.agent)),
-    [categorySequence],
-  );
   // Why agents cannot be reordered right now, or null when they can.
   const agentReorderBlocked = view.sortBy !== "manual"
     ? "Choose Manual under Sort by in the roster view options to reorder agents."
@@ -2862,7 +2983,7 @@ export const Sidebar = React.memo(function Sidebar({
     const next = sidebarAgentOrderAfterMove({
       stored: agentOrder,
       agents,
-      present: presentAgentKeys,
+      present: (categorySequence ?? readCategorySequence()).map((row) => sidebarAgentOrderKey(row.agent)),
       siblings: siblings.map((row) => sidebarAgentOrderKey(row.row.agent)),
       dragged: draggedId,
       target,
@@ -2880,7 +3001,7 @@ export const Sidebar = React.memo(function Sidebar({
       return found ? sidebarAgentTitle(found.row.agent) : key;
     };
     setOrderAnnouncement(`Moved ${labelOf(draggedId)} ${where === "before" ? "above" : "below"} ${labelOf(target)}.`);
-  }, [agentOrder, agentOrderStorageKey, agents, presentAgentKeys]);
+  }, [agentOrder, agentOrderStorageKey, agents, categorySequence, readCategorySequence]);
   const handleSectionOrderKeyDown = React.useCallback((event: React.KeyboardEvent<HTMLElement>, bucket: string) => {
     if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     const ordered = applySidebarOrder(sectionNames, sectionOrder);
@@ -3035,9 +3156,9 @@ export const Sidebar = React.memo(function Sidebar({
       window.removeEventListener("pointercancel", onCancel);
     };
   }, [draggingOrder, finishPointerOrderDrag, movePointerOrderDrag]);
-  const sidebarNavigationModel = React.useMemo<SidebarNavigationModel>(() => {
+  const virtualRows = React.useMemo<SidebarVirtualRow[]>(() => {
     if (byMob) {
-      return sidebarNavigationModelFromRows(buildMobSidebarVirtualRows({
+      return visibleNavigationRows(buildMobSidebarVirtualRows({
         tree: chosenMobTree,
         grouped,
         collapsedSections,
@@ -3046,7 +3167,7 @@ export const Sidebar = React.memo(function Sidebar({
         order: sortContext,
       }));
     }
-    return buildStockSidebarNavigationModel({
+    return visibleNavigationRows(buildSidebarVirtualRows({
       sectionNames,
       grouped,
       grouping,
@@ -3058,12 +3179,8 @@ export const Sidebar = React.memo(function Sidebar({
       searchActive,
       flat,
       order: sortContext,
-    });
+    }));
   }, [byMob, chosenMobTree, sectionNames, grouped, grouping, collapsedSections, collapsedSubgroups, pinnedAgentIds, sectionOrder, subgroupOrder, searchActive, flat, sortContext]);
-  const virtualRows = React.useMemo<SidebarVirtualRow[]>(
-    () => sidebarNavigationRows(sidebarNavigationModel),
-    [sidebarNavigationModel],
-  );
   virtualRowsRef.current = virtualRows;
   const branches = React.useMemo(() => sidebarBranches(virtualRows), [virtualRows]);
   const agentSiblingCounts = React.useMemo(() => {

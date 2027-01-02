@@ -32,6 +32,30 @@ function op(id: string, extra: WorkGraphWireItem["operational"] = {}): WorkGraph
 }
 
 describe("operational queue", () => {
+  it("defers graph bindings in Queue and resolves the latest snapshot on opening Outline", () => {
+    let reads = 0;
+    const snapshot = (goal: string) => data([item(goal), item("child", { status: "blocked" })], {
+      operational: true, finishedHeld: false,
+      edges: [{ kind: "blocks", from_id: goal, to_id: "child" }],
+      readyItemIds: [goal],
+      attention: [{ binding_id: "agent", get work_ref() { reads++; return { item_id: goal }; } }],
+    });
+    const panel = (state: WorkGraphPanelData) => <WorkGraphPanel data={state} canManage={false} onRefresh={vi.fn()} />;
+    const view = render(panel(snapshot("original")));
+    expect(view.getByTestId("workgraph-summary").textContent).toContain("1 blocked");
+    const next = snapshot("current");
+    view.rerender(panel(next));
+    view.rerender(panel({ ...next, finishedCounts: { total: 7, failed: 3 } }));
+    expect(view.getByTestId("workgraph-summary").textContent).toContain("9 items");
+    expect(view.getByTestId("workgraph-summary").textContent).toContain("3 failed");
+    expect(view.getByTestId("workgraph-queue-item:current")).toBeTruthy();
+    expect(reads).toBe(0);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    expect(reads).toBeGreaterThan(0);
+    expect(view.getByTestId("workgraph-goal-open:current")).toBeTruthy();
+    expect(view.queryByTestId("workgraph-goal-open:original")).toBeNull();
+  });
+
   it("keeps large holder lists bounded and lets the keyboard reach and clear a holder after refresh", () => {
     const items = Array.from({ length: 1000 }, (_, i) => item("row-" + i, {
       status: "in_progress", claim: { ...claim("agent-" + i),
@@ -155,6 +179,55 @@ describe("operational queue", () => {
     expect(byId.get("open")?.state).toBe("Ready");
     expect(result.rows.filter(row => row.scopes.includes("waiting")).map(row => row.id))
       .toEqual(["wait", "blocked", "later", "goal"]);
+  });
+
+  it("orders tied work across pages without parsing creation dates in the comparator", () => {
+    let reads = 0;
+    const items = Array.from({ length: 1560 }, (_, index) => {
+      const row = item("row-" + index);
+      const stamp = at((index * 431) % 29);
+      Object.defineProperty(row, "created_at", { get() { reads++; return stamp; } });
+      return row;
+    });
+    const rows = workQueue(data(items, { readyItemIds: items.map(row => row.id!) }))!.rows;
+    reads = 0;
+    rows.sort(queueOrder);
+    expect(reads).toBe(0);
+    expect(rows.map(row => row.id)).toEqual(items.sort((a, b) =>
+      Date.parse(a.created_at!) - Date.parse(b.created_at!) || a.id!.localeCompare(b.id!)).map(row => row.id));
+    const unknown = workQueue(data([item("b", { created_at: "bad" }), item("a", { created_at: undefined })]))!;
+    expect(unknown.rows.sort(queueOrder).map(row => row.id)).toEqual(["a", "b"]);
+  });
+
+  it("keeps queue rows for count-only updates but rechecks readiness, revision and access", () => {
+    const task = item("goal");
+    let reads = 0;
+    Object.defineProperty(task, "created_at", { get() { reads++; return at(0); } });
+    const snapshot = data([task, item("dependency")], { readyItemIds: ["goal"], finishedHeld: false });
+    const panel = (changes: Partial<WorkGraphPanelData>) => <WorkGraphQueue
+      data={{ ...snapshot, ...changes }} scope="current" onScope={vi.fn()} onRefresh={vi.fn()} />;
+    const page = render(panel({}));
+    const row = () => page.getByTestId("workgraph-queue-item:goal");
+    expect(row()).toHaveTextContent("Ready to claim");
+    expect(reads).toBeGreaterThan(0);
+    reads = 0;
+    page.rerender(panel({ refreshing: true, finishedCounts: { total: 81, failed: 4 } }));
+    expect(page.getByTestId("workgraph-queue:history")).toHaveTextContent("81");
+    expect(reads).toBe(0);
+    page.rerender(panel({ edges: [{ ...keys, from_id: "dependency", to_id: "goal", kind: "blocks" }] }));
+    expect(row()).toHaveTextContent("Needs dependency");
+    page.rerender(panel({ readyItemIds: [] }));
+    expect(row()).toHaveTextContent("Unknown");
+    page.rerender(panel({ items: [item("goal", { title: "Updated", revision: 4 })] }));
+    expect(row()).toHaveTextContent("Updated");
+    expect(row()).toHaveTextContent("revision 4");
+    for (const changes of [{ unreadableItemIds: ["goal"] }, { outsideSnapshotIds: ["goal"] },
+      { denied: true }, { unavailable: true }, { error: "failed" }, { moved: true }]) {
+      page.rerender(panel({}));
+      expect(row()).toHaveTextContent("Ready to claim");
+      page.rerender(panel(changes));
+      expect(page.queryByTestId("workgraph-queue-item:goal")).toBeNull();
+    }
   });
 
   it("orders ready work by priority then visible evidence, excluding unrelated or inaccessible events and updates", () => {
@@ -605,4 +678,45 @@ describe("operator wait notes", () => {
     await page.findByText(/Revision conflict/);
     expect(update).toHaveBeenCalledExactlyOnceWith({ id: "later", namespace: "team", expected_revision: 4, wait_note: { op: "clear" } });
   });
+});
+
+it("keeps History interactive but read-only during the first page, including across a split", () => {
+  const finished = item("recent", { status: "completed" });
+  const live = item("active");
+  const snapshot = data([live], { finishedHeld: false,
+    historyPreview: { items: [finished], capturedAt: at(30) } });
+  const recovery = vi.fn(() => <button>Mutation</button>);
+  const queue = (value: WorkGraphPanelData, scope: "current" | "history" = "history") =>
+    <WorkGraphQueue data={value} scope={scope} onScope={vi.fn()} onRefresh={vi.fn()} recovery={recovery} />;
+  const view = render(queue(snapshot));
+  expect(view.getByTestId("workgraph-history-preview")).toBeTruthy();
+  const row = view.getByTestId("workgraph-queue-item:recent");
+  fireEvent.click(row.querySelector("summary")!);
+  expect(row).toHaveAttribute("open");
+  expect(recovery).not.toHaveBeenCalled();
+  view.rerender(queue(data([live, finished], { finishedHeld: true })));
+  expect(view.getByTestId("workgraph-queue-item:recent")).toBe(row);
+  expect(row).toHaveAttribute("open");
+  expect(view.queryByTestId("workgraph-history-preview")).toBeNull();
+  view.rerender(queue(snapshot, "current"));
+  expect(view.queryByTestId("workgraph-queue-item:recent")).toBeNull();
+  expect(view.getByTestId("workgraph-queue-item:active")).toBeTruthy();
+  view.rerender(queue({ ...snapshot, denied: true }));
+  expect(view.queryByTestId("workgraph-queue-item:recent")).toBeNull();
+});
+
+it("shows the preview capture time without the older zero History count", () => {
+  const live = item("active");
+  const snapshot = data([live], { operational: true, finishedHeld: false, finishedCounts: { total: 0, failed: 0 },
+    historyPreview: { items: [{ ...live, status: "completed" }], capturedAt: at(35) } });
+  const page = render(<WorkGraphPanel data={snapshot} canManage={false} onRefresh={vi.fn()} />);
+  const history = page.getByTestId("workgraph-queue:history");
+  expect(history).toHaveTextContent("History 0");
+  fireEvent.click(history);
+  expect(history.querySelector(".cc-count")).toBeNull();
+  expect(page.getByTestId("workgraph-history-preview").querySelector("time")).toHaveAttribute("datetime", at(35));
+  expect(page.queryByTestId("workgraph-summary")).toBeNull();
+  fireEvent.click(page.getByTestId("workgraph-queue:current"));
+  expect(history).toHaveTextContent("History 0");
+  expect(page.getByTestId("workgraph-summary")).toHaveTextContent("1 item");
 });

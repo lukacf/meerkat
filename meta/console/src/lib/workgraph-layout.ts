@@ -497,21 +497,64 @@ export function workGraphCriticalPath(
 
 /// Reads one snapshot into the model every WorkGraph view draws from.
 export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel {
+  return prepareWorkGraphModel(input).model;
+}
+
+/// The Queue draws its own rows. Its header still needs the ledger counts
+/// and critical path, including tie-breaking by creation time. Keep the
+/// remaining layout and readiness checks on demand for this same snapshot.
+export function prepareWorkGraphModel(input: WorkGraphModelInput) {
   const now = input.now ?? Date.now();
-  // The time of the read, where the snapshot says it.
-  const captured = input.capturedAt ? Date.parse(input.capturedAt) : Number.NaN;
-  const readAt = Number.isFinite(captured) ? captured : now;
   const byId = new Map<string, WorkGraphWireItem>();
   for (const item of input.items) {
     if (typeof item.id === "string" && item.id) byId.set(item.id, item);
   }
-  const invalidCount = input.items.length - byId.size;
   const order = [...byId.keys()].sort((left, right) => {
     const leftKey = byId.get(left)?.created_at || "";
     const rightKey = byId.get(right)?.created_at || "";
     if (leftKey !== rightKey) return leftKey < rightKey ? -1 : 1;
     return left < right ? -1 : left === right ? 0 : 1;
   });
+  const summary = {
+    total: byId.size,
+    open: 0,
+    inProgress: 0,
+    blocked: 0,
+    completed: 0,
+    cancelled: 0,
+    failed: 0,
+  };
+  for (const item of byId.values()) {
+    const status = workGraphItemStatus(item);
+    if (status === "in_progress") summary.inProgress += 1;
+    else if (status === "blocked") summary.blocked += 1;
+    else if (status === "completed") summary.completed += 1;
+    else if (status === "cancelled") summary.cancelled += 1;
+    else if (status === "failed") summary.failed += 1;
+    else summary.open += 1;
+  }
+
+  const criticalPath = workGraphCriticalPath(order, byId, input.edges);
+  let model: WorkGraphModel | undefined;
+  return {
+    items: input.items,
+    edges: input.edges,
+    summary,
+    criticalPath,
+    get model() {
+      return model ??= finishWorkGraphModel(input, now, byId, order, criticalPath,
+        { ...summary, ready: 0, inProgressOwners: 0 });
+    },
+  };
+}
+
+function finishWorkGraphModel(
+  input: WorkGraphModelInput, now: number, byId: Map<string, WorkGraphWireItem>,
+  order: string[], critical: WorkGraphModel["criticalPath"], counts: WorkGraphCounts,
+): WorkGraphModel {
+  // The time of the read, where the snapshot says it.
+  const captured = input.capturedAt ? Date.parse(input.capturedAt) : Number.NaN;
+  const readAt = Number.isFinite(captured) ? captured : now;
   const rank = new Map(order.map((id, index) => [id, index]));
   const byOrder = (a: string, b: string) => (rank.get(a) ?? 0) - (rank.get(b) ?? 0);
 
@@ -620,7 +663,6 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
 
   const readySet = Array.isArray(input.readyItemIds) ? new Set(input.readyItemIds) : null;
   const outside = input.outsideSnapshotIds?.length ? new Set(input.outsideSnapshotIds) : null;
-  const critical = workGraphCriticalPath(order, byId, input.edges);
   const criticalSet = new Set(critical.itemIds);
 
   const items = new Map<string, WorkGraphModelItem>();
@@ -783,28 +825,12 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     }
   }
 
-  const counts: WorkGraphCounts = {
-    total: items.size,
-    open: 0,
-    inProgress: 0,
-    blocked: 0,
-    completed: 0,
-    cancelled: 0,
-    failed: 0,
-    ready: 0,
-    inProgressOwners: 0,
-  };
   const owners = new Set<string>();
   for (const entry of items.values()) {
     if (entry.status === "in_progress") {
-      counts.inProgress += 1;
       const owner = workGraphItemOwner(entry.item);
       if (owner) owners.add(owner.key || owner.name);
-    } else if (entry.status === "blocked") counts.blocked += 1;
-    else if (entry.status === "completed") counts.completed += 1;
-    else if (entry.status === "cancelled") counts.cancelled += 1;
-    else if (entry.status === "failed") counts.failed += 1;
-    else counts.open += 1;
+    }
     if (entry.ready) counts.ready += 1;
   }
   counts.inProgressOwners = owners.size;
@@ -817,7 +843,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     criticalPath: critical,
     counts,
     readySource: readySet ? "server" : "client",
-    invalidCount,
+    invalidCount: input.items.length - byId.size,
     finishedHeld: input.finishedHeld !== false,
     historyComplete: input.finishedHeld !== false && !input.truncated && input.liveComplete !== false,
     liveComplete: input.liveComplete !== false,

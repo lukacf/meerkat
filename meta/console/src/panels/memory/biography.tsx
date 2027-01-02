@@ -280,6 +280,8 @@ function StoryStep({
 
 export function Biography({
   detail,
+  recordFailure,
+  reviewState,
   dreams,
   auditVerdicts,
   recordTitles,
@@ -292,6 +294,8 @@ export function Biography({
   onPurgeRecord,
 }: {
   detail: MemoryRecordDetail;
+  recordFailure: React.ReactNode;
+  reviewState: "loading" | "failed" | "restricted" | "ready";
   dreams: MemoryDreamRun[];
   auditVerdicts: MemoryAuditVerdictEntry[];
   recordTitles: ReadonlyMap<string, string>;
@@ -470,6 +474,7 @@ export function Biography({
       actions={<CopyButton text={JSON.stringify(record, null, 2)} label="Copy record JSON" className="memory-copy-json" />}
       technical={technical}
     >
+      {recordFailure}
       {supersededBy ? (
         <Notice testId="memory-detail-replaced" className="memory-detail__notice">
           A newer version replaced this record.{" "}
@@ -768,7 +773,11 @@ export function Biography({
           testId="memory-detail-dreams"
           meta={touchingRuns.length + verdicts.length > 0 ? plural(touchingRuns.length + verdicts.length, "review") : undefined}
         >
-          {touchingRuns.length > 0 || verdicts.length > 0 ? (
+          {reviewState === "loading" ? (
+            <p className="memory-caption" role="status">Loading reviews…</p>
+          ) : reviewState === "failed" ? (
+            <p className="memory-caption" role="status">Reviews could not be loaded.</p>
+          ) : touchingRuns.length > 0 || verdicts.length > 0 ? (
             <RowList className="memory-detail__rows">
               {verdicts.map((verdict) => (
                 <ListRow
@@ -799,6 +808,8 @@ export function Biography({
                 />
               ))}
             </RowList>
+          ) : reviewState === "restricted" ? (
+            <p className="memory-caption">Access to review history is limited.</p>
           ) : (
             <p className="memory-caption">
               No sampled dream run mentions this record. Each dream run lists a sample of up to 12

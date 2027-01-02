@@ -495,6 +495,34 @@ describe("ConnectionPicker", () => {
     expect(onRequestBulkAction).not.toHaveBeenCalled();
   });
 
+  test("uses the first permission and last operation in either direction, scoped to the selected source", () => {
+    const onRequestMutation = vi.fn();
+    const management: TopologyManagementState = {
+      ...editable,
+      affordances: [
+        { ...editable.affordances[0], edge: { from: "triage", to: "commander" }, expectedRevision: 71 },
+        { ...editable.affordances[0], actions: { disconnect: { state: "denied" } } },
+        { ...editable.affordances[0], edge: { from: "comms", to: "triage" } },
+      ],
+      operations: [
+        { operationId: "old", edge: { from: "commander", to: "triage" }, action: "disconnect", status: "running" },
+        { operationId: "done", edge: { from: "triage", to: "commander" }, action: "disconnect", status: "succeeded" },
+        { operationId: "busy", edge: { from: "triage", to: "comms" }, action: "disconnect", status: "queued" },
+        { operationId: "other", action: "connect", status: "running" },
+      ],
+    };
+    const picker = (sourceId: string) => (
+      <ConnectionPicker endpoints={endpoints} edges={[]} sourceId={sourceId}
+        management={management} onRequestMutation={onRequestMutation} />
+    );
+    const { rerender } = render(picker("commander"));
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect Triage from Commander" }));
+    expect(onRequestMutation).toHaveBeenCalledWith(expect.objectContaining({ expectedRevision: 71 }));
+    rerender(picker("comms"));
+    expect(screen.getByRole("button", { name: "Pending Triage from Communications" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Connect Commander to Communications" })).toBeDisabled();
+  });
+
   test("searches a capped roster of hundreds without rendering every row", async () => {
     const largeRoster: TopologyEndpoint[] = Array.from({ length: 260 }, (_, index) => ({
       ref: { id: `endpoint-${index}` },

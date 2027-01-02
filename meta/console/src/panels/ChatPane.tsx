@@ -65,7 +65,7 @@ import {
 } from "../lib/composer-attachment-text";
 import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-rows";
 import { countRender } from "../lib/render-counts";
-import { useTurnWindow, type TurnWindow } from "./transcript-window";
+import { MAX_FIRST_PAINT_TURNS, recentlyMeasured, RETURN_TURNS, TURN_FIND_BAND, useTurnWindow, type TurnWindow } from "./transcript-window";
 import { useVisibleTurns } from "./visible-turns";
 import { turnRailRange } from "./turn-rail-range";
 import { ChatHeader, runningToolOf, visibleChatPhase } from "./chat-header";
@@ -379,7 +379,6 @@ export const TRANSCRIPT_WINDOW_STEP = 120;
 // Measuring a new window requires mounting every unmeasured turn, including
 // parsing its Markdown. Give the latest replies a paint first, then let
 // React interrupt the rest for typing or navigation.
-const MAX_FIRST_PAINT_TURNS = 4;
 const HISTORY_TRIGGER_PX = 32;
 
 // Keep a predecessor for ordinary replies. A very long reply can fill
@@ -410,6 +409,7 @@ function useOpeningTranscript(
   turns: ChatTurn[],
   enabled: boolean,
   bodyRef: React.RefObject<HTMLDivElement | null>,
+  savedPage: { returning: boolean } | undefined,
 ): number {
   // Zero means the normal window. Remember the chosen suffix on commit:
   // updates to the same page must never shrink it under focus or selection.
@@ -421,20 +421,26 @@ function useOpeningTranscript(
   if (enabled && count > MAX_FIRST_PAINT_TURNS
       && typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
       && (page?.identity !== identity || page.count === count)) {
-    size = page?.identity === identity ? page.size : initialTailSize(turns);
+    // On a long saved page, let the newest short replies paint first too.
+    // Keep the cold suffix within the observer's initial measurement limit.
+    // Only a measured return can validate the prefix with a larger suffix.
+    if (page?.identity === identity) size = page.size;
+    else if (savedPage?.returning) size = RETURN_TURNS;
+    else size = initialTailSize(turns) || (savedPage ? MAX_FIRST_PAINT_TURNS : 0);
     if (size && expanded?.identity === identity) size = expanded.size;
   }
   React.useLayoutEffect(() => {
     if (!count) return;
     firstPage.current = { identity, count, size };
     if (!size) return;
-    // Allow a page of upward scrolling. If the smaller tail falls short,
+    // Require an extra page of scroll room for a measured return or a reduced tail.
+    // If the smaller tail falls short,
     // try the usual four turns before paint, then the normal window if
     // those still leave the reader inside the history trigger.
     const body = bodyRef.current;
     const height = body?.clientHeight ?? 0;
     const reduced = size < MAX_FIRST_PAINT_TURNS;
-    const minimumHeight = (reduced ? 2 : 1) * height + HISTORY_TRIGGER_PX;
+    const minimumHeight = (size === MAX_FIRST_PAINT_TURNS ? 1 : 2) * height + HISTORY_TRIGGER_PX;
     if (body && height && body.scrollHeight <= minimumHeight) {
       setExpanded({ identity, size: reduced ? MAX_FIRST_PAINT_TURNS : 0 });
       return;
@@ -784,18 +790,21 @@ function flattenEntry(
   const source = describeConversationEntrySource(entry, options);
   const dayKey = transcriptDayKey(entry.createdAt);
   const rowKey = entry.renderKey ?? entry.id;
-  return rows.map((row, index) => ({
-    ...row,
-    renderKey: entry.renderKey === undefined ? undefined : index === 0 ? entry.renderKey : `${entry.renderKey}:row:${index}`,
-    sourceEntryId: entry.id,
-    assistantOccurrenceKey: entry.kind === "message" ? entry.assistantOccurrenceKey : undefined,
-    interactionId: entry.interactionId,
-    runId: entry.kind === "message" ? entry.runId || undefined : undefined,
-    scrollRowId: index === 0 ? rowKey : `${rowKey}:row:${index}`,
-    source,
-    dayKey,
-    showHeader: index === 0,
-  }));
+  // flattenEntryRows creates private rows. Finish them before publishing
+  // them to the cache, without copying every row and its containing array.
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    row.renderKey = entry.renderKey === undefined ? undefined : index === 0 ? entry.renderKey : `${entry.renderKey}:row:${index}`;
+    row.sourceEntryId = entry.id;
+    row.assistantOccurrenceKey = entry.kind === "message" ? entry.assistantOccurrenceKey : undefined;
+    row.interactionId = entry.interactionId;
+    row.runId = entry.kind === "message" ? entry.runId || undefined : undefined;
+    row.scrollRowId = index === 0 ? rowKey : `${rowKey}:row:${index}`;
+    row.source = source;
+    row.dayKey = dayKey;
+    row.showHeader = index === 0;
+  }
+  return rows;
 }
 
 function flattenEntryRows(entry: ConversationTimelineEntry): Msg[] {
@@ -963,7 +972,9 @@ const flattenedRows = new WeakMap<ConversationTimelineEntry, { options: Conversa
 function entryRows(entry: ConversationTimelineEntry, options: ConversationEntrySourceOptions): Msg[] {
   const cached = flattenedRows.get(entry);
   if (cached && cached.options === options.resolvePeerLabel) return cached.rows;
-  const rows = conversationPresentationRows([entry]).flatMap((row) => flattenEntry(row, options));
+  const rows = entry.kind === "message" && entry.presentationRows
+    ? conversationPresentationRows([entry]).flatMap((row) => flattenEntry(row, options))
+    : flattenEntry(entry, options);
   flattenedRows.set(entry, { options: options.resolvePeerLabel, rows });
   return rows;
 }
@@ -995,8 +1006,8 @@ function extendChatMessages(
 ): ChatMessagesState {
   let startEntry = 0;
   let cut = 0;
+  let same = 0;
   if (previous && previous.resolvePeerLabel === options.resolvePeerLabel) {
-    let same = 0;
     const limit = Math.min(entries.length, previous.entries.length);
     while (same < limit && entries[same] === previous.entries[same]) same += 1;
     if (same === entries.length && same === previous.entries.length) return previous;
@@ -1027,8 +1038,14 @@ function extendChatMessages(
   // row once and accumulate compatible calls in a private array. The cut
   // above never leaves a tool at the end of the shared prefix.
   let group: { first: ConversationRichToolCallBlock; blocks: ConversationRichBlock[] } | null = null;
+  const durations = new Map<string, number>();
   for (let entryIndex = startEntry; entryIndex < entries.length; entryIndex += 1) {
-    for (const m of entryRows(entries[entryIndex], options)) {
+    const entry = entries[entryIndex];
+    if (entry.kind === "message" && entry.runId && typeof entry.runDurationMs === "number"
+        && Number.isFinite(entry.runDurationMs) && entry.runDurationMs >= 0) {
+      durations.set(entry.id, entry.runDurationMs);
+    }
+    for (const m of entryRows(entry, options)) {
       const last = merged[merged.length - 1];
       const first = m.kind === "tool" ? m.blocks?.[0] : undefined;
       if (first?.type === "tool-call" && m.blocks
@@ -1078,14 +1095,9 @@ function extendChatMessages(
       merged[index] = { ...message, showHeader: false };
     }
   }
-  const durations = new Map(entries.slice(startEntry).flatMap((entry) => (
-    entry.kind === "message" && entry.runId && typeof entry.runDurationMs === "number"
-      && Number.isFinite(entry.runDurationMs) && entry.runDurationMs >= 0
-      ? [[entry.id, entry.runDurationMs] as const] : []
-  )));
   // A streamed row is stamped when its first text arrives. Only the host's
   // completed-run evidence can supply a duration, once at the final text row.
-  for (let index = merged.length - 1; index >= cut; index -= 1) {
+  for (let index = merged.length - 1; durations.size && index >= cut; index -= 1) {
     const message = merged[index];
     const duration = durations.get(message.sourceEntryId || "");
     if (duration === undefined || message.kind !== "agent"
@@ -1098,36 +1110,61 @@ function extendChatMessages(
       workedForCopyText: `Worked for ${workedFor}`,
     };
   }
+  // An appended call can extend the previous tool group. Once grouping is
+  // complete, retain tool rows made entirely from unchanged entries with
+  // the same boundary. Their exact row keys can include large results.
+  if (previous) {
+    for (let i = cut; i < merged.length && spans[i].end < same; i++) {
+      if (merged[i].kind === "tool" && previous.spans[i]?.start === spans[i].start
+        && previous.spans[i].end === spans[i].end) {
+        merged[i] = previous.messages[i];
+      }
+    }
+  }
   const turns = buildChatTurns(merged, previous, cut);
   return { entries: entries.slice(), resolvePeerLabel: options.resolvePeerLabel, messages: merged, spans, turns };
 }
 
 // Immutable rows share one exact key between the window's height cache and
 // React's row comparison. A same-size edit (including a changed table cell)
-// must invalidate both. The delimiter cannot occur in serialized JSON.
+// must invalidate both. Keep each row separate so unchanged tool results can be shared.
 const rowKeys = new WeakMap<Msg, string>();
 function rowKey(message: Msg): string {
   let key = rowKeys.get(message);
   if (key === undefined) {
-    key = JSON.stringify(message);
+    // The same full occurrence ID can appear three times in a saved
+    // row. Record equality explicitly instead of serializing the copies.
+    // The tags distinguish the omitted fields from absent ones.
+    if (message.renderKey && message.scrollRowId === message.renderKey) {
+      const shared = message.assistantOccurrenceKey === message.renderKey;
+      key = JSON.stringify([shared, message.renderKey, {
+        ...message,
+        renderKey: undefined,
+        scrollRowId: undefined,
+        assistantOccurrenceKey: shared ? undefined : message.assistantOccurrenceKey,
+      }]);
+    } else {
+      key = JSON.stringify(message);
+    }
     rowKeys.set(message, key);
   }
   return key;
 }
 
-// A continued turn array usually shares every turn except the tail. Cache
-// the complete measurement key, including its preceding day. Concatenating
-// the day at every render made each equality test walk the whole markdown.
-const turnRenderKeys = new WeakMap<ChatTurn, { day: string | null; key: string }>();
-function measurementKey(turn: ChatTurn, day: string | null): string {
+// Reuse the day and ordered row keys without copying a long tool result
+// into a new string on every streamed token.
+const turnRenderKeys = new WeakMap<ChatTurn, readonly string[]>();
+function measurementKey(turn: ChatTurn, day: string | null): readonly string[] {
+  const before = day ?? "";
   const cached = turnRenderKeys.get(turn);
-  if (cached?.day === day) return cached.key;
-  const key = [day ?? "", ...turn.messages.map(rowKey)].join("\u0000");
-  turnRenderKeys.set(turn, { day, key });
+  if (cached?.[0] === before) return cached;
+  const key = [before, ...turn.messages.map(rowKey)];
+  turnRenderKeys.set(turn, key);
   return key;
 }
 
 export const __chatPaneTest = {
+  rowKey,
   buildChatMessages,
   extendChatMessages,
   buildChatTurns,
@@ -1699,7 +1736,45 @@ function conversationHold(agent: ConsoleAgent | null): string | null {
   }
 }
 
+// History can supply the prompt after its answer is already on screen.
+// Keep the mounted answer's React parent through that prepend. Navigation
+// and measurement still use the prompt's real turn id.
+function useOpeningReplyKey(
+  turns: ChatTurn[], identity: string, conversationId?: string, viewport?: ConversationViewportKey,
+) {
+  type Opening = {
+    identity: string;
+    conversationId?: string;
+    viewport?: ConversationViewportKey;
+    row: string;
+    key: string;
+    prompt?: string;
+  };
+  const committed = React.useRef<Opening | null>(null);
+  const previous = committed.current;
+  const tail = turns.at(-1);
+  const answer = turns.length === 1 && tail?.messages.length === 1 ? tail.messages[0] : null;
+  let next: Opening | null = null;
+  if (tail && answer?.kind === "agent" && answer.scrollRowId) {
+    next = { identity, conversationId, viewport, row: answer.scrollRowId, key: tail.id };
+  } else if (previous && previous.identity === identity && previous.conversationId === conversationId
+    && previous.viewport?.authority === viewport?.authority && previous.viewport?.pane === viewport?.pane
+    && previous.viewport?.identity === viewport?.identity && previous.viewport?.conversation === viewport?.conversation) {
+    const parent = previous.prompt && previous.prompt !== tail?.id
+      ? turns.find(turn => turn.id === previous.prompt) : tail;
+    if (parent?.messages[0].kind === "user"
+      && parent.messages.some(row => row.kind === "agent" && row.scrollRowId === previous.row)
+      && !turns.some(turn => turn.id === previous.key)) {
+      next = previous.prompt ? previous : { ...previous, prompt: parent.id };
+    }
+  }
+  React.useLayoutEffect(() => { committed.current = next; });
+  return next?.prompt ? next : null;
+}
+
 const TranscriptView = React.memo(function TranscriptView({
+  receipts,
+  openingReply,
   identity,
   agentLabel,
   emptyState,
@@ -1729,6 +1804,8 @@ const TranscriptView = React.memo(function TranscriptView({
   turnWindow,
   onTranscriptKeyDown,
 }: {
+  receipts: ReturnType<typeof useConversationReceipts<ChatTurn>>;
+  openingReply: ReturnType<typeof useOpeningReplyKey>;
   identity: string;
   agentLabel: string;
   emptyState: React.ReactNode;
@@ -1760,8 +1837,6 @@ const TranscriptView = React.memo(function TranscriptView({
   onTranscriptKeyDown: React.KeyboardEventHandler<HTMLDivElement>;
 }) {
   countRender("TranscriptView");
-  // Place over all turns so a receipt leaves and returns with its own turn.
-  const receipts = useConversationReceipts(identity, turns, turnMessages);
   const todayKey = transcriptDayKey(new Date().toISOString());
   const dayLabelNow = React.useMemo(() => new Date(), [todayKey]);
   // Only the turn holding the latest assistant reply may need to hide
@@ -1787,7 +1862,7 @@ const TranscriptView = React.memo(function TranscriptView({
     const prompt = turn?.messages[0];
     return turn ? (
       <TranscriptTurn
-        key={turn.id}
+        key={turn.id === openingReply?.prompt ? openingReply.key : turn.id}
         turn={turn}
         turnIndex={windowStart + offset}
         identity={identity}
@@ -2352,11 +2427,29 @@ export function ChatPane({
     () => approvalRequests?.some(request => request.origin?.identity === identity),
     [approvalRequests, identity],
   );
+  // Reuse heights only for a return to this exact, immutable page of saved
+  // text. Disclosures, images, decisions and live replies can change size
+  // independently of the row key. Explicit navigation needs its own window.
+  const receipts = useConversationReceipts(identity, turns, turnMessages);
+  const savedPage = React.useMemo(() => {
+    if (!windowed || !viewportKey || windowAnchor || phase || pendingHere || submittedRowId
+        || markdownUrlPolicy || receipts.bySection.size || visibleLiveSpeech?.length
+        || turns.length <= 2 * (TURN_FIND_BAND + MAX_FIRST_PAINT_TURNS) || turns.length > TRANSCRIPT_WINDOW_TURNS
+        || !messages.every(m => (m.kind === "user" || m.kind === "agent") && !m.contextMessage && !m.mcpAppEntry
+          && m.blocks?.every(b => b.type === "markdown" && !b.streaming))) return;
+    const scope = JSON.stringify([viewportKey.authority, viewportKey.identity, viewportKey.conversation, viewportKey.pane]);
+    return {
+      source: entries, count: turns.length, scope,
+      returning: turns.length > 2 * (TURN_FIND_BAND + RETURN_TURNS) && recentlyMeasured(entries, scope) && !initialTailSize(turns),
+    };
+  }, [windowed, viewportKey?.authority, viewportKey?.identity, viewportKey?.conversation, viewportKey?.pane,
+    windowAnchor, phase, pendingHere, submittedRowId, receipts, turns, messages, entries, markdownUrlPolicy, visibleLiveSpeech]);
   const opening = useOpeningTranscript(identity, turns,
-    windowed && !windowAnchor && !submittedRowId && !pendingHere, bodyRef);
+    windowed && !windowAnchor && !submittedRowId && !pendingHere, bodyRef, savedPage);
   const windowStart = opening ? turns.length - opening : fullWindowStart;
   // Of the revealed turns, only those near the viewport are mounted.
   const revealedTurns = React.useMemo(() => (windowStart > 0 ? turns.slice(windowStart) : turns), [turns, windowStart]);
+  const openingReply = useOpeningReplyKey(revealedTurns, identity, conversationId, viewportKey);
   // A turn renders by its content and the day it follows (the day separator).
   const previousDays = React.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
   const turnRenderKey = React.useCallback(
@@ -2387,8 +2480,22 @@ export function ChatPane({
       actionableTurnIds: interned.size ? new Set(interned.keys()) : NO_TURN_IDS,
     };
   }, [approvalRequests, revealedTurns, identity, conversationId]);
-  const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
+  const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds, actionableTurnIds.size ? undefined : savedPage);
   const revealScrollAnchorRef = React.useRef<(rowId: string) => boolean>(() => false);
+  // Rail and Find can jump while expansion is suspended. Resolve against
+  // the committed turns, before the controller restores a saved position.
+  React.useLayoutEffect(() => {
+    revealScrollAnchorRef.current = (rowId) => {
+      const index = turns.findIndex((turn) => turn.messages.some((message) => (message.scrollRowId ?? message.id) === rowId));
+      if (index < 0) return false;
+      // Revealed but outside the mounted window: mount it where it is.
+      if (index >= windowStart) return turnWindow.mount(index - windowStart);
+      const target = Math.min(index, fullWindowStart);
+      const turnId = target === 0 ? "" : turns[target]?.id ?? "";
+      setRevealedFrom({ identity, turnId, mountedTurns: turns.length - target });
+      return true;
+    };
+  }, [turns, windowStart, turnWindow, fullWindowStart, identity]);
   const scroll = useConversationScrollController({
     viewportRef: bodyRef, viewportKey, conversationId: identity, contentVersion: entries,
     firstRowId: revealedTurns[0]?.messages[0]?.scrollRowId ?? revealedTurns[0]?.id,
@@ -2415,21 +2522,8 @@ export function ChatPane({
     revealTurnsFrom(fullWindowStart - TRANSCRIPT_WINDOW_STEP);
   }, [revealTurnsFrom, fullWindowStart]);
 
-  // Restoration uses stable row IDs, while the host retains its bounded
-  // turn window. Revealing a saved anchor is an explicit navigation request.
-  revealScrollAnchorRef.current = (rowId) => {
-    const index = turns.findIndex((turn) => turn.messages.some((message) => (message.scrollRowId ?? message.id) === rowId));
-    if (index < 0) return false;
-    // Revealed but outside the mounted window: mount it where it is.
-    if (index >= windowStart) return turnWindow.mount(index - windowStart);
-    const target = Math.min(index, fullWindowStart);
-    const turnId = target === 0 ? "" : turns[target]?.id ?? "";
-    setRevealedFrom({ identity, turnId, mountedTurns: turns.length - target });
-    return true;
-  };
-
   const onLoadOlderRef = React.useRef(onLoadOlder);
-  onLoadOlderRef.current = onLoadOlder;
+  React.useLayoutEffect(() => { onLoadOlderRef.current = onLoadOlder; }, [onLoadOlder]);
   const requestOlderHistory = React.useCallback((by?: ConsoleRequestBy) => {
     scroll.captureBeforePrepend();
     onLoadOlderRef.current?.(by);
@@ -2442,21 +2536,11 @@ export function ChatPane({
     return (query: string) => transcriptFindMatches(rows, query);
   }, [resolvePeerLabel]);
   React.useEffect(() => { setHistoryQuery(null); }, [identity, conversationId, viewportKey?.authority]);
-  const hasOlderHistoryRef = React.useRef(hasOlderHistory);
-  const loadingOlderHistoryRef = React.useRef(loadingOlderHistory);
-  loadingOlderHistoryRef.current = loadingOlderHistory;
-  const windowStartRef = React.useRef(windowStart);
-  windowStartRef.current = windowStart;
-  const revealEarlierRef = React.useRef(revealEarlier);
-  revealEarlierRef.current = revealEarlier;
-  // Feed keyboard navigation: PageDown / PageUp on a turn moves focus to the
-  // next or previous turn, revealing earlier turns at the top; Control+End
-  // leaves the feed for the composer.
   // In-app Find in transcript (Ctrl+Shift+F in the pane): reaches turns
   // the window keeps out of the DOM, which the browser's find cannot.
   const [findOpen, setFindOpen] = React.useState(false);
   // A local jump to the first match must not start a network search.
-  hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory?.atLimit && !olderHistoryFailed
+  const canAutoLoadOlder = hasOlderHistory && !loadingOlderHistory && !earlierHistory?.atLimit && !olderHistoryFailed
     && !findOpen && historyQuery === null;
   const beforeFind = React.useRef<HTMLElement | null>(null);
   const openFind = React.useCallback(() => {
@@ -2499,10 +2583,9 @@ export function ChatPane({
   ), [identity, openFind]);
   // A found row mounts (or is revealed) through the controller's jump.
   const jumpToFound = scroll.jumpToRow;
-  const turnsRefForKeys = React.useRef(turns);
-  turnsRefForKeys.current = turns;
-  const turnWindowRef = React.useRef(turnWindow);
-  turnWindowRef.current = turnWindow;
+  // Feed keyboard navigation: PageDown / PageUp on a turn moves focus to the
+  // next or previous turn, revealing earlier turns at the top; Control+End
+  // leaves the feed for the composer.
   const onTranscriptKeyDown = React.useCallback<React.KeyboardEventHandler<HTMLDivElement>>((event) => {
     const target = event.target as HTMLElement;
     if (!target.matches?.("[data-conversation-turn-id]") || event.altKey || event.metaKey || event.shiftKey) return;
@@ -2512,32 +2595,36 @@ export function ChatPane({
       return;
     }
     if (event.ctrlKey || (event.key !== "PageDown" && event.key !== "PageUp")) return;
-    const all = turnsRefForKeys.current;
-    const index = all.findIndex((turn) => turn.id === target.dataset.conversationTurnId);
+    const index = turns.findIndex((turn) => turn.id === target.dataset.conversationTurnId);
     const next = index + (event.key === "PageDown" ? 1 : -1);
-    if (index < 0 || next < 0 || next >= all.length) return;
+    if (index < 0 || next < 0 || next >= turns.length) return;
     event.preventDefault();
-    if (next < windowStartRef.current) revealEarlierRef.current();
-    turnWindowRef.current.focusTurn(all[next].id);
-  }, []);
+    if (next < windowStart && opening) {
+      // Anchor the staged reveal to the keyboard destination. Restoring
+      // the old reading position would scroll the focused turn out of view.
+      const first = turns[next].messages[0];
+      scroll.jumpToRow(first.scrollRowId ?? first.id);
+    } else if (next < windowStart) revealEarlier();
+    turnWindow.focusTurn(turns[next].id);
+  }, [turns, windowStart, opening, scroll.jumpToRow, revealEarlier, turnWindow]);
   const onBodyScroll = React.useCallback<React.UIEventHandler<HTMLDivElement>>(
     (event) => {
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
       }
       if (event.currentTarget.scrollTop > HISTORY_TRIGGER_PX) return;
-      if (windowStartRef.current > 0) {
-        revealEarlierRef.current();
+      if (windowStart > 0) {
+        revealEarlier();
         return;
       }
       // A scroll is not a person's act the console can tell from its own
       // (a restored position, a jump to a row): the read it starts is the
       // console's own.
-      if (hasOlderHistoryRef.current && !loadingOlderHistoryRef.current) {
+      if (canAutoLoadOlder) {
         requestOlderHistory(AUTOMATIC);
       }
     },
-    [requestOlderHistory],
+    [windowStart, revealEarlier, canAutoLoadOlder, requestOlderHistory],
   );
   const state = agent && agentStateWord(agent);
   const empty = messages.length === 0 && !isLoadingHistory && !phase && !visibleLiveSpeech?.length && !hasOlderHistory;
@@ -2895,6 +2982,8 @@ export function ChatPane({
         />
       ) : null}
       <TranscriptView
+        receipts={receipts}
+        openingReply={openingReply}
         emptyState={empty ? (
           <EmptyState
             illustration="conversation"

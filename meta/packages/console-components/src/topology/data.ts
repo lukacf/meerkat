@@ -190,6 +190,12 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+const REFERENCE_SEPARATORS = /[/:#\s]+/;
+
+function compactReferenceKey(normalized: string): string {
+  return normalized.replace(/[^a-z0-9]+/g, "");
+}
+
 /**
  * Whether a reference names an agent key, the sidebar's fuzzy match: equal,
  * equal without separators, a token of the reference ("team/role/key"), or
@@ -200,16 +206,16 @@ export function topologyReferenceMatchesKey(reference: string, key: string): boo
   const normalizedKey = key.toLowerCase();
   if (!normalizedKey) return false;
   if (normalizedReference === normalizedKey) return true;
-  const compactReference = normalizedReference.replace(/[^a-z0-9]+/g, "");
-  const compactKey = normalizedKey.replace(/[^a-z0-9]+/g, "");
+  const compactReference = compactReferenceKey(normalizedReference);
+  const compactKey = compactReferenceKey(normalizedKey);
   if (compactKey && compactReference === compactKey) return true;
-  const tokens = normalizedReference.split(/[/:#\s]+/).filter(Boolean);
+  const tokens = normalizedReference.split(REFERENCE_SEPARATORS).filter(Boolean);
   if (tokens.includes(normalizedKey)) return true;
   if (!compactKey) return false;
   for (let start = 0; start < tokens.length; start++) {
     let compactSlice = "";
     for (let end = start; end < tokens.length; end++) {
-      compactSlice += tokens[end]!.replace(/[^a-z0-9]+/g, "");
+      compactSlice += compactReferenceKey(tokens[end]!);
       if (compactSlice === compactKey) return true;
       if (compactSlice.length > compactKey.length) break;
     }
@@ -250,13 +256,15 @@ function isExternalNode(node: ConsoleTopologyNode): boolean {
 }
 
 function nodeIdentity(node: ConsoleTopologyNode): string {
+  if (node.ref?.identity) return node.ref.identity.trim();
   const parsed = node.identity ? parseEndpointKey(node.identity) : null;
-  return (node.ref?.identity || parsed?.identity || node.identity || node.label || "").trim();
+  return (parsed?.identity || node.identity || node.label || "").trim();
 }
 
 function nodeAuthority(node: ConsoleTopologyNode): string | null {
+  if (node.ref?.authority) return node.ref.authority;
   const parsed = node.identity ? parseEndpointKey(node.identity) : null;
-  return node.ref?.authority || parsed?.authority || null;
+  return parsed?.authority || null;
 }
 
 /**
@@ -277,6 +285,8 @@ export function buildGraph(
   }
 
   // 1. Node drafts, merged on the canonical id.
+  // Query links, including an empty list, supersede both legacy wiring lists.
+  const authoritative = Array.isArray(inputs.links);
   const drafts = new Map<string, NodeDraft>();
   const order: string[] = [];
   const draftFor = (id: string, ref: TopologyEndpointRef, external: boolean, authority: string | null | undefined): NodeDraft => {
@@ -306,6 +316,7 @@ export function buildGraph(
       const registry = agentByKey.get(identity) || agentByKey.get(refId);
       if (registry && !draft.agent) draft.agent = registry;
     }
+    if (authoritative) continue;
     for (const peer of node.wired_to || []) {
       const trimmed = textOf(peer);
       if (trimmed) draft.wiredRefs.add(trimmed);
@@ -323,6 +334,7 @@ export function buildGraph(
       const trimmed = textOf(key);
       if (trimmed) draft.keys.add(trimmed);
     }
+    if (authoritative) continue;
     for (const peer of agent.wired_to || []) {
       const trimmed = textOf(peer);
       if (trimmed) draft.wiredRefs.add(trimmed);
@@ -348,8 +360,58 @@ export function buildGraph(
       }
     }
   }
-  // Longer keys first, so "billing-refund-review" wins over "billing".
-  fuzzyKeys.sort((left, right) => right.key.length - left.key.length || left.key.localeCompare(right.key));
+  // Index only when an alias misses the exact lookups. Many routes can
+  // name different agents by token runs, or refer to departed members.
+  // Keep the first entry in the existing longest-key-first match order.
+  let sorted = false;
+  let fuzzyIndex: Map<string, number> | undefined;
+  const resolveFuzzy = (raw: string): string | undefined => {
+    // A single alias can match immediately. Start with the original scan
+    // and build the index only on a second distinct fuzzy lookup.
+    if (!sorted) {
+      fuzzyKeys.sort((left, right) => right.key.length - left.key.length || left.key.localeCompare(right.key));
+      sorted = true;
+      const compact = compactReferenceKey(raw.toLowerCase());
+      return fuzzyKeys.find(({ key }) =>
+        compact.includes(compactReferenceKey(key.toLowerCase())) && topologyReferenceMatchesKey(raw, key)
+      )?.id;
+    }
+    if (!fuzzyIndex) {
+      fuzzyIndex = new Map();
+      for (const [rank, { key }] of fuzzyKeys.entries()) {
+        const lower = key.toLowerCase();
+        // Keys with no ASCII letters or digits only match literally.
+        const lookup = compactReferenceKey(lower) || lower;
+        if (!fuzzyIndex.has(lookup)) fuzzyIndex.set(lookup, rank);
+      }
+    }
+    const lower = raw.toLowerCase();
+    const tokens = lower.split(REFERENCE_SEPARATORS).filter(Boolean);
+    // Bound the number of token runs we materialize for unusual inputs.
+    if (tokens.length > 16) {
+      const compact = compactReferenceKey(lower);
+      for (const [lookup, rank] of fuzzyIndex) {
+        if (!compact.includes(lookup) && !lower.includes(lookup)) continue;
+        const candidate = fuzzyKeys[rank]!;
+        if (topologyReferenceMatchesKey(raw, candidate.key)) return candidate.id;
+      }
+      return undefined;
+    }
+    // Every nonempty compact key matches exactly a run of compacted
+    // tokens (including the whole reference). A literal key can match
+    // the entire reference or a single token. Choose by rank, not position.
+    let rank = fuzzyIndex.get(lower) ?? Infinity;
+    const parts = tokens.map(compactReferenceKey);
+    for (let start = 0; start < parts.length; start++) {
+      if (!parts[start]) rank = Math.min(rank, fuzzyIndex.get(tokens[start]!) ?? Infinity);
+      let run = "";
+      for (let end = start; end < parts.length; end++) {
+        run += parts[end]!;
+        rank = Math.min(rank, fuzzyIndex.get(run) ?? Infinity);
+      }
+    }
+    return fuzzyKeys[rank]?.id;
+  };
   // A peer name starts with its team ("team/role/identity"): another team's
   // name must never resolve to a local agent of the same identity.
   const homeAuthorities = new Set<string>();
@@ -395,7 +457,7 @@ export function buildGraph(
       const local = exact.get(tail) || folded.get(tail.toLowerCase());
       if (local) return local;
     }
-    return fuzzyKeys.find((candidate) => topologyReferenceMatchesKey(raw, candidate.key))?.id
+    return resolveFuzzy(raw)
       || labelKeys.get(raw.toLowerCase())
       || null;
   };
@@ -464,11 +526,15 @@ export function buildGraph(
 
   // 4. Relations.
   const edges = new Map<string, TopoEdge>();
-  const pairKey = (a: string, b: string) => topologyEdgeKey(a, b);
-  const commsByPair = new Map<string, TopoEdge>();
+  const comms = indexComms(list);
+  let collided = false;
   const putComms = (edge: TopoEdge) => {
+    // The display ID joins opaque endpoint names with a colon. Two
+    // different pairs can therefore occupy the same display slot.
+    const previous = edges.get(edge.id);
+    if (previous && (previous.from !== edge.from || previous.to !== edge.to)) collided = true;
     edges.set(edge.id, edge);
-    commsByPair.set(pairKey(edge.from, edge.to), edge);
+    comms.add(edge);
   };
   const commsEdge = (a: string, b: string, relation: "wired" | "cross", state: TopoEdgeState): TopoEdge => {
     const pair = canonicalTopologyEdge({ from: a, to: b });
@@ -485,7 +551,6 @@ export function buildGraph(
     };
   };
 
-  const authoritative = Array.isArray(inputs.links);
   if (authoritative) {
     for (const link of inputs.links || []) {
       const a = resolve(link.from);
@@ -514,16 +579,20 @@ export function buildGraph(
       for (const peer of draft.wiredRefs) {
         const other = resolve(peer);
         if (!other || other === draft.id) continue;
-        if (commsByPair.has(pairKey(draft.id, other))) continue;
+        if (comms.get(draft.id, other)) continue;
         const cross = Boolean(byId.get(draft.id)?.external || byId.get(other)?.external);
         putComms(commsEdge(draft.id, other, cross ? "cross" : "wired", "normal"));
       }
     }
   }
-  for (const edge of commsByPair.values()) {
-    if (edge.state === "declared") continue;
-    byId.get(edge.from)?.wiredTo.push(edge.to);
-    byId.get(edge.to)?.wiredTo.push(edge.from);
+  // Only actual links populate the wired peer lists, before operations.
+  for (const [from, targets] of comms.bySource) {
+    const source = byId.get(from)!;
+    for (const edge of targets.values()) {
+      if (edge.state === "declared") continue;
+      source.wiredTo.push(edge.to);
+      byId.get(edge.to)!.wiredTo.push(from);
+    }
   }
 
   // Operations in flight: the pair's edge turns pending; a connect between a
@@ -533,7 +602,7 @@ export function buildGraph(
     const a = resolve(operation.edge.from);
     const b = resolve(operation.edge.to);
     if (!a || !b || a === b) continue;
-    const existing = commsByPair.get(pairKey(a, b));
+    const existing = comms.get(a, b);
     if (existing) {
       existing.state = "pending";
       existing.pendingAction = operation.action;
@@ -600,10 +669,15 @@ export function buildGraph(
       sourceById.set(sourceId, source);
     }
     source.routes.push(route);
-    if (!source.recipients.includes(recipient)) source.recipients.push(recipient);
     if (!route.managed) source.managed = false;
     const id = `route:${sourceId}:${recipient}`;
     let edge = routeEdges.get(id);
+    // A new edge is the first route to this recipient on this channel.
+    // A colon in either name can make another channel share the edge ID.
+    // Only that collision needs a check against the channel's own list.
+    if (!edge || (edge.from !== sourceId && !source.recipients.includes(recipient))) {
+      source.recipients.push(recipient);
+    }
     if (!edge) {
       edge = {
         id,
@@ -640,7 +714,7 @@ export function buildGraph(
     sources: Array.from(sourceById.values()).sort((a, b) => compareDisplayNames(a.label, b.label)),
     stores: [...(inputs.stores || [])],
     edges: sortEdges(Array.from(edges.values())),
-    degree: degreeOf(list, edges.values()),
+    degree: collided ? degreeOf(list, edges.values()) : comms.degree,
     roles,
     groups,
     resolve,
@@ -660,19 +734,40 @@ function sortEdges(edges: TopoEdge[]): TopoEdge[] {
   );
 }
 
-/** Distinct comms peers per node: wired, declared, cross and traffic (not routes or lineage). */
-function degreeOf(agents: readonly TopoAgent[], edges: Iterable<TopoEdge>): Record<string, number> {
-  const peers = new Map<string, Set<string>>();
-  for (const edge of edges) {
-    if (edge.relation === "route" || edge.relation === "lineage") continue;
-    if (!peers.has(edge.from)) peers.set(edge.from, new Set());
-    if (!peers.has(edge.to)) peers.set(edge.to, new Set());
-    peers.get(edge.from)!.add(edge.to);
-    peers.get(edge.to)!.add(edge.from);
-  }
+// A pair contributes once to degree, even with reversed or repeated
+// observations. Keep the last edge for metadata and use opaque IDs as
+// separate keys. Traffic can replace a previous window on an external
+// graph, so count only endpoints that occur in the supplied roster.
+function indexComms(agents: readonly TopoAgent[]) {
+  const bySource = new Map<string, Map<string, TopoEdge>>();
   const degree: Record<string, number> = {};
-  for (const agent of agents) degree[agent.id] = peers.get(agent.id)?.size || 0;
-  return degree;
+  for (const agent of agents) degree[agent.id] = 0;
+  const countPair = (from: string, to: string) => {
+    if (Object.hasOwn(degree, from)) degree[from]++;
+    if (from !== to && Object.hasOwn(degree, to)) degree[to]++;
+  };
+  const add = (edge: TopoEdge) => {
+    const { from, to } = canonicalTopologyEdge(edge);
+    let targets = bySource.get(from);
+    if (!targets) {
+      targets = new Map();
+      bySource.set(from, targets);
+    }
+    if (!targets.has(to)) countPair(from, to);
+    targets.set(to, edge);
+  };
+  const get = (a: string, b: string) =>
+    a < b ? bySource.get(a)?.get(b) : bySource.get(b)?.get(a);
+  return { bySource, degree, add, get, countPair };
+}
+
+/** Resolve display ID collisions against the edges actually retained. */
+function degreeOf(agents: readonly TopoAgent[], edges: Iterable<TopoEdge>): Record<string, number> {
+  const retained = indexComms(agents);
+  for (const edge of edges) {
+    if (edge.relation === "wired" || edge.relation === "cross") retained.add(edge);
+  }
+  return retained.degree;
 }
 
 /**
@@ -681,32 +776,36 @@ function degreeOf(agents: readonly TopoAgent[], edges: Iterable<TopoEdge>): Reco
  * their count, marked when the pair is also wired.
  */
 export function withTopologyTraffic(graph: TopoGraph, traffic: readonly ConsoleTopologyTraffic[]): TopoGraph {
-  const pairKey = (a: string, b: string) => topologyEdgeKey(a, b);
-  const edges = graph.edges.filter((edge) => edge.relation !== "traffic");
-  const commsByPair = new Map<string, TopoEdge>();
-  for (const edge of edges) {
-    if (edge.relation === "wired" || edge.relation === "cross") commsByPair.set(pairKey(edge.from, edge.to), edge);
+  const edges: TopoEdge[] = [];
+  const peers = indexComms(graph.agents);
+  for (const edge of graph.edges) {
+    if (edge.relation === "traffic") continue;
+    edges.push(edge);
+    if (edge.relation !== "wired" && edge.relation !== "cross") continue;
+    peers.add(edge);
   }
+
   const trafficByPair = new Map<string, { a: string; b: string; forward: number; backward: number; lastAtMs: number }>();
   for (const entry of traffic) {
     const from = graph.resolve(entry.from);
     const to = graph.resolve(entry.to);
     if (!from || !to || from === to || entry.count <= 0) continue;
     const pair = canonicalTopologyEdge({ from, to });
-    const key = pairKey(from, to);
+    const key = topologyEdgeKey(from, to);
     const bucket = trafficByPair.get(key) || { a: pair.from, b: pair.to, forward: 0, backward: 0, lastAtMs: 0 };
     if (from === bucket.a) bucket.forward += entry.count;
     else bucket.backward += entry.count;
     bucket.lastAtMs = Math.max(bucket.lastAtMs, entry.lastAtMs || 0);
     trafficByPair.set(key, bucket);
   }
-  for (const [key, bucket] of trafficByPair) {
+  for (const bucket of trafficByPair.values()) {
     const oneWay = bucket.forward === 0 || bucket.backward === 0;
     const from = oneWay && bucket.forward === 0 ? bucket.b : bucket.a;
     const to = from === bucket.a ? bucket.b : bucket.a;
     const forward = from === bucket.a ? bucket.forward : bucket.backward;
     const backward = from === bucket.a ? bucket.backward : bucket.forward;
-    const comms = commsByPair.get(key);
+    const comms = peers.get(bucket.a, bucket.b);
+    if (!comms) peers.countPair(from, to);
     edges.push({
       id: `traffic:${from}:${to}`,
       from,
@@ -721,7 +820,7 @@ export function withTopologyTraffic(graph: TopoGraph, traffic: readonly ConsoleT
       endpoints: comms?.endpoints,
     });
   }
-  return { ...graph, edges: sortEdges(edges), degree: degreeOf(graph.agents, edges) };
+  return { ...graph, edges: sortEdges(edges), degree: peers.degree };
 }
 
 

@@ -1,6 +1,37 @@
 import { describe, expect, it } from "vitest";
 
-import { agentDisplayTitle, identityDisplayTitle } from "./agent-title";
+import { agentDisplayTitle, identityDisplayTitle, stripAgentKeyPrefix } from "./agent-title";
+
+it("strips repeated kind prefixes without folding the name or removing a bare prefix", () => {
+  expect(stripAgentKeyPrefix("  AgEnt:MEMBER:identity:İris/Équipe  ")).toBe("İris/Équipe");
+  expect(stripAgentKeyPrefix("member:agent:")).toBe("agent:");
+  expect(stripAgentKeyPrefix("identity:agent: Role")).toBe(" Role");
+  expect(stripAgentKeyPrefix("team/identity:one")).toBe("team/identity:one");
+});
+
+it("recognizes a trimmed label matching any alias and uses the first available key for a blank label", () => {
+  const keys = {
+    identity: " identity:primary-host ", member_id: " member:queue-runner ",
+    agent_id: " agent:runtime-1 ", labels: { agent_identity: " durable-name " },
+  };
+  expect(agentDisplayTitle({ ...keys, label: " member:queue-runner" })).toBe("Queue runner");
+  expect(agentDisplayTitle({ ...keys, label: "agent:runtime-1" })).toBe("Runtime 1");
+  expect(agentDisplayTitle({ ...keys, label: "durable-name " })).toBe("Durable name");
+  expect(agentDisplayTitle({ ...keys, label: "Primary Host" })).toBe("Primary Host");
+  expect(agentDisplayTitle({ ...keys, label: " " })).toBe("Primary host");
+  expect(agentDisplayTitle({ ...keys, identity: " " })).toBe("Queue runner");
+  expect(agentDisplayTitle({ labels: keys.labels })).toBe("Durable name");
+  expect(agentDisplayTitle({})).toBe("Agent");
+});
+
+it("stops checking aliases when the identity already determines the title", () => {
+  let reads = 0;
+  const source = { identity: "identity:queue-runner", label: "", get member_id() { reads++; return "other"; } };
+  expect(agentDisplayTitle(source)).toBe("Queue runner");
+  source.label = source.identity;
+  expect(agentDisplayTitle(source)).toBe("Queue runner");
+  expect(reads).toBe(0);
+});
 
 // A member of a mob other than the console's own carries its mob in its
 // identity. Its name for people is its display name, else its member name:

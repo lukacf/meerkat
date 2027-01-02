@@ -28,18 +28,16 @@ const KEY_PREFIXES = ["identity:", "agent:", "member:"];
 /** A key without its kind prefix: "identity:support-triage" reads
  * "support-triage". */
 export function stripAgentKeyPrefix(key: string): string {
-  let current = key.trim();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const prefix of KEY_PREFIXES) {
-      if (current.toLowerCase().startsWith(prefix) && current.length > prefix.length) {
-        current = current.slice(prefix.length);
-        changed = true;
-      }
-    }
+  const trimmed = key.trim();
+  const lower = trimmed.toLowerCase();
+  // The prefixes are ASCII. Advance over them in the original string too,
+  // preserving the spelling of the name and a final prefix with no name.
+  let start = 0;
+  while (true) {
+    const prefix = KEY_PREFIXES.find(value => lower.startsWith(value, start));
+    if (!prefix || start + prefix.length >= trimmed.length) return trimmed.slice(start);
+    start += prefix.length;
   }
-  return current;
 }
 
 /** What an agent is, for people: its role, else its group, capitalized ("Reviewer"); empty when it has neither. */
@@ -58,6 +56,10 @@ export function isOpaqueIdPart(part: string): boolean {
   return part.length >= 8 && /\d/.test(part) && !/^\p{L}+\d{1,4}$/u.test(part);
 }
 
+function trimmedId(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 /**
  * The name to show for an agent, for people. Its display name when it has
  * one. Without one (its label is just one of its ids), the id loses its kind
@@ -71,11 +73,12 @@ export function isOpaqueIdPart(part: string): boolean {
  */
 export function agentDisplayTitle(agent: AgentTitleSource): string {
   const label = (agent.label || "").trim();
-  const ids = [agent.identity, agent.member_id, agent.agent_id, agent.labels?.agent_identity]
-    .map((value) => (typeof value === "string" ? value.trim() : ""))
-    .filter(Boolean);
-  if (label && !ids.includes(label)) return label;
-  const id = label || ids[0] || "";
+  // A label matching any key still needs formatting. Only a missing
+  // label needs the first available key in roster priority order.
+  if (label && label !== trimmedId(agent.identity) && label !== trimmedId(agent.member_id)
+    && label !== trimmedId(agent.agent_id) && label !== trimmedId(agent.labels?.agent_identity)) return label;
+  const id = label || trimmedId(agent.identity) || trimmedId(agent.member_id)
+    || trimmedId(agent.agent_id) || trimmedId(agent.labels?.agent_identity);
   const bare = memberNameInMob(stripAgentKeyPrefix(id), agent.mob_id?.trim());
   // An email already reads as a person's address; it is not an agent key.
   if (bare.includes("@")) return bare;

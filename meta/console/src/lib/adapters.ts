@@ -777,21 +777,9 @@ function transcriptFrameTime(interactionStartMs: Map<string, number>, frame: Con
 }
 
 function transcriptFrameComparator(interactionStartMs: Map<string, number>): (left: IndexedFrame, right: IndexedFrame) => number {
-  const transcriptGroupTimestamp = (frame: ConsoleFrame): number => {
-    const interactionId = frame.interactionId?.trim() || "";
-    const ownTimestamp =
-      typeof frame.timestampMs === "number"
-        ? frame.timestampMs
-        : Number.MAX_SAFE_INTEGER;
-    if (!interactionId) return ownTimestamp;
-    return interactionStartMs.get(interactionId) ?? ownTimestamp;
-  };
-
   return (left, right) => {
       const leftInteraction = left.frame.interactionId?.trim() || "";
       const rightInteraction = right.frame.interactionId?.trim() || "";
-      const leftGroupTs = transcriptGroupTimestamp(left.frame);
-      const rightGroupTs = transcriptGroupTimestamp(right.frame);
       if (leftInteraction && rightInteraction && leftInteraction === rightInteraction) {
         const leftStarts = isInteractionStartEvent(left.frame.event);
         const rightStarts = isInteractionStartEvent(right.frame.event);
@@ -829,8 +817,8 @@ function transcriptFrameComparator(interactionStartMs: Map<string, number>): (le
       // interaction's start, where it ties with `interaction_started` (which
       // holds that same group minimum by construction) and the start-event rule
       // below then orders them.
-      const leftTs = typeof left.frame.timestampMs === "number" ? left.frame.timestampMs : leftGroupTs;
-      const rightTs = typeof right.frame.timestampMs === "number" ? right.frame.timestampMs : rightGroupTs;
+      const leftTs = transcriptFrameTime(interactionStartMs, left.frame);
+      const rightTs = transcriptFrameTime(interactionStartMs, right.frame);
       if (leftTs !== rightTs) {
         return leftTs - rightTs;
       }
@@ -852,9 +840,7 @@ function transcriptFrameComparator(interactionStartMs: Map<string, number>): (le
     };
 }
 
-function sortFramesForTranscript(frames: ConsoleFrame[]): ConsoleFrame[] {
-  const interactionStartMs = new Map<string, number>();
-  for (const frame of frames) noteInteractionStart(interactionStartMs, frame);
+function sortFramesForTranscript(frames: ConsoleFrame[], interactionStartMs: Map<string, number>): ConsoleFrame[] {
   return frames
     .map((frame, index) => ({ frame, index }))
     .sort(transcriptFrameComparator(interactionStartMs))
@@ -4499,13 +4485,6 @@ function runStartedPromptMatchesStructuredCommsNotice(
   ) {
     return false;
   }
-  if (
-    typeof frame.timestampMs === "number"
-    && typeof signature.timestampMs === "number"
-    && Math.abs(frame.timestampMs - signature.timestampMs) > STRUCTURED_COMMS_PROMPT_MATCH_WINDOW_MS
-  ) {
-    return false;
-  }
   return Boolean(signature.body && normalizedPrompt === signature.body);
 }
 
@@ -4520,14 +4499,18 @@ function runStartedPromptHasImagePlaceholder(frame: ConsoleFrame): boolean {
     .some(isImagePlaceholderLine);
 }
 
-function structuredCommsPromptSuppressionKeys(
-  frames: ConsoleFrame[],
-  structuredCommsSignatures: StructuredCommsNoticeSignature[],
-): Set<string> {
+function structuredCommsPromptSuppressionKeys(frames: ConsoleFrame[]): Set<string> {
   const keys = new Set<string>();
-  const consumed = new Set<string>();
+  // Only run starts can be suppressed. Keep their original positions for
+  // missing timestamps, ties and fallback IDs. A saved page with no starts
+  // needs no notice signatures, even when it contains many peer messages.
+  const starts: number[] = [];
+  for (let index = 0; index < frames.length; index++) {
+    if (frames[index].event === "run_started") starts.push(index);
+  }
+  if (!starts.length) return keys;
   const consumedStructuredNotices = new Set<string>();
-  for (const signature of structuredCommsSignatures) {
+  for (const signature of structuredCommsNoticeTextSignatures(frames)) {
     const signatureKey = [
       signature.sourceIndex ?? "",
       signature.peerAliases.join("|"),
@@ -4539,14 +4522,16 @@ function structuredCommsPromptSuppressionKeys(
     if (consumedStructuredNotices.has(signatureKey)) continue;
     consumedStructuredNotices.add(signatureKey);
     let best: { key: string; distance: number } | null = null;
-    for (let index = 0; index < frames.length; index++) {
+    for (const index of starts) {
       const frame = frames[index];
       const key = frame.id || `${frame.event || "frame"}:${index}`;
-      if (consumed.has(key)) continue;
+      if (keys.has(key)) continue;
       if (
         typeof signature.timestampMs === "number"
         && typeof frame.timestampMs === "number"
       ) {
+        // Reject distant pairs before parsing the prompt or its envelope.
+        if (Math.abs(frame.timestampMs - signature.timestampMs) > STRUCTURED_COMMS_PROMPT_MATCH_WINDOW_MS) continue;
         if (frame.timestampMs > signature.timestampMs && !runStartedPromptHasImagePlaceholder(frame)) {
           continue;
         }
@@ -4569,10 +4554,7 @@ function structuredCommsPromptSuppressionKeys(
         };
       }
     }
-    if (best) {
-      keys.add(best.key);
-      consumed.add(best.key);
-    }
+    if (best) keys.add(best.key);
   }
   return keys;
 }
@@ -5038,7 +5020,7 @@ function renderSessionHistoryTextCompleteEntry(
     peerRegistry?: Map<string, string>;
     blobBaseUrl?: string;
     textMode?: ConversationTextMode;
-    toolResults?: Map<string, HistoryToolResult>;
+    toolResultsForHistory?: (frame: ConsoleFrame) => Map<string, HistoryToolResult>;
   } = {},
 ): ConversationTimelineEntry | null {
   if (frame.sourceKind !== "session_history") return null;
@@ -5047,10 +5029,14 @@ function renderSessionHistoryTextCompleteEntry(
     : {};
   const message = record.message && typeof record.message === "object"
     ? record.message as Record<string, unknown> : null;
+  // Scoping tool results scans the page. Request them only for tool calls,
+  // including the alternate type field accepted by blockAssistantRichBlocks.
+  let hasToolCall = false;
   const projectedMessage = message?.role === "block_assistant"
     ? { ...message, blocks: Array.isArray(message.blocks) ? message.blocks.filter((block) => {
         if (!block || typeof block !== "object") return true;
         const item = block as Record<string, unknown>;
+        if (item.block_type === "tool_use" || item.type === "tool_use") hasToolCall = true;
         const kind = item.block_type || item.type;
         if (kind === "text" && options.suppressAssistantText) return false;
         if (kind === "reasoning" && options.consumeDuplicateReasoningBlock?.(reasoningBlockText(item))) return false;
@@ -5061,7 +5047,7 @@ function renderSessionHistoryTextCompleteEntry(
     projectedMessage,
     options.peerRegistry,
     options.blobBaseUrl,
-    options.toolResults,
+    hasToolCall ? options.toolResultsForHistory?.(frame) : undefined,
     frame.sourceKind,
     options.consumeDuplicateCommsBlock,
     options.textMode,
@@ -5183,8 +5169,15 @@ function renderSystemNoticeEntry(
   };
 }
 
+type RunTiming = { start?: number; end?: number; invalid: boolean };
+
+function runDuration(timing: RunTiming | undefined): number | undefined {
+  if (!timing || timing.invalid || timing.start === undefined || timing.end === undefined || timing.end < timing.start) return undefined;
+  return timing.end - timing.start;
+}
+
 type RunTimingIndex = {
-  timings: Map<string, { start?: number; end?: number; invalid: boolean }>;
+  timings: Map<string, RunTiming>;
   framesById: Map<string, ConsoleFrame>;
 };
 
@@ -5196,9 +5189,8 @@ function runOwnerKey(frame: ConsoleFrame): string | null {
   ]);
 }
 
-function completedRunTimings(frames: ConsoleFrame[]): RunTimingIndex {
-  const timings = new Map<string, { start?: number; end?: number; invalid: boolean }>();
-  const framesById = new Map(frames.map((frame) => [frame.id, frame]));
+function completedRunTimings(frames: ConsoleFrame[]): RunTimingIndex | null {
+  const timings = new Map<string, RunTiming>();
   for (const frame of frames) {
     if (frame.sourceKind === "session_history") continue;
     const data = frame.data && typeof frame.data === "object" ? frame.data as Record<string, unknown> : {};
@@ -5218,7 +5210,15 @@ function completedRunTimings(frames: ConsoleFrame[]): RunTimingIndex {
     else timing[field] = time;
     timings.set(key, timing);
   }
-  return { timings, framesById };
+  // A saved page can contain thousands of frames without a single timed
+  // run. Text-only appends cannot supply a missing start or completion.
+  for (const timing of timings.values()) {
+    if (runDuration(timing) === undefined) continue;
+    const framesById = new Map<string, ConsoleFrame>();
+    for (const frame of frames) framesById.set(frame.id, frame);
+    return { timings, framesById };
+  }
+  return null;
 }
 
 /// Completed-run durations per entry. Never mutates the entries. With
@@ -5238,12 +5238,12 @@ function completedRunDurations(
     if (!frame || entry.runId !== frame.runId) return null;
     const key = runOwnerKey(frame);
     if (!key) return null;
-    const timing = timings.get(key);
-    if (!timing || timing.invalid || timing.start === undefined || timing.end === undefined || timing.end < timing.start) return null;
+    const duration = runDuration(timings.get(key));
+    if (duration === undefined) return null;
     if (describeConversationEntrySource(entry).kind !== "assistant") return null;
     const textEntry = { ...entry, blocks: entry.blocks?.filter((block) => block.type !== "tool-call" && block.type !== "thinking") };
     if (!conversationEntryVisibleText(textEntry).trim()) return null;
-    return { key, duration: timing.end - timing.start };
+    return { key, duration };
   };
   const durations = new Map<ConversationTimelineEntry, number>();
   const assigned = new Set<string>();
@@ -5286,8 +5286,8 @@ export function mapFramesToTimelineEntries(
 /// over the whole identity log (thousands of frames) for one new text chunk,
 /// which held the main thread for tens of milliseconds per token and made
 /// typing lag. `deriveTimelineEntries` instead continues the previous fold
-/// when the new frames are only appended live text deltas that provably
-/// cannot change any earlier decision; anything else derives from scratch.
+/// for repeated delivered sends and appended live text deltas that cannot
+/// change any earlier decision. Other updates derive from scratch.
 export interface TimelineDerivation {
   readonly entries: ConversationTimelineEntry[];
   /** @internal Single-use: extending moves it to the new derivation. */
@@ -5339,14 +5339,17 @@ function fullTimelineDerivation(
   frames: ConsoleFrame[],
   options: TimelineDerivationOptions,
 ): TimelineDerivation {
-  const fold = createTimelineFold(agent, frames, options);
+  // Sorting a backfill and resuming its live tail need the same minima.
+  const interactionStartMs = new Map<string, number>();
+  for (const frame of frames) noteInteractionStart(interactionStartMs, frame);
+  const fold = createTimelineFold(agent, frames, options, interactionStartMs);
   for (let i = 0; i < fold.orderedLength(); i++) fold.step(i);
   const resume: TimelineResume = {
     agent,
     options: { ...options },
     fold,
     frames: frames.slice(),
-    interactionStartMs: new Map(),
+    interactionStartMs,
     maxCursor: -1,
     maxSourceSequence: new Map(),
     canonicalMessageKeys: new Set(),
@@ -5369,7 +5372,6 @@ function fullTimelineDerivation(
   }
   resume.compactionOpen = openCompactions.length > 0;
   for (const frame of frames) {
-    noteInteractionStart(resume.interactionStartMs, frame);
     const cursor = cursorSeq(frame.cursor);
     if (cursor !== null && cursor > resume.maxCursor) resume.maxCursor = cursor;
     const scope = runtimeSourceScope(frame);
@@ -5395,6 +5397,38 @@ function sameTimelineOptions(left: TimelineDerivationOptions, right: TimelineDer
     && Boolean(left.hasOlderHistory) === Boolean(right.hasOlderHistory);
 }
 
+// A recent page repeats frame_updated for delivered sends. Merging replaces
+// the log object even when the decoded row is unchanged. Accept only flat
+// wire payloads, comparing every key in order (including scope and origin).
+// Equal versions alone cannot rule out corrections.
+function repeatedSend(left: ConsoleFrame, right: ConsoleFrame): boolean {
+  return left.event === "user_input" && left.sourceKind === "send"
+    && left.status === "delivered" && typeof left.frameVersion === "number"
+    && sameFlatRecord(left, right, true);
+}
+
+function sameFlatRecord(left: unknown, right: unknown, frame = false): boolean {
+  if (!left || !right || typeof left !== "object" || typeof right !== "object"
+    || Object.getPrototypeOf(left) !== Object.prototype || Object.getPrototypeOf(right) !== Object.prototype) return false;
+  const keys = Reflect.ownKeys(left);
+  const other = Reflect.ownKeys(right);
+  if (keys.length !== other.length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (typeof key !== "string" || key !== other[i]) return false;
+    const x = Object.getOwnPropertyDescriptor(left, key);
+    const y = Object.getOwnPropertyDescriptor(right, key);
+    if (!x?.enumerable || !y?.enumerable || !("value" in x) || !("value" in y)) return false;
+    const a: unknown = x.value;
+    const b: unknown = y.value;
+    if (frame && key === "data") {
+      if (!sameFlatRecord(a, b)) return false;
+    } else if (!Object.is(a, b) || (a !== null && typeof a === "object")
+      || typeof a === "function" || typeof a === "symbol" || typeof a === "bigint") return false;
+  }
+  return true;
+}
+
 /// Continue `previous` with appended frames, or null when that could differ
 /// from deriving everything again. Each guard names the global pass whose
 /// output an appended live text delta could otherwise change.
@@ -5407,8 +5441,19 @@ function extendTimelineDerivation(
   const resume = previous.resume!;
   if (resume.agent !== agent || !sameTimelineOptions(resume.options, options)) return null;
   const folded = resume.frames;
-  if (frames.length <= folded.length) return null;
-  for (let i = 0; i < folded.length; i++) if (frames[i] !== folded[i]) return null;
+  if (frames.length < folded.length) return null;
+  let repeats: number[] | undefined;
+  for (let i = 0; i < folded.length; i++) {
+    if (frames[i] === folded[i]) continue;
+    if (!repeatedSend(folded[i], frames[i])) return null;
+    (repeats ??= []).push(i);
+  }
+  if (frames.length === folded.length) {
+    if (!repeats) return null;
+    for (const i of repeats) folded[i] = frames[i];
+    previous.resume = null;
+    return { entries: previous.entries, resume };
+  }
   // Text chunks extending an open reply only; the fold must not be inside a
   // reasoning block, whose blocks earlier renders already hold.
   if (resume.fold.reasoningOpen()) return null;
@@ -5479,6 +5524,7 @@ function extendTimelineDerivation(
   previous.resume = null;
   // This single-use resume owns its frame snapshot, separate from the
   // caller's mutable sorted log. Its verified prefix is already in place.
+  if (repeats) for (const i of repeats) folded[i] = frames[i];
   for (const frame of appended) folded.push(frame);
   return {
     entries: fold.finish(),
@@ -5556,13 +5602,14 @@ function createTimelineFold(
   agent: ConsoleAgent | null,
   frames: ConsoleFrame[],
   options: TimelineDerivationOptions,
+  interactionStartMs: Map<string, number>,
 ): TimelineFold {
   // Live streams keep store order so unscoped comms events do not jump
   // into active turns. Persisted interaction history asks for user prompts,
   // so restore the turn-local semantic order before rendering.
   const textMode = options.textMode ?? "markdown";
   const sortedFrames = options.renderInteractionStartsAsUser
-    ? sortFramesForTranscript(frames)
+    ? sortFramesForTranscript(frames, interactionStartMs)
     : frames.slice();
   const unloadedBeforeMs = options.hasOlderHistory ? loadedTimelineStartMs(frames) : undefined;
   const orderedFrames = reconcileRuntimeAppendFrames(reconcileAssistantMessageFrames(reconcileAssistantHistoryPositions(sortedFrames)), { unloadedBeforeMs });
@@ -5585,10 +5632,13 @@ function createTimelineFold(
     buildWorkGraphEntries(agent, orderedFrames, workGraphNamesByCallId);
   const toolBlocks = buildToolBlocks(orderedFrames, cardToolCallIds, options.blobBaseUrl);
   const peerRegistry = buildPeerRegistry(orderedFrames);
-  const sessionToolResults = historyToolResults(orderedFrames, cardToolCallIds, false, options.blobBaseUrl);
+  let sessionToolResults: Map<string, HistoryToolResult> | undefined;
   const occurrenceToolResults = new Map<string, Map<string, HistoryToolResult>>();
   function toolResultsForHistory(frame: ConsoleFrame): Map<string, HistoryToolResult> {
-    if (!assistantMessageKey(frame)) return sessionToolResults;
+    if (!assistantMessageKey(frame)) {
+      sessionToolResults ??= historyToolResults(orderedFrames, cardToolCallIds, false, options.blobBaseUrl);
+      return sessionToolResults;
+    }
     const scope = JSON.stringify([frame.runtimeKey, frame.identity, frame.sessionId]);
     let result = occurrenceToolResults.get(scope);
     if (!result) {
@@ -5601,11 +5651,7 @@ function createTimelineFold(
     return result;
   }
 
-  const structuredCommsSignatures = structuredCommsNoticeTextSignatures(orderedFrames);
-  const structuredCommsPromptSuppression = structuredCommsPromptSuppressionKeys(
-    orderedFrames,
-    structuredCommsSignatures,
-  );
+  const structuredCommsPromptSuppression = structuredCommsPromptSuppressionKeys(orderedFrames);
   const emittedToolCalls = new Set<string>();
   const {
     liveToolCallIds,
@@ -6104,7 +6150,7 @@ function createTimelineFold(
         textMode,
         peerRegistry,
         blobBaseUrl: options.blobBaseUrl,
-        toolResults: toolResultsForHistory(frame),
+        toolResultsForHistory,
         consumeDuplicateCommsBlock: (key) => {
           const runtimeKey = runtimeAppendNoticeKey(frame);
           if (runtimeKey) key = `${runtimeKey}:${key}`;
@@ -6336,7 +6382,7 @@ function createTimelineFold(
       && previous.visible.length === saved.count + 1
       && previous.visible[saved.count].id === pending.id
       && previous.durations[saved.count] === undefined
-      && completedRunDurations([pending], runTimings, qualifiedRuns).size === 0) {
+      && (!runTimings || completedRunDurations([pending], runTimings, qualifiedRuns).size === 0)) {
       const presenter = assistantPresenter(renderKeys, framesById, toolOwnership, saved.state);
       const output = previous.output.slice();
       output[saved.count] = presenter.present(renderEntry(pending, undefined));
@@ -6346,12 +6392,12 @@ function createTimelineFold(
       return output;
     }
     const rendered = pending ? [...entries, pending] : entries;
-    const durations = completedRunDurations(rendered, runTimings, qualifiedRuns);
+    const durations = runTimings ? completedRunDurations(rendered, runTimings, qualifiedRuns) : null;
     const visible = rendered.filter((entry) => entry.kind !== "message"
     || entry.blocks?.length !== 1
     || entry.blocks[0].type !== "thinking"
     || entry.blocks[0].text.trim());
-    const visibleDurations = visible.map((entry) => durations.get(entry));
+    const visibleDurations = durations ? visible.map((entry) => durations.get(entry)) : [];
     // Committed entries come before the open text, which changes every token.
     const committed = pending && visible.at(-1) === pending ? visible.length - 1 : visible.length;
     let same = 0;
@@ -6387,7 +6433,7 @@ function createTimelineFold(
         orderedFrames.push(frame);
         sortedFrames.push(frame);
         indexRenderKeys(frame);
-        runTimings.framesById.set(frame.id, frame);
+        runTimings?.framesById.set(frame.id, frame);
         extendAssistantToolOwnership(toolOwnership, frame);
       }
       return orderedFrames.length;

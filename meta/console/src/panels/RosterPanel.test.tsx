@@ -1,8 +1,9 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConsoleAgent } from "../types";
-import { agentDirectoryEntry } from "../lib/agents";
+import { agentDirectoryEntry, prepareRosterNames } from "../lib/agents";
 import { ActivityLedgerProvider, createActivityLedger } from "../lib/activity-ledger";
 import { RosterPanel, rosterActivity, rosterDotTone, rosterHealthChip, rosterStatus } from "./RosterPanel";
 import { agentHealth } from "../lib/agent-status";
@@ -363,6 +364,71 @@ describe("RosterPanel", () => {
     expect(detail.textContent?.includes("Coordinator")).toBe(true);
   });
 
+  it("regroups a flat roster when only the last row gains or loses a parent", () => {
+    const agents = [
+      agent({ member_id: "lead", identity: "id:lead", label: "Lead", labels: { team: "North" } }),
+      agent({ member_id: "worker", identity: "id:worker", label: "Worker", labels: { team: "South" } }),
+    ];
+    const props = {
+      agents, agentListConfig: { group_by: ["labels.team"] },
+      onSelect: vi.fn(), onChat: vi.fn(), onDetails: vi.fn(), onLifecycle: vi.fn(),
+    };
+    const view = render(<RosterPanel {...props} />);
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "North" } });
+    const matches = () => view.getByTestId("roster-summary:matches").textContent;
+    expect(matches()).toBe("1 match");
+    view.rerender(<RosterPanel {...props} lineage={{ "id:worker": "lead" }} />);
+    expect(matches()).toBe("2 matches");
+    view.rerender(<RosterPanel {...props} lineage={{ "id:worker": "  " }} />);
+    expect(matches()).toBe("1 match");
+    expect(view.queryByTestId("roster-type:helpers")).toBeNull();
+    const side = { ...agents[1], side_chat_of: "id:lead" };
+    view.rerender(<RosterPanel {...props} agents={[agents[0], side]} />);
+    expect(view.getByTestId("roster-type:helpers").textContent).toContain("1");
+    expect(matches()).toBe("1 match");
+  });
+
+  it("reuses the first family group match and lets it replace the root fallback", () => {
+    let reads = 0;
+    const agents = Array.from({ length: 80 }, (_, i) => agent({
+      member_id: "m" + i, identity: "id" + i, label: "Member " + i,
+      labels: {
+        spawned_by: i ? (i % 2 ? "m" : "id") + (i - 1) : "",
+        get team() {
+          reads++;
+          return i === 32 ? "North" : i === 47 ? "South" : "";
+        },
+      },
+    })).reverse();
+    const { view } = renderRoster(agents, {
+      agentListConfig: { group_by: ["labels.team"], fallback_group: "Unassigned" },
+    });
+    expect(reads).toBeLessThan(agents.length * 4);
+    const search = view.getByTestId("roster-search");
+    fireEvent.change(search, { target: { value: "North" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("48 matches");
+    fireEvent.change(search, { target: { value: "Unassigned" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("32 matches");
+  });
+
+  it("stops a circular lineage at each member's own first repeat and refreshes its groups", () => {
+    const agents = [
+      agent({ member_id: "a", label: "First", labels: { team: "North", spawned_by: "b" } }),
+      agent({ member_id: "b", label: "Second", labels: { team: "South", spawned_by: "a" } }),
+      agent({ member_id: "c", label: "Third", labels: { spawned_by: "a" } }),
+    ];
+    const props = {
+      agents, agentListConfig: { group_by: ["labels.team"] },
+      onSelect: vi.fn(), onChat: vi.fn(), onDetails: vi.fn(), onLifecycle: vi.fn(),
+    };
+    const view = render(<RosterPanel {...props} />);
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "South" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    expect(view.queryByTestId("roster-row:b")).toBeNull();
+    view.rerender(<RosterPanel {...props} lineage={{ b: "unknown" }} />);
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("3 matches");
+  });
+
   it("filters long-lived agents, helpers and retired agents independently of working state", () => {
     const spawned = agent({ member_id: "batch", label: "Batch", response_phase: "tool-executing" });
     const side = agent({ member_id: "draft", label: "Draft", side_chat_of: analyst.identity });
@@ -482,6 +548,131 @@ describe("RosterPanel", () => {
       ledger.ingest({ id: "ended", identity: "a999", event: "interaction_complete", runId: "run", timestampMs: clock, data: {} });
     });
     expect(view.getByTestId("roster-summary:matches").textContent).toBe("0 matches");
+  });
+
+  it("reuses each exact row's prepared name and formats missing or reordered rows", () => {
+    let reads = 0;
+    const first = agent({ member_id: "one", identity: "shared", label: "First" });
+    Object.defineProperty(first, "label", { get() { reads++; return "First"; } });
+    const second = agent({ member_id: "two", identity: "shared", label: "Second" });
+    const agents = [first, second];
+    const { preparedName } = prepareRosterNames(agents);
+    reads = 0;
+    const panel = (rows: ConsoleAgent[]) => (
+      <RosterPanel agents={rows} preparedName={preparedName} now={() => NOW}
+        onSelect={vi.fn()} onChat={vi.fn()} onDetails={vi.fn()} onLifecycle={vi.fn()} />
+    );
+    const view = render(panel(agents));
+    expect(view.getByTestId("roster-row:one").textContent).toContain("First");
+    expect(view.getByTestId("roster-row:two").textContent).toContain("Second");
+    expect(reads).toBe(0);
+    view.rerender(panel([second, first, agent({ member_id: "three", label: "Third" })]));
+    expect(view.getByTestId("roster-row:one").textContent).toContain("First");
+    expect(view.getByTestId("roster-row:two").textContent).toContain("Second");
+    expect(view.getByTestId("roster-row:three").textContent).toContain("Third");
+    view.rerender(panel([{ ...first, label: "Renamed" }, second]));
+    expect(view.getByTestId("roster-row:one").textContent).toContain("Renamed");
+  });
+
+  it("reuses offscreen owner status across ledger changes and replaces it with the roster", () => {
+    const ledger = createActivityLedger({ now: () => NOW, notifyMs: 0 });
+    const agents = Array.from({ length: 500 }, (_, i) => agent({ member_id: `a${i}`, label: `Agent ${i}` }));
+    let reads = 0;
+    Object.defineProperty(agents[498], "state", { get() { reads++; return "active"; } });
+    const panel = (members: ConsoleAgent[]) => (
+      <ActivityLedgerProvider ledger={ledger}>
+        <RosterPanel agents={members} now={() => NOW} onSelect={vi.fn()} onChat={vi.fn()} onDetails={vi.fn()} onLifecycle={vi.fn()} />
+      </ActivityLedgerProvider>
+    );
+    const view = render(panel(agents));
+    expect(reads).toBe(1);
+    reads = 0;
+    act(() => {
+      ledger.ingest({ id: "start", identity: "a499", event: "run_started", runId: "r", timestampMs: NOW - 100, data: {} });
+    });
+    expect(view.getByTestId("roster-summary:working").textContent).toBe("1 working");
+    expect(reads).toBe(0);
+    fireEvent.click(view.getByTestId("roster-glance:working"));
+    expect(view.getByTestId("roster-row:a499").textContent).toContain("Working");
+    const quiet = agents.map(member => member.member_id === "a499" ? { ...member, response_phase: null } : member);
+    view.rerender(panel(quiet));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("0 matches");
+    view.rerender(panel(agents));
+    expect(view.getByTestId("roster-row:a499").textContent).toContain("Working");
+    act(() => {
+      ledger.ingest({ id: "end", identity: "a499", event: "interaction_complete", runId: "r", timestampMs: NOW, data: {} });
+    });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("0 matches");
+  });
+
+  it("includes roster rows when rendering on a server without layout effects", () => {
+    const markup = renderToStaticMarkup(
+      <RosterPanel agents={[analyst]} onSelect={vi.fn()} onChat={vi.fn()} onDetails={vi.fn()} onLifecycle={vi.fn()} />,
+    );
+    expect(markup).toContain("roster-row:identity:analyst");
+  });
+
+  it("skips temporary list rows on wide panels and falls back to a list at measured zero width", () => {
+    const measure = HTMLElement.prototype.getBoundingClientRect;
+    let width = 900;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const box = measure.call(this);
+      return this.classList.contains("roster__measure") ? { ...box, width } : box;
+    });
+    const mutations = new MutationObserver(() => {});
+    mutations.observe(document.body, { childList: true, subtree: true });
+    try {
+      const wide = renderRoster([analyst, writer]);
+      expect(wide.view.getByTestId("roster-cards")).toBeTruthy();
+      // React may reuse the list wrapper for the grid. Look for the
+      // discarded rows themselves, including any removed with a parent.
+      const removed = mutations.takeRecords().flatMap(record => Array.from(record.removedNodes));
+      const row = '[data-testid^="roster-row:"]';
+      expect(removed.some(node => node instanceof Element && (node.matches(row) || node.querySelector(row)))).toBe(false);
+      wide.view.unmount();
+      width = 0;
+      expect(renderRoster([analyst]).view.getByTestId("roster-list")).toBeTruthy();
+    } finally {
+      mutations.disconnect();
+      rect.mockRestore();
+    }
+  });
+
+  it("keeps the same card and its focus when a retirement moves it into a different band", () => {
+    // A 520px content box fits two columns.
+    const OriginalObserver = globalThis.ResizeObserver;
+    vi.stubGlobal("ResizeObserver", class extends OriginalObserver {
+      constructor(private readonly resize: ResizeObserverCallback) { super(resize); }
+      observe(element: Element) {
+        if (element.classList.contains("roster__cards")) {
+          this.resize([{ target: element, contentRect: { width: 520 } } as ResizeObserverEntry], this);
+        }
+      }
+    });
+    try {
+      const onChat = vi.fn();
+      const agents = ["a", "b", "c", "d"].map(id => agent({ member_id: id, label: id, role: "specialist" }));
+      const panel = (members: ConsoleAgent[]) => (
+        <RosterPanel agents={members} onSelect={vi.fn()} onChat={onChat} onDetails={vi.fn()} onLifecycle={vi.fn()} />
+      );
+      const view = render(panel(agents));
+      fireEvent.click(view.getByTestId("roster-view:cards"));
+      const before = view.getByTestId("roster-card:c");
+      hit(before).focus();
+      const changed = { ...agents[2], label: "Changed" };
+      view.rerender(panel([{ ...agents[0], state: "retired" }, agents[1], changed, agents[3]]));
+      const after = view.getByTestId("roster-card:c");
+      expect(after === before).toBe(true);
+      expect(document.activeElement === hit(after)).toBe(true);
+      expect(after.closest("[data-roster-index]")?.getAttribute("aria-label")).toContain("2 of 4");
+      expect(after.textContent).toContain("Changed");
+      fireEvent.click(view.getByTestId("roster-card-chat:c"));
+      expect(onChat.mock.calls[0][0] === changed).toBe(true);
+      fireEvent.keyDown(hit(after), { key: "ArrowDown" });
+      expect(document.activeElement === hit(view.getByTestId("roster-card:d"))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders only the rows in view for a very large team", () => {

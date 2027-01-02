@@ -30,6 +30,8 @@ export interface QueueRow {
   id: string;
   item: WorkGraphWireItem;
   title: string;
+  /** Parsed once per snapshot. NaN keeps the existing ID tie-break for missing or invalid dates. */
+  createdAt: number;
   holder?: Party;
   originalHolder?: Party;
   assigned?: Party;
@@ -178,7 +180,14 @@ function disposition(item: WorkGraphWireItem, lease: Lease, dependency: string |
   return { state: "Unknown", reason: "The runtime did not report this ready. Reason unknown." };
 }
 
-export function workQueue(data: WorkGraphPanelData) {
+// The queue depends on the authorized snapshot and activity. The optional
+// finished counts and refresh indicators only change its controls.
+type QueueSnapshot = Pick<WorkGraphPanelData,
+  "items" | "edges" | "readyItemIds" | "outsideSnapshotIds" | "unreadableItemIds" |
+  "operational" | "capturedAt" | "events" | "activity" | "denied" | "unavailable" | "moved" | "error"
+>;
+
+export function workQueue(data: QueueSnapshot) {
   const at = time(data.capturedAt ?? undefined);
   if (data.denied || data.unavailable || data.moved || data.error || !Number.isFinite(at)) return null;
   const items = new Map<string, WorkGraphWireItem>();
@@ -231,7 +240,8 @@ export function workQueue(data: WorkGraphPanelData) {
       ? disposition(item, lease, dependencies.get(id), readiness?.has(id), at)
       : projectedState(op, item, items, at);
     const progress = time(op?.progress_at);
-    const since = time(item.claim ? item.claim.claimed_at : item.created_at);
+    const createdAt = time(item.created_at);
+    const since = item.claim ? time(item.claim.claimed_at) : createdAt;
     const progressAt = progress >= since && progress <= at ? progress : undefined;
     const stale = typeof op?.stale === "boolean" ? op.stale : undefined;
     const scopes: QueueScope[] = terminal ? ["history"] : ["current"];
@@ -246,7 +256,7 @@ export function workQueue(data: WorkGraphPanelData) {
       if (item.status === "open" && lease === "none") scopes.push("backlog");
       if (item.labels?.some(label => label === "release" || /^release:\S/.test(label))) scopes.push("release");
     }
-    rows.push({ id, title: item.title || "Untitled work item", item, holder, assigned, lease,
+    rows.push({ id, title: item.title || "Untitled work item", item, createdAt, holder, assigned, lease,
       ...info, scopes, evidenceAt: evidence.get(id), progressAt, stale, originalHolder });
   }
   // Prefer a member's own label on every verified session. Distinct
@@ -278,5 +288,5 @@ export function queueOrder(a: QueueRow, b: QueueRow) {
   return action(a) - action(b) || priority(a) - priority(b) ||
     (b.progressAt ?? -Infinity) - (a.progressAt ?? -Infinity) ||
     legacyEvidence(b) - legacyEvidence(a) ||
-    time(a.item.created_at) - time(b.item.created_at) || a.id.localeCompare(b.id);
+    a.createdAt - b.createdAt || a.id.localeCompare(b.id);
 }

@@ -1,15 +1,17 @@
 import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConsoleMcpAppView, ConsoleMcpAppsProvider, McpAppTransport, mcpSandboxUrl, type ConsoleMcpAppSession } from '../../../packages/console-components/src/mcp-apps';
+import { McpAppTransport } from '../../../packages/console-components/src/mcp-app-sdk';
+import { ConsoleMcpAppView, ConsoleMcpAppsProvider, mcpSandboxUrl, type ConsoleMcpAppSession, type ConsoleMcpAppsHost } from '../../../packages/console-components/src/mcp-apps';
 
 const locator = { identity: 'member:one', sessionId: 'session:one', toolCallId: 'call:one' };
+type CallTool = NonNullable<ConsoleMcpAppSession['callTool']>;
 const session = (): ConsoleMcpAppSession => ({
   tool: { name: 'find', inputSchema: { type: 'object' }, _meta: { ui: { resourceUri: 'ui://example/result' } } },
   arguments: { query: 'test' },
   result: { content: [{ type: 'text', text: 'Seven results' }], structuredContent: { count: 7 }, _meta: { privateViewField: 'detail' } },
   readResource: vi.fn(async () => ({ contents: [{ uri: 'ui://example/result', mimeType: 'text/html;profile=mcp-app', text: '<!doctype html><html><body>App</body></html>' }] })),
-  callTool: vi.fn(async () => ({ content: [{ type: 'text', text: 'Updated' }] })),
+  callTool: vi.fn<CallTool>(async () => ({ content: [{ type: 'text', text: 'Updated' }] })),
   dispose: vi.fn(),
 });
 function show(resolve, readOnly = false, authority = 'scope:one') {
@@ -118,7 +120,7 @@ describe('standard MCP Apps host', () => {
 
   it('disposes late resolved bindings after unmount', async () => {
     let finish: (value: ConsoleMcpAppSession) => void;
-    const resolve = vi.fn(() => new Promise<ConsoleMcpAppSession>(done => { finish = done; }));
+    const resolve = vi.fn<ConsoleMcpAppsHost['resolve']>(() => new Promise<ConsoleMcpAppSession>(done => { finish = done; }));
     const view = render(show(resolve));
     view.unmount();
     const binding = session();
@@ -126,6 +128,30 @@ describe('standard MCP Apps host', () => {
     expect(binding.dispose).toHaveBeenCalledTimes(1);
     expect(binding.readResource).not.toHaveBeenCalled();
     expect(resolve.mock.calls[0][1].aborted).toBe(true);
+  });
+
+  it('disposes the session if the view closes while the SDK loads', async () => {
+    const binding = session();
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const loading = vi.fn();
+    vi.doMock('../../../packages/console-components/src/mcp-app-sdk', async importOriginal => {
+      loading();
+      await pending;
+      return importOriginal();
+    });
+    const view = render(show(async () => binding));
+    try {
+      await waitFor(() => expect(loading).toHaveBeenCalledTimes(1));
+      view.unmount();
+      expect(binding.dispose).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await vi.dynamicImportSettled();
+      vi.doUnmock('../../../packages/console-components/src/mcp-app-sdk');
+    }
+    expect(binding.dispose).toHaveBeenCalledTimes(1);
+    expect(binding.readResource).not.toHaveBeenCalled();
   });
 
   it('retires a navigated app and rejects its replacement document requests', async () => {
@@ -157,11 +183,11 @@ describe('standard MCP Apps host', () => {
 
   it('aborts an in-flight widget action on unmount and never replays it', async () => {
     const binding = session();
-    let finish: (value: any) => void;
+    let finish: (value: Awaited<ReturnType<CallTool>>) => void;
     let actionSignal: AbortSignal;
-    binding.callTool = vi.fn((_name, _args, signal) => {
+    binding.callTool = vi.fn<CallTool>((_name, _args, signal) => {
       actionSignal = signal;
-      return new Promise(done => { finish = done; });
+      return new Promise<Awaited<ReturnType<CallTool>>>(done => { finish = done; });
     });
     const view = render(show(async () => binding));
     const frame = screen.getByTitle('Interactive tool result') as HTMLIFrameElement;
@@ -260,7 +286,7 @@ describe('standard MCP Apps host', () => {
     transport.onmessage = vi.fn(); await transport.start();
     // What the check at the end of every row counts: a transport, from its start to its close.
     expect(listening()).toHaveLength(1);
-    const data = { jsonrpc: '2.0', method: 'ping', id: 1 };
+    const data = { jsonrpc: '2.0', method: 'ping', id: 1 } as const;
     for (const event of [
       { source: window, origin: 'https://sandbox.test' },
       { source: target.contentWindow, origin: 'https://other.test' },

@@ -6,6 +6,14 @@ import { ConsoleApp } from "../ConsoleApp";
 import type { MetaConsoleTransport } from "../lib/headless";
 import { CONSOLE_RPC_METHODS } from "../lib/contract";
 
+// A locator can be unavailable. Even in that case the ordinary Console
+// and its text fallback should never need the SDK's protocol schemas.
+const sdk = vi.hoisted(() => ({ loaded: false }));
+vi.mock("@modelcontextprotocol/core", async importOriginal => {
+  sdk.loaded = true;
+  return importOriginal();
+});
+
 it("routes a live native app locator through the mounted stock Console before history or turn completion", async () => {
   window.localStorage.clear();
   const identity = "member:app";
@@ -46,5 +54,6 @@ it("routes a live native app locator through the mounted stock Console before hi
   ));
   expect(resolve).toHaveBeenCalledTimes(1);
   expect(queryTimeline.mock.results.every(result => result.type === "return")).toBe(true);
+  expect(sdk.loaded).toBe(false);
   view.unmount();
 });

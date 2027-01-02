@@ -21,11 +21,21 @@ export interface ConsoleTimelineDedupe {
 export function createConsoleTimelineDedupe(maxKeys = MIN_TIMELINE_DEDUP_KEYS * 4): ConsoleTimelineDedupe {
   const keys = new Set<string>();
   const cap = Math.max(1, Math.floor(maxKeys));
+  // A fresh Set iterator can scan previously deleted slots on every
+  // eviction. Track insertion order only once this scope overflows.
+  let order: string[] | undefined;
+  let oldest = 0;
   return {
     has: (key) => keys.has(key),
     add(key) {
+      if (keys.size === cap) {
+        if (keys.has(key)) return;
+        order ??= Array.from(keys);
+        keys.delete(order[oldest]!);
+        order[oldest] = key;
+        oldest = (oldest + 1) % cap;
+      }
       keys.add(key);
-      while (keys.size > cap) keys.delete(keys.values().next().value!);
     },
     get size() { return keys.size; },
   };
@@ -305,7 +315,8 @@ export function insertConsoleFrame(
       return next;
     }
   }
-  const next = [frame, ...buffer];
+  // Copy the previous snapshot in bulk during live bursts.
+  const next = [frame].concat(buffer);
   if (next.length > cap) next.length = Math.max(0, cap);
   return next;
 }

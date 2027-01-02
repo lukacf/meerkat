@@ -80,9 +80,8 @@
   scroll-padding-block: 8px;
 }
 .roster__cards { padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-5); }
-.roster__cards .roster__band { padding-bottom: var(--_cc-sp-5); }
-.roster__cards .roster__group-head { padding-block: 8px; margin: 0; }
-.roster__cards .roster__band:has([data-roster-index="0"]) > .roster__group-head { padding-top: 0; }
+.roster__cards .roster__group-head { grid-column: 1 / -1; padding-block: 8px; margin: 0; }
+.roster__cards .roster__group-head[data-first] { padding-top: 0; }
 .roster__group-head {
   display: flex;
   align-items: baseline;
@@ -96,12 +95,12 @@
 .roster__group-head .cc-count { letter-spacing: 0; text-transform: none; }
 .roster__grid {
   display: grid;
-  gap: var(--_cc-sp-5);
+  column-gap: var(--_cc-sp-5);
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.roster__cell { display: flex; min-width: 0; }
+.roster__cell { display: flex; min-width: 0; padding-bottom: var(--_cc-sp-5); }
 .roster__cell > .cc-entity { flex: 1 1 auto; }
 /* Give repeated worker names and their numbers the entire title line.
    The smaller status pill shares the baseline of the secondary label. */

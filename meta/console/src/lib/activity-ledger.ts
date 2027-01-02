@@ -146,7 +146,14 @@ export interface ActivityLedgerOptions {
   notifyMs?: number;
 }
 
+function compareAge(a: IdentityRecord, b: IdentityRecord): number {
+  return a.lastMs - b.lastMs || a.arrival - b.arrival;
+}
+
 interface IdentityRecord {
+  identity: string;
+  arrival: number;
+  heapIndex: number;
   buckets: Map<number, LedgerCounts>;
   // One bounded summary of each kind per busy agent. A change to another
   // agent, a filter, or a new identity alias leaves these counts intact.
@@ -278,8 +285,58 @@ function lastPathSegment(value: string): string {
 const PEER_TOOLS: ReadonlySet<string> = new Set(["send_message", "send_request", "send_response", "reply_to_peer"]);
 const LIFECYCLE_ENDS: ReadonlySet<string> = new Set(["identity_retired", "identity_respawned", "identity_reset", "identity_deleted", "member_retired"]);
 
-function compact(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+function compact(lower: string): string {
+  return lower.replace(/[^a-z0-9]+/g, "");
+}
+
+// Compaction and stripping agent prefixes preserve the last ASCII digit
+// and the last character of any nonempty compact alias. Combining them
+// keeps groups small with either a shared team number or a shared suffix.
+function aliasBucket(key: string): string {
+  const last = key.slice(-1);
+  if (last >= "0" && last <= "9") return last;
+  const suffix = /[a-zA-Z]/.test(last) ? last.toLowerCase() : compact(key.toLowerCase()).slice(-1);
+  if (suffix >= "0" && suffix <= "9") return suffix;
+  for (let i = key.length - 2; i >= 0; i--) {
+    const code = key.charCodeAt(i);
+    if (code >= 48 && code <= 57) return key[i]! + suffix;
+  }
+  return suffix;
+}
+
+function createLooseLookup(exact: ReadonlyMap<string, string>): LedgerResolver {
+  const buckets = new Map<string, string[] | Map<string, string>>();
+  for (const key of exact.keys()) {
+    const bucket = aliasBucket(key);
+    const keys = buckets.get(bucket);
+    if (Array.isArray(keys)) keys.push(key);
+    else buckets.set(bucket, [key]);
+  }
+  return (candidate) => {
+    const bucket = aliasBucket(candidate);
+    let loose = buckets.get(bucket);
+    if (!loose) return undefined;
+    if (Array.isArray(loose)) {
+      const keys = loose;
+      loose = new Map<string, string>();
+      buckets.set(bucket, loose);
+      for (const key of keys) {
+        const identity = exact.get(key)!;
+        const lower = key.toLowerCase();
+        if (!loose.has(lower)) loose.set(lower, identity);
+        const joined = compact(lower);
+        if (joined && joined !== lower && !loose.has(joined)) loose.set(joined, identity);
+        if (!lower.includes(":")) continue;
+        const bare = stripAgentKeyPrefix(lower);
+        if (bare !== lower) {
+          const alias = compact(bare);
+          if (alias && !loose.has(alias)) loose.set(alias, identity);
+        }
+      }
+    }
+    const lower = candidate.toLowerCase();
+    return loose.get(lower) ?? loose.get(compact(lower)) ?? loose.get(compact(stripAgentKeyPrefix(lower)));
+  };
 }
 
 /**
@@ -296,20 +353,28 @@ export function createAgentResolver(
   agents: readonly Pick<ConsoleAgent, "identity" | "member_id" | "agent_id" | "session_id" | "label" | "labels" | "mob_id">[],
 ): LedgerResolver {
   const exact = new Map<string, string>();
-  const loose = new Map<string, string>();
   const nested = nestedMobIdsOfMembers(agents);
+  const addAlias = (key: unknown, identity: string) => {
+    if (typeof key !== "string" || key === identity) return;
+    const trimmed = key.trim();
+    if (trimmed && !exact.has(trimmed)) exact.set(trimmed, identity);
+  };
   for (const agent of agents) {
     const identity = (agent.identity || agent.member_id || agent.agent_id || "").trim();
     if (!identity) continue;
-    for (const key of [identity, agent.member_id, agent.agent_id, agent.session_id, agent.labels?.agent_identity, agent.label]) {
-      const trimmed = typeof key === "string" ? key.trim() : "";
-      if (!trimmed) continue;
-      if (!exact.has(trimmed)) exact.set(trimmed, identity);
-      for (const form of [trimmed.toLowerCase(), compact(trimmed), compact(stripAgentKeyPrefix(trimmed))]) {
-        if (form && !loose.has(form)) loose.set(form, identity);
-      }
-    }
+    // The identity often doubles as both IDs. Keep first-match precedence
+    // even when an earlier agent already registered this spelling.
+    if (!exact.has(identity)) exact.set(identity, identity);
+    addAlias(agent.member_id, identity);
+    addAlias(agent.agent_id, identity);
+    addAlias(agent.session_id, identity);
+    addAlias(agent.labels?.agent_identity, identity);
+    addAlias(agent.label, identity);
   }
+  // Most frames already name an exact roster key. Build the loose aliases
+  // only on demand. The exact map preserves the first occurrence of each
+  // spelling, in roster order, even if a later refresh changes the agents.
+  let loose: LedgerResolver | undefined;
   return (reference) => {
     const trimmed = reference.trim();
     if (!trimmed) return undefined;
@@ -323,11 +388,11 @@ export function createAgentResolver(
       }
       return lookup.keys[lookup.keys.length - 1];
     }
-    for (const candidate of [trimmed, lastPathSegment(trimmed)]) {
-      const found = exact.get(candidate) ?? loose.get(candidate.toLowerCase()) ?? loose.get(compact(candidate))
-        ?? loose.get(compact(stripAgentKeyPrefix(candidate)));
-      if (found) return found;
-    }
+    loose ??= createLooseLookup(exact);
+    const found = loose(trimmed);
+    if (found) return found;
+    const last = lastPathSegment(trimmed);
+    if (last !== trimmed) return exact.get(last) ?? loose(last);
     return undefined;
   };
 }
@@ -472,6 +537,9 @@ class Ledger implements ActivityLedger {
   private readonly runOrder = new SpanOrder<LedgerRunSpan>();
   private readonly toolOrder = new SpanOrder<LedgerToolSpan>();
   private identityRecords = new Map<string, IdentityRecord>();
+  // Only build the min-heap once the cap actually causes an eviction.
+  private evictionHeap: IdentityRecord[] | null = null;
+  private nextArrival = 0;
   // Lookup occurs for each live mark, chart row and agent card. Keep an
   // index of references, so changes inside a record need no invalidation.
   private recordsByName: Map<string, IdentityRecord[]> | null = null;
@@ -529,6 +597,8 @@ class Ledger implements ActivityLedger {
 
   reset(): void {
     this.identityRecords.clear();
+    this.evictionHeap = null;
+    this.nextArrival = 0;
     this.runOrder.clear();
     this.toolOrder.clear();
     this.recordsByName = null;
@@ -612,29 +682,51 @@ class Ledger implements ActivityLedger {
   private record(identity: string, atMs: number): IdentityRecord {
     let record = this.identityRecords.get(identity);
     if (!record) {
-      if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity();
       record = {
+        identity, arrival: this.nextArrival++, heapIndex: -1,
         buckets: new Map(), lastMs: atMs, oldestMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(),
         openModelCalls: new Map(), endedModelCalls: new Map(), lifecycleEnds: [],
       };
+      if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity(record);
       this.identityRecords.set(identity, record);
       this.recordsByName = null;
     }
-    if (atMs > record.lastMs) record.lastMs = atMs;
+    if (atMs > record.lastMs) {
+      record.lastMs = atMs;
+      if (this.evictionHeap) this.siftDown(this.evictionHeap, record.heapIndex);
+    }
     if (atMs < record.oldestMs) record.oldestMs = atMs;
     return record;
   }
 
-  private evictOldestIdentity(): void {
-    let oldest: [string, number] | null = null;
-    for (const [identity, record] of this.identityRecords) {
-      if (!oldest || record.lastMs < oldest[1]) oldest = [identity, record.lastMs];
+  private evictOldestIdentity(incoming: IdentityRecord): void {
+    if (!this.evictionHeap) {
+      this.evictionHeap = [...this.identityRecords.values()].sort(compareAge);
+      this.evictionHeap.forEach((record, index) => { record.heapIndex = index; });
     }
-    if (oldest) {
-      this.identityRecords.delete(oldest[0]);
-      this.runOrder.clear();
-      this.toolOrder.clear();
+    // Evict before admitting even an older backfill. Equal times evict
+    // in original Map insertion order, including after activity updates.
+    const heap = this.evictionHeap;
+    this.identityRecords.delete(heap[0]!.identity);
+    heap[0] = incoming;
+    this.siftDown(heap, 0);
+    this.runOrder.clear();
+    this.toolOrder.clear();
+  }
+
+  // New records replace the root. Existing timestamps can only increase.
+  private siftDown(heap: IdentityRecord[], index: number): void {
+    const record = heap[index]!;
+    while (2 * index + 1 < heap.length) {
+      let child = 2 * index + 1;
+      if (child + 1 < heap.length && compareAge(heap[child + 1]!, heap[child]!) < 0) child++;
+      if (compareAge(record, heap[child]!) <= 0) break;
+      heap[index] = heap[child]!;
+      heap[index]!.heapIndex = index;
+      index = child;
     }
+    heap[index] = record;
+    record.heapIndex = index;
   }
 
   /** Learn peer ids' names: from the `peers` tool's results, and from every
@@ -1133,6 +1225,7 @@ class Ledger implements ActivityLedger {
       }
       if (record.buckets.size === 0 && record.runs.size === 0 && expired(record.lastMs)) {
         this.identityRecords.delete(identity);
+        this.evictionHeap = null;
         this.recordsByName = null;
       }
       record.oldestMs = next;

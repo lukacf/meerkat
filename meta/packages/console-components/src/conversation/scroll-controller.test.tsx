@@ -675,6 +675,23 @@ describe("conversation scroll intent", () => {
     expect(screen.queryByText("Earlier position is unavailable")).toBeNull();
   });
 
+  test("selecting the latest reply during expansion keeps it in view before resize", () => {
+    const view = render(<Harness rows={baseRows.slice(6)} resizeEachCommit={false} firstRowId="row-6" />);
+    const viewport = screen.getByTestId("viewport");
+    expect(viewport.scrollTop).toBe(200);
+    view.rerender(<Harness rows={baseRows} resizeEachCommit={false} firstRowId="row-0" />);
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(screen.getByText("row-9"));
+    try {
+      fireEvent(document, new Event("selectionchange"));
+      act(deliverResize);
+      expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+      expect(viewport.scrollTop).toBe(800);
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
+
   test("a changed transcript start restores the visible row before a resize or scroll event", () => {
     const view = render(<Harness resizeEachCommit={false} firstRowId="row-0" />);
     const viewport = screen.getByTestId("viewport");

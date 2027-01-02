@@ -175,6 +175,11 @@ function QueueList({ rows, scope, control, history, editor }: {
   );
 }
 
+export function pendingHistory(data: WorkGraphPanelData, scope: QueueScope) {
+  return scope === "history" && data.finishedHeld === false && !data.denied && !data.unavailable
+    && !data.moved && !data.error && data.historyPreview?.capturedAt ? data.historyPreview : undefined;
+}
+
 /** A scope is a lens on this snapshot. No selection, activity, goal or
  * mutation handler from the other views is needed to inspect a row. */
 export function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition, onRefresh, observer, updateWait, recovery }: {
@@ -188,8 +193,11 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
   disposition?: DispositionApi;
   onRefresh: () => void;
 }) {
+  const { items, edges, readyItemIds, outsideSnapshotIds, unreadableItemIds,
+    operational, capturedAt, events, activity, denied, unavailable, moved, error } = data;
   const result = React.useMemo(() => {
-    const queue = workQueue(data);
+    const queue = workQueue({ items, edges, readyItemIds, outsideSnapshotIds, unreadableItemIds,
+      operational, capturedAt, events, activity, denied, unavailable, moved, error });
     if (!queue) return null;
     const counts = new Map<QueueScope, number>();
     const holders = new Set<string>();
@@ -204,10 +212,16 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
       if (row.scopes.includes("ready") && (!next || queueOrder(row, next) < 0)) next = row;
     }
     return { ...queue, counts, holderCount: holders.size, keyCount: keys.size, next };
-  }, [data]);
+  }, [items, edges, readyItemIds, outsideSnapshotIds, unreadableItemIds,
+    operational, capturedAt, events, activity, denied, unavailable, moved, error]);
   const history = React.useMemo(() => groupHistory(result?.rows ?? [],
     data.supportsDisposition === true ? observer : undefined, data.capturedAt, data.unreadableItemIds),
     [result, data.supportsDisposition, observer, data.capturedAt, data.unreadableItemIds]);
+  const pending = pendingHistory(data, scope);
+  const preview = React.useMemo(() => pending && workQueue({
+    ...pending, operational: true, events: [], edges: [], readyItemIds: [],
+    denied: false, unavailable: false, error: null, unreadableItemIds,
+  }), [pending, unreadableItemIds]);
   if (!result) return <p className="work-queue__note" role="status">Queue unavailable. Refresh the snapshot before comparing claims.</p>;
   const { counts, holderCount, keyCount, next } = result;
   const missingHistory = data.finishedHeld === false;
@@ -217,12 +231,14 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
       row={row} update={updateWait} refresh={onRefresh} busy={!!data.refreshing || !!data.readingMore} /> : null}
   </>;
   const list = (control?: GroupControls) =>
-    <QueueList key={scope} rows={result.rows} scope={scope} control={control} history={history.byItem} editor={editor} />;
+    <QueueList key={scope} rows={preview?.rows ?? result.rows} scope={scope} control={control}
+      history={preview ? new Map() : history.byItem} editor={preview ? undefined : editor} />;
   return (
     <section className="work-queue" aria-label="Work queue" data-testid="workgraph-queue">
       <div role="group" aria-label="Queue scope" className="work-queue__scopes">
         {scopes.map(key => {
-          const count = key === "history" && missingHistory ? data.finishedCounts?.total : counts.get(key) ?? 0;
+          const count = key === "history" && missingHistory
+            ? (preview ? undefined : data.finishedCounts?.total) : counts.get(key) ?? 0;
           return <Button key={key} size="sm" variant={key === scope ? "default" : "ghost"}
             data-testid={`workgraph-queue:${key}`} title={QUEUE_HINTS[key]} aria-pressed={key === scope}
             onClick={() => onScope(key)}>{QUEUE_SCOPES[key]} {count !== undefined ? <span className="cc-count">{count.toLocaleString()}</span> : null}</Button>;
@@ -244,8 +260,11 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
           </Button>
         ) : null}
       </div>
-      {scope === "history" && history.recent.length ? <PagedHistory key={observer} receipts={history.recent} /> : null}
-      {scope === "history" && missingHistory
+      {preview && pending?.capturedAt ? <p className="work-queue__note" role="status" data-testid="workgraph-history-preview">
+        Showing recent finished work as of <time dateTime={pending.capturedAt}>{stamp(pending.capturedAt)}</time>. Loading more…
+      </p> : null}
+      {scope === "history" && !preview && history.recent.length ? <PagedHistory key={observer} receipts={history.recent} /> : null}
+      {scope === "history" && missingHistory && !preview
         ? <p className="work-queue__note" role="status">Finished rows are not loaded yet.</p>
         : disposition && scope !== "history" ? (
           <WorkGraphDisposition key={disposition.principal} api={disposition} rows={result.rows}
